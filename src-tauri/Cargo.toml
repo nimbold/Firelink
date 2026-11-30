@@ -36,7 +36,7 @@ uuid = { version = "1.29.3", features = ["v4"] }
 ts-rs = { version = "12", features = ["serde-compat", "uuid-impl"] }
 tauri-plugin-notification = "2.8.1"
 tauri-plugin-clipboard-manager = "2.5.0"
-sysinfo = "0.40.4"
+sysinfo = "0.40.5"
 hmac = "0.13"
 sha2 = "0.11"
 sha1 = "0.11"

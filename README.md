@@ -35,7 +35,7 @@ Use [the latest Firelink Companion release, `2.2.5`](https://github.com/nimbold/
 Current stack and engine baseline:
 
 - **Desktop**: Tauri 2, Rust, React 19, TypeScript, Zustand, and SQLite.
-- **Bundled engines**: `aria2 1.37.0` (Firelink native-async DNS and network target policy patch set), `yt-dlp 2026.11.23`, `Deno 2.9.8`, and `FFmpeg` (`9.1` on macOS Apple silicon; `9.0.x` on Windows x64 and Linux x64).
+- **Bundled engines**: `aria2 1.37.0` (Firelink native-async DNS and network target policy patch set), `yt-dlp 2026.11.23`, `Deno 2.9.8`, and `FFmpeg 9.1`.
 - **Platforms & CI**: Maintained for macOS Apple silicon, Windows 10 22H2+ x64, and Linux x64, with frontend checks verified across Node 22, 24, and 26 LTS lines.
 
 The project is actively maintained. See the [changelog](CHANGELOG.md) for release history and current work.
