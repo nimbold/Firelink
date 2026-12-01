@@ -933,20 +933,23 @@ pub async fn check_for_updates(
     let client = route
         .configure_reqwest(reqwest::Client::builder().timeout(Duration::from_secs(15)))?
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::redact_sensitive_text(&e.to_string()))?;
     let res = client
         .get("https://api.github.com/repos/nimbold/Firelink/releases?per_page=30")
         .header("User-Agent", "Firelink")
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::redact_sensitive_text(&e.to_string()))?;
 
     if !res.status().is_success() {
         return Err(format!("GitHub returned HTTP {}", res.status().as_u16()));
     }
 
-    let releases: Vec<GitHubRelease> = res.json().await.map_err(|e| e.to_string())?;
+    let releases: Vec<GitHubRelease> = res
+        .json()
+        .await
+        .map_err(|e| crate::redact_sensitive_text(&e.to_string()))?;
 
     let latest_stable = releases
         .into_iter()

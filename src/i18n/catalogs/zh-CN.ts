@@ -144,6 +144,7 @@ const zhCN = {
     allLevels: '所有级别',
     filterByLevel: '按级别筛选日志',
     searchPlaceholder: '搜索日志…',
+    noMatchingEntries: '没有匹配的日志条目',
     levels: {
       error: '错误',
       warn: '警告',

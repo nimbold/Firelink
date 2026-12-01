@@ -144,6 +144,7 @@ const common = {
     allLevels: 'All Levels',
     filterByLevel: 'Filter logs by level',
     searchPlaceholder: 'Search logs…',
+    noMatchingEntries: 'No matching log entries',
     levels: {
       error: 'Error',
       warn: 'Warn',

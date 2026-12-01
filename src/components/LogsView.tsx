@@ -148,12 +148,6 @@ export default function LogsView() {
   }, [logsEnabled, pageVisible]);
 
   useEffect(() => {
-    if (scrollRef.current && isPinnedToBottomRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [logs]);
-
-  useEffect(() => {
     const handleCloseMenu = () => setContextMenu(null);
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -327,6 +321,12 @@ export default function LogsView() {
     });
   }, [levelFilter, logs, searchQuery]);
 
+  useLayoutEffect(() => {
+    if (scrollRef.current && isPinnedToBottomRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [filteredLogs]);
+
   return (
     <div className="logs-view flex-1 flex flex-col h-full overflow-hidden">
       <WindowDragRegion />
@@ -352,9 +352,13 @@ export default function LogsView() {
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
               onKeyDown={e => {
-                if (e.key === 'Escape' && searchQuery.length > 0) {
-                  e.stopPropagation();
-                  setSearchQuery('');
+                if (e.key === 'Escape') {
+                  if (searchQuery.length > 0) {
+                    e.stopPropagation();
+                    setSearchQuery('');
+                  } else {
+                    e.currentTarget.blur();
+                  }
                 }
               }}
               placeholder={t($ => $.logs.searchPlaceholder)}
@@ -365,7 +369,10 @@ export default function LogsView() {
               <button
                 type="button"
                 className="downloads-search-clear"
-                onClick={() => setSearchQuery('')}
+                onClick={() => {
+                  setSearchQuery('');
+                  searchInputRef.current?.focus();
+                }}
                 aria-label={t($ => $.downloadTable.clearSearch)}
                 title={t($ => $.downloadTable.clearSearch)}
               >
@@ -449,7 +456,7 @@ export default function LogsView() {
           </div>
         ) : filteredLogs.length === 0 ? (
           <div className="text-text-muted italic select-none flex items-center gap-2">
-            <span>{t($ => $.downloadTable.noSearchMatches)}</span>
+            <span>{t($ => $.logs.noMatchingEntries)}</span>
             {searchQuery.trim().length > 0 ? (
               <button
                 type="button"

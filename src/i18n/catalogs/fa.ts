@@ -144,6 +144,7 @@ const fa = {
     allLevels: 'همه سطوح',
     filterByLevel: 'فیلتر گزارش‌ها بر اساس سطح',
     searchPlaceholder: 'جستجو در گزارش‌ها…',
+    noMatchingEntries: 'هیچ ورودی گزارش منطبقی یافت نشد',
     levels: {
       error: 'خطا',
       warn: 'هشدار',

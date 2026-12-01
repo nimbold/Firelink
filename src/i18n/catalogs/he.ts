@@ -144,6 +144,7 @@ const he = {
     allLevels: 'כל הרמות',
     filterByLevel: 'סינון יומנים לפי רמה',
     searchPlaceholder: 'חיפוש ביומנים…',
+    noMatchingEntries: 'אין רשומות יומן תואמות',
     levels: {
       error: 'שגיאה',
       warn: 'אזהרה',

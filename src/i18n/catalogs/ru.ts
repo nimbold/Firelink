@@ -144,6 +144,7 @@ const ru = {
     allLevels: 'Все уровни',
     filterByLevel: 'Фильтр журнала по уровню',
     searchPlaceholder: 'Поиск в журнале…',
+    noMatchingEntries: 'Совпадающих записей журнала не найдено',
     levels: {
       error: 'Ошибка',
       warn: 'Предупреждение',

@@ -934,10 +934,15 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
         return;
       }
       const activeEl = document.activeElement as HTMLElement | null;
-      const isInput = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable);
+      const isInput = activeEl && (
+        activeEl.tagName === 'INPUT'
+        || activeEl.tagName === 'TEXTAREA'
+        || activeEl.tagName === 'SELECT'
+        || activeEl.isContentEditable
+      );
       
       if (!isInput) {
-        if ((e.key === 'a' || e.key === 'A') && (e.metaKey || e.ctrlKey)) {
+        if ((e.key === 'a' || e.key === 'A') && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
           e.preventDefault();
           const allIds = sortedDownloadsRef.current.map(d => d.id);
           setSelectedIds(new Set(allIds));
@@ -948,8 +953,11 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
           if (selectedIdsRef.current.size === 1) {
             const onlyId = Array.from(selectedIdsRef.current)[0];
             if (onlyId) {
-              e.preventDefault();
-              openPropertiesRef.current(onlyId);
+              const job = removalJobsRef.current[onlyId];
+              if (!submittingRemovalIdsRef.current.has(onlyId) && (!job || job.phase === 'failed')) {
+                e.preventDefault();
+                openPropertiesRef.current(onlyId);
+              }
             }
           }
           return;
@@ -957,8 +965,13 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
         
         if (e.key === 'Delete' || e.key === 'Backspace') {
           if (!activeEl || !activeEl.closest('.sidebar-inner')) {
-            if (selectedIdsRef.current.size > 0) {
-              handleDelete(Array.from(selectedIdsRef.current));
+            const removableIds = Array.from(selectedIdsRef.current).filter(id => {
+              if (submittingRemovalIdsRef.current.has(id)) return false;
+              const job = removalJobsRef.current[id];
+              return !job || job.phase === 'failed';
+            });
+            if (removableIds.length > 0) {
+              handleDelete(removableIds);
             }
           }
         }

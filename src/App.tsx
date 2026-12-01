@@ -1658,6 +1658,7 @@ function App() {
     if (!coreReady || showKeychainModal || exitPreparing) return;
 
     const handleGlobalShortcuts = (e: KeyboardEvent) => {
+      if (frontendExitPreparing) return;
       if (document.querySelector('.app-modal-backdrop') || document.querySelector('.app-modal')) return;
       const activeEl = document.activeElement as HTMLElement | null;
       const isInput = activeEl && (
@@ -1684,9 +1685,19 @@ function App() {
       }
     };
 
+    window.addEventListener('keydown', handleGlobalShortcuts);
+    return () => {
+      window.removeEventListener('keydown', handleGlobalShortcuts);
+    };
+  }, [coreReady, exitPreparing, handleSidebarToggle, showKeychainModal]);
+
+  useEffect(() => {
+    if (!coreReady || showKeychainModal || exitPreparing) return;
+
     const handleDragOver = (e: DragEvent) => {
       if (frontendExitPreparing || document.querySelector('.app-modal-backdrop') || document.querySelector('.app-modal')) return;
-      if (e.dataTransfer?.types && (e.dataTransfer.types.includes('text/uri-list') || e.dataTransfer.types.includes('text/plain'))) {
+      const types = e.dataTransfer?.types ? Array.from(e.dataTransfer.types) : [];
+      if (types.includes('text/uri-list') || types.includes('text/plain')) {
         e.preventDefault();
       }
     };
@@ -1733,17 +1744,15 @@ function App() {
       }).catch(() => undefined);
     }
 
-    window.addEventListener('keydown', handleGlobalShortcuts);
     window.addEventListener('dragover', handleDragOver);
     window.addEventListener('drop', handleDrop);
     return () => {
       active = false;
       unlistenDragDrop?.();
-      window.removeEventListener('keydown', handleGlobalShortcuts);
       window.removeEventListener('dragover', handleDragOver);
       window.removeEventListener('drop', handleDrop);
     };
-  }, [coreReady, enqueueAddInput, exitPreparing, handleSidebarToggle, showKeychainModal]);
+  }, [coreReady, enqueueAddInput, exitPreparing, showKeychainModal]);
 
   useEffect(() => {
     if (!coreReady || showKeychainModal || !autoAddClipboardLinks) return;

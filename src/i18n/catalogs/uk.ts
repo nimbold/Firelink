@@ -144,6 +144,7 @@ const uk = {
     allLevels: 'Усі рівні',
     filterByLevel: 'Фільтрувати журнали за рівнем',
     searchPlaceholder: 'Пошук у журналах…',
+    noMatchingEntries: 'Відповідних записів журналу не знайдено',
     levels: {
       error: 'Помилка',
       warn: 'Попередження',
