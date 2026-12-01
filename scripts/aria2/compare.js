@@ -133,12 +133,15 @@ async function compare() {
 
     const runtime = path.join(restored, 'aria2-libs');
     const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') || 'PATH';
+    const runtimeEnv = fs.existsSync(runtime)
+      ? {
+          ...env,
+          OPENSSL_MODULES: runtime,
+          ...(isWindows ? { [pathKey]: `${runtime}${path.delimiter}${env[pathKey] || ''}` } : {}),
+        }
+      : env;
     const version = run(binary, ['--version'], {
-      env: {
-        ...env,
-        ...(isWindows ? { [pathKey]: `${runtime}${path.delimiter}${env[pathKey] || ''}` } : {}),
-        OPENSSL_MODULES: runtime,
-      },
+      env: runtimeEnv,
       stdio: ['ignore', 'pipe', 'inherit'],
     });
     const receipt = {
