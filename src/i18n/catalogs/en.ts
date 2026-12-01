@@ -1067,6 +1067,7 @@ const common = {
       aria2DiskCacheDescription: 'Cache size for Aria2, using 0 or a positive value such as 16M. Accepts K/M values up to 1024M and applies after restart.',
       torrentMaxOpenFilesUpdateFailed: 'Could not apply the Torrent open-file limit: {{detail}}',
       torrentNetworkInputInvalid: 'Could not apply this Torrent network setting: {{detail}}',
+      torrentNetworkConflict: 'This Torrent network value conflicts with another setting.',
       torrentOverallUploadLimit: 'Overall Aria2 upload limit',
       torrentOverallUploadLimitDescription: 'Caps combined Aria2 upload traffic, primarily active Torrent seeding in Firelink. Leave blank for unlimited; the value is applied live and restored when Firelink restarts.',
       torrentOverallUploadLimitInvalid: 'Enter a valid upload limit, such as 512K or 2M.',

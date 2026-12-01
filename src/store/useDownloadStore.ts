@@ -4264,6 +4264,37 @@ export const resetDownloadStoreModuleStateForTests = (): void => {
   durableProgressCheckpoints.clear();
 };
 
+const VOLATILE_PROGRESS_FIELDS = new Set<keyof DownloadItem>([
+  'fraction',
+  'speed',
+  'eta',
+  'downloadedBytes',
+  'totalBytes',
+  'totalIsEstimate',
+]);
+
+const hasDurableDownloadChange = (
+  current: DownloadItem[],
+  previous: DownloadItem[]
+): boolean => {
+  if (current.length !== previous.length) return true;
+  for (let i = 0; i < current.length; i += 1) {
+    const next = current[i];
+    const prev = previous[i];
+    if (next === prev) continue;
+    if (next.id !== prev.id) return true;
+    const keys = new Set([
+      ...Object.keys(next),
+      ...Object.keys(prev),
+    ]) as Set<keyof DownloadItem>;
+    for (const key of keys) {
+      if (VOLATILE_PROGRESS_FIELDS.has(key)) continue;
+      if (next[key] !== prev[key]) return true;
+    }
+  }
+  return false;
+};
+
 /**
  * Persistence is a main-webview service. Properties windows import the
  * download types and bridge helpers but must never install this subscription
@@ -4291,7 +4322,9 @@ export const initializeDownloadPersistence = (windowLabel: string): (() => void)
     const checkpointChanged = state.downloads !== prevState.downloads
       ? observeDownloadProgressForPersistence(state, prevState)
       : false;
-    if (state.queues !== prevState.queues || state.downloads !== prevState.downloads || checkpointChanged) {
+    const durableDownloadsChanged = state.downloads !== prevState.downloads
+      && hasDurableDownloadChange(state.downloads, prevState.downloads);
+    if (state.queues !== prevState.queues || checkpointChanged || durableDownloadsChanged) {
       void queuePersistenceSnapshot(persistenceSnapshotForState(state)).catch(error => {
         console.error('Failed to persist download state:', error);
       });

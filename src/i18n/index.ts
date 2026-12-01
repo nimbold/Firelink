@@ -29,17 +29,38 @@ const localeLoaders: Record<AppLocale, LocaleLoader> = {
   ru: async () => (await import('./catalogs/ru')).default,
 };
 
+const localeFontLoaders: Partial<Record<AppLocale, () => Promise<unknown>>> = {
+  'zh-CN': () => import('@fontsource-variable/noto-sans-sc/wght.css'),
+  he: () => import('@fontsource-variable/noto-sans-hebrew/wght.css'),
+  fa: () => import('@fontsource-variable/vazirmatn/wght.css'),
+};
+
+const loadedLocaleFonts = new Set<AppLocale>();
 const loadedLocales = new Set<AppLocale>([DEFAULT_LOCALE]);
 const localeLoadPromises = new Map<AppLocale, Promise<void>>();
 let localeChangeRequest = 0;
 
+const loadLocaleFont = async (locale: AppLocale): Promise<void> => {
+  if (typeof document === 'undefined' || loadedLocaleFonts.has(locale)) return;
+  const loadFont = localeFontLoaders[locale];
+  if (!loadFont) return;
+  try {
+    await loadFont();
+    loadedLocaleFonts.add(locale);
+  } catch {
+    // Font loading is progressive; missing optional font CSS must not block locale switching.
+  }
+};
+
 const loadLocale = (locale: AppLocale): Promise<void> => {
-  if (loadedLocales.has(locale)) return Promise.resolve();
+  if (loadedLocales.has(locale)) {
+    return loadLocaleFont(locale);
+  }
 
   const existingLoad = localeLoadPromises.get(locale);
   if (existingLoad) return existingLoad;
 
-  const load = localeLoaders[locale]().then(catalog => {
+  const load = Promise.all([localeLoaders[locale](), loadLocaleFont(locale)]).then(([catalog]) => {
     i18n.addResourceBundle(locale, defaultNS, catalog, true, true);
     loadedLocales.add(locale);
     localeLoadPromises.delete(locale);

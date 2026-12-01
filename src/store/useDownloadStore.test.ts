@@ -3111,6 +3111,66 @@ describe('useDownloadStore', () => {
     }
   });
 
+  it('skips db_commit_download_state on volatile progress ticks between checkpoints', async () => {
+    const downloading = {
+      id: 'volatile-progress-skip',
+      url: 'https://example.com/archive.zip',
+      fileName: 'archive.zip',
+      status: 'downloading' as const,
+      category: 'Compressed' as const,
+      dateAdded: '2026-01-01T00:00:00Z',
+      fraction: 0.1,
+      speed: '1 MB/s',
+      eta: '10s',
+      downloadedBytes: 100,
+      totalBytes: 1000,
+      totalIsEstimate: false,
+    };
+    useDownloadStore.setState({ downloads: [downloading] as any[] });
+    const disposePersistence = initializeDownloadPersistence('main');
+    vi.mocked(ipc.invokeCommand).mockResolvedValue(undefined);
+
+    try {
+      useDownloadStore.getState().updateDownload(downloading.id, {
+        fraction: 0.11,
+        speed: '2 MB/s',
+        eta: '9s',
+        downloadedBytes: 110,
+      });
+      await Promise.resolve();
+      expect(vi.mocked(ipc.invokeCommand)).not.toHaveBeenCalledWith(
+        'db_commit_download_state',
+        expect.anything()
+      );
+
+      useDownloadStore.getState().updateDownload(downloading.id, {
+        fileName: 'archive-renamed.zip',
+      });
+      await flushDownloadPersistence();
+      expect(vi.mocked(ipc.invokeCommand)).toHaveBeenCalledWith(
+        'db_commit_download_state',
+        expect.objectContaining({
+          downloadsData: expect.stringContaining('archive-renamed.zip'),
+        })
+      );
+
+      vi.mocked(ipc.invokeCommand).mockClear();
+      useDownloadStore.getState().updateDownload(downloading.id, {
+        torrentUploadedBytes: 4096,
+        torrentSeededSeconds: 12,
+      });
+      await flushDownloadPersistence();
+      expect(vi.mocked(ipc.invokeCommand)).toHaveBeenCalledWith(
+        'db_commit_download_state',
+        expect.objectContaining({
+          downloadsData: expect.stringContaining('"torrentUploadedBytes":4096'),
+        })
+      );
+    } finally {
+      disposePersistence();
+    }
+  });
+
   it('waits for in-flight persistence before flushing the current state', async () => {
     const id = 'flush-current-state';
     const completed = {

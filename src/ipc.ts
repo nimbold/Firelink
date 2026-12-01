@@ -209,7 +209,7 @@ type CommandMap = {
   fail_extension_media_discovery: { args: { requestId: string }; result: void };
   get_system_proxy: { args: undefined; result: string | null };
   get_file_category: { args: { filename: string }; result: DownloadCategory };
-  check_for_updates: { args: undefined; result: ReleaseCheckOutcome };
+  check_for_updates: { args: { proxy?: string | null } | undefined; result: ReleaseCheckOutcome };
   get_supported_media_domains: { args: undefined; result: string[] };
   is_supported_media: { args: { url: string }; result: boolean };
   db_save_settings: { args: { data: string }; result: void };
@@ -262,7 +262,11 @@ type CommandResult<K extends CommandName> = CommandMap[K]['result'];
 
 export function invokeCommand<K extends CommandName>(
   command: K,
-  ...args: CommandArgs<K> extends undefined ? [] : [args: CommandArgs<K>]
+  ...args: CommandArgs<K> extends undefined
+    ? []
+    : undefined extends CommandArgs<K>
+      ? [args?: CommandArgs<K>]
+      : [args: CommandArgs<K>]
 ): Promise<CommandResult<K>> {
   return tauriInvoke<CommandResult<K>>(command, args[0]).catch(err => {
     void logError(`Invoke command ${command} failed: ${err}`).catch(() => undefined);

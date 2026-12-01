@@ -1,6 +1,7 @@
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -8,7 +9,7 @@ use std::sync::Mutex;
 const DATABASE_NAME: &str = "firelink.sqlite";
 const LEGACY_STORE_NAME: &str = "store.bin";
 const LEGACY_BUNDLE_IDENTIFIER: &str = "com.nima.tauri-app";
-const CURRENT_SCHEMA_VERSION: i64 = 5;
+const CURRENT_SCHEMA_VERSION: i64 = 6;
 pub(crate) const TOKEN_CHANGED_NOTICE: &str = "pairing-token-changed";
 pub const PAIRING_TOKEN_KEYCHAIN_ID: &str = "extension-pairing-token";
 // Development builds are a different executable identity from the packaged
@@ -165,6 +166,13 @@ fn init_at_path_internal(
     connection
         .busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|error| format!("failed to configure database busy timeout: {error}"))?;
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;",
+        )
+        .map_err(|error| format!("failed to configure database pragmas: {error}"))?;
 
     let version = connection
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
@@ -325,6 +333,15 @@ fn migrate_schema(connection: &mut Connection, from_version: i64) -> Result<(), 
                 ",
             )
             .map_err(|error| format!("failed to create shutdown terminal journal: {error}"))?;
+    }
+
+    if from_version < 6 {
+        transaction
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads(status);
+                 CREATE INDEX IF NOT EXISTS idx_downloads_queue_id ON downloads(queue_id);",
+            )
+            .map_err(|error| format!("failed to create download indexes: {error}"))?;
     }
 
     transaction
@@ -2333,35 +2350,55 @@ fn replace_downloads_tx(transaction: &Transaction<'_>, downloads: &[String]) -> 
         }
         epochs
     };
+    let removal_job_ids = {
+        let mut statement = transaction
+            .prepare_cached("SELECT id FROM download_removal_jobs")
+            .map_err(|error| format!("failed to query removal jobs: {error}"))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| format!("failed to read removal jobs: {error}"))?;
+        let mut ids = HashSet::new();
+        for row in rows {
+            ids.insert(row.map_err(|error| error.to_string())?);
+        }
+        ids
+    };
     transaction
         .execute("DELETE FROM downloads WHERE id NOT IN (SELECT id FROM download_removal_jobs)", [])
         .map_err(|error| format!("failed to clear downloads: {error}"))?;
+    let mut insert_stmt = transaction
+        .prepare_cached("INSERT INTO downloads (id, status, queue_id, data) VALUES (?1, ?2, ?3, ?4)")
+        .map_err(|error| format!("failed to prepare download insert: {error}"))?;
     for data in downloads {
         let mut value: Value = serde_json::from_str(data)
             .map_err(|error| format!("failed to decode download: {error}"))?;
         let id = required_string(&value, "id")?.to_string();
         // Native removal intent and terminal tombstones outrank renderer snapshots.
-        if transaction.query_row("SELECT EXISTS(SELECT 1 FROM download_removal_jobs WHERE id=?1)", [&id], |row| row.get::<_, bool>(0))
-            .map_err(|error| error.to_string())? {
+        if removal_job_ids.contains(&id) {
             continue;
         }
         let status = required_string(&value, "status")?.to_string();
         let queue_id = value.get("queueId").and_then(Value::as_str).map(str::to_owned);
+        let mut mutated = false;
         if value.get("isMedia").and_then(Value::as_bool) == Some(true) {
             let persisted_epoch = existing_media_epochs.get(&id).copied().unwrap_or(0);
             if parse_progress_checkpoint_epoch(value.get("progressCheckpointEpoch"))
                 != Some(persisted_epoch)
             {
                 fence_stale_media_progress(&mut value, persisted_epoch)?;
+                mutated = true;
             }
         }
-        let data = serde_json::to_string(&value)
-            .map_err(|error| format!("failed to encode download '{id}': {error}"))?;
-        transaction
-            .execute(
-                "INSERT INTO downloads (id, status, queue_id, data) VALUES (?1, ?2, ?3, ?4)",
-                params![id, status, queue_id, data],
+        let encoded: Cow<'_, str> = if mutated {
+            Cow::Owned(
+                serde_json::to_string(&value)
+                    .map_err(|error| format!("failed to encode download '{id}': {error}"))?,
             )
+        } else {
+            Cow::Borrowed(data.as_str())
+        };
+        insert_stmt
+            .execute(params![id, status, queue_id, encoded.as_ref()])
             .map_err(|error| format!("failed to save download '{id}': {error}"))?;
     }
     Ok(())
@@ -5755,5 +5792,66 @@ mod tests {
             conn.prepare("-- comment only"),
             Err(rusqlite::Error::Empty)
         ));
+    }
+
+    #[test]
+    fn configures_wal_mode_and_download_indexes_across_fresh_and_v5_migration() {
+        let index_exists = |connection: &Connection, name: &str| -> bool {
+            connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                    params![name],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        };
+
+        let fresh_dir = TempDir::new().unwrap();
+        let fresh_state = init_at_path(fresh_dir.path()).unwrap();
+        {
+            let conn = fresh_state.lock().unwrap();
+            let journal_mode: String = conn
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .unwrap();
+            assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+            assert!(index_exists(&conn, "idx_downloads_status"));
+            assert!(index_exists(&conn, "idx_downloads_queue_id"));
+        }
+
+        let v5_dir = TempDir::new().unwrap();
+        let v5_path = v5_dir.path().join(DATABASE_NAME);
+        {
+            let conn = Connection::open(&v5_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL);
+                CREATE TABLE queues (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+                CREATE TABLE downloads (
+                    id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    queue_id TEXT,
+                    data TEXT NOT NULL
+                );
+                CREATE TABLE download_ownership (id TEXT PRIMARY KEY, primary_path TEXT NOT NULL);
+                CREATE TABLE download_owned_paths (id TEXT PRIMARY KEY, paths TEXT NOT NULL);
+                CREATE TABLE download_removal_paths (id TEXT PRIMARY KEY, paths TEXT NOT NULL);
+                CREATE TABLE download_removal_jobs (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+                CREATE TABLE download_removal_assets (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+                CREATE TABLE migration_events (key TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
+                CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE shutdown_terminal_journal (id TEXT PRIMARY KEY, lifecycle_generation TEXT NOT NULL);
+                PRAGMA user_version = 5;
+                ",
+            )
+            .unwrap();
+        }
+        let migrated_state = init_at_path(v5_dir.path()).unwrap();
+        let conn = migrated_state.lock().unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        assert!(index_exists(&conn, "idx_downloads_status"));
+        assert!(index_exists(&conn, "idx_downloads_queue_id"));
     }
 }

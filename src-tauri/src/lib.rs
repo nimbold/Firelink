@@ -6432,6 +6432,21 @@ fn dispatch_opened_torrent_paths(app_handle: tauri::AppHandle, paths: Vec<String
 }
 
 #[doc(hidden)]
+fn aria2_rpc_client() -> Result<&'static reqwest::Client, String> {
+    static ARIA2_RPC_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = ARIA2_RPC_CLIENT.get() {
+        return Ok(client);
+    }
+    ensure_reqwest_crypto_provider();
+    let built = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(ARIA2_RPC_CLIENT.get_or_init(|| built))
+}
+
 pub async fn rpc_call(
     port: u16,
     secret: &str,
@@ -6456,11 +6471,7 @@ pub async fn rpc_call(
     }
     payload.insert("params".to_string(), serde_json::json!(p));
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = aria2_rpc_client()?;
 
     let res = client
         .post(&url)
@@ -25620,6 +25631,9 @@ pub fn run() {
                     telemetry_hydrated.retain(|id| mapped_ids.contains(id));
                     telemetry_persisted.retain(|id, _| mapped_ids.contains(id));
                     relocation_checks.retain(|id| mapped_ids.contains(id));
+                    if mapped_ids.is_empty() {
+                        continue;
+                    }
                     let params = serde_json::json!([[
                         "gid",
                         "status",

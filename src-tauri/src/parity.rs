@@ -923,12 +923,17 @@ struct GitHubRelease {
 pub async fn check_for_updates(
     caller: tauri::WebviewWindow,
     app_handle: tauri::AppHandle,
+    proxy: Option<String>,
 ) -> Result<ReleaseCheckOutcome, String> {
     crate::properties_window::ensure_main_window(&caller)?;
     let current_version = app_handle.package_info().version.to_string();
 
     crate::ensure_reqwest_crypto_provider();
-    let client = reqwest::Client::new();
+    let route = crate::network::NetworkRoute::from_proxy(proxy.as_deref());
+    let client = route
+        .configure_reqwest(reqwest::Client::builder().timeout(Duration::from_secs(15)))?
+        .build()
+        .map_err(|e| e.to_string())?;
     let res = client
         .get("https://api.github.com/repos/nimbold/Firelink/releases?per_page=30")
         .header("User-Agent", "Firelink")

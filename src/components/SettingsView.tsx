@@ -37,7 +37,7 @@ import {
   isMediaCookieSourceSupported
 } from '../utils/mediaCookieSources';
 import { isTrustedFirelinkReleaseUrl } from '../utils/releaseUrls';
-import { normalizeCustomProxy } from '../store/useDownloadStore';
+import { getProxyArgs, normalizeCustomProxy } from '../store/useDownloadStore';
 import { shouldApplyTorrentNetworkInputResult } from '../utils/torrentNetworkInput';
 import {
   DEFAULT_TORRENT_DHT_MESSAGE_TIMEOUT,
@@ -128,6 +128,7 @@ const TorrentNetworkTextInput = ({
   maxLength?: number;
   className?: string;
 }) => {
+  const { t } = useTranslation();
   const [draft, setDraft] = useState(value);
   const commitId = useRef(0);
   const editId = useRef(0);
@@ -153,7 +154,7 @@ const TorrentNetworkTextInput = ({
       )) return;
       if (onCommit(normalized) === false) {
         setDraft(value);
-        onError(new Error('This Torrent network value conflicts with another setting.'));
+        onError(new Error(t($ => $.settings.network.torrentNetworkConflict)));
         return;
       }
       setDraft(normalized);
@@ -802,7 +803,8 @@ runEngineChecks(false);
     setManualUpdateStatus({ type: 'checking' });
 
     try {
-      const result = await invoke('check_for_updates');
+      const proxy = await getProxyArgs(useSettingsStore.getState());
+      const result = await invoke('check_for_updates', { proxy });
 
       if (result.type === 'UpToDate') {
         setManualUpdateStatus({

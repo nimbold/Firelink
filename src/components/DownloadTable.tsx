@@ -21,7 +21,8 @@ import {
   canPauseDownload,
   canRedownload,
   canStartDownload,
-  countDownloadActions
+  countDownloadActions,
+  type DownloadActionCounts
 } from '../utils/downloadActions';
 import { isActiveDownloadStatus, isTransferActiveStatus } from '../utils/downloads';
 import { summarizeDownloads, type DownloadSummary } from '../utils/downloadSummary';
@@ -1689,14 +1690,24 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
 
   const removalJobs = useDownloadStore(state => state.removalJobs);
   const submittingRemovalIds = useDownloadStore(state => state.submittingRemovalIds);
+  const removalJobsRef = useRef(removalJobs);
+  removalJobsRef.current = removalJobs;
+  const submittingRemovalIdsRef = useRef(submittingRemovalIds);
+  submittingRemovalIdsRef.current = submittingRemovalIds;
   const selectedDownloads = useMemo(
     () => filteredDownloads.filter(download => selectedIds.has(download.id)),
     [filteredDownloads, selectedIds]
   );
-  const selectedActionCounts = useMemo(
-    () => countDownloadActions(selectedDownloads.filter(download => !removalJobs[download.id])),
-    [selectedDownloads, removalJobs]
-  );
+  const selectedActionCountsRef = useRef<DownloadActionCounts>({ pause: 0, resume: 0 });
+  const selectedActionCounts = useMemo(() => {
+    const next = countDownloadActions(selectedDownloads.filter(download => !removalJobs[download.id]));
+    const prev = selectedActionCountsRef.current;
+    if (prev.pause === next.pause && prev.resume === next.resume) {
+      return prev;
+    }
+    selectedActionCountsRef.current = next;
+    return next;
+  }, [selectedDownloads, removalJobs]);
   const hasStartableDownloads = downloads.some(download =>
     !removalJobs[download.id] && (download.status === 'queued' || canStartDownload(download.status))
   );
@@ -1831,8 +1842,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
     if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
       e.preventDefault();
       e.stopPropagation();
-      const job = removalJobs[item.id];
-      if (submittingRemovalIds.has(item.id) || (job && job.phase !== 'failed')) {
+      const job = removalJobsRef.current[item.id];
+      if (submittingRemovalIdsRef.current.has(item.id) || (job && job.phase !== 'failed')) {
         return;
       }
       const row = queueRowForId(item.id);
