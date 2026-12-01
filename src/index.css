@@ -2771,9 +2771,6 @@ html[data-list-density="relaxed"] {
 
   .sidebar-footer {
     flex-shrink: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
     padding: 7px 10px;
     border-top: 1px solid hsl(var(--sidebar-border));
     background: hsl(var(--sidebar-hover));
@@ -2782,21 +2779,11 @@ html[data-list-density="relaxed"] {
     overflow: hidden;
   }
 
-  .sidebar-donate-button,
   .sidebar-settings-button {
     height: 31px;
     border-radius: 8px;
     font-size: 12px;
     margin-bottom: 0;
-  }
-
-  .sidebar-donate-icon {
-    color: hsl(347 77% 56%);
-  }
-
-  .sidebar-donate-button:hover {
-    background: hsl(347 77% 50% / 0.1);
-    color: hsl(var(--text-primary));
   }
 
   .sidebar-settings-button:not([data-active="true"]):hover {

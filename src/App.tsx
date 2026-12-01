@@ -1875,7 +1875,6 @@ function App() {
             toggleButtonRef={sidebarToggleRef}
             onToggleSidebar={handleSidebarToggle}
             onSelectFilter={handleSidebarSelectFilter}
-            onOpenDonate={handleOpenDonate}
           />
         </div>
         <div
