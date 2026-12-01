@@ -12,8 +12,8 @@ import {
 } from '../store/useSettingsStore';
 import {
   Download, Palette, Globe, Folder, Key,
-  Moon, Terminal, Puzzle, Info, Plus, Trash2, Copy, RefreshCw, Code, ShieldAlert, Check,
-  ExternalLink, BadgeCheck, AlertCircle
+  Moon, Terminal, Puzzle, Info, Plus, Trash2, Copy, RefreshCw, ShieldAlert, Check,
+  ExternalLink, AlertCircle
 } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { getVersion } from '@tauri-apps/api/app';
@@ -23,7 +23,9 @@ import { invokeCommand as invoke } from '../ipc';
 import { useToast, ToastVariant } from '../contexts/ToastContext';
 import type { EngineStatusItem } from '../bindings/EngineStatusItem';
 import { WindowDragRegion } from './WindowDragRegion';
-import appIcon from '../assets/app-icon.png';
+import { TorrentNetworkTextInput } from './settings/TorrentNetworkSettingInput';
+import { PowerSettingsTab } from './settings/PowerSettingsTab';
+import { AboutSettingsTab, type ManualUpdateStatus } from './settings/AboutSettingsTab';
 import {
   DEFAULT_CATEGORY_SUBFOLDERS,
   DOWNLOAD_CATEGORIES,
@@ -38,7 +40,6 @@ import {
 } from '../utils/mediaCookieSources';
 import { isTrustedFirelinkReleaseUrl } from '../utils/releaseUrls';
 import { getProxyArgs, normalizeCustomProxy } from '../store/useDownloadStore';
-import { shouldApplyTorrentNetworkInputResult } from '../utils/torrentNetworkInput';
 import {
   DEFAULT_TORRENT_DHT_MESSAGE_TIMEOUT,
   MAX_TORRENT_DHT_MESSAGE_TIMEOUT,
@@ -57,7 +58,6 @@ import { useTranslation } from 'react-i18next';
 import { localeDirection, resolveAppLocale } from '../i18n';
 import { createEngineStatusRequestTracker } from '../utils/engineStatusRequests';
 import { writeClipboardSecret } from '../utils/clipboard';
-import { AboutDonateSection } from './AboutDonateSection';
 
 const settingsTabs: { type: SettingsTab; icon: typeof Download }[] = [
   { type: 'downloads', icon: Download },
@@ -80,119 +80,10 @@ const engineChecks = [
 
 type EngineCheck = typeof engineChecks[number];
 
-const FIRELINK_SOURCE_URL = 'https://github.com/nimbold/Firelink';
-const FIRELINK_LICENSE_URL = 'https://github.com/nimbold/Firelink/blob/main/LICENSE';
 const FIRELINK_FIREFOX_ADDON_URL = 'https://addons.mozilla.org/en-US/firefox/addon/firelink-companion/';
 const FIRELINK_EXTENSION_RELEASES_URL = 'https://github.com/nimbold/Firelink-Extension/releases';
 
-type ManualUpdateStatus =
-  | { type: 'idle' }
-  | { type: 'checking' }
-  | { type: 'up-to-date'; latestVersion: string; localVersion: string }
-  | { type: 'update-available'; version: string; releaseUrl: string }
-  | { type: 'error'; message: string };
-
 type SystemProxyStatus = 'idle' | 'checking' | 'detected' | 'none' | 'error';
-
-type TorrentNetworkTextField =
-  | 'torrentListenPort'
-  | 'torrentDhtListenPort'
-  | 'torrentExternalIp'
-  | 'torrentDhtEntryPoint'
-  | 'torrentDhtEntryPoint6'
-  | 'torrentDhtListenAddr6'
-  | 'torrentLpdInterface'
-  | 'torrentPeerIdPrefix'
-  | 'torrentPeerAgent'
-  | 'torrentBindAddress'
-  | 'aria2DiskCache';
-
-const TorrentNetworkTextInput = ({
-  field,
-  value,
-  label,
-  description,
-  placeholder,
-  onCommit,
-  onError,
-  maxLength,
-  className = 'app-control settings-network-input'
-}: {
-  field: TorrentNetworkTextField;
-  value: string;
-  label: string;
-  description: string;
-  placeholder?: string;
-  onCommit: (value: string) => boolean | void;
-  onError: (error: unknown) => void;
-  maxLength?: number;
-  className?: string;
-}) => {
-  const { t } = useTranslation();
-  const [draft, setDraft] = useState(value);
-  const commitId = useRef(0);
-  const editId = useRef(0);
-
-  useEffect(() => {
-    editId.current += 1;
-    setDraft(value);
-  }, [value]);
-
-  const commit = async () => {
-    const requestId = ++commitId.current;
-    const editRequestId = editId.current;
-    try {
-      const normalized = await invoke('canonicalize_torrent_network_setting', {
-        field,
-        value: draft
-      });
-      if (!shouldApplyTorrentNetworkInputResult(
-        requestId,
-        commitId.current,
-        editRequestId,
-        editId.current
-      )) return;
-      if (onCommit(normalized) === false) {
-        setDraft(value);
-        onError(new Error(t($ => $.settings.network.torrentNetworkConflict)));
-        return;
-      }
-      setDraft(normalized);
-    } catch (error) {
-      if (!shouldApplyTorrentNetworkInputResult(
-        requestId,
-        commitId.current,
-        editRequestId,
-        editId.current
-      )) return;
-      setDraft(value);
-      onError(error);
-    }
-  };
-
-  return (
-    <div className="mac-settings-row settings-network-row">
-      <div className="settings-row-label">
-        <span>{label}</span>
-        <small>{description}</small>
-      </div>
-      <input
-        type="text"
-        dir="ltr"
-        value={draft}
-        onChange={(event) => {
-          editId.current += 1;
-          setDraft(event.target.value);
-        }}
-        onBlur={() => { void commit(); }}
-        placeholder={placeholder}
-        maxLength={maxLength}
-        className={className}
-        aria-label={label}
-      />
-    </div>
-  );
-};
 
 export type NetworkSettingsSection = 'general' | 'discovery' | 'connection' | 'limits' | 'advanced';
 
@@ -2231,37 +2122,7 @@ runEngineChecks(false);
           )}
 
           {/* Power Pane */}
-          {activeTab === 'power' && (
-            <div className="settings-pane space-y-6 max-w-[760px]">
-              <h3 className="text-base font-bold text-text-primary border-b border-border-color/30 pb-2">{t($ => $.settings.power.title)}</h3>
-
-              <label className="flex items-start gap-3 cursor-default select-none text-[13px] text-text-secondary">
-                <input
-                  type="checkbox"
-                  checked={settings.preventsSleepWhileDownloading}
-                  onChange={(e) => settings.setPreventsSleepWhileDownloading(e.target.checked)}
-                  className="mt-0.5 rounded accent-accent"
-                />
-                <div>
-                  <p className="font-semibold text-text-primary">{t($ => $.settings.power.preventSleep)}</p>
-                  <p className="text-text-muted text-xs mt-0.5">{t($ => $.settings.power.preventSleepDescription)}</p>
-                </div>
-              </label>
-
-              <label className="flex items-start gap-3 cursor-default select-none text-[13px] text-text-secondary">
-                <input
-                  type="checkbox"
-                  checked={settings.preventsDisplaySleepWhileDownloading}
-                  onChange={(e) => settings.setPreventsDisplaySleepWhileDownloading(e.target.checked)}
-                  className="mt-0.5 rounded accent-accent"
-                />
-                <div>
-                  <p className="font-semibold text-text-primary">{t($ => $.settings.power.preventDisplaySleep)}</p>
-                  <p className="text-text-muted text-xs mt-0.5">{t($ => $.settings.power.preventDisplaySleepDescription)}</p>
-                </div>
-              </label>
-            </div>
-          )}
+          {activeTab === 'power' && <PowerSettingsTab />}
 
           {/* Engine Pane */}
           {activeTab === 'engine' && (
@@ -2566,123 +2427,14 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
 
           {/* About Pane */}
           {activeTab === 'about' && (
-            <div className="settings-pane space-y-6 max-w-[760px]">
-              <div className="bg-bg-modal border border-border-modal/40 rounded-lg p-5 flex items-center justify-between gap-5">
-                <div className="flex items-center gap-4 min-w-0">
-                  <img src={appIcon} alt={t($ => $.settings.about.firelinkIcon)} className="w-[68px] h-[68px] drop-shadow-md rounded-xl shrink-0" />
-                  <div className="space-y-1 min-w-0">
-                    <h3 className="text-[18px] font-bold text-text-primary leading-tight">Firelink</h3>
-                    <p className="text-text-secondary text-[12px] font-medium">{t($ => $.settings.about.version, { version: appVersion || t($ => $.settings.about.unknown) })}</p>
-                    <p className="text-text-muted text-[11px]">{t($ => $.settings.about.description)}</p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void openExternalUrl(FIRELINK_SOURCE_URL, t($ => $.settings.about.sourceCode))}
-                  className="app-button px-3 py-1.5 text-xs shrink-0 flex items-center gap-1.5"
-                >
-                  <Code size={13} />
-                  {t($ => $.settings.about.source)}
-                  <ExternalLink size={12} />
-                </button>
-              </div>
-
-              {manualUpdateStatus.type !== 'idle' && manualUpdateStatus.type !== 'checking' && (
-                <div
-                  className={`rounded-lg border px-4 py-3 flex items-center justify-between gap-3 text-[12px] ${
-                    manualUpdateStatus.type === 'up-to-date'
-                      ? 'bg-green-500/10 border-green-500/20 text-green-500'
-                      : manualUpdateStatus.type === 'update-available'
-                        ? 'bg-blue-500/10 border-blue-500/20 text-blue-400'
-                        : 'bg-red-500/10 border-red-500/20 text-red-400'
-                  }`}
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    {manualUpdateStatus.type === 'up-to-date' ? (
-                      <BadgeCheck size={16} className="shrink-0" />
-                    ) : manualUpdateStatus.type === 'update-available' ? (
-                      <Info size={16} className="shrink-0" />
-                    ) : (
-                      <AlertCircle size={16} className="shrink-0" />
-                    )}
-                    <span className="font-medium">
-                      {manualUpdateStatus.type === 'up-to-date' &&
-                        t($ => $.settings.about.upToDate, { version: manualUpdateStatus.latestVersion })}
-                      {manualUpdateStatus.type === 'update-available' &&
-                        t($ => $.settings.about.updateAvailable, { version: manualUpdateStatus.version })}
-                      {manualUpdateStatus.type === 'error' && manualUpdateStatus.message}
-                    </span>
-                  </div>
-                  {manualUpdateStatus.type === 'update-available' && (
-                    <button
-                      type="button"
-                      onClick={() => void openExternalUrl(manualUpdateStatus.releaseUrl, t($ => $.settings.about.viewRelease))}
-                      className="app-button px-3 py-1 text-xs text-text-primary shrink-0 flex items-center gap-1.5"
-                    >
-                      {t($ => $.settings.about.viewRelease)}
-                      <ExternalLink size={12} />
-                    </button>
-                  )}
-                </div>
-              )}
-
-              <div className="space-y-2">
-                <h4 className="text-[12px] font-bold text-text-primary px-1">{t($ => $.settings.about.updates)}</h4>
-                <div className="bg-bg-modal border border-border-modal/40 rounded-lg overflow-hidden">
-                  <div className="p-4 flex items-center justify-between border-b border-border-modal/40">
-                    <div>
-                      <p className="text-[13px] font-bold text-text-primary">{t($ => $.settings.about.checkForUpdates)}</p>
-                      <p className="text-text-muted text-[11px] mt-0.5">{t($ => $.settings.about.updateDescription)}</p>
-                    </div>
-                    <button
-                      onClick={handleCheckForUpdates}
-                      disabled={isCheckingForUpdates}
-                      className="app-button px-4 text-xs disabled:opacity-50"
-                    >
-                      {isCheckingForUpdates ? (
-                        <>
-                          <RefreshCw size={13} className="animate-spin" />
-                          {t($ => $.settings.about.checking)}
-                        </>
-                      ) : t($ => $.settings.about.checkNow)}
-                    </button>
-                  </div>
-                  <label className="p-4 flex items-center justify-between cursor-default">
-                    <span className="text-[13px] font-bold text-text-primary">{t($ => $.settings.about.automaticUpdates)}</span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={settings.autoCheckUpdates}
-                      onClick={() => settings.setAutoCheckUpdates(!settings.autoCheckUpdates)}
-                      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors duration-200 ease-in-out border border-transparent ${settings.autoCheckUpdates ? 'bg-accent' : 'bg-border-color'}`}
-                    >
-                      <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow transition duration-200 ease-in-out ${settings.autoCheckUpdates ? 'translate-x-4' : 'translate-x-0'}`} />
-                    </button>
-                  </label>
-                </div>
-              </div>
-
-              <div className="bg-bg-modal border border-border-modal/40 rounded-lg p-4 text-[11px] space-y-3">
-                <div className="flex justify-between items-center">
-                  <span className="text-text-primary font-bold">{t($ => $.settings.about.createdBy)}</span>
-                  <button
-                    type="button"
-                    onClick={() => void openExternalUrl(FIRELINK_LICENSE_URL, t($ => $.settings.about.mitLicense))}
-                    className="flex items-center gap-1.5 text-text-secondary hover:text-accent transition-colors font-medium"
-                  >
-                    {t($ => $.settings.about.mitLicense)}
-                    <ExternalLink size={12} />
-                  </button>
-                </div>
-                <div className="text-text-muted">
-                  {t($ => $.settings.about.credits)}
-                </div>
-                <div className="text-text-muted pt-1 border-t border-border-modal/40">
-                  {t($ => $.settings.about.copyright)}
-                </div>
-                <AboutDonateSection showToast={showToast} />
-              </div>
-            </div>
+            <AboutSettingsTab
+              appVersion={appVersion}
+              manualUpdateStatus={manualUpdateStatus}
+              isCheckingForUpdates={isCheckingForUpdates}
+              onCheckForUpdates={handleCheckForUpdates}
+              openExternalUrl={openExternalUrl}
+              showToast={showToast}
+            />
           )}
 
             </div>

@@ -1,0 +1,399 @@
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+
+pub(crate) struct FrontendExitFlush {
+    pub(crate) next_request: AtomicU64,
+    pub(crate) completed: tokio::sync::watch::Sender<FrontendExitStatus>,
+    pub(crate) status: Mutex<FrontendExitStatus>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FrontendExitStatus {
+    pub(crate) request: u64,
+    pub(crate) succeeded: Option<bool>,
+    pub(crate) finalized: Option<bool>,
+}
+
+impl FrontendExitFlush {
+    pub(crate) fn new() -> Self {
+        let (completed, _) = tokio::sync::watch::channel(FrontendExitStatus {
+            request: 0,
+            succeeded: None,
+            finalized: None,
+        });
+        Self {
+            next_request: AtomicU64::new(0),
+            completed,
+            status: Mutex::new(FrontendExitStatus {
+                request: 0,
+                succeeded: None,
+                finalized: None,
+            }),
+        }
+    }
+
+    pub(crate) fn request(&self) -> u64 {
+        let mut current = self
+            .status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let request = self.next_request.fetch_add(1, Ordering::AcqRel) + 1;
+        let next = FrontendExitStatus {
+            request,
+            succeeded: None,
+            finalized: None,
+        };
+        *current = next;
+        self.completed.send_replace(next);
+        request
+    }
+
+    pub(crate) fn finish(&self, request: u64, succeeded: bool) -> bool {
+        let mut current = self
+            .status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if current.request != request || current.succeeded.is_some() {
+            return false;
+        }
+        let next = FrontendExitStatus {
+            request,
+            succeeded: Some(succeeded),
+            finalized: None,
+        };
+        *current = next;
+        self.completed.send_replace(next);
+        true
+    }
+
+    pub(crate) fn finalize(&self, request: u64, succeeded: bool) -> bool {
+        let mut current = self
+            .status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if current.request != request
+            || current.succeeded != Some(true)
+            || current.finalized.is_some()
+        {
+            return false;
+        }
+        let next = FrontendExitStatus {
+            request,
+            succeeded: current.succeeded,
+            finalized: Some(succeeded),
+        };
+        *current = next;
+        self.completed.send_replace(next);
+        true
+    }
+
+    pub(crate) fn current(&self) -> FrontendExitStatus {
+        *self
+            .status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingTrayAction {
+    pub(crate) id: String,
+    pub(crate) action: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TrayActionExecution {
+    pub(crate) failed_count: u32,
+    pub(crate) operation_failed: bool,
+    pub(crate) persistence_failed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TrayActionClaim {
+    pub(crate) should_execute: bool,
+    pub(crate) execution: Option<TrayActionExecution>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PendingTrayActionEntry {
+    pub(crate) delivery: PendingTrayAction,
+    pub(crate) attempted: bool,
+    pub(crate) execution: Option<TrayActionExecution>,
+}
+
+pub(crate) struct PendingTrayActionQueue {
+    pending: Mutex<VecDeque<PendingTrayActionEntry>>,
+    accepting: AtomicBool,
+}
+
+impl Default for PendingTrayActionQueue {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::new(VecDeque::new()),
+            accepting: AtomicBool::new(true),
+        }
+    }
+}
+
+impl PendingTrayActionQueue {
+    pub(crate) fn enqueue(&self, action: &'static str) -> Option<PendingTrayAction> {
+        if !self.accepting.load(Ordering::Acquire) {
+            return None;
+        }
+        let delivery = PendingTrayAction {
+            id: uuid::Uuid::new_v4().to_string(),
+            action: action.to_string(),
+        };
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.accepting.load(Ordering::Acquire) {
+            return None;
+        }
+        pending.push_back(PendingTrayActionEntry {
+            delivery: delivery.clone(),
+            attempted: false,
+            execution: None,
+        });
+        Some(delivery)
+    }
+
+    pub(crate) fn peek(&self) -> Option<PendingTrayAction> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .front()
+            .map(|entry| entry.delivery.clone())
+    }
+
+    pub(crate) fn claim(&self, id: &str) -> Result<TrayActionClaim, String> {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(entry) = pending.front_mut().filter(|entry| entry.delivery.id == id) else {
+            return Err("tray action is no longer the pending action".to_string());
+        };
+
+        if let Some(execution) = &entry.execution {
+            return Ok(TrayActionClaim {
+                should_execute: false,
+                execution: Some(execution.clone()),
+            });
+        }
+        if entry.attempted {
+            return Ok(TrayActionClaim {
+                should_execute: false,
+                execution: None,
+            });
+        }
+
+        entry.attempted = true;
+        Ok(TrayActionClaim {
+            should_execute: true,
+            execution: None,
+        })
+    }
+
+    pub(crate) fn record_execution(
+        &self,
+        id: &str,
+        execution: TrayActionExecution,
+    ) -> Result<(), String> {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(entry) = pending.front_mut().filter(|entry| entry.delivery.id == id) else {
+            return Err("tray action is no longer the pending action".to_string());
+        };
+        if !entry.attempted {
+            return Err("tray action must be claimed before recording its result".to_string());
+        }
+        match &entry.execution {
+            Some(recorded) if recorded != &execution => {
+                Err("tray action result was already recorded".to_string())
+            }
+            Some(_) => Ok(()),
+            None => {
+                entry.execution = Some(execution);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn acknowledge(&self, id: &str) -> Option<PendingTrayActionEntry> {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if pending
+            .front()
+            .is_some_and(|entry| entry.delivery.id == id && entry.attempted)
+        {
+            pending.pop_front()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn close_for_exit(&self) -> bool {
+        self.accepting.store(false, Ordering::Release);
+        !self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty()
+    }
+
+    pub(crate) fn reopen_after_exit_rejected(&self) -> bool {
+        self.accepting.store(true, Ordering::Release);
+        !self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TrayMenuLabels {
+    pub(crate) show: String,
+    pub(crate) pause_all: String,
+    pub(crate) resume_all: String,
+    pub(crate) quit: String,
+}
+
+impl Default for TrayMenuLabels {
+    fn default() -> Self {
+        Self {
+            show: "Show Firelink".to_string(),
+            pause_all: "Pause All".to_string(),
+            resume_all: "Resume All".to_string(),
+            quit: "Quit Firelink".to_string(),
+        }
+    }
+}
+
+pub(crate) struct TrayMenuLabelState(Mutex<TrayMenuLabels>);
+
+impl Default for TrayMenuLabelState {
+    fn default() -> Self {
+        Self(Mutex::new(TrayMenuLabels::default()))
+    }
+}
+
+impl TrayMenuLabelState {
+    pub(crate) fn current(&self) -> TrayMenuLabels {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn replace(&self, labels: TrayMenuLabels) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = labels;
+    }
+}
+
+#[cfg(test)]
+mod pending_tray_action_tests {
+    use super::{PendingTrayActionQueue, TrayActionExecution};
+    use crate::validate_tray_menu_label;
+
+    #[test]
+    fn queued_actions_remain_ordered_until_the_front_action_is_acknowledged() {
+        let queue = PendingTrayActionQueue::default();
+        let pause = queue.enqueue("pause-all").unwrap();
+        let resume = queue.enqueue("resume-all").unwrap();
+
+        assert_eq!(queue.peek(), Some(pause.clone()));
+        assert!(queue.claim(&pause.id).unwrap().should_execute);
+        assert_eq!(queue.acknowledge("a-different-action"), None);
+        assert_eq!(queue.peek(), Some(pause.clone()));
+        assert_eq!(queue.acknowledge(&pause.id).unwrap().delivery, pause);
+        assert_eq!(queue.peek(), Some(resume.clone()));
+        assert!(queue.claim(&resume.id).unwrap().should_execute);
+        assert_eq!(queue.acknowledge(&resume.id).unwrap().delivery, resume);
+        assert_eq!(queue.peek(), None);
+    }
+
+    #[test]
+    fn a_claim_is_single_use_and_a_recorded_result_survives_renderer_reload() {
+        let queue = PendingTrayActionQueue::default();
+        let pause = queue.enqueue("pause-all").unwrap();
+        let result = TrayActionExecution {
+            failed_count: 2,
+            operation_failed: false,
+            persistence_failed: true,
+        };
+
+        let first_claim = queue.claim(&pause.id).unwrap();
+        assert!(first_claim.should_execute);
+        assert_eq!(first_claim.execution, None);
+
+        let duplicate_claim = queue.claim(&pause.id).unwrap();
+        assert!(!duplicate_claim.should_execute);
+        assert_eq!(duplicate_claim.execution, None);
+
+        queue
+            .record_execution(&pause.id, result.clone())
+            .unwrap();
+        // Recording the same result again is safe when an IPC response was lost.
+        queue
+            .record_execution(&pause.id, result.clone())
+            .unwrap();
+        let reloaded_claim = queue.claim(&pause.id).unwrap();
+        assert!(!reloaded_claim.should_execute);
+        assert_eq!(reloaded_claim.execution, Some(result.clone()));
+
+        let acknowledged = queue.acknowledge(&pause.id).unwrap();
+        assert_eq!(acknowledged.delivery, pause);
+        assert_eq!(acknowledged.execution, Some(result));
+        assert_eq!(queue.peek(), None);
+    }
+
+    #[test]
+    fn an_attempt_without_a_recorded_result_cannot_be_replayed_or_acknowledged_without_a_claim() {
+        let queue = PendingTrayActionQueue::default();
+        let resume = queue.enqueue("resume-all").unwrap();
+
+        assert_eq!(queue.acknowledge(&resume.id), None);
+        assert!(queue.claim(&resume.id).unwrap().should_execute);
+        let after_reload = queue.claim(&resume.id).unwrap();
+        assert!(!after_reload.should_execute);
+        assert_eq!(after_reload.execution, None);
+        assert!(queue.acknowledge(&resume.id).unwrap().execution.is_none());
+    }
+
+    #[test]
+    fn exit_barrier_keeps_pending_actions_queued_and_rejects_new_actions() {
+        let queue = PendingTrayActionQueue::default();
+        let pause = queue.enqueue("pause-all").unwrap();
+
+        assert!(queue.close_for_exit());
+        assert_eq!(queue.enqueue("resume-all"), None);
+        assert_eq!(queue.peek(), Some(pause.clone()));
+
+        assert!(queue.reopen_after_exit_rejected());
+        assert_eq!(queue.enqueue("resume-all").unwrap().action, "resume-all");
+        assert_eq!(queue.peek(), Some(pause));
+    }
+
+    #[test]
+    fn tray_menu_labels_are_bounded_and_printable() {
+        assert!(validate_tray_menu_label("Pause All").is_ok());
+        assert!(validate_tray_menu_label("  ").is_err());
+        assert!(validate_tray_menu_label("line\nbreak").is_err());
+        assert!(validate_tray_menu_label(&"x".repeat(97)).is_err());
+    }
+}
