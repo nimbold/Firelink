@@ -18,6 +18,8 @@ const releaseGuide = fs.readFileSync(path.join(repositoryRoot, 'RELEASE.md'), 'u
 test('CI and release Linux dependency installation are mirror-normalized and bounded', () => {
   for (const [name, workflow] of [['release', releaseWorkflow], ['CI', ciWorkflow]]) {
     assert.match(workflow, /azure\\\.archive\\\.ubuntu\\\.com/, `${name} must normalize Azure Ubuntu mirrors`);
+    assert.match(workflow, /mirrors\.edge\.kernel\.org/, `${name} must prefer mirrors.edge.kernel.org`);
+    assert.equal((workflow.match(/Acquire::ForceIPv4=true/g) || []).length, 2, `${name} must force IPv4 for both apt-get update and install`);
     assert.equal((workflow.match(/Acquire::Retries=3/g) || []).length, 2, `${name} must bound both apt-get update and install`);
     assert.equal((workflow.match(/timeout --foreground --signal=TERM --kill-after=30s 10m apt-get/g) || []).length, 2, `${name} must timeout both apt-get update and install`);
     assert.doesNotMatch(workflow, /(?:^|\s)sudo apt-get (?:update|install)\b/m, `${name} must not run unbounded sudo apt-get`);

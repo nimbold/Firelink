@@ -76,16 +76,25 @@ jobs:
           # the native CI path so a runner-local mirror cannot hang packaging.
           sudo find /etc/apt -type f \
             -exec sed -i \
-              -e 's#http://azure\.archive\.ubuntu\.com#https://archive.ubuntu.com#g' \
-              -e 's#https://azure\.archive\.ubuntu\.com#https://archive.ubuntu.com#g' \
+              -e 's#http://azure\.archive\.ubuntu\.com#https://mirrors.edge.kernel.org#g' \
+              -e 's#https://azure\.archive\.ubuntu\.com#https://mirrors.edge.kernel.org#g' \
               {} +
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            printf '%s\n' \
+              'https://mirrors.edge.kernel.org/ubuntu/' \
+              'http://us.archive.ubuntu.com/ubuntu/' \
+              'http://archive.ubuntu.com/ubuntu/' \
+              | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+          fi
           sudo env DEBIAN_FRONTEND=noninteractive timeout --foreground --signal=TERM --kill-after=30s 10m apt-get \
+            -o Acquire::ForceIPv4=true \
             -o Acquire::Retries=3 \
             -o Acquire::http::Timeout=30 \
             -o Acquire::https::Timeout=30 \
             -o DPkg::Lock::Timeout=60 \
             update
           sudo env DEBIAN_FRONTEND=noninteractive timeout --foreground --signal=TERM --kill-after=30s 10m apt-get \
+            -o Acquire::ForceIPv4=true \
             -o Acquire::Retries=3 \
             -o Acquire::http::Timeout=30 \
             -o Acquire::https::Timeout=30 \
