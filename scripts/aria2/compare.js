@@ -39,7 +39,8 @@ async function compare() {
   const output = path.resolve(values.output);
   assertOutputAbsent(output);
 
-  const source = readJSON('scripts/aria2/comparison-sources.json')[base];
+  const pins = readJSON('scripts/aria2/comparison-sources.json');
+  const source = pins[base];
   const msysRoot = process.env.FIRELINK_MSYS2_ROOT || 'C:/msys64';
   const bash = isWindows ? path.join(msysRoot, 'usr', 'bin', 'bash.exe') : 'bash';
   const env = {
@@ -60,6 +61,9 @@ async function compare() {
     const patch = path.join(work, 'firelink.patch');
     fs.copyFileSync(path.join(repo, source.patch), patch);
     if (sha256(patch) !== source.patchSha256) throw new Error(`Aria2 ${base} patch checksum mismatch`);
+    const testPatch = path.join(work, 'comparison-tests.patch');
+    fs.copyFileSync(path.join(repo, pins.testPatch.path), testPatch);
+    if (sha256(testPatch) !== pins.testPatch.sha256) throw new Error('Aria2 comparison test patch checksum mismatch');
     const buildScript = path.join(work, 'build.sh');
     fs.copyFileSync(script('aria2/build.sh'), buildScript);
     const archive = path.join(work, 'source.tar');
@@ -71,7 +75,7 @@ async function compare() {
       .filter(root => fs.existsSync(path.join(root, 'configure.ac')));
     if (roots.length !== 1) throw new Error('Expected exactly one Aria2 source root');
     const [root] = roots;
-    run(bash, [buildScript.replaceAll('\\', '/'), root, patch, '--check'], { env });
+    run(bash, [buildScript.replaceAll('\\', '/'), root, patch, '--check', testPatch], { env });
 
     const executableSuffix = isWindows ? '.exe' : '';
     const executable = `aria2c-${target}${executableSuffix}`;
@@ -113,8 +117,10 @@ async function compare() {
         run('codesign', ['--verify', '--strict', path.join(restored, relative)]);
       }
     } else if (process.platform === 'linux') {
-      const headers = run('readelf', ['--program-headers', binary], { stdio: ['ignore', 'pipe', 'inherit'] });
-      if (/\bINTERP\b/.test(headers)) throw new Error('The Linux Aria2 comparison build requires a dynamic loader');
+      const elf = run('readelf', ['--program-headers', '--dynamic', binary], { stdio: ['ignore', 'pipe', 'inherit'] });
+      if (/^\s*INTERP\s|\(NEEDED\)/m.test(elf)) {
+        throw new Error('The Linux Aria2 comparison build requires a dynamic loader or shared library');
+      }
     }
 
     for (const [smoke, ...args] of [
@@ -140,6 +146,7 @@ async function compare() {
       base,
       upstream: { ref: source.ref, commit: source.commit, url: source.url },
       patch: source.patch,
+      testPatch: pins.testPatch,
       toolchain: toolchain.records,
       configureFlags: fs.readFileSync(path.join(build, 'firelink-configure-args.txt'), 'utf8').trim().split(/\r?\n/),
       version: version.trim(),

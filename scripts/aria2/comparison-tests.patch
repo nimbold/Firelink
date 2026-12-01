@@ -1,0 +1,168 @@
+--- a/test/LpdMessageDispatcherTest.cc
++++ b/test/LpdMessageDispatcherTest.cc
+@@ -43,42 +43,36 @@
+ 
+ void LpdMessageDispatcherTest::testSendMessage()
+ {
++#ifdef __APPLE__
++  const std::string localAddress = "127.0.0.1";
++#else
++  const std::string localAddress;
++#endif
+   std::shared_ptr<SocketCore> recvsock(new SocketCore(SOCK_DGRAM));
+ #ifdef __MINGW32__
+-  recvsock->bindWithFamily(LPD_MULTICAST_PORT, AF_INET);
++  recvsock->bindWithFamily(0, AF_INET);
+ #else  // !__MINGW32__
+-  recvsock->bind(LPD_MULTICAST_ADDR, LPD_MULTICAST_PORT, AF_INET);
++  recvsock->bind(LPD_MULTICAST_ADDR, 0, AF_INET);
+ #endif // !__MINGW32__
+-  recvsock->joinMulticastGroup(LPD_MULTICAST_ADDR, LPD_MULTICAST_PORT, "");
++  const auto multicastPort = recvsock->getAddrInfo().port;
++  recvsock->joinMulticastGroup(LPD_MULTICAST_ADDR, multicastPort, localAddress);
+   recvsock->setNonBlockingMode();
+ 
+   LpdMessageDispatcher d("cd41c7fdddfd034a15a04d7ff881216e01c4ceaf", 6000,
+-                         LPD_MULTICAST_ADDR, LPD_MULTICAST_PORT);
+-  d.init("", 0, 1);
++                         LPD_MULTICAST_ADDR, multicastPort);
++  CPPUNIT_ASSERT(d.init(localAddress, 0, 1));
+ 
+   CPPUNIT_ASSERT(d.sendMessage());
+ 
+   unsigned char buf[200];
+ 
+   Endpoint remoteEndpoint;
+-  ssize_t nbytes;
+-  int trycnt;
+-  for (trycnt = 0; trycnt < 5; ++trycnt) {
+-    nbytes = recvsock->readDataFrom(buf, sizeof(buf), remoteEndpoint);
+-    if (nbytes == 0) {
+-      util::sleep(1);
+-    }
+-    else {
+-      break;
+-    }
+-  }
+-  if (trycnt == 5) {
+-    CPPUNIT_FAIL("[TIMEOUT] No Multicast packet received.");
+-  }
+-  buf[nbytes] = '\0';
++  CPPUNIT_ASSERT(recvsock->isReadable(5));
++  const auto nbytes = recvsock->readDataFrom(buf, sizeof(buf), remoteEndpoint);
++  CPPUNIT_ASSERT(nbytes > 0);
+   std::stringstream temp;
+   temp << "BT-SEARCH * HTTP/1.1\r\n"
+-       << "Host: " << LPD_MULTICAST_ADDR << ":" << LPD_MULTICAST_PORT << "\r\n"
++       << "Host: " << LPD_MULTICAST_ADDR << ":" << multicastPort << "\r\n"
+        << "Port: " << d.getPort() << "\r\n"
+        << "Infohash: " << util::toHex(d.getInfoHash()) << "\r\n"
+        << "\r\n\r\n";
+--- a/test/LpdMessageReceiverTest.cc
++++ b/test/LpdMessageReceiverTest.cc
+@@ -30,24 +30,30 @@
+ 
+ void LpdMessageReceiverTest::testReceiveMessage()
+ {
+-  LpdMessageReceiver rcv(LPD_MULTICAST_ADDR, LPD_MULTICAST_PORT);
+-  CPPUNIT_ASSERT(rcv.init(""));
++#ifdef __APPLE__
++  const std::string localAddress = "127.0.0.1";
++#else
++  const std::string localAddress;
++#endif
++  LpdMessageReceiver rcv(LPD_MULTICAST_ADDR, 0);
++  CPPUNIT_ASSERT(rcv.init(localAddress));
++  const auto multicastPort = rcv.getSocket()->getAddrInfo().port;
+ 
+   std::shared_ptr<SocketCore> sendsock(new SocketCore(SOCK_DGRAM));
+   sendsock->create(AF_INET);
+   // Mingw32 build needs to set interface explicitly.
+-  sendsock->setMulticastInterface("");
++  sendsock->setMulticastInterface(localAddress);
+   sendsock->setMulticastTtl(0);
+ 
+   std::string infoHashString = "cd41c7fdddfd034a15a04d7ff881216e01c4ceaf";
+   std::string infoHash = fromHex(infoHashString);
+   std::string request = bittorrent::createLpdRequest(
+-      LPD_MULTICAST_ADDR, LPD_MULTICAST_PORT, infoHash, 6000);
++      LPD_MULTICAST_ADDR, multicastPort, infoHash, 6000);
+ 
+   sendsock->writeData(request.c_str(), request.size(), LPD_MULTICAST_ADDR,
+-                      LPD_MULTICAST_PORT);
++                      multicastPort);
+ 
+-  rcv.getSocket()->isReadable(5);
++  CPPUNIT_ASSERT(rcv.getSocket()->isReadable(5));
+   auto msg = rcv.receiveMessage();
+   CPPUNIT_ASSERT(msg);
+   CPPUNIT_ASSERT_EQUAL(std::string("cd41c7fdddfd034a15a04d7ff881216e01c4ceaf"),
+@@ -56,22 +62,22 @@
+ 
+   // Bad infohash
+   std::string badInfoHashString = "cd41c7fdddfd034a15a04d7ff881216e01c4ce";
+-  request = bittorrent::createLpdRequest(LPD_MULTICAST_ADDR, LPD_MULTICAST_PORT,
++  request = bittorrent::createLpdRequest(LPD_MULTICAST_ADDR, multicastPort,
+                                          fromHex(badInfoHashString), 6000);
+   sendsock->writeData(request.c_str(), request.size(), LPD_MULTICAST_ADDR,
+-                      LPD_MULTICAST_PORT);
++                      multicastPort);
+ 
+-  rcv.getSocket()->isReadable(5);
++  CPPUNIT_ASSERT(rcv.getSocket()->isReadable(5));
+   msg = rcv.receiveMessage();
+   CPPUNIT_ASSERT(!msg);
+ 
+   // Bad port
+-  request = bittorrent::createLpdRequest(LPD_MULTICAST_ADDR, LPD_MULTICAST_PORT,
++  request = bittorrent::createLpdRequest(LPD_MULTICAST_ADDR, multicastPort,
+                                          infoHash, 0);
+   sendsock->writeData(request.c_str(), request.size(), LPD_MULTICAST_ADDR,
+-                      LPD_MULTICAST_PORT);
++                      multicastPort);
+ 
+-  rcv.getSocket()->isReadable(5);
++  CPPUNIT_ASSERT(rcv.getSocket()->isReadable(5));
+   msg = rcv.receiveMessage();
+   CPPUNIT_ASSERT(!msg);
+ 
+--- a/test/AsyncNameResolverTest.cc
++++ b/test/AsyncNameResolverTest.cc
+@@ -1,5 +1,6 @@
+ #include "AsyncNameResolver.h"
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstring>
+@@ -205,8 +206,12 @@
+     if (now >= deadline) {
+       return false;
+     }
+-    const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(
+-        deadline - now);
++    // Mirror the engine poll loop: the socket is shared, and a result
++    // can arrive after its resolver was visited but before another
++    // resolver drains the same socket. Process timers for every resolver.
++    const auto remaining = std::min(
++        std::chrono::duration_cast<std::chrono::microseconds>(deadline - now),
++        std::chrono::microseconds(10000));
+     timeval wait;
+     wait.tv_sec = static_cast<long>(remaining.count() / 1000000);
+     wait.tv_usec = static_cast<long>(remaining.count() % 1000000);
+@@ -219,13 +224,9 @@
+     if (rv < 0) {
+       continue;
+     }
+-    if (rv == 0) {
+-      return false;
+-    }
+     for (auto resolver : resolvers) {
+-      const sock_t socket = resolver->getSocket();
+-      if (FD_ISSET(socket, &rfds)) {
+-        resolver->process(socket, static_cast<sock_t>(-1));
++      if (resolver->getStatus() == NativeAsyncResolver::STATUS_QUERYING) {
++        resolver->process(static_cast<sock_t>(-1), static_cast<sock_t>(-1));
+       }
+     }
+   }

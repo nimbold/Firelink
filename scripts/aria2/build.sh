@@ -4,8 +4,9 @@ set -euo pipefail
 source_root="$1"
 patch_file="$2"
 run_tests="${3:-}"
-if [[ -n "$run_tests" && "$run_tests" != "--check" ]]; then
-  echo "Expected --check or no third argument." >&2
+test_patch="${4:-}"
+if [[ $# -gt 4 || ( $# -ge 3 && "$run_tests" != "--check" ) ]]; then
+  echo "Usage: build.sh SOURCE_ROOT PATCH [--check [TEST_PATCH]]" >&2
   exit 1
 fi
 host_os="$(uname -s)"
@@ -16,6 +17,9 @@ if command -v cygpath >/dev/null 2>&1; then
   fi
   source_root="$(cygpath -u "$source_root")"
   patch_file="$(cygpath -u "$patch_file")"
+  if [[ -n "$test_patch" ]]; then
+    test_patch="$(cygpath -u "$test_patch")"
+  fi
   mingw_prefix=/ucrt64
   export PATH="$mingw_prefix/bin:/usr/bin:$PATH"
   export ACLOCAL_PATH="$mingw_prefix/share/aclocal:/usr/share/aclocal${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
@@ -87,6 +91,9 @@ copy_darwin_runtime_dependencies() {
 
 cd "$source_root"
 patch --batch --forward -p1 < "$patch_file"
+if [[ -n "$test_patch" ]]; then
+  patch --batch --forward --fuzz=0 -p1 < "$test_patch"
+fi
 autoreconf -fi
 mkdir firelink-build
 cd firelink-build
@@ -99,6 +106,10 @@ configure_args=(
 if [[ "$host_os" == Darwin ]]; then
   export LDFLAGS="-Wl,-headerpad_max_install_names ${LDFLAGS:-}"
   configure_args+=(--without-openssl --with-appletls)
+elif [[ "$host_os" == Linux ]]; then
+  # Aria2 asks libtool for -all-static. -static alone only selects its own
+  # static libraries and can still produce an executable with a loader.
+  configure_args+=(ARIA2_STATIC=yes --with-openssl)
 else
   export LDFLAGS="-static ${LDFLAGS:-}"
   export PKG_CONFIG="pkg-config --static"

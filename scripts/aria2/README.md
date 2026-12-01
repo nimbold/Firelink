@@ -28,12 +28,15 @@ binary. The resolver check requires the Firelink route contract and allocation
 telemetry. macOS uses AppleTLS and copies its linked Homebrew libraries and
 OpenSSL providers into the adjacent `aria2-libs` directory. The script
 rewrites those load paths and ad-hoc signs the binary and copied libraries.
-Linux checks for a self-contained executable. Windows uses the UCRT64
-runtime collection from the production recipe.
+Linux uses Aria2's fully static link mode and verifies the resulting ELF has
+no interpreter or shared library dependencies. Windows uses the UCRT64 runtime
+collection from the production recipe.
 
 Review each `aria2-comparison.json` for the exact source pin, source and
 patch hashes, configure options, compiler and dependency versions, library
 versions reported by Aria2, and hashes of the binary and runtime files.
+The comparison also pins its test patch. It selects the macOS loopback
+interface for local peer discovery and exercises resolver timer processing.
 The workflow records dependencies installed from Homebrew, APT, and MSYS2.
 Replaying a build later requires access to those versions. Hash differences
 between fresh runs can also come from compiler paths, build dates, or signing.

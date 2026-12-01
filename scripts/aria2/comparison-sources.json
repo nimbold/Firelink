@@ -14,5 +14,9 @@
     "sha256": "74634add62214d6c2e9c57beccfaebcc06a42e738317f4b5b86cd2edca586a8e",
     "patch": "scripts/aria2/firelink-master.patch",
     "patchSha256": "0b759ecb09fb5b6828207c2befeed3bdcd8098881b7f0e7c7d01a2a885fd3023"
+  },
+  "testPatch": {
+    "path": "scripts/aria2/comparison-tests.patch",
+    "sha256": "b4d07642d636624ebfb062fe8dd6b45af8b600e89026a44a0f8a36656e45e1ee"
   }
 }

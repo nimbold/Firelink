@@ -1,3 +1,4 @@
 scripts/aria2/firelink.patch text eol=lf
 scripts/aria2/firelink-master.patch text eol=lf -whitespace
+scripts/aria2/comparison-tests.patch text eol=lf -whitespace
 scripts/aria2/build.sh text eol=lf
