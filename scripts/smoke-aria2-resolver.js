@@ -12,7 +12,9 @@ import {
   ARIA2_SYSTEM_RESOLVER_DAEMON_ARGS,
   ARIA2_SYSTEM_RESOLVER_OPTIONS,
   ARIA2_ROUTE_OPTIONS,
+  assertAria2AllocationCapabilities,
   assertAria2Baseline,
+  assertAria2RouteContract,
   assertAria2RouteOptions,
   assertAria2SystemResolverOptions,
   hasAria2RouteCapabilities,
@@ -115,10 +117,11 @@ async function waitForChildExit(child, timeoutMs = 3000) {
   });
 }
 
-async function waitForRpc(port, secret) {
+async function waitForRpc(port, secret, assertDaemonRunning) {
   const deadline = Date.now() + 10000;
   let lastError;
   while (Date.now() < deadline) {
+    assertDaemonRunning();
     try {
       return await rpc(port, secret, 'aria2.getVersion');
     } catch (error) {
@@ -201,6 +204,7 @@ const environment = fs.existsSync(libraryPath)
     }
   : process.env;
 const child = spawn(binaryPath, [
+  '--no-conf',
   '--enable-rpc=true',
   `--rpc-listen-port=${rpcPort}`,
   '--rpc-listen-all=false',
@@ -213,11 +217,20 @@ const child = spawn(binaryPath, [
   '--quiet=true',
 ], { env: environment, stdio: ['ignore', 'ignore', 'pipe'] });
 let stderr = '';
+let spawnError;
+child.once('error', error => { spawnError = error; });
 child.stderr.on('data', chunk => { stderr += chunk.toString(); });
 
 try {
-  const version = await waitForRpc(rpcPort, secret);
+  const version = await waitForRpc(rpcPort, secret, () => {
+    if (spawnError) throw spawnError;
+    if (childExited(child)) throw new Error('Aria2 exited before RPC became ready');
+  });
   assertAria2Baseline(version);
+  if (process.argv.includes('--require-route-contract')) {
+    assertAria2AllocationCapabilities(version);
+    assertAria2RouteContract(version);
+  }
   const routeCapabilitiesAvailable = hasAria2RouteCapabilities(version);
   if (routeCapabilitiesAvailable) {
     // The fixture server is intentionally loopback. Disable only the custom
@@ -298,7 +311,7 @@ try {
   throw new Error(`${error.message}${detail ? `\n${detail}` : ''}`);
 } finally {
   try {
-    await stop(child, rpcPort, secret);
+    if (!spawnError) await stop(child, rpcPort, secret);
   } finally {
     await new Promise(resolve => contentServer.close(resolve));
     fs.rmSync(tempRoot, { recursive: true, force: true });

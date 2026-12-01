@@ -319,6 +319,7 @@ async function startDaemon({ name, rpcPort, listenPort, directory, extraArgs = [
     const secret = `firelink-${name}-${crypto.randomUUID()}`;
     const stderr = [];
     const child = spawn(binaryPath, [
+      '--no-conf',
       '--enable-rpc=true',
       `--rpc-listen-port=${selectedRpcPort}`,
       '--rpc-listen-all=false',

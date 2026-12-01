@@ -37,6 +37,10 @@ The patch checksum is recorded in both source and payload provenance. Never
 replace these builds with stock Aria2 archives: package verification requires
 `firelinkAllocationTelemetry: true` from `aria2.getVersion`.
 
+Use the [Aria2 baseline comparison](scripts/aria2/README.md) before changing
+the engine source or patch. It records native build provenance and checks
+both candidates independently of the shipping engine locks.
+
 Linux `.deb` and `.rpm` packages are built with the complete verified engine payload. The AppImage is bundled separately with the engine resource excluded from the initial Linux packaging pass, then repacked from the verified payload because the AppImage tooling can rewrite bundled native binaries.
 
 yt-dlp must remain its official PyInstaller **onedir** distribution: launcher plus adjacent `_internal` runtime. Onefile builds are rejected because repeated extraction caused roughly 17-second startup latency.

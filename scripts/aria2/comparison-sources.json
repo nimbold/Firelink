@@ -1,0 +1,18 @@
+{
+  "release": {
+    "ref": "release-1.37.0",
+    "commit": "02f2d0d8472b3c38c29b4dba8c75ebd5fdd2899a",
+    "url": "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.xz",
+    "sha256": "60a420ad7085eb616cb6e2bdf0a7206d68ff3d37fb5a956dc44242eb2f79b66b",
+    "patch": "scripts/aria2/firelink.patch",
+    "patchSha256": "6d6dab9e16c571de6bf7e842e3c8abb7a6f01d8e3637a0823f61d1eb7759e51d"
+  },
+  "master": {
+    "ref": "master",
+    "commit": "9e7273583f83e881e3ec067b523ba88724088d2f",
+    "url": "https://codeload.github.com/aria2/aria2/tar.gz/9e7273583f83e881e3ec067b523ba88724088d2f",
+    "sha256": "74634add62214d6c2e9c57beccfaebcc06a42e738317f4b5b86cd2edca586a8e",
+    "patch": "scripts/aria2/firelink-master.patch",
+    "patchSha256": "0b759ecb09fb5b6828207c2befeed3bdcd8098881b7f0e7c7d01a2a885fd3023"
+  }
+}

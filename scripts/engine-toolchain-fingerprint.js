@@ -73,6 +73,7 @@ function main() {
   const target = process.env.FIRELINK_TARGET_TRIPLE;
   if (!target) throw new Error('FIRELINK_TARGET_TRIPLE is required.');
 
+  const emitRecords = process.argv.includes('--json');
   const records = [`target=${target}`];
   if (process.platform === 'win32') {
     const msysRoot = process.env.FIRELINK_MSYS2_ROOT;
@@ -85,14 +86,25 @@ function main() {
     }
     records.push(`msystem=${msystem}`);
     records.push(`msys2-packages=${run(bash, ['-lc', `pacman -Q ${packages}`])}`);
+    if (emitRecords) {
+      records.push(`cppunit=${run(bash, ['-lc', 'pacman -Q mingw-w64-ucrt-x86_64-cppunit'])}`);
+    }
+    for (const command of ['gcc', 'g++', 'ld', 'make', 'autoconf', 'automake', 'pkg-config']) {
+      records.push(`${command}=${run(bash, ['-lc', `${command} --version`]).split('\n', 1)[0]}`);
+    }
   } else if (process.platform === 'linux') {
     records.push(`debian-packages=${run('dpkg-query', [
       '-W',
       '-f=${binary:Package}=${Version}\\n',
       ...LINUX_PACKAGES,
     ])}`);
+    if (emitRecords) {
+      records.push(`cppunit=${run('dpkg-query', ['-W', 'libcppunit-dev'])}`);
+    }
     for (const [command, args] of [
       ['gcc', ['--version']],
+      ['g++', ['--version']],
+      ['ld', ['--version']],
       ['make', ['--version']],
       ['autoconf', ['--version']],
       ['automake', ['--version']],
@@ -100,11 +112,26 @@ function main() {
     ]) {
       records.push(`${command}=${run(command, args).split('\n', 1)[0]}`);
     }
+  } else if (process.platform === 'darwin') {
+    records.push(`homebrew-packages=${run('brew', ['list', '--versions']).split('\n').filter(line =>
+      /^(autoconf|automake|c-ares|cppunit|gettext|libssh2|libtool|openssl(?:@\S+)?|pkgconf|sqlite|expat) /.test(line)
+    ).join('\n')}`);
+    records.push(`macos-sdk=${run('xcrun', ['--show-sdk-version'])}`);
+    records.push(`deployment-target=${process.env.MACOSX_DEPLOYMENT_TARGET || 'SDK default'}`);
+    records.push(`xcode=${run('xcodebuild', ['-version'])}`);
+    for (const command of ['clang', 'clang++', 'make', 'autoconf', 'automake', 'pkg-config']) {
+      records.push(`${command}=${run(command, ['--version']).split('\n', 1)[0]}`);
+    }
+    records.push(`ld=${run('xcrun', ['ld', '-version_details'])}`);
   } else {
     throw new Error(`Unsupported engine toolchain host: ${process.platform}`);
   }
 
   const fingerprint = crypto.createHash('sha256').update(records.join('\n')).digest('hex');
+  if (emitRecords) {
+    process.stdout.write(`${JSON.stringify({ target, fingerprint, records })}\n`);
+    return;
+  }
   writeOutput('fingerprint', fingerprint);
 
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
