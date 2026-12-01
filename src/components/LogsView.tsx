@@ -1,10 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { invokeCommand as invoke } from '../ipc';
 import { save } from '@tauri-apps/plugin-dialog';
 import { homeDir } from '@tauri-apps/api/path';
 import { attachLogger, setLogPaused, initLogger, setLogStreamActive } from '../utils/logger';
-import { FileDown, Trash2, Terminal, Filter, Play, Pause, Info, Copy } from 'lucide-react';
+import { FileDown, Trash2, Terminal, Filter, Play, Pause, Info, Copy, Search, X } from 'lucide-react';
 import { WindowDragRegion } from './WindowDragRegion';
 import { useToast } from '../contexts/ToastContext';
 import { useSettingsStore } from '../store/useSettingsStore';
@@ -27,12 +27,15 @@ export default function LogsView() {
   const setLogsEnabled = useSettingsStore(state => state.setLogsEnabled);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [levelFilter, setLevelFilter] = useState<LogEntry['level'] | 'All'>('All');
+  const [searchQuery, setSearchQuery] = useState('');
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; text: string } | null>(null);
   const [contextMenuPosition, setContextMenuPosition] = useState<{ x: number; y: number } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const [pageVisible, setPageVisible] = useState(() => document.visibilityState !== 'hidden');
   const homeDirectoryRef = useRef('');
   const scrollRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const isPinnedToBottomRef = useRef(true);
   const liveBatchRef = useRef<LogEntry[]>([]);
   const liveFrameRef = useRef<number | null>(null);
   const clearGenerationRef = useRef(0);
@@ -145,19 +148,30 @@ export default function LogsView() {
   }, [logsEnabled, pageVisible]);
 
   useEffect(() => {
-    if (scrollRef.current) {
+    if (scrollRef.current && isPinnedToBottomRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
   }, [logs]);
 
   useEffect(() => {
     const handleCloseMenu = () => setContextMenu(null);
-    const handleEscape = (e: KeyboardEvent) => { if (e.key === 'Escape') setContextMenu(null); };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setContextMenu(null);
+        return;
+      }
+      if ((e.key === 'f' || e.key === 'F') && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        if (document.querySelector('.app-modal-backdrop') || document.querySelector('.app-modal')) return;
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
     window.addEventListener('click', handleCloseMenu);
-    window.addEventListener('keydown', handleEscape);
+    window.addEventListener('keydown', handleKeyDown);
     return () => {
       window.removeEventListener('click', handleCloseMenu);
-      window.removeEventListener('keydown', handleEscape);
+      window.removeEventListener('keydown', handleKeyDown);
     };
   }, []);
 
@@ -304,6 +318,15 @@ export default function LogsView() {
     }
   };
 
+  const filteredLogs = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return logs.filter(entry => {
+      if (levelFilter !== 'All' && entry.level !== levelFilter) return false;
+      if (!q) return true;
+      return entry.message.toLowerCase().includes(q) || entry.level.toLowerCase().includes(q);
+    });
+  }, [levelFilter, logs, searchQuery]);
+
   return (
     <div className="logs-view flex-1 flex flex-col h-full overflow-hidden">
       <WindowDragRegion />
@@ -313,7 +336,7 @@ export default function LogsView() {
         <div className="flex items-center gap-2 text-text-secondary">
           <Terminal size={16} strokeWidth={1.8} />
           <span className="text-[13px] font-semibold text-text-primary">{t($ => $.logs.title)}</span>
-          <span className="text-[11px] text-text-muted">{t($ => $.logs.entries, { count: logs.length })}</span>
+          <span className="text-[11px] text-text-muted">{t($ => $.logs.entries, { count: filteredLogs.length })}</span>
           <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
             logsEnabled ? 'bg-accent/15 text-accent' : 'bg-item-hover text-text-muted'
           }`}>
@@ -321,10 +344,40 @@ export default function LogsView() {
           </span>
         </div>
         <div className="flex items-center gap-3">
+          <div className="downloads-search-box">
+            <Search size={13} className="downloads-search-icon" aria-hidden="true" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Escape' && searchQuery.length > 0) {
+                  e.stopPropagation();
+                  setSearchQuery('');
+                }
+              }}
+              placeholder={t($ => $.logs.searchPlaceholder)}
+              aria-label={t($ => $.logs.searchPlaceholder)}
+              className="downloads-search-input"
+            />
+            {searchQuery.length > 0 ? (
+              <button
+                type="button"
+                className="downloads-search-clear"
+                onClick={() => setSearchQuery('')}
+                aria-label={t($ => $.downloadTable.clearSearch)}
+                title={t($ => $.downloadTable.clearSearch)}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
           <div className="flex items-center gap-1.5">
-            <Filter size={13} className="text-text-muted" />
+            <Filter size={13} className="text-text-muted" aria-hidden="true" />
             <select
               value={levelFilter}
+              aria-label={t($ => $.logs.filterByLevel)}
               onChange={e => setLevelFilter(e.target.value as LogEntry['level'] | 'All')}
               className="bg-bg-input border border-border-modal rounded px-1.5 py-0.5 text-[11px] text-text-primary focus:outline-none focus:border-accent"
             >
@@ -338,27 +391,33 @@ export default function LogsView() {
           </div>
           <div className="w-[1px] h-4 bg-border-modal mx-0.5" />
           <button
+            type="button"
             onClick={handleToggleLogging}
             disabled={isToggling}
             className={`app-icon-button disabled:cursor-not-allowed disabled:opacity-50 ${logsEnabled ? 'text-accent' : ''}`}
+            aria-label={logsEnabled ? t($ => $.logs.pauseLogging) : t($ => $.logs.enableLogging)}
             title={logsEnabled ? t($ => $.logs.pauseLogging) : t($ => $.logs.enableLogging)}
           >
-            {logsEnabled ? <Pause size={14} /> : <Play size={14} />}
+            {logsEnabled ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
           </button>
           <button
+            type="button"
             onClick={handleClear}
             disabled={isClearing}
             className="app-icon-button disabled:cursor-not-allowed disabled:opacity-50"
+            aria-label={t($ => $.logs.clearDisplayed)}
             title={t($ => $.logs.clearDisplayed)}
           >
-            <Trash2 size={14} />
+            <Trash2 size={14} aria-hidden="true" />
           </button>
           <button
+            type="button"
             onClick={handleExport}
             className="app-button px-3 text-[11px] gap-1.5"
+            aria-label={t($ => $.logs.export)}
             title={t($ => $.logs.export)}
           >
-            <FileDown size={13} />
+            <FileDown size={13} aria-hidden="true" />
             {t($ => $.logs.exportButton)}
           </button>
         </div>
@@ -376,21 +435,39 @@ export default function LogsView() {
       {/* Console */}
       <div
         ref={scrollRef}
+        onScroll={event => {
+          const el = event.currentTarget;
+          isPinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 32;
+        }}
         onContextMenu={handleContextMenu}
         className="app-page-transition-content logs-console flex-1 overflow-y-auto p-3 font-mono text-[11px] leading-[1.5] select-text"
         style={{ userSelect: 'text', WebkitUserSelect: 'text' }}
       >
-        {logs.length === 0 && (
+        {logs.length === 0 ? (
           <div className="text-text-muted italic select-none">
             {logsEnabled ? t($ => $.logs.noEntries) : t($ => $.logs.disabledDescription)}
           </div>
-        )}
-        {logs.filter(entry => levelFilter === 'All' || entry.level === levelFilter).map((entry, i) => (
-          <div key={i} className={`log-line ${severityClass(entry.level)}`}>
-            <span className="log-level-tag">[{entry.level}]</span>
-            <span className="log-message">{entry.message}</span>
+        ) : filteredLogs.length === 0 ? (
+          <div className="text-text-muted italic select-none flex items-center gap-2">
+            <span>{t($ => $.downloadTable.noSearchMatches)}</span>
+            {searchQuery.trim().length > 0 ? (
+              <button
+                type="button"
+                className="app-button px-2 py-0.5 text-[11px] not-italic"
+                onClick={() => setSearchQuery('')}
+              >
+                {t($ => $.downloadTable.clearSearch)}
+              </button>
+            ) : null}
           </div>
-        ))}
+        ) : (
+          filteredLogs.map((entry, i) => (
+            <div key={i} className={`log-line ${severityClass(entry.level)}`}>
+              <span className="log-level-tag">[{entry.level}]</span>
+              <span className="log-message">{entry.message}</span>
+            </div>
+          ))
+        )}
       </div>
 
       {/* Context Menu */}
@@ -403,6 +480,8 @@ export default function LogsView() {
           onClick={(e) => e.stopPropagation()}
         >
           <button
+            type="button"
+            role="menuitem"
             className="w-full text-start px-3 py-2 flex items-center hover:bg-item-hover transition-colors"
             onClick={handleCopy}
           >

@@ -142,6 +142,8 @@ const zhCN = {
     collecting: '收集中',
     off: '关闭',
     allLevels: '所有级别',
+    filterByLevel: '按级别筛选日志',
+    searchPlaceholder: '搜索日志…',
     levels: {
       error: '错误',
       warn: '警告',
@@ -598,6 +600,11 @@ const zhCN = {
     addDownload: '添加下载',
     resumeAll: '全部恢复',
     pauseAll: '全部暂停',
+    searchPlaceholder: '搜索下载…',
+    clearSearch: '清除搜索',
+    noSearchMatches: '没有匹配的下载',
+    bulkActions: '所选下载操作',
+    deleteSelected: '移除所选',
     summary: {
       items: '{{count}} 个项目',
       selected: '已选择 {{count}}',

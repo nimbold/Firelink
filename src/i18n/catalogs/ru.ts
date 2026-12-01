@@ -142,6 +142,8 @@ const ru = {
     collecting: 'Сбор',
     off: 'Выкл.',
     allLevels: 'Все уровни',
+    filterByLevel: 'Фильтр журнала по уровню',
+    searchPlaceholder: 'Поиск в журнале…',
     levels: {
       error: 'Ошибка',
       warn: 'Предупреждение',
@@ -598,6 +600,11 @@ const ru = {
     addDownload: 'Добавить загрузку',
     resumeAll: 'Возобновить все',
     pauseAll: 'Приостановить все',
+    searchPlaceholder: 'Поиск загрузок…',
+    clearSearch: 'Очистить поиск',
+    noSearchMatches: 'Совпадений не найдено',
+    bulkActions: 'Действия с выбранными загрузками',
+    deleteSelected: 'Удалить выбранные',
     summary: {
       items: '{{count}} элементов',
       selected: 'Выбрано: {{count}}',

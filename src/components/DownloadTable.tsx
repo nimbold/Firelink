@@ -9,7 +9,7 @@ import { SidebarFilter } from './Sidebar';
 import {
   Play, Pause, Plus, FileText, Image as ImageIcon, Music, Film, Box, Archive, FileQuestion, Magnet,
   ArrowDownCircle, ArrowUp, ArrowDown, Command, ChevronUp, ChevronDown, MoreHorizontal,
-  AlignLeft, AlignCenter, AlignRight, GripVertical
+  AlignLeft, AlignCenter, AlignRight, GripVertical, Search, X, Trash2
 } from 'lucide-react';
 import { DownloadItem as DownloadItemComponent } from './DownloadItem';
 import { invokeCommand as invoke } from '../ipc';
@@ -24,7 +24,7 @@ import {
   countDownloadActions,
   type DownloadActionCounts
 } from '../utils/downloadActions';
-import { isActiveDownloadStatus, isTransferActiveStatus } from '../utils/downloads';
+import { isActiveDownloadStatus, isTransferActiveStatus, matchesDownloadSearch } from '../utils/downloads';
 import { summarizeDownloads, type DownloadSummary } from '../utils/downloadSummary';
 import { readClipboardDownloadUrls } from '../utils/clipboard';
 import { writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager';
@@ -304,6 +304,9 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
   const [contextMenuPosition, setContextMenuPosition] = useState<{ x: number; y: number } | null>(null);
   const columnMenuRef = useRef<HTMLDivElement>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const openPropertiesRef = useRef<(id: string) => void>(() => undefined);
+  const [searchQuery, setSearchQuery] = useState('');
   const [columnDropFlashKey, setColumnDropFlashKey] = useState<DownloadTableColumnKey | null>(null);
   const columnWidthsRef = useRef(columnWidths);
   const columnOrderRef = useRef(columnOrder);
@@ -924,6 +927,12 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (document.querySelector('.app-modal-backdrop') || document.querySelector('.app-modal')) return;
+      if ((e.key === 'f' || e.key === 'F') && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
       const activeEl = document.activeElement as HTMLElement | null;
       const isInput = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable);
       
@@ -932,6 +941,17 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
           e.preventDefault();
           const allIds = sortedDownloadsRef.current.map(d => d.id);
           setSelectedIds(new Set(allIds));
+          return;
+        }
+
+        if ((e.key === 'i' || e.key === 'I') && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+          if (selectedIdsRef.current.size === 1) {
+            const onlyId = Array.from(selectedIdsRef.current)[0];
+            if (onlyId) {
+              e.preventDefault();
+              openPropertiesRef.current(onlyId);
+            }
+          }
           return;
         }
         
@@ -1461,20 +1481,25 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
 
     openProperties(item.id);
   }, [openDownloadFile, openProperties]);
+  openPropertiesRef.current = openProperties;
 
   const isQueueFilter = filter.startsWith('queue:');
+  const hasSearchQuery = searchQuery.trim().length > 0;
   const filteredDownloads = useMemo(() => downloads.filter((d: DownloadItem) => {
-    if (isQueueFilter) {
-      return d.queueId === filter.replace('queue:', '') && d.status !== 'completed';
-    }
-    switch (filter) {
-      case 'all': return true;
-      case 'active': return isTransferActiveStatus(d.status);
-      case 'completed': return d.status === 'completed';
-      case 'unfinished': return d.status !== 'completed';
-      default: return d.category === filter;
-    }
-  }), [downloads, filter, isQueueFilter]);
+    const matchesFilter = (() => {
+      if (isQueueFilter) {
+        return d.queueId === filter.replace('queue:', '') && d.status !== 'completed';
+      }
+      switch (filter) {
+        case 'all': return true;
+        case 'active': return isTransferActiveStatus(d.status);
+        case 'completed': return d.status === 'completed';
+        case 'unfinished': return d.status !== 'completed';
+        default: return d.category === filter;
+      }
+    })();
+    return matchesFilter && matchesDownloadSearch(d, searchQuery);
+  }), [downloads, filter, isQueueFilter, searchQuery]);
 
   // Queue views use the persisted queue order until the user explicitly sorts
   // a column. This keeps move-up/down controls truthful while still making
@@ -1494,7 +1519,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
     : sortDownloads(filteredDownloads, isQueueFilter ? queueSortConfig! : sortConfig),
     [filteredDownloads, isQueueFilter, queueSortConfig, sortConfig]);
 
-  const queueReorderingEnabled = isQueueFilter && !queueSortConfig;
+  const queueReorderingEnabled = isQueueFilter && !queueSortConfig && !hasSearchQuery;
   const queueReorderableDownloads = useMemo(
     () => queueReorderingEnabled
       ? sortedDownloads.filter(download =>
@@ -2189,31 +2214,37 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
 
         <div className="main-control-group">
           <button
+            type="button"
             className="main-control-button primary"
             onClick={() => void handleAddDownload()}
             disabled={isReadingClipboard}
             aria-busy={isReadingClipboard}
+            aria-label={t($ => $.downloadTable.addDownload)}
             title={t($ => $.downloadTable.addDownload)}
           >
-            <Plus size={16} />
+            <Plus size={16} aria-hidden="true" />
           </button>
 
           <button 
+            type="button"
             className="main-control-button" 
             disabled={!hasStartableDownloads}
             onClick={handleStartAll}
+            aria-label={t($ => $.downloadTable.resumeAll)}
             title={t($ => $.downloadTable.resumeAll)}
           >
-            <Play size={15} fill="currentColor" />
+            <Play size={15} fill="currentColor" aria-hidden="true" />
           </button>
 
           <button 
+            type="button"
             className="main-control-button" 
             disabled={!hasPausableDownloads}
             onClick={() => void handlePauseAll()}
+            aria-label={t($ => $.downloadTable.pauseAll)}
             title={t($ => $.downloadTable.pauseAll)}
           >
-            <Pause size={15} fill="currentColor" />
+            <Pause size={15} fill="currentColor" aria-hidden="true" />
           </button>
         </div>
       </div>
@@ -2244,6 +2275,53 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
               {t($ => $.downloadTable.summary.selected, { count: selectedDownloads.length })}
             </span>
           ) : null}
+          {selectedDownloads.length > 1 ? (() => {
+            const removableSelectedIds = selectedDownloads
+              .filter(download => {
+                if (submittingRemovalIds.has(download.id)) return false;
+                const job = removalJobs[download.id];
+                return !job || job.phase === 'failed';
+              })
+              .map(download => download.id);
+            return (
+              <div
+                className="main-control-group"
+                role="group"
+                aria-label={t($ => $.downloadTable.bulkActions)}
+              >
+                <button
+                  type="button"
+                  className="main-control-button"
+                  disabled={selectedActionCounts.resume === 0}
+                  onClick={handleResumeSelected}
+                  aria-label={t($ => $.downloadTable.startResume)}
+                  title={t($ => $.downloadTable.startResume)}
+                >
+                  <Play size={13} fill="currentColor" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="main-control-button"
+                  disabled={selectedActionCounts.pause === 0}
+                  onClick={() => void handlePauseSelected()}
+                  aria-label={t($ => $.downloadTable.pause)}
+                  title={t($ => $.downloadTable.pause)}
+                >
+                  <Pause size={13} fill="currentColor" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="main-control-button"
+                  disabled={removableSelectedIds.length === 0}
+                  onClick={() => handleDelete(removableSelectedIds)}
+                  aria-label={t($ => $.downloadTable.deleteSelected)}
+                  title={t($ => $.downloadTable.deleteSelected)}
+                >
+                  <Trash2 size={13} aria-hidden="true" />
+                </button>
+              </div>
+            );
+          })() : null}
           {queueReorderingEnabled && queueReorderableDownloads.length > 0 ? (
             <div
               className="main-control-group downloads-queue-priority-controls"
@@ -2272,13 +2350,50 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
               </button>
             </div>
           ) : null}
+          <div className="downloads-search-box">
+            <Search size={13} className="downloads-search-icon" aria-hidden="true" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={searchQuery}
+              onChange={event => setSearchQuery(event.target.value)}
+              onKeyDown={event => {
+                if (event.key === 'Escape') {
+                  if (searchQuery.length > 0) {
+                    event.stopPropagation();
+                    setSearchQuery('');
+                  } else {
+                    event.currentTarget.blur();
+                  }
+                }
+              }}
+              placeholder={t($ => $.downloadTable.searchPlaceholder)}
+              aria-label={t($ => $.downloadTable.searchPlaceholder)}
+              className="downloads-search-input"
+            />
+            {searchQuery.length > 0 ? (
+              <button
+                type="button"
+                className="downloads-search-clear"
+                onClick={() => {
+                  setSearchQuery('');
+                  searchInputRef.current?.focus();
+                }}
+                aria-label={t($ => $.downloadTable.clearSearch)}
+                title={t($ => $.downloadTable.clearSearch)}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
         </div>
       </div>
 
-      <div className="app-page-transition-content downloads-table flex-1 flex flex-col">
+      <div className="app-page-transition-content downloads-table flex-1 flex flex-col" role="grid">
         <div className="download-table-scroll">
           <div
             ref={headerRef}
+            role="row"
             className={`download-table-header ${columnDragState ? 'is-column-dragging' : ''}`}
             style={{ gridTemplateColumns: tableGridTemplate, minWidth: tableMinWidthWithPadding }}
           >
@@ -2388,10 +2503,24 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
                   <div className="downloads-empty-state">
                     <ArrowDownCircle aria-hidden="true" />
                     <div className="downloads-empty-title">
-                      {isQueueFilter ? t($ => $.downloadTable.queueEmpty) : filter === 'completed' ? t($ => $.downloadTable.noCompletedDownloads) : t($ => $.downloadTable.noDownloads)}
+                      {hasSearchQuery
+                        ? t($ => $.downloadTable.noSearchMatches)
+                        : isQueueFilter
+                        ? t($ => $.downloadTable.queueEmpty)
+                        : filter === 'completed'
+                        ? t($ => $.downloadTable.noCompletedDownloads)
+                        : t($ => $.downloadTable.noDownloads)}
                     </div>
                     <div className="downloads-empty-description flex items-center justify-center mt-2.5 text-[13px] text-text-muted">
-                      {isQueueFilter ? (
+                      {hasSearchQuery ? (
+                        <button
+                          type="button"
+                          className="app-button px-3 py-1.5 text-[12px]"
+                          onClick={() => setSearchQuery('')}
+                        >
+                          {t($ => $.downloadTable.clearSearch)}
+                        </button>
+                      ) : isQueueFilter ? (
                         t($ => $.downloadTable.queueEmptyDescription)
                       ) : filter === 'completed' ? (
                         t($ => $.downloadTable.completedDescription)
@@ -2525,6 +2654,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
           <div className="my-1 h-px bg-border-color" />
           <button
             type="button"
+            role="menuitem"
             className="download-column-menu-item flex w-full items-center gap-2 px-3 py-1.5 text-start hover:bg-item-hover"
             onClick={resetColumnLayout}
           >
@@ -2582,6 +2712,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
               {/* Multi-Select Context Menu */}
               {itemsToResume.length > 0 && (
               <button
+              type="button"
+              role="menuitem"
               onClick={() => {
                 setContextMenu(null);
                 handleResumeSelected();
@@ -2594,6 +2726,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
 
               {itemsToPause.length > 0 && (
                 <button
+                  type="button"
+                  role="menuitem"
                   onClick={() => {
                     setContextMenu(null);
                     void handlePauseSelected();
@@ -2624,6 +2758,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
               <div className="h-[1px] bg-border-modal/60 my-1.5 mx-2"></div>
 
               <button
+                type="button"
+                role="menuitem"
                 onClick={() => {
                   setContextMenu(null);
                   const urls = Array.from(selectedIds)
@@ -2644,6 +2780,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
                   <div className="h-[1px] bg-border-modal/60 my-1.5 mx-2"></div>
 
                   <button
+                    type="button"
+                    role="menuitem"
                     onClick={() => {
                       setContextMenu(null);
                       handleDelete(removableDownloads.map(item => item.id));
@@ -2664,6 +2802,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
               {/* Single-Select Context Menu */}
               {!isFailedRemoval && contextItem.status === 'completed' && (
                 <button
+                  type="button"
+                  role="menuitem"
                   onClick={async () => {
                     setContextMenu(null);
                     await openDownloadFile(contextItem);
@@ -2675,6 +2815,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
               )}
 
               <button
+                type="button"
+                role="menuitem"
                 onClick={async () => {
                   setContextMenu(null);
                   await revealDownloadFile(contextItem);
@@ -2688,6 +2830,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
 
               {!isFailedRemoval && canPauseDownload(contextItem.status) && (
                 <button
+                  type="button"
+                  role="menuitem"
                   onClick={() => {
                     setContextMenu(null);
                     handlePause(contextItem.id);
@@ -2700,6 +2844,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
 
               {!isFailedRemoval && canStartDownload(contextItem.status) && (
                 <button
+                  type="button"
+                  role="menuitem"
                   onClick={() => {
                     setContextMenu(null);
                     handleResume(contextItem);
@@ -2712,6 +2858,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
 
               {!isFailedRemoval && canRedownload(contextItem.status) && (
                 <button
+                  type="button"
+                  role="menuitem"
                   onClick={async () => {
                     setContextMenu(null);
                     try {
@@ -2744,6 +2892,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
               )}
 
               <button
+                type="button"
+                role="menuitem"
                 onClick={() => {
                   setContextMenu(null);
                   writeToClipboard(contextItem.url).catch(error => {
@@ -2757,6 +2907,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
 
               {contextItem.isTorrent && (
                 <button
+                  type="button"
+                  role="menuitem"
                   onClick={async () => {
                     setContextMenu(null);
                     try {
@@ -2774,6 +2926,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
 
               {!isFailedRemoval && contextItem.status === 'completed' && (
                 <button
+                  type="button"
+                  role="menuitem"
                   onClick={async () => {
                     setContextMenu(null);
                     const fullPath = await getDownloadPath(contextItem);
@@ -2796,6 +2950,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
               <div className="h-[1px] bg-border-modal/60 my-1.5 mx-2"></div>
 
               <button
+                type="button"
+                role="menuitem"
                 onClick={() => {
                   setContextMenu(null);
                   handleDelete(contextItem.id);
@@ -2808,6 +2964,8 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
               <div className="h-[1px] bg-border-modal/60 my-1.5 mx-2"></div>
 
               <button
+                type="button"
+                role="menuitem"
                 onClick={() => {
                   setContextMenu(null);
                   openProperties(contextItem.id);

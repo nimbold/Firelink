@@ -3798,6 +3798,62 @@ html[data-list-density="relaxed"] {
     white-space: nowrap;
   }
 
+  .downloads-search-box {
+    position: relative;
+    display: flex;
+    align-items: center;
+    min-width: 140px;
+    width: clamp(140px, 20vw, 220px);
+    height: 26px;
+    background: hsl(var(--bg-input));
+    border: 1px solid hsl(var(--border-color));
+    border-radius: 7px;
+    padding-inline: 8px;
+    gap: 6px;
+    transition: border-color 140ms ease;
+  }
+
+  .downloads-search-box:focus-within {
+    border-color: hsl(var(--accent));
+  }
+
+  .downloads-search-icon {
+    color: hsl(var(--text-muted));
+    flex-shrink: 0;
+  }
+
+  .downloads-search-input {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    border: none;
+    outline: none;
+    font-size: 11.5px;
+    color: hsl(var(--text-primary));
+  }
+
+  .downloads-search-input::placeholder {
+    color: hsl(var(--text-muted));
+  }
+
+  .downloads-search-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px;
+    border-radius: 4px;
+    color: hsl(var(--text-muted));
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .downloads-search-clear:hover {
+    color: hsl(var(--text-primary));
+    background: hsl(var(--item-hover));
+  }
+
   .downloads-table {
     flex: 1;
     min-height: 0;

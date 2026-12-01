@@ -142,6 +142,8 @@ const fa = {
     collecting: 'در حال جمع‌آوری',
     off: 'خاموش',
     allLevels: 'همه سطوح',
+    filterByLevel: 'فیلتر گزارش‌ها بر اساس سطح',
+    searchPlaceholder: 'جستجو در گزارش‌ها…',
     levels: {
       error: 'خطا',
       warn: 'هشدار',
@@ -598,6 +600,11 @@ const fa = {
     addDownload: 'افزودن دانلود',
     resumeAll: 'ادامه همه',
     pauseAll: 'توقف همه',
+    searchPlaceholder: 'جستجوی دانلودها…',
+    clearSearch: 'پاک کردن جستجو',
+    noSearchMatches: 'دانلود منطبقی یافت نشد',
+    bulkActions: 'اقدامات دانلودهای انتخاب‌شده',
+    deleteSelected: 'حذف موارد انتخاب‌شده',
     summary: {
       items: '{{count}} مورد',
       selected: '{{count}} انتخاب‌شده',

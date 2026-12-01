@@ -290,6 +290,7 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
   const cells: Record<DownloadTableColumnKey, React.ReactNode> = {
     'File Name': (
       <div
+        role="gridcell"
         className="download-column-cell download-file-cell download-column-file-name"
         data-column-key="File Name"
         style={columnStyle('File Name')}
@@ -316,6 +317,7 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
     ),
     Size: (
       <div
+        role="gridcell"
         className="download-column-cell download-cell-truncate download-size-cell tabular-nums"
         data-column-key="Size"
         style={columnStyle('Size')}
@@ -339,6 +341,7 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
     ),
     Status: (
       <div
+        role="gridcell"
         className="download-column-cell download-status-cell"
         data-column-key="Status"
         data-column-alignment={columnAlignments.Status}
@@ -354,10 +357,13 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
           <div className="download-cell-content download-status-content">
             <div
               className="download-progress-track"
-              aria-label={allocationVisible || waitingForPeers || removing ? downloadStatusLabel : undefined}
+              role="progressbar"
+              aria-label={downloadStatusLabel}
               aria-busy={allocationVisible || removing ? true : undefined}
               aria-valuetext={allocationVisible || waitingForPeers || removing ? downloadStatusLabel : undefined}
-              role={allocationVisible || waitingForPeers || removing ? 'progressbar' : undefined}
+              aria-valuemin={allocationVisible || waitingForPeers || removing ? undefined : 0}
+              aria-valuemax={allocationVisible || waitingForPeers || removing ? undefined : 100}
+              aria-valuenow={allocationVisible || waitingForPeers || removing ? undefined : Math.round(displayFraction * 100)}
             >
               <div
                 className={`download-progress-fill ${
@@ -442,21 +448,21 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
       </div>
     ),
     Speed: (
-      <div className="download-column-cell download-cell-truncate" data-column-key="Speed" style={columnStyle('Speed')}>
+      <div role="gridcell" className="download-column-cell download-cell-truncate" data-column-key="Speed" style={columnStyle('Speed')}>
         <span className="download-cell-content tabular-nums" title={displaySpeed}>
           {displaySpeed}
         </span>
       </div>
     ),
     ETA: (
-      <div className="download-column-cell download-cell-truncate" data-column-key="ETA" style={columnStyle('ETA')}>
+      <div role="gridcell" className="download-column-cell download-cell-truncate" data-column-key="ETA" style={columnStyle('ETA')}>
         <span className="download-cell-content tabular-nums" title={displayEta}>
           {displayEta}
         </span>
       </div>
     ),
     'Date Added': (
-      <div className="download-column-cell download-cell-right download-column-date-added" data-column-key="Date Added" style={columnStyle('Date Added')}>
+      <div role="gridcell" className="download-column-cell download-cell-right download-column-date-added" data-column-key="Date Added" style={columnStyle('Date Added')}>
         <span
           className="download-cell-content download-date-value tabular-nums"
           title={dateAddedLabel}
@@ -535,6 +541,7 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
         ) : null}
       </button>
       <button
+        type="button"
         onClick={(e) => {
           e.stopPropagation();
           const rect = e.currentTarget.getBoundingClientRect();
@@ -543,6 +550,7 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
           setContextMenu({ x, y, id: download.id });
         }}
         className="app-icon-button main-control-button"
+        aria-label={t($ => $.downloads.actions.options)}
         title={t($ => $.downloads.actions.options)}
       >
         <MoreVertical size={14} />
@@ -553,6 +561,8 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
   return (
     <div
       ref={rowRef}
+      role="row"
+      aria-selected={isSelected}
       data-download-id={download.id}
       className={`download-row group cursor-default relative ${isActionVisible ? 'has-visible-actions' : ''} ${isRowKeyboardFocused || isActionFocused ? 'has-keyboard-action-focus' : ''} ${isSelected ? 'is-selected' : ''} ${isQueueReorderable ? 'is-queue-reorderable' : ''} ${isQueueDragSource ? 'is-queue-drag-source' : ''}`}
       style={{ minWidth: tableMinWidth }}

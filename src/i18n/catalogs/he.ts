@@ -142,6 +142,8 @@ const he = {
     collecting: 'אוסף',
     off: 'כבוי',
     allLevels: 'כל הרמות',
+    filterByLevel: 'סינון יומנים לפי רמה',
+    searchPlaceholder: 'חיפוש ביומנים…',
     levels: {
       error: 'שגיאה',
       warn: 'אזהרה',
@@ -598,6 +600,11 @@ const he = {
     addDownload: 'הוספת הורדה',
     resumeAll: 'חידוש הכל',
     pauseAll: 'השהיית הכל',
+    searchPlaceholder: 'חיפוש הורדות…',
+    clearSearch: 'ניקוי החיפוש',
+    noSearchMatches: 'אין הורדות תואמות',
+    bulkActions: 'פעולות על הורדות שנבחרו',
+    deleteSelected: 'הסרת הנבחרים',
     summary: {
       items: '{{count}} פריטים',
       selected: '{{count}} נבחרו',

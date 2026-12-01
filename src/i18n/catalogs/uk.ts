@@ -142,6 +142,8 @@ const uk = {
     collecting: 'Збір даних',
     off: 'Вимкнено',
     allLevels: 'Усі рівні',
+    filterByLevel: 'Фільтрувати журнали за рівнем',
+    searchPlaceholder: 'Пошук у журналах…',
     levels: {
       error: 'Помилка',
       warn: 'Попередження',
@@ -598,6 +600,11 @@ const uk = {
     addDownload: 'Додати завантаження',
     resumeAll: 'Відновити всі',
     pauseAll: 'Призупинити всі',
+    searchPlaceholder: 'Пошук завантажень…',
+    clearSearch: 'Очистити пошук',
+    noSearchMatches: 'Збігів не знайдено',
+    bulkActions: 'Дії для вибраних завантажень',
+    deleteSelected: 'Видалити вибрані',
     summary: {
       items: '{{count}} елементів',
       selected: 'Вибрано: {{count}}',

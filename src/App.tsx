@@ -1655,6 +1655,97 @@ function App() {
   }, [coreReady, showKeychainModal]);
 
   useEffect(() => {
+    if (!coreReady || showKeychainModal || exitPreparing) return;
+
+    const handleGlobalShortcuts = (e: KeyboardEvent) => {
+      if (document.querySelector('.app-modal-backdrop') || document.querySelector('.app-modal')) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isInput = activeEl && (
+        activeEl.tagName === 'INPUT'
+        || activeEl.tagName === 'TEXTAREA'
+        || activeEl.tagName === 'SELECT'
+        || activeEl.isContentEditable
+      );
+      if (isInput || !(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey) return;
+
+      if (e.key === 'n' || e.key === 'N') {
+        e.preventDefault();
+        useDownloadStore.getState().toggleAddModal(true);
+        return;
+      }
+      if (e.key === ',') {
+        e.preventDefault();
+        useSettingsStore.getState().setActiveView('settings');
+        return;
+      }
+      if (e.key === 'b' || e.key === 'B') {
+        e.preventDefault();
+        handleSidebarToggle();
+      }
+    };
+
+    const handleDragOver = (e: DragEvent) => {
+      if (frontendExitPreparing || document.querySelector('.app-modal-backdrop') || document.querySelector('.app-modal')) return;
+      if (e.dataTransfer?.types && (e.dataTransfer.types.includes('text/uri-list') || e.dataTransfer.types.includes('text/plain'))) {
+        e.preventDefault();
+      }
+    };
+
+    const handleDrop = (e: DragEvent) => {
+      if (frontendExitPreparing || document.querySelector('.app-modal-backdrop') || document.querySelector('.app-modal')) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      const uriList = (e.dataTransfer?.getData('text/uri-list') || '')
+        .split(/\r?\n/)
+        .filter(line => line.trim().length > 0 && !line.trimStart().startsWith('#'))
+        .join('\n');
+      const plainText = e.dataTransfer?.getData('text/plain') || '';
+      const combined = [uriList, plainText].filter(Boolean).join('\n');
+      if (!combined.trim()) return;
+      const urls = extractValidDownloadUrls(combined);
+      if (urls.length > 0) {
+        e.preventDefault();
+        void enqueueAddInput(() => useDownloadStore.getState().openAddModalWithUrls(urls.join('\n')));
+      }
+    };
+
+    let unlistenDragDrop: (() => void) | null = null;
+    let active = true;
+    const currentWindow = getCurrentWindow();
+    if (typeof currentWindow.onDragDropEvent === 'function') {
+      void currentWindow.onDragDropEvent(event => {
+        if (event.payload.type !== 'drop' || frontendExitPreparing) return;
+        if (
+          (document.querySelector('.app-modal-backdrop') || document.querySelector('.app-modal'))
+          && !useDownloadStore.getState().isAddModalOpen
+        ) {
+          return;
+        }
+        const torrentPaths = event.payload.paths.filter(path => path.toLowerCase().endsWith('.torrent'));
+        if (torrentPaths.length > 0) {
+          void enqueueAddInput(() => useDownloadStore.getState().openAddModalWithUrls(torrentPaths.join('\n')));
+        }
+      }).then(unlisten => {
+        if (active) unlistenDragDrop = unlisten;
+        else unlisten();
+      }).catch(() => undefined);
+    }
+
+    window.addEventListener('keydown', handleGlobalShortcuts);
+    window.addEventListener('dragover', handleDragOver);
+    window.addEventListener('drop', handleDrop);
+    return () => {
+      active = false;
+      unlistenDragDrop?.();
+      window.removeEventListener('keydown', handleGlobalShortcuts);
+      window.removeEventListener('dragover', handleDragOver);
+      window.removeEventListener('drop', handleDrop);
+    };
+  }, [coreReady, enqueueAddInput, exitPreparing, handleSidebarToggle, showKeychainModal]);
+
+  useEffect(() => {
     if (!coreReady || showKeychainModal || !autoAddClipboardLinks) return;
 
     let active = true;
@@ -1823,7 +1914,7 @@ function App() {
           data-summary-visible={activeView === 'downloads' && downloadTableSummary ? 'true' : 'false'}
         >
           <span className="app-statusbar-ready">{t($ => $.status.ready)}</span>
-          <div className="app-statusbar-summary" dir="ltr" aria-live="polite">
+          <div className="app-statusbar-summary" dir="ltr">
             {activeView === 'downloads' && downloadTableSummary ? (
               <>
                 <span className="app-statusbar-summary-metric">

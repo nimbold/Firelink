@@ -142,6 +142,8 @@ const common = {
     collecting: 'Collecting',
     off: 'Off',
     allLevels: 'All Levels',
+    filterByLevel: 'Filter logs by level',
+    searchPlaceholder: 'Search logs…',
     levels: {
       error: 'Error',
       warn: 'Warn',
@@ -598,6 +600,11 @@ const common = {
     addDownload: 'Add Download',
     resumeAll: 'Resume All',
     pauseAll: 'Pause All',
+    searchPlaceholder: 'Search downloads…',
+    clearSearch: 'Clear search',
+    noSearchMatches: 'No matching downloads',
+    bulkActions: 'Selected download actions',
+    deleteSelected: 'Remove Selected',
     summary: {
       items: '{{count}} items',
       selected: '{{count}} selected',

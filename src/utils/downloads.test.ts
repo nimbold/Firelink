@@ -11,6 +11,7 @@ import {
   categoryForFileName,
   isDirectMediaManifestUrl,
   isMediaUrl,
+  matchesDownloadSearch,
   isAllocationPhaseVisible,
   isAllocationPhaseEligible,
   isValidTorrentExcludeTrackerList,
@@ -453,5 +454,22 @@ describe('download filename matching', () => {
   it('treats omitted media flags as ordinary downloads', () => {
     expect(downloadMediaKindsMatch(undefined, false)).toBe(true);
     expect(downloadMediaKindsMatch(undefined, true)).toBe(false);
+  });
+
+  it('matches downloads across filename, domain, category, status, and error with multi-token AND search', () => {
+    const item = {
+      fileName: 'Ubuntu-24.04-Desktop.iso',
+      url: 'https://releases.ubuntu.com/24.04/ubuntu-24.04-desktop-amd64.iso',
+      category: 'Programs',
+      status: 'failed',
+      lastError: 'HTTP 503 Service Unavailable',
+    };
+    expect(matchesDownloadSearch(item, '')).toBe(true);
+    expect(matchesDownloadSearch(item, '   ')).toBe(true);
+    expect(matchesDownloadSearch(item, 'ubuntu')).toBe(true);
+    expect(matchesDownloadSearch(item, 'releases.ubuntu.com')).toBe(true);
+    expect(matchesDownloadSearch(item, 'programs failed')).toBe(true);
+    expect(matchesDownloadSearch(item, 'ubuntu 503')).toBe(true);
+    expect(matchesDownloadSearch(item, 'ubuntu 404')).toBe(false);
   });
 });

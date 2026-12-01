@@ -912,3 +912,26 @@ export const redactDownloadForPersistence = (item: DownloadItem): DownloadItem =
   delete copy.lastResolverFallback;
   return copy;
 };
+
+export function matchesDownloadSearch(
+  download: {
+    fileName?: string | null;
+    url?: string | null;
+    category?: string | null;
+    status?: string | null;
+    lastError?: string | null;
+  },
+  rawQuery: string
+): boolean {
+  const normalized = rawQuery.trim().toLowerCase();
+  if (!normalized) return true;
+  const tokens = normalized.split(/\s+/);
+  const fields = [
+    download.fileName?.toLowerCase() ?? '',
+    download.url?.toLowerCase() ?? '',
+    download.category?.toLowerCase() ?? '',
+    download.status?.toLowerCase() ?? '',
+    download.lastError?.toLowerCase() ?? '',
+  ];
+  return tokens.every(token => fields.some(field => field.includes(token)));
+}
