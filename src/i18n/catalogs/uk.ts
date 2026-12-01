@@ -1220,6 +1220,7 @@ const uk = {
       credits: 'Подяки: aria2, yt-dlp, FFmpeg та Deno.',
       copyright: 'Авторське право © 2026 NimBold. Всі права захищені.',
       donate: 'Підтримати',
+      donateDescription: 'Якщо Firelink корисний для вас і ви хочете підтримати його розробку, дякуємо.',
       donateUsdtNote: 'Для надсилання Tether (USDT) використовуйте адресу Ethereum у мережі Ethereum (ERC-20) або адресу TRON у мережі TRON (TRC-20).',
       networkEthereum: 'Основна мережа Ethereum (ETH)',
       networkBitcoin: 'Основна мережа Bitcoin (BTC)',

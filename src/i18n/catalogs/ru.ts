@@ -1220,6 +1220,7 @@ const ru = {
       credits: 'Благодарности: aria2, yt-dlp, FFmpeg и Deno.',
       copyright: 'Copyright © 2026 NimBold. Все права защищены.',
       donate: 'Пожертвовать',
+      donateDescription: 'Если Firelink полезен для вас и вы хотите поддержать его разработку, спасибо.',
       donateUsdtNote: 'Для отправки Tether (USDT) используйте адрес Ethereum в сети Ethereum (ERC-20) или адрес TRON в сети TRON (TRC-20).',
       networkEthereum: 'Основная сеть Ethereum (ETH)',
       networkBitcoin: 'Основная сеть Bitcoin (BTC)',

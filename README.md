@@ -12,6 +12,7 @@
 [![macOS](https://img.shields.io/badge/macOS-Apple%20silicon-111111?style=flat-square&logo=apple&logoColor=white)](#installation)
 [![Windows](.github/badges/windows.svg)](#installation)
 [![Linux](https://img.shields.io/badge/Linux-x64-FCC624?style=flat-square&logo=linux&logoColor=black)](#installation)
+[![Donate](.github/badges/donate.svg)](#donate)
 
 <p align="center">
   <img src="Screenshots/Dark%20theme%20-%20main.png" width="24%" alt="Firelink dark theme main window" />
@@ -161,6 +162,24 @@ See [RELEASE.md](RELEASE.md) for engine provisioning, packaging, and release ver
 - Report translation corrections in an issue or pull request.
 - Read [CHANGELOG.md](CHANGELOG.md) for release history.
 
+## Donate
+
+If you find Firelink useful and would like to support its development, thank you.
+
+<details>
+<summary><strong>Donate — view crypto addresses</strong></summary>
+
+| Network | Address |
+| --- | --- |
+| **Ethereum Mainnet (ETH)** | `0x35C2985cC1Be1122E20817e87FCa49D8196f89B8` |
+| **Bitcoin mainnet (BTC)** | `bc1qy7u658csk6ycza5ej5w0m4f3aqg677rtkvv2mx` |
+| **TRON (TRX)** | `THAHkJXTsZPF9oTrq96khFJPsv6zLhPEb8` |
+| **Base (ETH)** | `0x35C2985cC1Be1122E20817e87FCa49D8196f89B8` |
+
+For Tether (USDT), use the Ethereum address on Ethereum (ERC-20) or the TRON address on TRON (TRC-20).
+
+</details>
+
 ## Credits
 
 Core technologies:
@@ -181,17 +200,3 @@ Font licenses, engine versions, source references, and third-party notices are d
 ## License
 
 Firelink is available under the [MIT License](LICENSE). Bundled tools and fonts retain their own licenses.
-
-<details>
-<summary>Donate</summary>
-
-If you’d like to support Firelink, thank you.
-
-- **Ethereum Mainnet (ETH):** `0x35C2985cC1Be1122E20817e87FCa49D8196f89B8`
-- **Bitcoin mainnet (BTC):** `bc1qy7u658csk6ycza5ej5w0m4f3aqg677rtkvv2mx`
-- **TRON (TRX):** `THAHkJXTsZPF9oTrq96khFJPsv6zLhPEb8`
-- **Base (ETH):** `0x35C2985cC1Be1122E20817e87FCa49D8196f89B8`
-
-For Tether (USDT), use the Ethereum address on Ethereum (ERC-20) or the TRON address on TRON (TRC-20).
-
-</details>

@@ -1220,6 +1220,7 @@ const zhCN = {
       credits: '致谢：aria2、yt-dlp、FFmpeg 和 Deno。',
       copyright: '版权所有 © 2026 NimBold。保留所有权利。',
       donate: '捐赠',
+      donateDescription: '如果 Firelink 对你有帮助并愿意支持其开发，非常感谢。',
       donateUsdtNote: '发送 Tether (USDT) 时，请在 Ethereum (ERC-20) 网络使用 Ethereum 地址，或在 TRON (TRC-20) 网络使用 TRON 地址。',
       networkEthereum: '以太坊主网 (ETH)',
       networkBitcoin: '比特币主网 (BTC)',

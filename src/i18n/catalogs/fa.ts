@@ -1220,6 +1220,7 @@ const fa = {
       credits: 'اعتبارات: aria2، yt-dlp، FFmpeg و Deno.',
       copyright: 'حق کپی‌رایت © 2026 NimBold. تمامی حقوق محفوظ است.',
       donate: 'حمایت مالی',
+      donateDescription: 'اگر Firelink برایتان مفید است و مایل به حمایت از توسعه آن هستید، سپاسگزاریم.',
       donateUsdtNote: 'برای ارسال تتر (USDT)، در شبکه Ethereum (ERC-20) از نشانی Ethereum و در شبکه TRON (TRC-20) از نشانی TRON استفاده کنید.',
       networkEthereum: 'شبکه اصلی Ethereum (ETH)',
       networkBitcoin: 'شبکه اصلی Bitcoin (BTC)',

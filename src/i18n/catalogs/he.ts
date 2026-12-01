@@ -1220,6 +1220,7 @@ const he = {
       credits: 'קרדיטים: aria2, yt-dlp, FFmpeg ו-Deno.',
       copyright: 'כל הזכויות שמורות © 2026 NimBold.',
       donate: 'תרומה',
+      donateDescription: 'אם Firelink מועילה לך וברצונך לתמוך בפיתוח שלה, תודה רבה.',
       donateUsdtNote: 'לשליחת Tether (USDT), יש להשתמש בכתובת Ethereum ברשת Ethereum (ERC-20) או בכתובת TRON ברשת TRON (TRC-20).',
       networkEthereum: 'רשת ראשית Ethereum (ETH)',
       networkBitcoin: 'רשת ראשית Bitcoin (BTC)',

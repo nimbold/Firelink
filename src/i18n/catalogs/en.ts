@@ -1220,6 +1220,7 @@ const common = {
       credits: 'Credits: aria2, yt-dlp, FFmpeg, and Deno.',
       copyright: 'Copyright © 2026 NimBold. All rights reserved.',
       donate: 'Donate',
+      donateDescription: 'If you find Firelink useful and would like to support its development, thank you.',
       donateUsdtNote: 'For Tether (USDT), use the Ethereum address on Ethereum (ERC-20) or the TRON address on TRON (TRC-20).',
       networkEthereum: 'Ethereum Mainnet (ETH)',
       networkBitcoin: 'Bitcoin mainnet (BTC)',

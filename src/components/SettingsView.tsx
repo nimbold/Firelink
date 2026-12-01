@@ -295,7 +295,11 @@ const CategoryFolderInput = ({
   );
 };
 
-export default function SettingsView() {
+interface SettingsViewProps {
+  onOpenDonate?: () => void;
+}
+
+export default function SettingsView({ onOpenDonate }: SettingsViewProps = {}) {
   const { i18n, t } = useTranslation();
   const settings = useSettingsStore();
   const activeTab = settings.activeSettingsTab;
@@ -2433,7 +2437,7 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
               isCheckingForUpdates={isCheckingForUpdates}
               onCheckForUpdates={handleCheckForUpdates}
               openExternalUrl={openExternalUrl}
-              showToast={showToast}
+              onOpenDonate={onOpenDonate}
             />
           )}
 

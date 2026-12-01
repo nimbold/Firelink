@@ -89,6 +89,9 @@ const LogsView = lazy(loadLogsView);
 const DeleteConfirmationModal = lazy(() => import('./components/DeleteConfirmationModal').then(module => ({
   default: module.DeleteConfirmationModal,
 })));
+const DonateModal = lazy(() => import('./components/DonateModal').then(module => ({
+  default: module.DonateModal,
+})));
 const preloadPageChunks = async () => {
   for (const load of pageChunkLoaders) {
     try {
@@ -196,6 +199,9 @@ function App() {
   const isWindowActive = useWindowFocusState();
   const isWindowMaximized = useWindowMaximizedState();
   const [filter, setFilter] = useState<SidebarFilter>('all');
+  const [isDonateModalOpen, setIsDonateModalOpen] = useState(false);
+  const handleOpenDonate = useCallback(() => setIsDonateModalOpen(true), []);
+  const handleCloseDonate = useCallback(() => setIsDonateModalOpen(false), []);
   const [downloadTableSummary, setDownloadTableSummary] = useState<DownloadTableStatusSummary | null>(null);
   const [coreReady, setCoreReady] = useState(false);
   const [exitPreparing, setExitPreparing] = useState(false);
@@ -1869,6 +1875,7 @@ function App() {
             toggleButtonRef={sidebarToggleRef}
             onToggleSidebar={handleSidebarToggle}
             onSelectFilter={handleSidebarSelectFilter}
+            onOpenDonate={handleOpenDonate}
           />
         </div>
         <div
@@ -1909,7 +1916,7 @@ function App() {
                   onSummaryChange={handleDownloadTableSummaryChange}
                 />
               )}
-              {activeView === 'settings' && <SettingsView />}
+              {activeView === 'settings' && <SettingsView onOpenDonate={handleOpenDonate} />}
               {activeView === 'scheduler' && <SchedulerView />}
               {activeView === 'speedLimiter' && <SpeedLimiterView />}
               {activeView === 'logs' && <LogsView />}
@@ -1954,6 +1961,11 @@ function App() {
       {isDeleteModalOpen && (
         <Suspense fallback={null}>
           <DeleteConfirmationModal />
+        </Suspense>
+      )}
+      {isDonateModalOpen && (
+        <Suspense fallback={null}>
+          <DonateModal isOpen={isDonateModalOpen} onClose={handleCloseDonate} />
         </Suspense>
       )}
       {showKeychainModal && <KeychainPermissionModal consentVersion={keychainConsentVersion} />}

@@ -1,9 +1,7 @@
-import type { ComponentProps } from 'react';
-import { AlertCircle, BadgeCheck, Code, ExternalLink, Info, RefreshCw } from 'lucide-react';
+import { AlertCircle, BadgeCheck, Code, ExternalLink, HeartHandshake, Info, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import appIcon from '../../assets/app-icon.png';
 import { useSettingsStore } from '../../store/useSettingsStore';
-import { AboutDonateSection } from '../AboutDonateSection';
 
 const FIRELINK_SOURCE_URL = 'https://github.com/nimbold/Firelink';
 const FIRELINK_LICENSE_URL = 'https://github.com/nimbold/Firelink/blob/main/LICENSE';
@@ -21,7 +19,7 @@ interface AboutSettingsTabProps {
   isCheckingForUpdates: boolean;
   onCheckForUpdates: () => void;
   openExternalUrl: (url: string, label: string) => Promise<void>;
-  showToast: ComponentProps<typeof AboutDonateSection>['showToast'];
+  onOpenDonate?: () => void;
 }
 
 export const AboutSettingsTab = ({
@@ -30,7 +28,7 @@ export const AboutSettingsTab = ({
   isCheckingForUpdates,
   onCheckForUpdates,
   openExternalUrl,
-  showToast,
+  onOpenDonate,
 }: AboutSettingsTabProps) => {
   const { t } = useTranslation();
   const autoCheckUpdates = useSettingsStore(state => state.autoCheckUpdates);
@@ -38,7 +36,7 @@ export const AboutSettingsTab = ({
 
   return (
     <div className="settings-pane space-y-6 max-w-[760px]">
-      <div className="bg-bg-modal border border-border-modal/40 rounded-lg p-5 flex items-center justify-between gap-5">
+      <div className="bg-bg-modal border border-border-modal/40 rounded-lg p-5 flex flex-wrap items-center justify-between gap-5">
         <div className="flex items-center gap-4 min-w-0">
           <img src={appIcon} alt={t($ => $.settings.about.firelinkIcon)} className="w-[68px] h-[68px] drop-shadow-md rounded-xl shrink-0" />
           <div className="space-y-1 min-w-0">
@@ -47,15 +45,27 @@ export const AboutSettingsTab = ({
             <p className="text-text-muted text-[11px]">{t($ => $.settings.about.description)}</p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => void openExternalUrl(FIRELINK_SOURCE_URL, t($ => $.settings.about.sourceCode))}
-          className="app-button px-3 py-1.5 text-xs shrink-0 flex items-center gap-1.5"
-        >
-          <Code size={13} />
-          {t($ => $.settings.about.source)}
-          <ExternalLink size={12} />
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onOpenDonate && (
+            <button
+              type="button"
+              onClick={onOpenDonate}
+              className="app-button app-button-donate px-3 py-1.5 text-xs shrink-0 flex items-center gap-1.5"
+            >
+              <HeartHandshake size={14} aria-hidden="true" />
+              {t($ => $.settings.about.donate)}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void openExternalUrl(FIRELINK_SOURCE_URL, t($ => $.settings.about.sourceCode))}
+            className="app-button px-3 py-1.5 text-xs shrink-0 flex items-center gap-1.5"
+          >
+            <Code size={13} />
+            {t($ => $.settings.about.source)}
+            <ExternalLink size={12} />
+          </button>
+        </div>
       </div>
 
       {manualUpdateStatus.type !== 'idle' && manualUpdateStatus.type !== 'checking' && (
@@ -152,7 +162,6 @@ export const AboutSettingsTab = ({
         <div className="text-text-muted pt-1 border-t border-border-modal/40">
           {t($ => $.settings.about.copyright)}
         </div>
-        <AboutDonateSection showToast={showToast} />
       </div>
     </div>
   );

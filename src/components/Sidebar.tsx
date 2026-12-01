@@ -5,7 +5,7 @@ import {
   Inbox, Zap, CheckCircle2, CircleDashed,
   Film, Music, FileText, Box, Image as ImageIcon, Archive, FileQuestion, Magnet,
   List, CalendarClock, Gauge, Bug, Settings, Plus, Play, Pause, Edit2, Trash2, PanelLeft,
-  ChevronDown,
+  ChevronDown, HeartHandshake,
   type LucideIcon
 } from 'lucide-react';
 import { useDownloadStore, type DownloadCategory, type Queue } from '../store/useDownloadStore';
@@ -22,6 +22,7 @@ interface SidebarProps {
   selectedFilter: SidebarFilter;
   onToggleSidebar?: () => void;
   onSelectFilter: (filter: SidebarFilter) => void;
+  onOpenDonate?: () => void;
   toggleButtonRef?: React.Ref<HTMLButtonElement>;
 }
 
@@ -221,7 +222,7 @@ const ToolItem = React.memo(function ToolItem({ icon: Icon, label, view }: ToolI
 });
 
 export const Sidebar = React.memo(function Sidebar(props: SidebarProps) {
-  const { selectedFilter, onToggleSidebar, onSelectFilter, toggleButtonRef } = props;
+  const { selectedFilter, onToggleSidebar, onSelectFilter, onOpenDonate, toggleButtonRef } = props;
   const {
     queues,
     addQueue,
@@ -647,6 +648,16 @@ export const Sidebar = React.memo(function Sidebar(props: SidebarProps) {
       </div>
 
       <div className="sidebar-footer">
+        {onOpenDonate && (
+          <button
+            type="button"
+            onClick={onOpenDonate}
+            className="sidebar-nav-item sidebar-donate-button group flex w-full items-center text-[13px] text-start cursor-default font-medium transition-colors"
+          >
+            <HeartHandshake className="sidebar-donate-icon w-[18px] h-[18px] me-3 shrink-0" strokeWidth={2} aria-hidden="true" />
+            <span className="sidebar-nav-label truncate">{t($ => $.settings.about.donate)}</span>
+          </button>
+        )}
         <button
           type="button"
           data-active={activeView === 'settings'}

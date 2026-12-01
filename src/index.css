@@ -616,6 +616,26 @@ html[data-list-density="relaxed"] {
     background: hsl(var(--accent-color) / 0.9);
   }
 
+  .app-button-donate {
+    border-color: hsl(347 77% 50% / 0.28);
+    background: hsl(347 77% 50% / 0.1);
+    color: hsl(var(--text-primary));
+  }
+
+  .app-button-donate svg {
+    color: hsl(347 77% 56%);
+  }
+
+  .app-button-donate:hover:not(:disabled) {
+    border-color: hsl(347 77% 50% / 0.45);
+    background: hsl(347 77% 50% / 0.18);
+  }
+
+  .app-button-donate:focus-visible {
+    outline: 2px solid hsl(347 77% 56% / 0.65);
+    outline-offset: 2px;
+  }
+
   .properties-window-shell {
     --properties-body-surface: hsl(var(--main-bg));
     --properties-card-surface: hsl(var(--bg-input));
@@ -1598,6 +1618,11 @@ html[data-list-density="relaxed"] {
   .keychain-modal {
     max-width: 560px;
     max-height: min(680px, 100%);
+  }
+
+  .donate-modal {
+    max-width: 520px;
+    max-height: min(640px, 100%);
   }
 
   /* Add Download window */
@@ -2746,6 +2771,9 @@ html[data-list-density="relaxed"] {
 
   .sidebar-footer {
     flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
     padding: 7px 10px;
     border-top: 1px solid hsl(var(--sidebar-border));
     background: hsl(var(--sidebar-hover));
@@ -2754,11 +2782,21 @@ html[data-list-density="relaxed"] {
     overflow: hidden;
   }
 
+  .sidebar-donate-button,
   .sidebar-settings-button {
     height: 31px;
     border-radius: 8px;
     font-size: 12px;
     margin-bottom: 0;
+  }
+
+  .sidebar-donate-icon {
+    color: hsl(347 77% 56%);
+  }
+
+  .sidebar-donate-button:hover {
+    background: hsl(347 77% 50% / 0.1);
+    color: hsl(var(--text-primary));
   }
 
   .sidebar-settings-button:not([data-active="true"]):hover {
