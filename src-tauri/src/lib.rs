@@ -17465,9 +17465,8 @@ fn build_main_tray(app_handle: &tauri::AppHandle) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     let tray_icon_bytes = include_bytes!("../icons/128x128.png").as_slice();
     let tray_icon = tauri::image::Image::from_bytes(tray_icon_bytes).map_err(|e| e.to_string())?;
-    #[allow(unused_mut)]
-    let mut tray = TrayIconBuilder::with_id("main")
-        .icon(tray_icon)
+    let tray = TrayIconBuilder::with_id("main")
+        .icon_templated(tray_icon)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -17494,10 +17493,6 @@ fn build_main_tray(app_handle: &tauri::AppHandle) -> Result<(), String> {
                 restore_main_window(tray.app_handle());
             }
         });
-    #[cfg(target_os = "macos")]
-    {
-        tray = tray.icon_as_template(true);
-    }
     tray.build(app_handle).map_err(|e| e.to_string())?;
 
     Ok(())
@@ -23882,7 +23877,8 @@ pub fn run() {
                 app.handle(),
                 &main_window_config,
             )
-            .map_err(|error| format!("failed to prepare main window: {error}"))?;
+            .map_err(|error| format!("failed to prepare main window: {error}"))?
+            .browser_accelerator_keys(cfg!(debug_assertions));
             if storage_layout.is_portable() {
                 main_window_builder =
                     main_window_builder.data_directory(storage_layout.webview_dir().to_path_buf());

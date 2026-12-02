@@ -454,7 +454,8 @@ pub async fn open_download_properties_window(
         .visible(false)
         // A hidden WebView2 must not request focus during construction. The
         // native reveal path focuses it after the window is visible.
-        .focused(false);
+        .focused(false)
+        .browser_accelerator_keys(cfg!(debug_assertions));
     // Native elevation follows the window shape on macOS. On Windows, Tao enables
     // an undecorated shadow that leaves an opaque native frame outside the rounded
     // renderer surface at the corners, so shadow is disabled. Linux does not implement

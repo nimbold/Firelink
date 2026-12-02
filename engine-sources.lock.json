@@ -14,8 +14,8 @@
       },
       "ffmpeg": {
         "version": "9.1-7-gb19b76de55",
-        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-gpl-9.1.zip",
-        "sha256": "9eed0a1d7afe36f2ecb44c03104a545c62ef87cc017f7d862ea18bffe0204a14"
+        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-02-15-56/ffmpeg-n9.1-7-gb19b76de55-win64-gpl-9.1.zip",
+        "sha256": "55d94aedd8f23505e27cd1bb91644fa21f6efdfeee0e087b424543e1420cb7cf"
       },
       "aria2c": {
         "version": "1.37.0-firelink-native-dns-v1",
@@ -46,8 +46,8 @@
       },
       "ffmpeg": {
         "version": "9.1-7-gb19b76de55",
-        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-linux64-gpl-9.1.tar.xz",
-        "sha256": "1baa4ab43583a6c9882e7c7e61ed3bf16f8f09254c9a4265d616c30fe1fdf173"
+        "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-02-15-56/ffmpeg-n9.1-7-gb19b76de55-linux64-gpl-9.1.tar.xz",
+        "sha256": "900dc7b96a32cc496324da075a03a99bb01fb59853a014e8d5ed7165cd064659"
       },
       "aria2c": {
         "version": "1.37.0-firelink-native-dns-v1",
