@@ -42,6 +42,7 @@ const SIGNATURE_MAX_AGE_MS: u64 = 60_000;
 const SERVER_HEADER: &str = "x-firelink-server";
 const PROTOCOL_VERSION_HEADER: &str = "x-firelink-protocol-version";
 const CLIENT_NONCE_HEADER: &str = "x-firelink-client-nonce";
+const NONCE_SIGNED_HEADER: &str = "x-firelink-nonce-signed";
 const SERVER_SESSION_HEADER: &str = "x-firelink-server-session";
 const SESSION_BINDING_HEADER: &str = "x-firelink-session-binding";
 const SERVER_PROOF_HEADER: &str = "x-firelink-server-proof";
@@ -366,7 +367,18 @@ async fn ping_handler(
         None => return Err(StatusCode::FORBIDDEN),
     };
 
-    let timestamp = match verify_signature(signature, timestamp_str, &body, &state.pairing_token, None) {
+    let signed_nonce = match nonce_signed_for_request(&headers, Some(nonce)) {
+        Ok(value) => value,
+        Err(_) => return Err(StatusCode::FORBIDDEN),
+    };
+    let timestamp = match verify_signature_with_nonce(
+        signature,
+        timestamp_str,
+        &body,
+        &state.pairing_token,
+        None,
+        signed_nonce,
+    ) {
         Ok(timestamp) => timestamp,
         Err(_) => return Err(StatusCode::FORBIDDEN),
     };
@@ -439,12 +451,17 @@ async fn download_handler(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    let timestamp = match verify_signature(
+    let signed_nonce = match nonce_signed_for_request(&headers, required_client_nonce(&headers)) {
+        Ok(value) => value,
+        Err(_) => return Err(StatusCode::FORBIDDEN),
+    };
+    let timestamp = match verify_signature_with_nonce(
         signature,
         timestamp_str,
         &body,
         &state.pairing_token,
         server_session,
+        signed_nonce,
     ) {
         Ok(v) => v,
         Err(_) => return Err(StatusCode::FORBIDDEN),
@@ -614,12 +631,15 @@ async fn media_discovery_handler(
     if session_binding && server_session.is_none() {
         return Err(StatusCode::FORBIDDEN);
     }
-    let timestamp = verify_signature(
+    let signed_nonce = nonce_signed_for_request(&headers, required_client_nonce(&headers))
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    let timestamp = verify_signature_with_nonce(
         signature,
         timestamp_str,
         &body,
         &state.pairing_token,
         server_session,
+        signed_nonce,
     )
     .map_err(|_| StatusCode::FORBIDDEN)?;
     if !claim_request(signature, timestamp, &state.replay_cache) {
@@ -1495,18 +1515,42 @@ fn filename_is_torrent(filename: Option<&str>) -> bool {
 fn sanitize_filename(filename: &str) -> Option<String> {
     let normalized = filename.trim().replace('\\', "/");
     let basename = Path::new(&normalized).file_name()?.to_str()?.trim();
-    if basename.is_empty() || basename == "." || basename == ".." || basename.len() > 255 {
+    if basename.is_empty()
+        || basename == "."
+        || basename == ".."
+        || basename.len() > 255
+        || basename.chars().any(char::is_control)
+    {
         return None;
     }
     Some(basename.to_string())
 }
 
+#[cfg(test)]
 fn verify_signature(
     signature_hex: &str,
     timestamp_text: &str,
     body: &[u8],
     pairing_token: &SharedExtensionToken,
     server_session: Option<&str>,
+) -> Result<u64, ()> {
+    verify_signature_with_nonce(
+        signature_hex,
+        timestamp_text,
+        body,
+        pairing_token,
+        server_session,
+        None,
+    )
+}
+
+fn verify_signature_with_nonce(
+    signature_hex: &str,
+    timestamp_text: &str,
+    body: &[u8],
+    pairing_token: &SharedExtensionToken,
+    server_session: Option<&str>,
+    client_nonce: Option<&str>,
 ) -> Result<u64, ()> {
     let signature = decode_hex(signature_hex)?;
     let timestamp = timestamp_text.parse::<u64>().map_err(|_| ())?;
@@ -1522,14 +1566,31 @@ fn verify_signature(
 
     let mut mac = HmacSha256::new_from_slice(token.as_bytes()).map_err(|_| ())?;
     mac.update(timestamp_text.as_bytes());
+    if let Some(client_nonce) = client_nonce {
+        mac.update(b"\n");
+        mac.update(client_nonce.as_bytes());
+    }
     if let Some(server_session) = server_session {
         mac.update(b"\n");
         mac.update(server_session.as_bytes());
+        mac.update(b"\n");
+    } else if client_nonce.is_some() {
         mac.update(b"\n");
     }
     mac.update(body);
     mac.verify_slice(&signature).map_err(|_| ())?;
     Ok(timestamp)
+}
+
+fn nonce_signed_for_request<'a>(
+    headers: &HeaderMap,
+    client_nonce: Option<&'a str>,
+) -> Result<Option<&'a str>, ()> {
+    match headers.get(NONCE_SIGNED_HEADER) {
+        None => Ok(None),
+        Some(value) if value.to_str().ok() == Some("1") => client_nonce.map(Some).ok_or(()),
+        Some(_) => Err(()),
+    }
 }
 
 fn is_valid_client_nonce(value: &str) -> bool {
@@ -3003,5 +3064,169 @@ mod tests {
             "https://other.example/path",
             "https://example.com/path"
         ));
+    }
+
+    #[test]
+    fn nonce_signed_ping_allows_same_millisecond_concurrent_requests_and_blocks_replay() {
+        use hmac::Mac;
+        use super::{claim_request_at, HmacSha256, ReplayCache};
+
+        let token = std::sync::Arc::new(std::sync::RwLock::new("secret-token".to_string()));
+        let cache: ReplayCache = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let now = super::current_time_millis().unwrap();
+        let ts_str = now.to_string();
+        let nonce_a = "00112233445566778899aabbccddeeff";
+        let nonce_b = "ffeeddccbbaa99887766554433221100";
+
+        let sign = |nonce: &str| {
+            let mut mac = HmacSha256::new_from_slice(b"secret-token").unwrap();
+            mac.update(ts_str.as_bytes());
+            mac.update(b"\n");
+            mac.update(nonce.as_bytes());
+            mac.update(b"\n");
+            super::encode_hex(&mac.finalize().into_bytes())
+        };
+
+        let sig_a = sign(nonce_a);
+        let sig_b = sign(nonce_b);
+        assert_ne!(sig_a, sig_b);
+
+        let ts_a = super::verify_signature_with_nonce(&sig_a, &ts_str, b"", &token, None, Some(nonce_a))
+            .expect("first nonce-signed request must verify");
+        let ts_b = super::verify_signature_with_nonce(&sig_b, &ts_str, b"", &token, None, Some(nonce_b))
+            .expect("second same-ms nonce-signed request must verify");
+
+        assert!(claim_request_at(&sig_a, ts_a, &cache, now));
+        assert!(claim_request_at(&sig_b, ts_b, &cache, now));
+        assert!(!claim_request_at(&sig_a, ts_a, &cache, now));
+    }
+
+    #[test]
+    fn prop_extension_media_handoff_always_strips_cookies_and_unsafe_headers() {
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let unsafe_headers = [
+            "Cookie: sid=secret123",
+            "Authorization: Bearer topsecret",
+            "Proxy-Authorization: Basic dXNlcjpwYXNz",
+            "X-Custom-Token: abc",
+            "Referer: https://evil.example/secret",
+        ];
+        let safe_headers = [
+            "Accept: */*",
+            "Accept-Language: en-US",
+            "Origin: https://media.example",
+            "User-Agent: FirelinkTest/1.0",
+        ];
+
+        for i in 0..300 {
+            let mut hdrs = Vec::new();
+            for _ in 0..4 {
+                if next_u64() % 2 == 0 {
+                    hdrs.push(unsafe_headers[(next_u64() as usize) % unsafe_headers.len()]);
+                } else {
+                    hdrs.push(safe_headers[(next_u64() as usize) % safe_headers.len()]);
+                }
+            }
+            let req = ExtensionRequest {
+                urls: vec![format!("https://media.example/watch?v={i}")],
+                referer: Some("https://media.example/watch".to_string()),
+                silent: next_u64() % 2 == 0,
+                filename: Some(format!("video_{i}.mp4")),
+                headers: Some(hdrs.join("\n")),
+                cookies: Some(format!("session=secret_{i}")),
+                cookie_scopes: Some(vec![ExtensionCookieScope {
+                    url: "https://media.example/".to_string(),
+                    cookies: format!("session=scoped_{i}"),
+                }]),
+                media: true,
+                torrent: false,
+                torrent_bytes_base64: None,
+                batch: false,
+                batch_name: None,
+                handoff_id: Some(format!("handoff-{i}")),
+                phase: Some(MediaHandoffPhase::Initial),
+                media_protocol_version: Some(7),
+            };
+            let normalized = normalize_download(req).expect("valid media request must normalize");
+            assert!(normalized.media);
+            assert!(normalized.cookies.is_none(), "media cookies must be stripped");
+            assert!(normalized.cookie_scopes.is_none(), "media cookie_scopes must be stripped");
+            if let Some(h) = normalized.headers.as_deref() {
+                let lower = h.to_ascii_lowercase();
+                assert!(!lower.contains("cookie:"));
+                assert!(!lower.contains("authorization:"));
+                assert!(!lower.contains("x-custom-token:"));
+            }
+        }
+    }
+
+    #[test]
+    fn prop_extension_url_and_filename_sanitizers_enforce_boundaries() {
+        let mut seed: u64 = 0xbf58_476d_1ce4_e5b9;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let bad_schemes = ["file:///etc/passwd", "javascript:alert(1)", "data:text/plain,hi", "blob:https://a/b", "vbscript:x"];
+        for i in 0..500 {
+            let bad = format!("{}?q={i}", bad_schemes[(next_u64() as usize) % bad_schemes.len()]);
+            assert!(normalize_url(&bad).is_none(), "must reject {bad}");
+
+            let raw_name = match next_u64() % 5 {
+                0 => format!("../../etc/passwd_{i}"),
+                1 => format!("dir\\file_{i}.bin"),
+                2 => format!("bad\x00name_{i}.bin"),
+                3 => "x".repeat(260 + (i % 20)),
+                _ => format!("  valid-file_{i}.tar.gz  "),
+            };
+            if let Some(clean) = sanitize_filename(&raw_name) {
+                assert!(!clean.is_empty());
+                assert!(clean.len() <= 255);
+                assert!(!clean.contains('/'));
+                assert!(!clean.contains('\\'));
+                assert!(!clean.chars().any(char::is_control));
+            }
+        }
+    }
+
+    #[test]
+    fn prop_replay_cache_never_admits_duplicate_within_window_and_stays_bounded() {
+        use super::{claim_request_at, ReplayCache, SIGNATURE_MAX_AGE_MS};
+        let mut seed: u64 = 0x94d0_49bb_1331_11eb;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let cache: ReplayCache = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let base_now = 1_750_000_000_000u64;
+        let mut claimed = Vec::new();
+        for i in 0..500 {
+            let now = base_now + (i as u64) * 100;
+            let offset = (next_u64() % 50_000) as u64;
+            let ts = now - offset;
+            let sig = format!("{:064x}", next_u64());
+            assert!(claim_request_at(&sig, ts, &cache, now));
+            assert!(
+                !claim_request_at(&sig, ts, &cache, now),
+                "duplicate claim within window must fail"
+            );
+            claimed.push((sig, ts));
+            if i % 10 == 0 && !claimed.is_empty() {
+                let (old_sig, old_ts) = &claimed[(next_u64() as usize) % claimed.len()];
+                if now < old_ts + SIGNATURE_MAX_AGE_MS {
+                    assert!(!claim_request_at(old_sig, *old_ts, &cache, now));
+                }
+            }
+        }
     }
 }

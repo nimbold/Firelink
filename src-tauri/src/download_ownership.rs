@@ -334,6 +334,41 @@ pub fn owned_paths_for_id<R: tauri::Runtime>(
         .unwrap_or_default())
 }
 
+pub fn sibling_owned_paths_in_dir<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    dir: &Path,
+    excluded_primary: &Path,
+) -> Vec<PathBuf> {
+    let Some(database) = app_handle.try_state::<crate::db::DbState>() else {
+        return Vec::new();
+    };
+    let Ok(connection) = database.lock() else {
+        return Vec::new();
+    };
+    let Ok(records) = crate::db::load_ownership(&connection) else {
+        return Vec::new();
+    };
+    let mut siblings = Vec::new();
+    for (_id, primary_path, owned_paths) in records {
+        if crate::platform::paths_equal(&PathBuf::from(&primary_path), excluded_primary) {
+            continue;
+        }
+        for raw in std::iter::once(primary_path).chain(owned_paths.into_iter()) {
+            let path = PathBuf::from(raw);
+            if crate::platform::paths_equal(&path, excluded_primary) {
+                continue;
+            }
+            if path
+                .parent()
+                .is_some_and(|parent| crate::platform::paths_equal(parent, dir))
+            {
+                siblings.push(path);
+            }
+        }
+    }
+    siblings
+}
+
 pub fn known_primary_paths<R: tauri::Runtime>(
     app_handle: &tauri::AppHandle<R>,
 ) -> Result<Vec<PathBuf>, String> {
@@ -345,15 +380,16 @@ pub fn known_primary_paths<R: tauri::Runtime>(
             )
         })
         .collect();
+    let mut seen: std::collections::HashSet<String> = paths
+        .iter()
+        .map(|path| crate::platform::path_identity(path))
+        .collect();
 
     let database = app_handle.state::<crate::db::DbState>();
     let connection = database.lock()?;
     for (_, removal_paths) in crate::db::load_all_torrent_removal_paths(&connection)? {
         for path in removal_paths.into_iter().map(PathBuf::from) {
-            if !paths
-                .iter()
-                .any(|existing| crate::platform::paths_equal(existing, &path))
-            {
+            if seen.insert(crate::platform::path_identity(&path)) {
                 paths.push(path);
             }
         }
@@ -363,10 +399,7 @@ pub fn known_primary_paths<R: tauri::Runtime>(
     // Compatibility for downloads created before the backend-owned registry
     // existed. Import only the exact persisted queue paths.
     for (_, path) in legacy_download_queue_path_records(app_handle)? {
-        if !paths
-            .iter()
-            .any(|existing| crate::platform::paths_equal(existing, &path))
-        {
+        if seen.insert(crate::platform::path_identity(&path)) {
             paths.push(path);
         }
     }

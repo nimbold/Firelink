@@ -18,7 +18,7 @@ interface DownloadProgressState {
   aria2LifecycleGenerationMap: Record<string, string>;
   updateDownloadProgress: (id: string, payload: DownloadProgressEvent) => void;
   clearDownloadProgress: (id: string) => void;
-  resetDownloadProgress: (id: string) => void;
+  resetDownloadProgress: (id: string, options?: { preserveMonotonicFence?: boolean }) => void;
   setAria2LifecycleGeneration: (id: string, generation: string) => boolean;
   acceptAria2ProgressOwner: (
     id: string,
@@ -106,14 +106,15 @@ export const useDownloadProgressStore = create<DownloadProgressState>()(
       delete nextMove[id];
       return { progressMap: next, moveProgressMap: nextMove };
     }),
-  resetDownloadProgress: (id) =>
+  resetDownloadProgress: (id, options) =>
     set((state) => {
+      const preserveMonotonicFence = options?.preserveMonotonicFence === true;
       if (!(id in state.progressMap)
         && !(id in state.retainedProgressMap)
         && !(id in state.moveProgressMap)
         && !(id in state.aria2ProgressOwnerMap)
-        && !(id in state.aria2ProgressOwnerWatermarkMap)
-        && !(id in state.aria2LifecycleGenerationMap)) return state;
+        && (preserveMonotonicFence || !(id in state.aria2ProgressOwnerWatermarkMap))
+        && (preserveMonotonicFence || !(id in state.aria2LifecycleGenerationMap))) return state;
       const next = { ...state.progressMap };
       delete next[id];
       const nextRetained = { ...state.retainedProgressMap };
@@ -122,6 +123,14 @@ export const useDownloadProgressStore = create<DownloadProgressState>()(
       delete nextMove[id];
       const nextOwners = { ...state.aria2ProgressOwnerMap };
       delete nextOwners[id];
+      if (preserveMonotonicFence) {
+        return {
+          progressMap: next,
+          retainedProgressMap: nextRetained,
+          moveProgressMap: nextMove,
+          aria2ProgressOwnerMap: nextOwners
+        };
+      }
       const nextWatermarks = { ...state.aria2ProgressOwnerWatermarkMap };
       delete nextWatermarks[id];
       const nextLifecycleGenerations = { ...state.aria2LifecycleGenerationMap };

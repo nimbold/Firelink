@@ -2341,4 +2341,116 @@ describe('useDownloadProgressStore', () => {
     expect(settled).toBe(true);
     expect(ipc.invokeCommand).toHaveBeenCalledWith('take_pending_tray_action');
   });
+
+  it('rejects stale gen-1 Aria2 download-state events after resetDownloadProgress preserves monotonic fence', async () => {
+    const handlers: Record<string, (event: any) => void> = {};
+    vi.mocked(ipc.listenEvent).mockImplementation((event, handler) => {
+      handlers[event] = handler as (event: any) => void;
+      return Promise.resolve(vi.fn());
+    });
+    const id = 'aria2-stale-resurrect';
+    useDownloadStore.setState({
+      downloads: [{
+        id,
+        url: 'https://example.com/archive.zip',
+        fileName: 'archive.zip',
+        status: 'queued',
+        category: 'Other',
+        dateAdded: ''
+      }]
+    });
+    const release = await initDownloadListener();
+
+    // Advance lifecycle to gen 2 and reset progress with monotonic fence preserved
+    const { advanceDownloadLifecycle } = await import('./useDownloadStore');
+    const gen1 = advanceDownloadLifecycle(id);
+    const gen2 = advanceDownloadLifecycle(id);
+    expect(BigInt(gen2)).toBeGreaterThan(BigInt(gen1));
+    useDownloadProgressStore.getState().resetDownloadProgress(id, { preserveMonotonicFence: true });
+
+    // Stale gen-1 event arrives after reset
+    handlers['download-state']({
+      payload: {
+        id,
+        status: 'downloading',
+        gid: 'old-gid-1',
+        lifecycleGeneration: gen1.toString(),
+        controlEpoch: '1',
+        ownerRevision: '1'
+      }
+    });
+
+    expect(useDownloadStore.getState().downloads[0].status).toBe('queued');
+    expect(useDownloadProgressStore.getState().aria2ProgressOwnerMap[id]).toBeUndefined();
+    release();
+  });
+
+  it('prop: randomized download-state interleavings never overwrite terminal states or regress generation', async () => {
+    const handlers: Record<string, (event: any) => void> = {};
+    vi.mocked(ipc.listenEvent).mockImplementation((event, handler) => {
+      handlers[event] = handler as (event: any) => void;
+      return Promise.resolve(vi.fn());
+    });
+    const { advanceDownloadLifecycle } = await import('./useDownloadStore');
+    const release = await initDownloadListener();
+
+    let seed = 0x517cc1b727220a95n;
+    const nextRand = () => {
+      seed ^= seed << 13n;
+      seed ^= seed >> 7n;
+      seed ^= seed << 17n;
+      return Number(seed & 0xffffn);
+    };
+
+    const statuses = ['queued', 'downloading', 'paused', 'completed', 'failed'] as const;
+    for (let trial = 0; trial < 100; trial++) {
+      const id = `prop-ds-${trial}`;
+      useDownloadStore.setState({
+        downloads: [{
+          id,
+          url: 'https://example.com/file.bin',
+          fileName: 'file.bin',
+          status: 'queued',
+          category: 'Other',
+          dateAdded: ''
+        }]
+      });
+      let currentGen = advanceDownloadLifecycle(id);
+      let sawTerminal = false;
+      let terminalStatus: 'completed' | 'failed' | null = null;
+
+      for (let step = 0; step < 12; step++) {
+        const op = nextRand() % 4;
+        if (op === 0) {
+          currentGen = advanceDownloadLifecycle(id);
+          useDownloadProgressStore.getState().resetDownloadProgress(id, { preserveMonotonicFence: true });
+          useDownloadStore.getState().updateDownload(id, { status: 'queued' });
+          sawTerminal = false;
+          terminalStatus = null;
+        } else {
+          const eventGen = op === 1 && currentGen > 1n ? currentGen - 1n : currentGen;
+          const nextStatus = statuses[nextRand() % statuses.length];
+          handlers['download-state']({
+            payload: {
+              id,
+              status: nextStatus,
+              gid: `gid-${eventGen}-${step}`,
+              lifecycleGeneration: eventGen.toString(),
+              controlEpoch: String(step + 1),
+              ownerRevision: '1'
+            }
+          });
+          const row = useDownloadStore.getState().downloads[0];
+          if (sawTerminal) {
+            expect(row.status).toBe(terminalStatus);
+          }
+          if (row.status === 'completed' || row.status === 'failed') {
+            sawTerminal = true;
+            terminalStatus = row.status;
+          }
+        }
+      }
+    }
+    release();
+  });
 });

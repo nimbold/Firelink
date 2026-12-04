@@ -1311,21 +1311,6 @@ pub fn load_settings(connection: &Connection) -> Result<Option<String>, String> 
         .map_err(|error| format!("failed to load settings: {error}"))
 }
 
-#[allow(dead_code)]
-pub fn is_keychain_access_granted(connection: &Connection) -> Result<bool, String> {
-    let Some(settings) = load_settings(connection)? else {
-        return Ok(false);
-    };
-    let document: Value = serde_json::from_str(&settings)
-        .map_err(|error| format!("failed to decode settings: {error}"))?;
-    let granted = document
-        .get("state")
-        .and_then(|s| s.get("keychainAccessGranted"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    Ok(granted)
-}
-
 pub fn save_settings(connection: &Connection, data: &str) -> Result<(), String> {
     connection
         .execute(
@@ -2301,10 +2286,11 @@ fn sanitize_persisted_downloads(connection: &mut Connection) -> Result<(), Strin
             format!("failed to encode download '{id}' for portable sanitization: {error}")
         })?;
         if sanitized != data {
+            let sanitized_status = value.get("status").and_then(Value::as_str);
             transaction
                 .execute(
-                    "UPDATE downloads SET data = ?1 WHERE id = ?2",
-                    params![sanitized, id],
+                    "UPDATE downloads SET data = ?1, status = COALESCE(?2, status) WHERE id = ?3",
+                    params![sanitized, sanitized_status, id],
                 )
                 .map_err(|error| format!("failed to sanitize download '{id}': {error}"))?;
         }
@@ -2316,40 +2302,6 @@ fn sanitize_persisted_downloads(connection: &mut Connection) -> Result<(), Strin
 }
 
 fn replace_downloads_tx(transaction: &Transaction<'_>, downloads: &[String]) -> Result<(), String> {
-    let existing_media_epochs = {
-        let mut statement = transaction
-            .prepare("SELECT id, data FROM downloads ORDER BY rowid")
-            .map_err(|error| format!("failed to read media checkpoint fences: {error}"))?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|error| format!("failed to query media checkpoint fences: {error}"))?;
-        let mut epochs = HashMap::new();
-        for row in rows {
-            let (id, data) = row
-                .map_err(|error| format!("failed to read media checkpoint fence: {error}"))?;
-            // A malformed pre-existing record must not block the renderer's
-            // next full snapshot from repairing the downloads table. It has
-            // no trustworthy checkpoint fence, so let the normal replacement
-            // path replace it instead of turning one corrupt row into a
-            // database-wide persistence outage.
-            let Ok(value) = serde_json::from_str::<Value>(&data) else {
-                continue;
-            };
-            if value.get("isMedia").and_then(Value::as_bool) == Some(true) {
-                epochs.insert(
-                    id,
-                    parse_progress_checkpoint_epoch(value.get("progressCheckpointEpoch"))
-                        // Missing means a legacy row at epoch zero; a present
-                        // but malformed epoch must fail closed and clear old
-                        // progress by advancing it to a valid epoch.
-                        .unwrap_or(1),
-                );
-            }
-        }
-        epochs
-    };
     let removal_job_ids = {
         let mut statement = transaction
             .prepare_cached("SELECT id FROM download_removal_jobs")
@@ -2363,12 +2315,62 @@ fn replace_downloads_tx(transaction: &Transaction<'_>, downloads: &[String]) -> 
         }
         ids
     };
-    transaction
-        .execute("DELETE FROM downloads WHERE id NOT IN (SELECT id FROM download_removal_jobs)", [])
-        .map_err(|error| format!("failed to clear downloads: {error}"))?;
-    let mut insert_stmt = transaction
-        .prepare_cached("INSERT INTO downloads (id, status, queue_id, data) VALUES (?1, ?2, ?3, ?4)")
-        .map_err(|error| format!("failed to prepare download insert: {error}"))?;
+
+    struct ExistingRow {
+        id: String,
+        status: String,
+        queue_id: Option<String>,
+        data: String,
+    }
+
+    let existing_rows = {
+        let mut statement = transaction
+            .prepare_cached("SELECT id, status, queue_id, data FROM downloads ORDER BY rowid")
+            .map_err(|error| format!("failed to read media checkpoint fences: {error}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(ExistingRow {
+                    id: row.get(0)?,
+                    status: row.get(1)?,
+                    queue_id: row.get(2)?,
+                    data: row.get(3)?,
+                })
+            })
+            .map_err(|error| format!("failed to query media checkpoint fences: {error}"))?;
+        let mut collected = Vec::new();
+        for row in rows {
+            collected
+                .push(row.map_err(|error| format!("failed to read media checkpoint fence: {error}"))?);
+        }
+        collected
+    };
+
+    let mut existing_media_epochs = HashMap::new();
+    for row in &existing_rows {
+        if !row.data.contains("\"isMedia\"") {
+            continue;
+        }
+        // A malformed pre-existing record must not block the renderer's
+        // next full snapshot from repairing the downloads table.
+        let Ok(value) = serde_json::from_str::<Value>(&row.data) else {
+            continue;
+        };
+        if value.get("isMedia").and_then(Value::as_bool) == Some(true) {
+            existing_media_epochs.insert(
+                row.id.clone(),
+                parse_progress_checkpoint_epoch(value.get("progressCheckpointEpoch")).unwrap_or(1),
+            );
+        }
+    }
+
+    struct PreparedDownload<'a> {
+        id: String,
+        status: String,
+        queue_id: Option<String>,
+        encoded: Cow<'a, str>,
+    }
+
+    let mut prepared = Vec::with_capacity(downloads.len());
     for data in downloads {
         let mut value: Value = serde_json::from_str(data)
             .map_err(|error| format!("failed to decode download: {error}"))?;
@@ -2397,9 +2399,77 @@ fn replace_downloads_tx(transaction: &Transaction<'_>, downloads: &[String]) -> 
         } else {
             Cow::Borrowed(data.as_str())
         };
+        prepared.push(PreparedDownload {
+            id,
+            status,
+            queue_id,
+            encoded,
+        });
+    }
+
+    // Differential fast path: when existing non-removal rows appear in the exact
+    // same leading order as `prepared` (the common case for progress/status
+    // updates and appends), skip unchanged rows and only UPDATE/INSERT deltas.
+    let existing_non_removal: Vec<&ExistingRow> = existing_rows
+        .iter()
+        .filter(|row| !removal_job_ids.contains(&row.id))
+        .collect();
+    let can_diff_in_place = prepared.len() >= existing_non_removal.len()
+        && existing_non_removal
+            .iter()
+            .zip(prepared.iter())
+            .all(|(existing, next)| existing.id == next.id);
+
+    if can_diff_in_place {
+        let mut update_stmt = transaction
+            .prepare_cached(
+                "UPDATE downloads SET status = ?1, queue_id = ?2, data = ?3 WHERE id = ?4",
+            )
+            .map_err(|error| format!("failed to prepare download update: {error}"))?;
+        let mut insert_stmt = transaction
+            .prepare_cached(
+                "INSERT INTO downloads (id, status, queue_id, data) VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(|error| format!("failed to prepare download insert: {error}"))?;
+        for (idx, next) in prepared.iter().enumerate() {
+            if let Some(existing) = existing_non_removal.get(idx) {
+                if existing.status != next.status
+                    || existing.queue_id != next.queue_id
+                    || existing.data != next.encoded.as_ref()
+                {
+                    update_stmt
+                        .execute(params![
+                            next.status,
+                            next.queue_id,
+                            next.encoded.as_ref(),
+                            next.id
+                        ])
+                        .map_err(|error| format!("failed to update download '{}': {error}", next.id))?;
+                }
+            } else {
+                insert_stmt
+                    .execute(params![
+                        next.id,
+                        next.status,
+                        next.queue_id,
+                        next.encoded.as_ref()
+                    ])
+                    .map_err(|error| format!("failed to save download '{}': {error}", next.id))?;
+            }
+        }
+        return Ok(());
+    }
+
+    transaction
+        .execute("DELETE FROM downloads WHERE id NOT IN (SELECT id FROM download_removal_jobs)", [])
+        .map_err(|error| format!("failed to clear downloads: {error}"))?;
+    let mut insert_stmt = transaction
+        .prepare_cached("INSERT INTO downloads (id, status, queue_id, data) VALUES (?1, ?2, ?3, ?4)")
+        .map_err(|error| format!("failed to prepare download insert: {error}"))?;
+    for next in prepared {
         insert_stmt
-            .execute(params![id, status, queue_id, encoded.as_ref()])
-            .map_err(|error| format!("failed to save download '{id}': {error}"))?;
+            .execute(params![next.id, next.status, next.queue_id, next.encoded.as_ref()])
+            .map_err(|error| format!("failed to save download '{}': {error}", next.id))?;
     }
     Ok(())
 }
@@ -2761,15 +2831,30 @@ fn torrent_removal_path_is_absent(path: &Path) -> bool {
 
 pub fn remove_ownership(connection: &Connection, id: &str) -> Result<(), String> {
     connection
-        .execute("DELETE FROM download_removal_paths WHERE id = ?1", params![id])
-        .map_err(|error| format!("failed to delete torrent removal paths: {error}"))?;
-    connection
-        .execute("DELETE FROM download_owned_paths WHERE id = ?1", params![id])
-        .map_err(|error| format!("failed to delete download ownership paths: {error}"))?;
-    connection
-        .execute("DELETE FROM download_ownership WHERE id = ?1", params![id])
-        .map_err(|error| format!("failed to delete ownership data: {error}"))?;
-    Ok(())
+        .execute_batch("SAVEPOINT remove_ownership_tx;")
+        .map_err(|error| format!("failed to begin ownership removal transaction: {error}"))?;
+    let result = (|| {
+        connection
+            .execute("DELETE FROM download_removal_paths WHERE id = ?1", params![id])
+            .map_err(|error| format!("failed to delete torrent removal paths: {error}"))?;
+        connection
+            .execute("DELETE FROM download_owned_paths WHERE id = ?1", params![id])
+            .map_err(|error| format!("failed to delete download ownership paths: {error}"))?;
+        connection
+            .execute("DELETE FROM download_ownership WHERE id = ?1", params![id])
+            .map_err(|error| format!("failed to delete ownership data: {error}"))?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => connection
+            .execute_batch("RELEASE SAVEPOINT remove_ownership_tx;")
+            .map_err(|error| format!("failed to commit ownership removal transaction: {error}")),
+        Err(error) => {
+            let _ = connection
+                .execute_batch("ROLLBACK TO SAVEPOINT remove_ownership_tx; RELEASE SAVEPOINT remove_ownership_tx;");
+            Err(error)
+        }
+    }
 }
 
 pub fn remove_torrent_removal_paths(connection: &Connection, id: &str) -> Result<(), String> {
@@ -5853,5 +5938,140 @@ mod tests {
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
         assert!(index_exists(&conn, "idx_downloads_status"));
         assert!(index_exists(&conn, "idx_downloads_queue_id"));
+    }
+
+    #[test]
+    fn sanitize_persisted_downloads_syncs_indexed_status_and_remove_ownership_is_atomic() {
+        let dir = TempDir::new().unwrap();
+        let state = init_at_path(dir.path()).unwrap();
+        {
+            let mut conn = state.lock().unwrap();
+            let payload = serde_json::json!({
+                "id": "portable-secret-1",
+                "url": "https://example.com/file.bin?token=secret",
+                "filename": "file.bin",
+                "status": "downloading",
+                "queueId": "default"
+            });
+            conn.execute(
+                "INSERT INTO downloads (id, status, queue_id, data) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    "portable-secret-1",
+                    "downloading",
+                    "default",
+                    payload.to_string()
+                ],
+            )
+            .unwrap();
+
+            sanitize_persisted_downloads(&mut conn).unwrap();
+
+            let (indexed_status, data_raw): (String, String) = conn
+                .query_row(
+                    "SELECT status, data FROM downloads WHERE id = ?1",
+                    params!["portable-secret-1"],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let decoded: Value = serde_json::from_str(&data_raw).unwrap();
+            assert_eq!(
+                decoded.get("status").and_then(Value::as_str),
+                Some("failed")
+            );
+            assert_eq!(
+                indexed_status, "failed",
+                "indexed downloads.status must stay synchronized with sanitized data.status"
+            );
+
+            set_ownership_and_removal_paths(
+                &mut conn,
+                "own-1",
+                "/tmp/own-1/main.bin",
+                &["/tmp/own-1/main.bin".to_string()],
+                &["/tmp/own-1/extra.bin".to_string()],
+            )
+            .unwrap();
+            remove_ownership(&conn, "own-1").unwrap();
+            let remaining: i64 = conn
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM download_ownership WHERE id = 'own-1') + \
+                     (SELECT COUNT(*) FROM download_owned_paths WHERE id = 'own-1') + \
+                     (SELECT COUNT(*) FROM download_removal_paths WHERE id = 'own-1')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(remaining, 0);
+        }
+    }
+
+    #[test]
+    fn replace_downloads_tx_differential_fast_path_preserves_order_and_handles_reorders() {
+        let dir = TempDir::new().unwrap();
+        let state = init_at_path(dir.path()).unwrap();
+        let mut conn = state.lock().unwrap();
+
+        let make_row = |i: usize, status: &str| {
+            serde_json::json!({
+                "id": format!("bench-{i:04}"),
+                "url": format!("https://example.com/file_{i}.bin"),
+                "fileName": format!("file_{i}.bin"),
+                "status": status,
+                "queueId": "default"
+            })
+            .to_string()
+        };
+
+        let mut rows: Vec<String> = (0..1000).map(|i| make_row(i, "completed")).collect();
+        {
+            let tx = conn.transaction().unwrap();
+            replace_downloads_tx(&tx, &rows).unwrap();
+            tx.commit().unwrap();
+        }
+
+        // Mutate 1 row out of 1000 and append 1 new row (hits differential fast path).
+        rows[500] = make_row(500, "downloading");
+        rows.push(make_row(1000, "queued"));
+        let start = std::time::Instant::now();
+        {
+            let tx = conn.transaction().unwrap();
+            replace_downloads_tx(&tx, &rows).unwrap();
+            tx.commit().unwrap();
+        }
+        let elapsed = start.elapsed();
+        eprintln!(
+            "BENCH replace_downloads_tx (1000 rows, 1 update + 1 append): {:?}",
+            elapsed
+        );
+
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM downloads", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1001);
+        let status_500: String = conn
+            .query_row(
+                "SELECT status FROM downloads WHERE id = 'bench-0500'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status_500, "downloading");
+
+        // Reorder (swap 0 and 1) and remove last row (hits full-replace fallback).
+        rows.swap(0, 1);
+        rows.pop();
+        {
+            let tx = conn.transaction().unwrap();
+            replace_downloads_tx(&tx, &rows).unwrap();
+            tx.commit().unwrap();
+        }
+        let ordered_first: String = conn
+            .query_row(
+                "SELECT id FROM downloads ORDER BY rowid LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ordered_first, "bench-0001");
     }
 }

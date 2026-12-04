@@ -6114,4 +6114,98 @@ describe('useDownloadStore', () => {
 
     expect(useDownloadStore.getState().pendingAddMediaUrls).toEqual([]);
   });
+
+  it('resumeDownload does not revert completed status back to paused when completion races', async () => {
+    const id = 'resume-race-complete';
+    useDownloadStore.setState({
+      downloads: [{
+        id,
+        url: 'https://example.com/file.zip',
+        fileName: 'file.zip',
+        status: 'paused',
+        category: 'Other',
+        queueId: 'default',
+        dateAdded: ''
+      }]
+    });
+
+    vi.mocked(ipc.invokeCommand).mockImplementation((async (cmd: string) => {
+      if (cmd === 'resume_download') {
+        useDownloadStore.getState().updateDownload(id, { status: 'completed' });
+        return false;
+      }
+      return null;
+    }) as any);
+
+    const ok = await useDownloadStore.getState().resumeDownload(id);
+    expect(ok).toBe(false);
+    expect(useDownloadStore.getState().downloads[0].status).toBe('completed');
+  });
+
+  it('startQueue does not overwrite a fast backend failure back to queued during get_pending_order', async () => {
+    const id = 'fast-fail-during-order';
+    useDownloadStore.setState({
+      downloads: [{
+        id,
+        url: 'https://example.com/missing.bin',
+        fileName: 'missing.bin',
+        status: 'failed',
+        category: 'Other',
+        queueId: 'default',
+        dateAdded: '',
+        lastError: 'old error'
+      }]
+    });
+
+    vi.mocked(ipc.invokeCommand).mockImplementation((async (cmd: string) => {
+      if (cmd === 'enqueue_download') {
+        return { filename: 'missing.bin' };
+      }
+      if (cmd === 'get_pending_order') {
+        useDownloadStore.getState().unregisterBackendIds([id]);
+        useDownloadStore.getState().updateDownload(id, {
+          status: 'failed',
+          lastError: 'HTTP 404 Not Found',
+          lastErrorKind: 'nameResolution'
+        });
+        return [];
+      }
+      return null;
+    }) as any);
+
+    await useDownloadStore.getState().startQueue('default');
+    const row = useDownloadStore.getState().downloads[0];
+    expect(row.status).toBe('failed');
+    expect(row.lastError).toBe('HTTP 404 Not Found');
+    expect(useDownloadStore.getState().backendRegisteredIds.has(id)).toBe(false);
+  });
+
+  it('redownload does not overwrite a concurrent pause back to failed when dispatch fails', async () => {
+    const id = 'redownload-pause-race';
+    useDownloadStore.setState({
+      downloads: [{
+        id,
+        url: 'https://example.com/archive.zip',
+        fileName: 'archive.zip',
+        status: 'completed',
+        category: 'Compressed',
+        queueId: 'default',
+        dateAdded: ''
+      }]
+    });
+
+    vi.mocked(ipc.invokeCommand).mockImplementation((async (cmd: string) => {
+      if (cmd === 'enqueue_download') {
+        useDownloadStore.getState().updateDownload(id, { status: 'paused' });
+        return null;
+      }
+      if (cmd === 'get_pending_order') {
+        return [];
+      }
+      return null;
+    }) as any);
+
+    await useDownloadStore.getState().redownload(id);
+    expect(useDownloadStore.getState().downloads[0].status).toBe('paused');
+  });
 });

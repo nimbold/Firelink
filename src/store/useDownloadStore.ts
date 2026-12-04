@@ -344,7 +344,7 @@ const reorderQueueWithPausedAtEnd = (downloads: DownloadItem[], queueId: string)
   return applyQueueOrder(downloads, queueId, [...nonPausedItems, ...pausedItems]);
 };
 
-const advanceDownloadLifecycle = (id: string): bigint => {
+export const advanceDownloadLifecycle = (id: string): bigint => {
   const nextGeneration = (downloadLifecycleGenerations.get(id) ?? 0n) + 1n;
   downloadLifecycleGenerations.set(id, nextGeneration);
   return nextGeneration;
@@ -371,7 +371,9 @@ const invalidateDispatch = async (
   // backend will emit a fresh marker for the new generation after admission.
   useDownloadStore.getState().clearAllocationPending(id);
   if (resetRetainedProgress) {
-    useDownloadProgressStore.getState().resetDownloadProgress(id);
+    useDownloadProgressStore
+      .getState()
+      .resetDownloadProgress(id, { preserveMonotonicFence: true });
   }
   try {
     await invoke('cancel_enqueue_generation', { id, generation: generation.toString() });
@@ -650,6 +652,10 @@ async function dispatchItemInternal(
       }
 
       useDownloadStore.getState().setPendingOrder(order);
+      const postOrderItem = useDownloadStore.getState().downloads.find(download => download.id === id);
+      if (!postOrderItem || postOrderItem.status === 'completed' || postOrderItem.status === 'failed') {
+        return false;
+      }
       useDownloadStore.getState().registerBackendIds([id]);
       useDownloadStore.getState().updateDownload(id, {
         lastError: undefined,
@@ -1626,6 +1632,7 @@ export const useDownloadStore = create<DownloadState>()(
       }
 
       const currentTargetItem = targetItem;
+      const resumeGeneration = currentDownloadLifecycle(id);
 
       if (
         forceRequeue &&
@@ -1665,7 +1672,14 @@ export const useDownloadStore = create<DownloadState>()(
         )) {
           return true;
         }
-        get().updateDownload(id, { status: currentTargetItem.status });
+        const latest = get().downloads.find(download => download.id === id);
+        if (
+          latest?.status === 'queued' &&
+          !(latest.lastError && isSystemProxyConfigurationError(latest.lastError)) &&
+          currentDownloadLifecycle(id) === resumeGeneration
+        ) {
+          get().updateDownload(id, { status: currentTargetItem.status });
+        }
         clearDownloadControlIntent(id, 'resume');
         return false;
       }
@@ -1712,12 +1726,14 @@ export const useDownloadStore = create<DownloadState>()(
           });
 
       let dispatchSucceeded = resumedExisting;
+      let dispatchGeneration = resumeGeneration;
       if (!dispatchSucceeded) {
         get().unregisterBackendIds([id]);
         // A terminal aria2 gid is intentionally re-enqueued as a new
         // lifecycle. Advance and cancel the old generation before dispatching
         // so QueueManager does not reject the legitimate user retry as stale.
         await invalidateAndWaitForDispatch(id, true);
+        dispatchGeneration = currentDownloadLifecycle(id);
         dispatchSucceeded = await dispatchItemInternal(
           id,
           undefined,
@@ -1729,12 +1745,19 @@ export const useDownloadStore = create<DownloadState>()(
         get().updateDownload(id, { hasBeenDispatched: true });
         return true;
       } else {
-        const dispatchError = get().downloads.find(download => download.id === id)?.lastError;
+        const latest = get().downloads.find(download => download.id === id);
+        const dispatchError = latest?.lastError;
         console.error("Failed to re-enqueue for resume:", dispatchError || "backend rejected the enqueue request");
-        get().updateDownload(id, {
-          status: prevStatus,
-          ...(dispatchError ? { lastError: dispatchError } : {})
-        });
+        if (
+          latest?.status === 'queued' &&
+          currentDownloadLifecycle(id) === dispatchGeneration &&
+          !(latest.lastError && isSystemProxyConfigurationError(latest.lastError))
+        ) {
+          get().updateDownload(id, {
+            status: prevStatus,
+            ...(dispatchError ? { lastError: dispatchError } : {})
+          });
+        }
         clearDownloadControlIntent(id, 'resume');
         return false;
       }
@@ -2808,13 +2831,23 @@ export const useDownloadStore = create<DownloadState>()(
       hasBeenDispatched: false,
       dateAdded: new Date().toISOString()
     });
-    useDownloadProgressStore.getState().resetDownloadProgress(id);
+    useDownloadProgressStore
+      .getState()
+      .resetDownloadProgress(id, { preserveMonotonicFence: true });
 
     await commitDownloadState();
 
+    const redownloadGeneration = currentDownloadLifecycle(id);
     if (!await dispatchItemInternal(id)) {
       console.error("Failed to enqueue redownload");
-      get().updateDownload(id, { status: 'failed' });
+      const latest = get().downloads.find(download => download.id === id);
+      if (
+        latest?.status === 'queued' &&
+        currentDownloadLifecycle(id) === redownloadGeneration &&
+        !(latest.lastError && isSystemProxyConfigurationError(latest.lastError))
+      ) {
+        get().updateDownload(id, { status: 'failed' });
+      }
       clearDownloadControlIntent(id, 'resume');
     } else {
       get().updateDownload(id, { hasBeenDispatched: true });
@@ -3082,6 +3115,7 @@ export const useDownloadStore = create<DownloadState>()(
           !currentItem.hasBeenDispatched ||
           !backendRegistered
         ) {
+          const preDispatchGeneration = currentDownloadLifecycle(item.id);
           const started = await dispatchItem(item.id, queueProxy);
           if (started) {
             if (!isCurrentQueueControlGeneration(queueId, requestedGeneration)) {
@@ -3096,9 +3130,14 @@ export const useDownloadStore = create<DownloadState>()(
               continue;
             }
             const current = get().downloads.find(download => download.id === item.id);
+            const stillLive = current
+              && current.status !== 'completed'
+              && current.status !== 'failed'
+              && currentDownloadLifecycle(item.id) === preDispatchGeneration
+              && get().backendRegisteredIds.has(item.id);
             get().updateDownload(item.id, {
               hasBeenDispatched: true,
-              ...(current?.status === item.status ? { status: 'queued' as const } : {})
+              ...(stillLive && current.status === item.status ? { status: 'queued' as const } : {})
             });
             acceptedIds.push(item.id);
           }
@@ -3746,7 +3785,8 @@ export const useDownloadStore = create<DownloadState>()(
             ]),
             pendingOrder: state.pendingOrder.filter(id => !failedResults.has(id)),
             downloads: state.downloads.map(download =>
-              failedResults.has(download.id)
+              failedResults.has(download.id) &&
+              currentDownloadLifecycle(download.id).toString() === generationById.get(download.id)
                 ? {
                     ...download,
                     status: failedResults.get(download.id)!.status,

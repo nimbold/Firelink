@@ -1987,7 +1987,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
         }
     }
 
-    async fn enter_shutdown_terminal_work(
+    pub(crate) async fn enter_shutdown_terminal_work(
         &self,
     ) -> Result<Option<crate::ShutdownTerminalLease>, ()> {
         let Some(app_state) = self.app_handle.try_state::<crate::AppState>() else {
@@ -2093,6 +2093,15 @@ impl<R: tauri::Runtime> QueueManager<R> {
             self.abandon_seed_start(&id);
             return;
         };
+        let _terminal_work = match self.enter_shutdown_terminal_work().await {
+            Ok(terminal_work) => terminal_work,
+            Err(()) => {
+                self.release_aria2_permit_candidate(&id, waiter.lifecycle_generation)
+                    .await;
+                self.abandon_seed_start(&id);
+                return;
+            }
+        };
         let _control_guard = self.acquire_aria2_control(&id).await;
         if self
             .app_handle
@@ -2145,10 +2154,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
             self.abandon_seed_start(&id);
             return;
         }
-        let _terminal_work = match self.enter_shutdown_terminal_work().await {
-            Ok(terminal_work) => terminal_work,
-            Err(()) => return,
-        };
         match self.spawner.resume_for_seed(&gid).await {
             Ok(Aria2SeedControlOutcome::Resumed) => {
                 if !self.is_aria2_control_epoch_current(&id, epoch).await
@@ -4939,6 +4944,9 @@ impl<R: tauri::Runtime> QueueManager<R> {
 
     /// Clear all permits belonging to aria2. Useful when aria2 WS connection drops.
     pub async fn clear_aria2_permits(&self) {
+        let Ok(_terminal_work) = self.enter_shutdown_terminal_work().await else {
+            return;
+        };
         let ids_to_fail: Vec<String> = {
             let kinds = self.active_kinds.lock().await;
             kinds
@@ -4951,7 +4959,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
         for id in ids_to_fail {
             let _control_guard = self.acquire_aria2_control(&id).await;
             if matches!(self.active_kind(&id).await, Some(TaskKind::Aria2)) {
-                self.apply_completion_locked(
+                self.apply_completion_locked_unfenced(
                     &id,
                     PendingOutcome::Error("Aria2 WebSocket connection lost".to_string()),
                 )
@@ -5550,13 +5558,20 @@ impl<R: tauri::Runtime> QueueManager<R> {
                                 );
                             }
                             self.ignore_aria2_gid(&gid).await;
-                            self.finish_aria2_dispatch(&id, lifecycle_epoch).await;
-                            if current_lifecycle {
-                                self.clear_aria2_retry_state(&id).await;
-                                self.release_permit(&id).await;
+                            {
+                                let _cleanup_guard = self.acquire_aria2_control(&id).await;
+                                let still_current_lifecycle = self
+                                    .is_aria2_control_epoch_current(&id, lifecycle_epoch)
+                                    .await
+                                    && self.is_registered(&id).await;
+                                if still_current_lifecycle {
+                                    self.clear_aria2_retry_state(&id).await;
+                                    self.release_permit(&id).await;
+                                }
+                                self.clear_aria2_allocation_for_epoch(&id, lifecycle_epoch)
+                                    .await;
+                                self.finish_aria2_dispatch(&id, lifecycle_epoch).await;
                             }
-                            self.clear_aria2_allocation_for_epoch(&id, lifecycle_epoch)
-                                .await;
                             return;
                         }
                         // A queued task is not a live transfer until aria2 has
@@ -5596,6 +5611,9 @@ impl<R: tauri::Runtime> QueueManager<R> {
                                 // the dispatch epoch before retiring the GID;
                                 // an old install error must never fail a
                                 // newer retry/resume lifecycle.
+                                let Ok(_terminal_work) = self.enter_shutdown_terminal_work().await else {
+                                    return;
+                                };
                                 let _control_guard = self.acquire_aria2_control(&id).await;
                                 let current_gid = self.aria2_gid_for_download(&id);
                                 let current = self
@@ -5620,7 +5638,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
                                         }
                                         self.ignore_aria2_gid(&current_gid).await;
                                     }
-                                    self.apply_completion_locked(
+                                    self.apply_completion_locked_unfenced(
                                         &id,
                                         PendingOutcome::Error(format!(
                                             "could not attach Torrent web seeds: {error}"
@@ -6065,40 +6083,21 @@ impl<R: tauri::Runtime> QueueManager<R> {
 
     /// Apply an aria2 completion outcome: release permit + emit state.
     pub async fn apply_completion(&self, id: &str, outcome: PendingOutcome) {
+        let Ok(_terminal_work) = self.enter_shutdown_terminal_work().await else {
+            return;
+        };
         let _control_guard = self.acquire_aria2_control(id).await;
-        self.apply_completion_locked(id, outcome).await;
+        self.apply_completion_locked_unfenced(id, outcome).await;
     }
 
     /// Apply a terminal outcome while the caller owns the download control
-    /// lock. Keeping the epoch transition and terminal cleanup under that
-    /// lock prevents an old WebSocket event from completing a newer lifecycle
-    /// and lets commands reconcile an Aria2 terminal status without releasing
-    /// the lock first.
-    pub(crate) async fn apply_completion_locked(&self, id: &str, outcome: PendingOutcome) {
-        self.apply_completion_locked_with_progress(id, outcome, None)
+    /// lock and has already entered `ShutdownTerminalBarrier`.
+    pub(crate) async fn apply_completion_locked_unfenced(&self, id: &str, outcome: PendingOutcome) {
+        self.apply_completion_locked_with_progress_unfenced(id, outcome, None)
             .await;
     }
 
-    pub(crate) async fn apply_completion_locked_with_progress(
-        &self,
-        id: &str,
-        outcome: PendingOutcome,
-        progress: Option<DownloadStateProgress>,
-    ) {
-        let terminal_barrier = self
-            .app_handle
-            .try_state::<crate::AppState>()
-            .map(|state| Arc::clone(&state.shutdown_terminal_barrier));
-        if let Some(terminal_barrier) = terminal_barrier {
-            let Some(_terminal_work) = terminal_barrier.enter().await else {
-                return;
-            };
-        }
-        self.apply_completion_locked_with_progress_unfenced(id, outcome, progress)
-            .await;
-    }
-
-    async fn apply_completion_locked_with_progress_unfenced(
+    pub(crate) async fn apply_completion_locked_with_progress_unfenced(
         &self,
         id: &str,
         outcome: PendingOutcome,
@@ -6469,6 +6468,132 @@ impl<R: tauri::Runtime> QueueManager<R> {
         }
     }
 
+    fn strip_magnet_base_dir(
+        file_path: &std::path::Path,
+        base_dir: &std::path::Path,
+    ) -> Option<std::path::PathBuf> {
+        if let Ok(rel) = file_path.strip_prefix(base_dir) {
+            return Some(rel.to_path_buf());
+        }
+        let canonical_base = std::fs::canonicalize(base_dir).ok();
+        for candidate_dir in [Some(base_dir), canonical_base.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            for ancestor in file_path.ancestors() {
+                let matches_candidate = crate::platform::paths_equal(ancestor, candidate_dir)
+                    || std::fs::canonicalize(ancestor)
+                        .ok()
+                        .as_deref()
+                        .is_some_and(|canonical_ancestor| {
+                            crate::platform::paths_equal(canonical_ancestor, candidate_dir)
+                        });
+                if matches_candidate {
+                    if let Ok(rel) = file_path.strip_prefix(ancestor) {
+                        return Some(rel.to_path_buf());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn validate_aria2_magnet_child_files(
+        &self,
+        id: &str,
+        child_status: &serde_json::Value,
+    ) -> Result<(), String> {
+        let Some(files) = child_status.get("files").and_then(serde_json::Value::as_array) else {
+            return Ok(());
+        };
+        if files.is_empty() {
+            return Ok(());
+        }
+        let dir = child_status
+            .get("dir")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let dir_path = dir.map(std::path::PathBuf::from);
+        let has_db = self.app_handle.try_state::<crate::db::DbState>().is_some();
+        let mut seen_paths = HashSet::new();
+        let mut dir_prefixes = HashSet::new();
+
+        for entry in files {
+            let Some(raw_path) = entry
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            let file_path = std::path::PathBuf::from(raw_path);
+            let (rel_path, ownership_check_path) = if !file_path.is_absolute() {
+                let check_path = dir_path
+                    .as_ref()
+                    .map(|base_dir| base_dir.join(&file_path))
+                    .unwrap_or_else(|| file_path.clone());
+                (file_path.clone(), check_path)
+            } else if let Some(base_dir) = dir_path.as_ref() {
+                let rel = Self::strip_magnet_base_dir(&file_path, base_dir).ok_or_else(|| {
+                    "torrent magnet payload path escapes download directory".to_string()
+                })?;
+                (rel, file_path.clone())
+            } else {
+                return Err("torrent magnet payload path is missing base directory".to_string());
+            };
+
+            let mut rel_parts = Vec::new();
+            for component in rel_path.components() {
+                match component {
+                    std::path::Component::Normal(part) => {
+                        let part_str = part.to_str().ok_or_else(|| {
+                            "torrent magnet payload path contains invalid UTF-8".to_string()
+                        })?;
+                        rel_parts.push(crate::torrent::safe_path_component(part_str, "file path")?);
+                    }
+                    _ => {
+                        return Err(
+                            "torrent magnet payload path contains unsafe components".to_string()
+                        );
+                    }
+                }
+            }
+            if rel_parts.is_empty() {
+                return Err("torrent magnet payload path is empty".to_string());
+            }
+            let normalized_lower = rel_parts.join("/").to_ascii_lowercase();
+            if dir_prefixes.contains(&normalized_lower) {
+                return Err("torrent magnet payload contains file/directory collision".to_string());
+            }
+            if !seen_paths.insert(normalized_lower) {
+                return Err("torrent magnet payload contains duplicate output paths".to_string());
+            }
+            for i in 1..rel_parts.len() {
+                let prefix = rel_parts[..i].join("/").to_ascii_lowercase();
+                if seen_paths.contains(&prefix) {
+                    return Err(
+                        "torrent magnet payload contains file/directory collision".to_string(),
+                    );
+                }
+                dir_prefixes.insert(prefix);
+            }
+            if has_db {
+                if let Some(owner) =
+                    crate::download_ownership::owner_for_path(&self.app_handle, &ownership_check_path)?
+                {
+                    if owner != id {
+                        return Err(format!(
+                            "torrent magnet payload path is already owned by download {owner}"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Aria2 represents a direct magnet as a short metadata parent lifecycle
     /// followed by a real payload child GID. Firelink owns one download ID,
     /// permit, and lifecycle epoch, so completion of the metadata parent must
@@ -6567,6 +6692,8 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 serde_json::json!([child_gid, [
                     "status",
                     "belongsTo",
+                    "dir",
+                    "files",
                     "errorCode",
                     "errorMessage",
                     "completedLength",
@@ -6613,6 +6740,19 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 "active" | "waiting" | "paused" | "complete" | "error" | "removed"
             ) {
                 continue;
+            }
+            if let Err(validation_error) = self.validate_aria2_magnet_child_files(id, &child_status)
+            {
+                let _ = crate::rpc_call(
+                    port,
+                    &secret,
+                    "aria2.forceRemove",
+                    serde_json::json!([child_gid]),
+                )
+                .await;
+                self.ignore_aria2_gid(&child_gid).await;
+                self.clear_aria2_magnet_handoff(id).await;
+                return Aria2MagnetCompletionDisposition::Failed(validation_error);
             }
 
             let pending_child = {
@@ -6995,6 +7135,10 @@ impl<R: tauri::Runtime> QueueManager<R> {
     /// Recycle an active transfer's connections after the poller observes a
     /// persistent connection-pool collapse or a true zero-progress stall.
     /// The observed epoch must still own the GID before the refresh can act.
+    ///
+    /// Callers in production must already hold a `ShutdownTerminalGuard`
+    /// (`enter_shutdown_terminal_work()` / `shutdown_terminal_barrier.enter()`),
+    /// because this method invokes `_unfenced` terminal paths.
     pub async fn refresh_aria2_connections(
         self: &Arc<Self>,
         id: &str,
@@ -7112,7 +7256,8 @@ impl<R: tauri::Runtime> QueueManager<R> {
             );
             drop(_control_guard);
             if let Some(outcome) = buffered_outcome {
-                self.handle_aria2_pending_event(&new_gid, outcome).await;
+                self.handle_aria2_pending_event_unfenced(&new_gid, outcome)
+                    .await;
             }
             return Ok(());
         }
@@ -7209,7 +7354,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 );
             }
             Aria2RefreshOutcome::Complete => {
-                self.apply_completion_locked(id, PendingOutcome::Complete)
+                self.apply_completion_locked_unfenced(id, PendingOutcome::Complete)
                     .await;
                 log::info!(
                     "aria2 connection refresh [{}]: gid {} completed during recovery",
@@ -7513,6 +7658,12 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 return;
             };
 
+            let Ok(_terminal_work) = this.enter_shutdown_terminal_work().await else {
+                this.finish_aria2_retry(&id_for_task, &retry_gid, retry_epoch)
+                    .await;
+                return;
+            };
+
             // Serialize the payload snapshot and addUri with live speed
             // changes. Without this guard, a speed update could change the
             // old GID and payload just before this worker re-added a new GID
@@ -7620,7 +7771,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
                     this.aria2_retrying_gids.lock().await.remove(&retry_gid);
                     drop(control_guard);
                     if let Some(outcome) = buffered_outcome {
-                        this.handle_aria2_pending_event(&new_gid_for_event, outcome)
+                        this.handle_aria2_pending_event_unfenced(&new_gid_for_event, outcome)
                             .await;
                     }
                 }
@@ -7632,7 +7783,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
                             .is_aria2_control_epoch_current(&id_for_task, retry_epoch)
                             .await;
                     if !stale {
-                        this.apply_completion_locked_with_progress(
+                        this.apply_completion_locked_with_progress_unfenced(
                             &id_for_task,
                             PendingOutcome::Error(retry_error),
                             progress_for_retry,
@@ -7789,6 +7940,8 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 }
                 Aria2MagnetCompletionDisposition::Adopted(child) => {
                     let id = mapping.id.clone();
+                    let expected_child_epoch =
+                        self.aria2_gid_mapping(&child.gid).map(|m| m.epoch);
                     drop(_control_guard);
                     // Parent-result cleanup is best effort and may consume
                     // several bounded RPC attempts. Do it after releasing
@@ -7819,6 +7972,15 @@ impl<R: tauri::Runtime> QueueManager<R> {
                                 .await;
                             }
                             "paused" => {
+                                let _control_guard = self.acquire_aria2_control(&id).await;
+                                let still_current = expected_child_epoch.is_some_and(|expected_epoch| {
+                                    self.aria2_gid_mapping(&child.gid).is_some_and(|m| {
+                                        m.id == id && m.epoch == expected_epoch
+                                    })
+                                }) && self.is_registered(&id).await;
+                                if !still_current {
+                                    return;
+                                }
                                 // The child may have been paused by Aria2
                                 // while the metadata-parent event was in
                                 // flight. Mirror the normal pause boundary so

@@ -210,7 +210,7 @@ fn positive_length(value: Option<&BencodeValue>, field: &str) -> Result<u64, Str
     }
 }
 
-fn safe_path_component(value: &str, field: &str) -> Result<String, String> {
+pub(crate) fn safe_path_component(value: &str, field: &str) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty() || value == "." || value == ".." || value.contains(['/', '\\', '\0']) {
         return Err(format!("torrent {field} contains an unsafe path"));
@@ -239,6 +239,7 @@ fn parse_info(info: &BencodeValue) -> Result<ParsedTorrent, String> {
         };
         let mut total = 0u64;
         let mut paths = HashSet::new();
+        let mut dir_prefixes = HashSet::new();
         for (position, entry) in entries.iter().enumerate() {
             let entry = match entry {
                 BencodeValue::Dict(value) => value,
@@ -258,12 +259,27 @@ fn parse_info(info: &BencodeValue) -> Result<ParsedTorrent, String> {
             if path_parts.is_empty() {
                 return Err(format!("torrent file entry {} path is empty", position + 1));
             }
-            let path = path_parts
+            let sanitized_parts = path_parts
                 .iter()
                 .map(|part| safe_path_component(part, "file path"))
-                .collect::<Result<Vec<_>, _>>()?
-                .join("/");
-            if !paths.insert(path.clone()) {
+                .collect::<Result<Vec<_>, _>>()?;
+            let path = sanitized_parts.join("/");
+            let path_lower = path.to_ascii_lowercase();
+            if dir_prefixes.contains(&path_lower) {
+                return Err("torrent contains colliding file and directory paths".to_string());
+            }
+            let mut prefix_lower = String::new();
+            for component in &sanitized_parts[..sanitized_parts.len().saturating_sub(1)] {
+                if !prefix_lower.is_empty() {
+                    prefix_lower.push('/');
+                }
+                prefix_lower.push_str(&component.to_ascii_lowercase());
+                if paths.contains(&prefix_lower) {
+                    return Err("torrent contains colliding file and directory paths".to_string());
+                }
+                dir_prefixes.insert(prefix_lower.clone());
+            }
+            if !paths.insert(path_lower) {
                 return Err("torrent contains duplicate output paths".to_string());
             }
             let length = positive_length(entry.get(b"length".as_slice()), "file length")?;
@@ -615,6 +631,9 @@ pub fn torrent_details_from_bytes(bytes: &[u8]) -> Result<crate::ipc::TorrentDet
         _ => return Err("torrent info dictionary is invalid".to_string()),
     };
     let piece_length = positive_length(info_dict.get(b"piece length".as_slice()), "piece length")?;
+    if piece_length == 0 {
+        return Err("torrent piece length is invalid".to_string());
+    }
     let piece_count = match info_dict.get(b"pieces".as_slice()) {
         Some(BencodeValue::Bytes(pieces)) if pieces.len() % 20 == 0 => (pieces.len() / 20) as u64,
         _ => return Err("torrent pieces field is invalid".to_string()),
@@ -2149,5 +2168,187 @@ mod tests {
         );
         assert!(!link.exists());
         assert!(target.is_file());
+    }
+
+    fn encode_bencode_bytes(bytes: &[u8]) -> Vec<u8> {
+        let mut out = format!("{}:", bytes.len()).into_bytes();
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    fn encode_bencode_str(s: &str) -> Vec<u8> {
+        encode_bencode_bytes(s.as_bytes())
+    }
+
+    fn build_multifile_torrent(name: &str, files: &[(&[&str], u64)]) -> Vec<u8> {
+        let mut info = Vec::new();
+        info.push(b'd');
+        info.extend_from_slice(&encode_bencode_str("files"));
+        info.push(b'l');
+        for (parts, len) in files {
+            info.push(b'd');
+            info.extend_from_slice(&encode_bencode_str("length"));
+            info.extend_from_slice(format!("i{len}e").as_bytes());
+            info.extend_from_slice(&encode_bencode_str("path"));
+            info.push(b'l');
+            for part in *parts {
+                info.extend_from_slice(&encode_bencode_str(part));
+            }
+            info.push(b'e');
+            info.push(b'e');
+        }
+        info.push(b'e');
+        info.extend_from_slice(&encode_bencode_str("name"));
+        info.extend_from_slice(&encode_bencode_str(name));
+        info.extend_from_slice(&encode_bencode_str("piece length"));
+        info.extend_from_slice(b"i16384e");
+        info.extend_from_slice(&encode_bencode_str("pieces"));
+        info.extend_from_slice(&encode_bencode_bytes(&[0u8; 20]));
+        info.push(b'e');
+
+        let mut root = Vec::new();
+        root.push(b'd');
+        root.extend_from_slice(&encode_bencode_str("info"));
+        root.extend_from_slice(&info);
+        root.push(b'e');
+        root
+    }
+
+    #[test]
+    fn parse_info_rejects_case_insensitive_and_file_dir_prefix_collisions() {
+        let case_colliding = build_multifile_torrent(
+            "bundle",
+            &[(&["Readme.txt"], 10), (&["readme.txt"], 20)],
+        );
+        assert!(
+            parse_torrent_bytes(&case_colliding).is_err(),
+            "case-colliding paths must be rejected"
+        );
+
+        let prefix_colliding = build_multifile_torrent(
+            "bundle",
+            &[(&["a"], 10), (&["a", "b.txt"], 20)],
+        );
+        assert!(
+            parse_torrent_bytes(&prefix_colliding).is_err(),
+            "file/directory prefix collision (file before dir) must be rejected"
+        );
+
+        let reverse_prefix_colliding = build_multifile_torrent(
+            "bundle",
+            &[(&["a", "b.txt"], 20), (&["A"], 10)],
+        );
+        assert!(
+            parse_torrent_bytes(&reverse_prefix_colliding).is_err(),
+            "file/directory prefix collision (dir before file, case-insensitive) must be rejected"
+        );
+    }
+
+    #[test]
+    fn prop_parse_info_never_accepts_colliding_paths() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let tokens = ["a", "A", "b", "B", "file.txt", "FILE.TXT", "dir", "sub"];
+        for _ in 0..500 {
+            let count = (next_u64() % 4 + 2) as usize;
+            let mut owned_parts: Vec<Vec<String>> = Vec::with_capacity(count);
+            for _ in 0..count {
+                let depth = (next_u64() % 3 + 1) as usize;
+                let mut parts = Vec::with_capacity(depth);
+                for _ in 0..depth {
+                    let idx = (next_u64() as usize) % tokens.len();
+                    parts.push(tokens[idx].to_string());
+                }
+                owned_parts.push(parts);
+            }
+            let refs: Vec<Vec<&str>> = owned_parts
+                .iter()
+                .map(|p| p.iter().map(String::as_str).collect())
+                .collect();
+            let spec: Vec<(&[&str], u64)> = refs
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.as_slice(), (i as u64 + 1) * 100))
+                .collect();
+            let bytes = build_multifile_torrent("prop-bundle", &spec);
+            if let Ok(parsed) = parse_torrent_bytes(&bytes) {
+                let mut lower_files = HashSet::new();
+                let mut lower_dirs = HashSet::new();
+                for f in &parsed.files {
+                    let lower = f.path.to_ascii_lowercase();
+                    assert!(
+                        lower_files.insert(lower.clone()),
+                        "duplicate case-insensitive path accepted: {lower}"
+                    );
+                    let parts: Vec<&str> = lower.split('/').collect();
+                    for end in 1..parts.len() {
+                        lower_dirs.insert(parts[..end].join("/"));
+                    }
+                }
+                for f in &lower_files {
+                    assert!(
+                        !lower_dirs.contains(f),
+                        "file/dir prefix collision accepted: {f}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_parse_torrent_bytes_never_panics_and_enforces_invariants() {
+        let mut seed: u64 = 0x94d0_49bb_1331_11eb;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let valid_base = build_multifile_torrent(
+            "base",
+            &[(&["dir", "one.bin"], 1024), (&["two.bin"], 2048)],
+        );
+        // Explicitly test piece length == 0 rejection.
+        let mut zero_piece_len = valid_base.clone();
+        if let Some(pos) = zero_piece_len
+            .windows(b"12:piece lengthi16384e".len())
+            .position(|w| w == b"12:piece lengthi16384e")
+        {
+            let mut mutated = Vec::new();
+            mutated.extend_from_slice(&zero_piece_len[..pos]);
+            mutated.extend_from_slice(b"12:piece lengthi0e");
+            mutated.extend_from_slice(&zero_piece_len[pos + b"12:piece lengthi16384e".len()..]);
+            zero_piece_len = mutated;
+        }
+        assert!(torrent_details_from_bytes(&zero_piece_len).is_err());
+
+        for trial in 0..500 {
+            let mut buf = if trial % 2 == 0 {
+                valid_base.clone()
+            } else {
+                let len = (next_u64() % 256) as usize;
+                (0..len).map(|_| (next_u64() & 0xff) as u8).collect()
+            };
+            if !buf.is_empty() && trial % 2 == 0 {
+                let flips = (next_u64() % 4 + 1) as usize;
+                for _ in 0..flips {
+                    let idx = (next_u64() as usize) % buf.len();
+                    buf[idx] ^= ((next_u64() & 0xff) as u8).max(1);
+                }
+            }
+            if let Ok(parsed) = parse_torrent_bytes(&buf) {
+                let summed: u64 = parsed.files.iter().map(|f| f.length).sum();
+                assert_eq!(parsed.total_bytes, summed);
+                let mut seen = HashSet::new();
+                for f in &parsed.files {
+                    assert!(seen.insert(f.path.to_ascii_lowercase()));
+                }
+            }
+        }
     }
 }

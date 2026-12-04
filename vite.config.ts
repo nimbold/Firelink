@@ -16,6 +16,7 @@ const buildId = (() => {
   // sharing the same HEAD or having no Git metadata at all.
   const configured = process.env.VITE_BUILD_ID?.trim();
   if (configured) return configured;
+  if (process.env.VITEST) return 'vitest';
 
   const projectRoot = process.cwd();
   const inputRoots = [

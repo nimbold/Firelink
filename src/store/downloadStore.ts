@@ -765,12 +765,23 @@ const startDownloadListeners = async () => {
           return;
         }
       } else {
-        if (payload.lifecycleGeneration !== undefined
-          && !progressState.setAria2LifecycleGeneration(
+        if (payload.lifecycleGeneration !== undefined) {
+          const currentGeneration = currentDownloadLifecycleGeneration(payload.id);
+          if (BigInt(payload.lifecycleGeneration) < BigInt(currentGeneration)) {
+            const pauseTransitionPending = current.status === 'paused'
+              || downloadControlIntentFor(payload.id) === 'pause';
+            const isPriorPauseLifecycle = currentGeneration !== '0'
+              && payload.lifecycleGeneration === (BigInt(currentGeneration) - 1n).toString()
+              && pauseTransitionPending
+              && (status === 'paused' || status === 'completed' || status === 'failed');
+            if (!isPriorPauseLifecycle) return;
+          }
+          if (!progressState.setAria2LifecycleGeneration(
             payload.id,
             payload.lifecycleGeneration,
           )) {
-          return;
+            return;
+          }
         }
         const owner = payload.gid !== undefined
           && payload.lifecycleGeneration !== undefined

@@ -29,7 +29,7 @@ pub(crate) struct MetadataProbeSchedule {
     pub poll_interval: Duration,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) async fn run_metadata_probe<C: RpcClient + 'static>(
     client: Arc<C>,
     source: &str,

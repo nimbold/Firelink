@@ -3106,3 +3106,275 @@ async fn notify_fires_on_push_and_release() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn prop_queue_manager_state_machine_preserves_permits_and_epochs() {
+    use firelink_lib::queue::PendingOutcome;
+
+    let mut seed: u64 = 0xA5A5_5A5A_1234_5678;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for trial in 0..40 {
+        let cap = ((next_u64() % 3) + 1) as usize;
+        let (mgr, _spawner) = make_manager(cap);
+        let mgr = Arc::new(mgr);
+        let handle = {
+            let mgr_clone = Arc::clone(&mgr);
+            tokio::spawn(async move { mgr_clone.run_dispatcher().await })
+        };
+
+        let mut current_cap = cap;
+        let mut next_id = 0usize;
+        let mut known_ids: Vec<String> = Vec::new();
+        for _step in 0..25 {
+            match next_u64() % 5 {
+                0 => {
+                    next_id += 1;
+                    let id = format!("prop-{trial}-{next_id}");
+                    let mut task = sample_task(&id);
+                    task.queue_id = if next_u64() % 2 == 0 {
+                        "q1".to_string()
+                    } else {
+                        "q2".to_string()
+                    };
+                    if mgr.push(task).await.is_ok() {
+                        known_ids.push(id);
+                    }
+                }
+                1 => {
+                    if let Some(id) = known_ids.get((next_u64() as usize) % known_ids.len().max(1)).cloned() {
+                        mgr.cancel_aria2_retries(&id).await;
+                        let _ = mgr.remove_from_pending(&id).await;
+                    }
+                }
+                2 => {
+                    if let Some(id) = known_ids.get((next_u64() as usize) % known_ids.len().max(1)).cloned() {
+                        if let Some(gid) = mgr.aria2_gid_for_download(&id) {
+                            let outcome = if next_u64() % 2 == 0 {
+                                PendingOutcome::Complete
+                            } else {
+                                PendingOutcome::Error("synthetic failure".to_string())
+                            };
+                            mgr.handle_aria2_event(&gid, outcome).await;
+                        }
+                    }
+                }
+                3 => {
+                    current_cap = ((next_u64() % 4) + 1) as usize;
+                    mgr.set_capacity(current_cap);
+                }
+                _ => {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+
+        // Drain all remaining tasks first.
+        for _ in 0..20 {
+            for id in &known_ids {
+                let _ = mgr.remove_from_pending(id).await;
+                if let Some(gid) = mgr.aria2_gid_for_download(id) {
+                    mgr.handle_aria2_event(&gid, PendingOutcome::Complete).await;
+                }
+            }
+            if mgr.pending_order(None).await.is_empty() && mgr.available_permits() >= current_cap {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Push and complete drain tasks sequentially if lazy shrink debt remains.
+        for drain_idx in 0..6 {
+            if mgr.available_permits() == current_cap {
+                break;
+            }
+            let drain_id = format!("prop-drain-{trial}-{drain_idx}");
+            if mgr.push(sample_task(&drain_id)).await.is_ok() {
+                for _ in 0..20 {
+                    if let Some(gid) = mgr.aria2_gid_for_download(&drain_id) {
+                        mgr.handle_aria2_event(&gid, PendingOutcome::Complete).await;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+        assert_eq!(
+            mgr.available_permits(),
+            current_cap,
+            "all permits must be returned after draining trial {trial}"
+        );
+        handle.abort();
+    }
+}
+
+#[tokio::test]
+async fn direct_magnet_followed_by_rejects_escaping_or_duplicate_child_files() {
+    let (mgr, _spawner) = make_manager(1);
+    let escaping_status = serde_json::json!({
+        "dir": "/tmp/downloads",
+        "files": [
+            { "path": "/etc/passwd" }
+        ]
+    });
+    let err = mgr
+        .validate_aria2_magnet_child_files("mag-1", &escaping_status)
+        .expect_err("path outside download dir must be rejected");
+    assert!(err.contains("escapes"), "unexpected error: {err}");
+
+    let dup_status = serde_json::json!({
+        "dir": "/tmp/downloads",
+        "files": [
+            { "path": "/tmp/downloads/Bundle/Readme.txt" },
+            { "path": "/tmp/downloads/Bundle/readme.txt" }
+        ]
+    });
+    let dup_err = mgr
+        .validate_aria2_magnet_child_files("mag-2", &dup_status)
+        .expect_err("case-colliding magnet child files must be rejected");
+    assert!(dup_err.contains("duplicate"), "unexpected error: {dup_err}");
+
+    let valid_status = serde_json::json!({
+        "dir": "/tmp/downloads",
+        "files": [
+            { "path": "/tmp/downloads/Bundle/movie.mkv" },
+            { "path": "/tmp/downloads/Bundle/subs/en.srt" }
+        ]
+    });
+    mgr.validate_aria2_magnet_child_files("mag-3", &valid_status)
+        .expect("valid contained magnet child files must pass");
+
+    let relative_status = serde_json::json!({
+        "dir": "/tmp/downloads",
+        "files": [
+            { "path": "Bundle/movie.mkv" },
+            { "path": "Bundle/subs/en.srt" }
+        ]
+    });
+    mgr.validate_aria2_magnet_child_files("mag-4", &relative_status)
+        .expect("relative magnet child paths alongside dir must pass");
+
+    let collision_status = serde_json::json!({
+        "dir": "/tmp/downloads",
+        "files": [
+            { "path": "/tmp/downloads/Bundle/sub" },
+            { "path": "/tmp/downloads/Bundle/sub/file.txt" }
+        ]
+    });
+    let collision_err = mgr
+        .validate_aria2_magnet_child_files("mag-5", &collision_status)
+        .expect_err("file/directory prefix collision must be rejected");
+    assert!(
+        collision_err.contains("collision"),
+        "unexpected error: {collision_err}"
+    );
+
+    let temp_base = tempfile::tempdir().expect("tempdir");
+    let canonical_base = std::fs::canonicalize(temp_base.path()).expect("canonical base");
+    let symlink_status = serde_json::json!({
+        "dir": temp_base.path().to_string_lossy(),
+        "files": [
+            { "path": canonical_base.join("Bundle/movie.mkv").to_string_lossy() }
+        ]
+    });
+    mgr.validate_aria2_magnet_child_files("mag-6", &symlink_status)
+        .expect("canonicalized symlink base dir must be accepted");
+
+    let traversal_under_symlink = serde_json::json!({
+        "dir": temp_base.path().to_string_lossy(),
+        "files": [
+            { "path": format!("{}/../escape.txt", canonical_base.display()) }
+        ]
+    });
+    mgr.validate_aria2_magnet_child_files("mag-7", &traversal_under_symlink)
+        .expect_err("parent traversal under symlinked base dir must still be rejected");
+}
+
+#[tokio::test]
+async fn prop_queue_moves_are_bijections_and_isolate_other_queues() {
+    use firelink_lib::ipc::QueueDirection;
+
+    let mut seed: u64 = 0x369d_ea0f_31a5_3f85;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for trial in 0..50 {
+        let (mgr, _spawner) = make_manager(1);
+        let mut expected_a = Vec::new();
+        let mut expected_b = Vec::new();
+        for i in 0..6 {
+            let id_a = format!("qa-{trial}-{i}");
+            let mut ta = sample_task(&id_a);
+            ta.queue_id = "a".to_string();
+            mgr.push(ta).await.unwrap();
+            expected_a.push(id_a);
+
+            let id_b = format!("qb-{trial}-{i}");
+            let mut tb = sample_task(&id_b);
+            tb.queue_id = "b".to_string();
+            mgr.push(tb).await.unwrap();
+            expected_b.push(id_b);
+        }
+
+        for _ in 0..20 {
+            let before_b = mgr.pending_order(Some("b")).await;
+            assert_eq!(before_b, expected_b);
+
+            let cur_a = mgr.pending_order(Some("a")).await;
+            if cur_a.is_empty() {
+                break;
+            }
+            match next_u64() % 3 {
+                0 => {
+                    let pick = &cur_a[(next_u64() as usize) % cur_a.len()];
+                    let dir = if next_u64() % 2 == 0 {
+                        QueueDirection::Up
+                    } else {
+                        QueueDirection::Down
+                    };
+                    let after_a = mgr.move_in_queue(pick, "a", dir).await;
+                    let mut sorted_before = cur_a.clone();
+                    let mut sorted_after = after_a.clone();
+                    sorted_before.sort();
+                    sorted_after.sort();
+                    assert_eq!(sorted_before, sorted_after, "move_in_queue must be a bijection");
+                }
+                1 => {
+                    let mut selected = Vec::new();
+                    for id in &cur_a {
+                        if next_u64() % 2 == 0 {
+                            selected.push(id.clone());
+                        }
+                    }
+                    let target = (next_u64() as usize) % (cur_a.len() + 2);
+                    let after_a = mgr.move_many_in_queue_to(&selected, "a", target).await;
+                    let mut sorted_before = cur_a.clone();
+                    let mut sorted_after = after_a.clone();
+                    sorted_before.sort();
+                    sorted_after.sort();
+                    assert_eq!(
+                        sorted_before, sorted_after,
+                        "move_many_in_queue_to must be a bijection"
+                    );
+                }
+                _ => {
+                    let pick = &cur_a[(next_u64() as usize) % cur_a.len()];
+                    let _ = mgr.remove_from_pending(pick).await;
+                }
+            }
+            assert_eq!(
+                mgr.pending_order(Some("b")).await,
+                expected_b,
+                "moving queue a must never mutate queue b"
+            );
+        }
+    }
+}

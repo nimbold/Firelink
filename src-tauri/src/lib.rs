@@ -1863,6 +1863,14 @@ async fn collect_media_processing_artifact_paths<R: tauri::Runtime>(
         .and_then(|name| name.to_str())
         .unwrap_or(base_name);
 
+    let sibling_owned_paths =
+        crate::download_ownership::sibling_owned_paths_in_dir(app_handle, parent, out_path);
+    let has_same_stem_sibling = sibling_owned_paths.iter().any(|sib| {
+        sib.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|sib_stem| strip_filename_prefix(sib_stem, base_stem) == Some(""))
+    });
+
     let mut entries = match tokio::fs::read_dir(parent).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1881,9 +1889,20 @@ async fn collect_media_processing_artifact_paths<R: tauri::Runtime>(
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if is_media_artifact_name(name, base_name, base_stem) {
-            artifacts.push(path);
+        if !is_media_artifact_name(name, base_name, base_stem) {
+            continue;
         }
+        let matched_exact_primary = strip_filename_prefix(name, base_name).is_some_and(|suffix| {
+            base_name != base_stem
+                || matches!(
+                    suffix.to_ascii_lowercase().as_str(),
+                    ".part" | ".ytdl" | ".temp" | ".tmp"
+                )
+        });
+        if !matched_exact_primary && has_same_stem_sibling {
+            continue;
+        }
+        artifacts.push(path);
     }
     Ok(artifacts)
 }
@@ -2057,8 +2076,10 @@ fn is_media_artifact_name(name: &str, base_name: &str, base_stem: &str) -> bool 
 
     for marker in [".part", ".ytdl", ".temp", ".tmp"] {
         if let Some(extension) = suffix.strip_suffix(marker) {
-            if is_known_media_extension(extension.strip_prefix('.').unwrap_or(extension)) {
-                return true;
+            if let Some(extension) = extension.strip_prefix('.') {
+                if is_known_media_extension(extension) {
+                    return true;
+                }
             }
         }
     }
@@ -4050,45 +4071,6 @@ async fn fetch_media_metadata_uncached(
     }
 }
 
-#[tauri::command]
-async fn test_ytdlp(caller: tauri::WebviewWindow, app_handle: tauri::AppHandle) -> Result<String, String> {
-    properties_window::ensure_main_window(&caller)?;
-    let (version, error, _) = run_sidecar_version(&app_handle, "yt-dlp", &["--version"]).await;
-    match (version, error) {
-        (Some(version), None) => Ok(version),
-        (_, Some(error)) => Err(error),
-        _ => Err("yt-dlp returned no version output".to_string()),
-    }
-}
-
-#[tauri::command]
-async fn test_ffmpeg(caller: tauri::WebviewWindow, app_handle: tauri::AppHandle) -> Result<String, String> {
-    properties_window::ensure_main_window(&caller)?;
-    let (version, error, _) = run_sidecar_version(&app_handle, "ffmpeg", &["-version"]).await;
-    version
-        .as_deref()
-        .and_then(parse_ffmpeg_version)
-        .ok_or_else(|| error.unwrap_or_else(|| "ffmpeg returned no version output".to_string()))
-}
-
-#[tauri::command]
-async fn test_deno(caller: tauri::WebviewWindow, app_handle: tauri::AppHandle) -> Result<String, String> {
-    properties_window::ensure_main_window(&caller)?;
-    let (version, error, _) = run_sidecar_version(&app_handle, "deno", &["--version"]).await;
-    if let Some(text) = version {
-        let re = regex::Regex::new(r"deno\s+(\d+\.\d+\.\d+)").unwrap();
-        let clean = re
-            .captures(&text)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str())
-            .unwrap_or(&text)
-            .to_string();
-        Ok(clean)
-    } else {
-        Err(error.unwrap_or_else(|| "deno returned no version output".to_string()))
-    }
-}
-
 pub(crate) fn is_safe_path<R: tauri::Runtime>(path: &std::path::Path, app_handle: &tauri::AppHandle<R>) -> bool {
     if !path.is_absolute()
         || path.components().any(|component| {
@@ -5731,12 +5713,6 @@ pub struct EngineStatusItem {
     has_python_framework: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
-#[ts(export, export_to = "../../src/bindings/")]
-pub struct EngineStatusResult {
-    pub engines: Vec<EngineStatusItem>,
-}
-
 pub(crate) fn resolve_path<R: tauri::Runtime>(path: &str, app_handle: &tauri::AppHandle<R>) -> std::path::PathBuf {
     use tauri::Manager;
     let mut resolved = std::path::PathBuf::from(path);
@@ -6141,45 +6117,7 @@ impl crate::torrent_probe::RpcClient for Aria2RpcClient {
     }
 }
 
-#[tauri::command]
-async fn test_aria2c(
-    caller: tauri::WebviewWindow,
-    app_handle: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-) -> Result<String, String> {
-    properties_window::ensure_main_window(&caller)?;
-    let guard = app_handle.state::<Aria2DaemonGuard>();
-    let startup_err = guard
-        .startup_error
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    if let Some(err) = startup_err {
-        return Err(format!("aria2 daemon unavailable: {err}"));
-    }
-
-    let port = state.aria2_port.load(std::sync::atomic::Ordering::Acquire);
-    if port == 0 {
-        return Err("aria2 daemon is not ready".to_string());
-    }
-
-    let result = rpc_call(
-        port,
-        &state.aria2_secret,
-        "aria2.getVersion",
-        serde_json::json!([]),
-    )
-    .await
-    .map_err(|error| format!("aria2 daemon unavailable: {error}"))?;
-
-    result
-        .get("version")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| "aria2 returned an invalid version response".to_string())
-}
-
-// ── get_engine_status: Structured engine status ──────────────
+// ── Engine status helpers ─────────────────────────────────────
 
 async fn run_sidecar_version(
     app_handle: &tauri::AppHandle,
@@ -6692,28 +6630,6 @@ async fn check_deno(app_handle: &tauri::AppHandle) -> EngineStatusItem {
         has_internal_dir: None,
         has_python_framework: None,
     }
-}
-
-#[tauri::command]
-async fn get_engine_status(
-    caller: tauri::WebviewWindow,
-    app_handle: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-) -> Result<EngineStatusResult, String> {
-    properties_window::ensure_main_window(&caller)?;
-    let port = state.aria2_port.load(std::sync::atomic::Ordering::Relaxed);
-    let secret = state.aria2_secret.clone();
-
-    let (aria2, ytdlp, ffmpeg, deno) = tokio::join!(
-        check_aria2(&app_handle, port, &secret),
-        check_ytdlp(&app_handle),
-        check_ffmpeg(&app_handle),
-        check_deno(&app_handle),
-    );
-
-    Ok(EngineStatusResult {
-        engines: vec![aria2, ytdlp, ffmpeg, deno],
-    })
 }
 
 #[tauri::command]
@@ -7547,6 +7463,9 @@ async fn pause_download(
     properties_window::ensure_main_window(&caller)?;
     log::info!("pause_download called for id: {}", id);
 
+    let Some(_terminal_work) = state.shutdown_terminal_barrier.enter().await else {
+        return Err("Firelink is preparing to exit".to_string());
+    };
     let Some(_aria2_handoff_guard) = state.queue_manager.try_begin_aria2_handoff() else {
         return Err("Firelink is preparing to exit".to_string());
     };
@@ -7637,7 +7556,7 @@ async fn pause_download(
                             state.queue_manager.clear_aria2_allocation(&id).await;
                             state
                                 .queue_manager
-                                .apply_completion_locked_with_progress(
+                                .apply_completion_locked_with_progress_unfenced(
                                     &id,
                                     crate::queue::PendingOutcome::Complete,
                                     progress.or(status_progress.clone()),
@@ -7652,7 +7571,7 @@ async fn pause_download(
                             );
                             state
                                 .queue_manager
-                                .apply_completion_locked_with_progress(
+                                .apply_completion_locked_with_progress_unfenced(
                                     &id,
                                     crate::queue::PendingOutcome::Error(terminal_error.clone()),
                                     progress.or(status_progress.clone()),
@@ -7713,7 +7632,7 @@ async fn pause_download(
                 );
                 state
                     .queue_manager
-                    .apply_completion_locked_with_progress(
+                    .apply_completion_locked_with_progress_unfenced(
                         &id,
                         crate::queue::PendingOutcome::Complete,
                         status_progress.clone(),
@@ -8032,6 +7951,14 @@ async fn resume_download(
                 if permit_candidate.is_none() && !had_permit {
                     return;
                 }
+                let Ok(_terminal_work) = queue_manager.enter_shutdown_terminal_work().await else {
+                    if permit_candidate.is_some() {
+                        queue_manager
+                            .release_aria2_permit_candidate(&id_clone, lifecycle_generation)
+                            .await;
+                    }
+                    return;
+                };
                 let _control_guard = queue_manager.acquire_aria2_control(&id_clone).await;
                 let current_epoch = queue_manager
                     .is_aria2_control_epoch_current(&id_clone, control_epoch)
@@ -8176,7 +8103,7 @@ async fn resume_download(
                                 gid_clone
                             );
                             queue_manager
-                                .apply_completion_locked_with_progress(
+                                .apply_completion_locked_with_progress_unfenced(
                                     &id_clone,
                                     crate::queue::PendingOutcome::Complete,
                                     progress,
@@ -8219,7 +8146,7 @@ async fn resume_download(
                                 "{unpause_error}; daemon reports gid {gid_clone} as {status}"
                             );
                             queue_manager
-                                .apply_completion_locked_with_progress(
+                                .apply_completion_locked_with_progress_unfenced(
                                     &id_clone,
                                     crate::queue::PendingOutcome::Error(terminal_error),
                                     progress,
@@ -8300,7 +8227,7 @@ async fn resume_download(
                             return;
                         }
                         queue_manager
-                            .apply_completion_locked_with_progress(
+                            .apply_completion_locked_with_progress_unfenced(
                                 &id_clone,
                                 crate::queue::PendingOutcome::Complete,
                                 status_after_unpause_progress,
@@ -8313,7 +8240,7 @@ async fn resume_download(
                             "aria2 resume left gid {gid_clone} in terminal state {status_after_unpause}"
                         );
                         queue_manager
-                            .apply_completion_locked_with_progress(
+                            .apply_completion_locked_with_progress_unfenced(
                                 &id_clone,
                                 crate::queue::PendingOutcome::Error(terminal_error),
                                 status_after_unpause_progress,
@@ -8401,8 +8328,8 @@ async fn resume_download(
                 .registered_lifecycle_generation(&id)
                 .await
                 .unwrap_or_default();
-            drop(control_guard);
             state.queue_manager.allow_aria2_retries(&id).await;
+            drop(control_guard);
             let queue_manager = state.queue_manager.clone();
             let id_clone = id.clone();
             let gid_clone = gid.clone();
@@ -8429,6 +8356,14 @@ async fn resume_download(
                     return;
                 }
 
+                let Ok(_terminal_work) = queue_manager.enter_shutdown_terminal_work().await else {
+                    if permit_candidate.is_some() {
+                        queue_manager
+                            .release_aria2_permit_candidate(&id_clone, lifecycle_generation)
+                            .await;
+                    }
+                    return;
+                };
                 let _control_guard = queue_manager.acquire_aria2_control(&id_clone).await;
                 let still_current = queue_manager.is_registered(&id_clone).await
                     && !queue_manager.is_aria2_retry_cancelled(&id_clone).await
@@ -8512,13 +8447,13 @@ async fn resume_download(
                 );
                 return Ok(true);
             }
-            drop(control_guard);
             state.queue_manager.next_aria2_control_epoch(&id).await;
             state.queue_manager.cancel_aria2_retries(&id).await;
             state.queue_manager.clear_aria2_retry_state(&id).await;
             state.queue_manager.forget_aria2_gid(&id).await;
             state.queue_manager.release_permit(&id).await;
             state.queue_manager.release_registered_id(&id).await;
+            drop(control_guard);
             log::info!(
                 "aria2 resume [{}]: gid {} is {}; re-enqueue is permitted",
                 id,
@@ -17076,49 +17011,76 @@ async fn log_files(app_handle: &tauri::AppHandle) -> Result<Vec<std::path::PathB
 }
 
 pub(crate) fn redact_sensitive_text(line: &str) -> String {
+    use std::borrow::Cow;
     use std::sync::OnceLock;
+    if !line.contains(':') && !line.contains('=') {
+        return line.to_string();
+    }
     static SECRET: OnceLock<regex::Regex> = OnceLock::new();
     static QUOTED_SECRET: OnceLock<regex::Regex> = OnceLock::new();
     static COOKIE_HEADER: OnceLock<regex::Regex> = OnceLock::new();
     static QUERY: OnceLock<regex::Regex> = OnceLock::new();
     static USERINFO: OnceLock<regex::Regex> = OnceLock::new();
     static FRAGMENT: OnceLock<regex::Regex> = OnceLock::new();
+
+    let mut redacted: Cow<'_, str> = Cow::Borrowed(line);
+    if redacted.contains("://") {
+        let query = QUERY.get_or_init(|| {
+            regex::Regex::new(r#"([A-Za-z][A-Za-z0-9+.-]*://[^\s?\"'<>},\]]+)\?[^\s\"'<>},\]]+"#)
+                .expect("valid URL query redaction regex")
+        });
+        let fragment = FRAGMENT.get_or_init(|| {
+            regex::Regex::new(r"([A-Za-z][A-Za-z0-9+.-]*://[^\s?#]+)#\S+")
+                .expect("valid URL fragment redaction regex")
+        });
+        let userinfo = USERINFO.get_or_init(|| {
+            regex::Regex::new(r"(?i)([A-Za-z][A-Za-z0-9+.-]*://)[^@\s/?#]+@")
+                .expect("valid URL userinfo redaction regex")
+        });
+        if let Cow::Owned(next) = query.replace_all(&redacted, "$1?[redacted]") {
+            redacted = Cow::Owned(next);
+        }
+        if let Cow::Owned(next) = fragment.replace_all(&redacted, "$1#[redacted]") {
+            redacted = Cow::Owned(next);
+        }
+        if let Cow::Owned(next) = userinfo.replace_all(&redacted, "$1[redacted]@") {
+            redacted = Cow::Owned(next);
+        }
+    }
+    if redacted
+        .as_bytes()
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"cookie"))
+    {
+        let cookie_header = COOKIE_HEADER.get_or_init(|| {
+            regex::Regex::new(r"(?i)((?:set-)?cookie2?)\s*[:=]\s*[^\r\n]+")
+                .expect("valid cookie header redaction regex")
+        });
+        if let Cow::Owned(next) = cookie_header.replace_all(&redacted, "$1: [redacted]") {
+            redacted = Cow::Owned(next);
+        }
+    }
+    if redacted.contains('"') || redacted.contains('\'') {
+        let quoted_secret = QUOTED_SECRET.get_or_init(|| {
+            regex::Regex::new(
+                r#"(?i)(["'])(authorization|proxy-authorization|cookie2|cookie|set-cookie2|set-cookie|password|passwd|auth|token|secret|credential|key|pairing[-_ ]?token|api[-_ ]?key|access[-_ ]?token|auth[-_ ]?token|signature|session)(["'])(\s*[:=]\s*)["'][^"\r\n,;]*["']"#,
+            )
+            .expect("valid quoted secret redaction regex")
+        });
+        if let Cow::Owned(next) = quoted_secret.replace_all(&redacted, "$1$2$3$4[redacted]") {
+            redacted = Cow::Owned(next);
+        }
+    }
     let secret = SECRET.get_or_init(|| {
         regex::Regex::new(
             r"(?i)(authorization|proxy-authorization|cookie2|cookie|set-cookie2|set-cookie|password|passwd|auth|token|secret|credential|key|pairing[-_ ]?token|api[-_ ]?key|access[-_ ]?token|auth[-_ ]?token|signature|session)\s*[:=]\s*([^\r\n,;]+)",
         )
             .expect("valid secret redaction regex")
     });
-    let quoted_secret = QUOTED_SECRET.get_or_init(|| {
-        regex::Regex::new(
-            r#"(?i)(["'])(authorization|proxy-authorization|cookie2|cookie|set-cookie2|set-cookie|password|passwd|auth|token|secret|credential|key|pairing[-_ ]?token|api[-_ ]?key|access[-_ ]?token|auth[-_ ]?token|signature|session)(["'])(\s*[:=]\s*)["'][^"\r\n,;]*["']"#,
-        )
-        .expect("valid quoted secret redaction regex")
-    });
-    let cookie_header = COOKIE_HEADER.get_or_init(|| {
-        regex::Regex::new(r"(?i)((?:set-)?cookie2?)\s*[:=]\s*[^\r\n]+")
-            .expect("valid cookie header redaction regex")
-    });
-    let query = QUERY.get_or_init(|| {
-        regex::Regex::new(r#"([A-Za-z][A-Za-z0-9+.-]*://[^\s?\"'<>},\]]+)\?[^\s\"'<>},\]]+"#)
-            .expect("valid URL query redaction regex")
-    });
-    let userinfo = USERINFO.get_or_init(|| {
-        regex::Regex::new(r"(?i)([A-Za-z][A-Za-z0-9+.-]*://)[^@\s/?#]+@")
-            .expect("valid URL userinfo redaction regex")
-    });
-    let fragment = FRAGMENT.get_or_init(|| {
-        regex::Regex::new(r"([A-Za-z][A-Za-z0-9+.-]*://[^\s?#]+)#\S+")
-            .expect("valid URL fragment redaction regex")
-    });
-    let redacted = query.replace_all(line, "$1?[redacted]");
-    let redacted = fragment.replace_all(&redacted, "$1#[redacted]");
-    let redacted = userinfo.replace_all(&redacted, "$1[redacted]@");
-    let redacted = cookie_header.replace_all(&redacted, "$1: [redacted]");
-    let redacted = quoted_secret.replace_all(&redacted, "$1$2$3$4[redacted]");
-    secret
-        .replace_all(&redacted, "$1=[redacted]")
-        .into_owned()
+    if let Cow::Owned(next) = secret.replace_all(&redacted, "$1=[redacted]") {
+        redacted = Cow::Owned(next);
+    }
+    redacted.into_owned()
 }
 
 fn redact_log_line(line: &str) -> String {
@@ -18639,6 +18601,62 @@ mod tests {
 
         crate::download_ownership::remove(app.handle(), "primary-owner").unwrap();
         crate::download_ownership::remove(app.handle(), "artifact-owner").unwrap();
+    }
+
+    #[tokio::test]
+    async fn extensionless_media_cleanup_preserves_same_stem_sibling_artifacts() {
+        use tauri::Manager;
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let storage_root = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let storage_layout = crate::storage::StorageLayout::resolve(
+            app.handle(),
+            crate::storage::StorageMode::Portable {
+                root: storage_root.path().to_path_buf(),
+            },
+        )
+        .unwrap();
+        app.manage(crate::db::init(&storage_layout).unwrap());
+        let download_root =
+            configure_test_download_root(app.handle(), &storage_root.path().join("downloads"));
+        let extensionless = download_root.join("video");
+        let sibling_mp3 = download_root.join("video.mp3");
+        let own_part = download_root.join("video.part");
+        let sibling_part = download_root.join("video.mp3.part");
+        std::fs::write(&extensionless, b"video").unwrap();
+        std::fs::write(&sibling_mp3, b"audio").unwrap();
+        std::fs::write(&own_part, b"own-part").unwrap();
+        std::fs::write(&sibling_part, b"sibling-part").unwrap();
+        crate::download_ownership::set_primary_path(
+            app.handle(),
+            "extensionless-owner",
+            &extensionless,
+        )
+        .unwrap();
+        crate::download_ownership::set_primary_path(app.handle(), "sibling-owner", &sibling_mp3)
+            .unwrap();
+
+        let artifacts =
+            crate::collect_media_processing_artifact_paths(&extensionless, app.handle())
+                .await
+                .expect("collect artifacts");
+        assert!(
+            artifacts
+                .iter()
+                .any(|path| crate::platform::paths_equal(path, &own_part)),
+            "own .part artifact must be collected: {artifacts:?}"
+        );
+        assert!(
+            !artifacts
+                .iter()
+                .any(|path| crate::platform::paths_equal(path, &sibling_part)),
+            "sibling .mp3.part artifact must be preserved: {artifacts:?}"
+        );
+
+        crate::download_ownership::remove(app.handle(), "extensionless-owner").unwrap();
+        crate::download_ownership::remove(app.handle(), "sibling-owner").unwrap();
     }
 
     #[tokio::test]
@@ -21613,6 +21631,162 @@ mod tests {
         assert!(!is_media_artifact_name("videography.mp4.part", "video.mp4", "video"));
         assert!(!is_media_artifact_name("video.f1-backup.tar.gz", "video.mp4", "video"));
         assert!(!is_media_artifact_name("video.f1.backup", "video.mp4", "video"));
+        assert!(!is_media_artifact_name("clipts.tmp", "clip.mp4", "clip"));
+        assert!(!is_media_artifact_name("clipmp4.part", "clip.mp4", "clip"));
+        assert!(!is_media_artifact_name("clipjpg.temp", "clip.mp4", "clip"));
+        assert!(is_media_artifact_name("clip.ts.tmp", "clip.mp4", "clip"));
+    }
+
+    #[test]
+    fn prop_is_media_artifact_name_never_matches_unseparated_stem_suffix() {
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let stems = ["clip", "video", "lecture", "track_1"];
+        let exts = ["mp4", "ts", "webm", "mp3", "jpg", "vtt", "mkv", "m4a"];
+        let markers = [".part", ".ytdl", ".temp", ".tmp"];
+        for _ in 0..1000 {
+            let stem = stems[(next_u64() as usize) % stems.len()];
+            let ext = exts[(next_u64() as usize) % exts.len()];
+            let marker = markers[(next_u64() as usize) % markers.len()];
+            let base_name = format!("{stem}.mp4");
+            let unseparated = format!("{stem}{ext}{marker}");
+            assert!(
+                !is_media_artifact_name(&unseparated, &base_name, stem),
+                "unseparated suffix {unseparated} must never match {base_name}"
+            );
+            let separated = format!("{stem}.{ext}{marker}");
+            assert!(
+                is_media_artifact_name(&separated, &base_name, stem),
+                "separated media artifact {separated} must match {base_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn prop_drain_media_output_lines_is_chunk_boundary_invariant() {
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let samples = [
+            "firelink:10|100|1024|2048|1.0s|00:05",
+            "[download]  42.5% of ~10.00MiB at 1.23MiB/s ETA 00:04",
+            "/Downloads/clip_éàü.mp4",
+            "ERROR: unable to fetch fragment 3",
+        ];
+        let seps = ["\n", "\r", "\r\n"];
+
+        for _ in 0..300 {
+            let mut stream = String::new();
+            let lines_count = (next_u64() % 6 + 1) as usize;
+            for _ in 0..lines_count {
+                stream.push_str(samples[(next_u64() as usize) % samples.len()]);
+                stream.push_str(seps[(next_u64() as usize) % seps.len()]);
+            }
+            let mut expected_buf = String::new();
+            let mut expected = drain_media_output_lines(&mut expected_buf, &stream);
+            if !expected_buf.is_empty() {
+                expected.push(expected_buf);
+            }
+
+            let mut chunk_buf = String::new();
+            let mut actual = Vec::new();
+            let mut idx = 0;
+            while idx < stream.len() {
+                let mut end = (idx + (next_u64() % 7 + 1) as usize).min(stream.len());
+                while end < stream.len() && !stream.is_char_boundary(end) {
+                    end += 1;
+                }
+                actual.extend(drain_media_output_lines(&mut chunk_buf, &stream[idx..end]));
+                idx = end;
+            }
+            if !chunk_buf.is_empty() {
+                actual.push(chunk_buf);
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn prop_parse_media_progress_line_and_aggregate_fraction_bounds() {
+        let mut seed: u64 = 0xfeed_face_cafe_beef;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for i in 0..1000 {
+            let pct = ((next_u64() % 2000) as f64) / 10.0 - 20.0;
+            let line = match next_u64() % 4 {
+                0 => format!("firelink:{}|100|{}|{}|1.0KiB/s|00:01", next_u64() % 150, next_u64() % 10000, next_u64() % 10000),
+                1 => format!("[download] {pct:.1}% of 10.00MiB (frag 3/10)"),
+                2 => format!("[download] NaN% of unknown"),
+                _ => format!("arbitrary garbage line {i} {}", next_u64()),
+            };
+            if let Some(progress) = parse_media_progress_line(&line) {
+                assert!(
+                    progress.fraction.is_finite() && (0.0..=1.0).contains(&progress.fraction),
+                    "out-of-bounds fraction {} for {line}",
+                    progress.fraction
+                );
+            }
+            let mut track = 0.0;
+            let mut last = 0.0;
+            let mut track_id = None;
+            let agg = aggregate_media_fraction_for_track(
+                2.0,
+                &mut track,
+                &mut last,
+                &mut track_id,
+                pct / 100.0,
+                Some("137"),
+            );
+            assert!(agg.is_finite() && (0.0..=1.0).contains(&agg));
+        }
+    }
+
+    #[test]
+    fn prop_redact_sensitive_text_never_leaks_credentials_or_tokens() {
+        let mut seed: u64 = 0x0f0f_f0f0_5555_aaaa;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for i in 0..500 {
+            let pass = format!("s3cr3tPass_{i}_{}", next_u64() % 9999);
+            let tok = format!("tok_{i}_{}", next_u64() % 9999);
+            let cook = format!("cook_{i}_{}", next_u64() % 9999);
+            let raw = match next_u64() % 4 {
+                0 => format!("failed GET https://alice:{pass}@cdn.example/video.mp4?token={tok}#frag_{pass}"),
+                1 => format!("Authorization: Bearer {tok}"),
+                2 => format!("Cookie: session={cook}; other=1"),
+                _ => format!("Proxy-Authorization: Basic {tok}, password={pass}"),
+            };
+            let redacted = super::redact_sensitive_text(&raw);
+            assert!(!redacted.contains(&pass), "leaked password in {redacted}");
+            assert!(!redacted.contains(&tok), "leaked token in {redacted}");
+            assert!(!redacted.contains(&cook), "leaked cookie in {redacted}");
+        }
+        let start = std::time::Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..10_000 {
+            sink += super::redact_sensitive_text("aria2 download progress 42.5% 1.2MiB/s").len();
+        }
+        eprintln!(
+            "BENCH redact_sensitive_text (10,000 plain lines, sink={sink}): {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -25787,15 +25961,10 @@ pub fn run() {
     // argument extraction for every command. A single 1.4-era table was large
     // enough to overflow the Windows main-thread stack on the first invoke.
     let engine_handler: FirelinkInvokeHandler = Box::new(tauri::generate_handler![
-        get_engine_status,
         get_aria2_engine_status,
         get_ytdlp_engine_status,
         get_ffmpeg_engine_status,
         get_deno_engine_status,
-        test_ytdlp,
-        test_aria2c,
-        test_ffmpeg,
-        test_deno,
     ]);
     let media_startup_handler: FirelinkInvokeHandler = Box::new(tauri::generate_handler![
         pause_download,
@@ -25958,15 +26127,10 @@ pub fn run() {
         .invoke_handler(move |invoke| {
             let command = invoke.message.command().to_owned();
             match command.as_str() {
-                "get_engine_status"
-                | "get_aria2_engine_status"
+                "get_aria2_engine_status"
                 | "get_ytdlp_engine_status"
                 | "get_ffmpeg_engine_status"
-                | "get_deno_engine_status"
-                | "test_ytdlp"
-                | "test_aria2c"
-                | "test_ffmpeg"
-                | "test_deno" => engine_handler(invoke),
+                | "get_deno_engine_status" => engine_handler(invoke),
                 "pause_download"
                 | "resume_download"
                 | "fetch_metadata"

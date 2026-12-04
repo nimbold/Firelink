@@ -226,6 +226,11 @@ impl NetworkRoute {
             Self::Inherited => Ok(None),
             Self::Direct => Ok(Some(String::new())),
             Self::Proxy(value) => {
+                if value.chars().any(char::is_control) {
+                    return Err(
+                        "invalid Aria2 proxy URL: control characters are not allowed".to_string(),
+                    );
+                }
                 let parsed = Url::parse(value).map_err(|error| {
                     crate::redact_sensitive_text(&format!("invalid Aria2 proxy URL: {error}"))
                 })?;
@@ -715,5 +720,37 @@ mod tests {
             ),
             Err("credentials are not allowed".to_string())
         );
+    }
+
+    #[test]
+    fn prop_aria2_proxy_value_rejects_socks_and_control_chars() {
+        let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let bad_schemes = ["socks", "socks4", "socks4a", "socks5", "socks5h", "SOCKS5", "file", "javascript"];
+        let good_schemes = ["http", "https", "ftp"];
+        for i in 0..500 {
+            let host = format!("proxy{}.example:{}", i % 17, 1080 + (i % 500));
+            let bad = format!("{}://{host}", bad_schemes[(next_u64() as usize) % bad_schemes.len()]);
+            assert!(
+                NetworkRoute::from_proxy(Some(&bad)).aria2_proxy_value().is_err(),
+                "must reject non-http/socks proxy {bad}"
+            );
+            let good_scheme = good_schemes[(next_u64() as usize) % good_schemes.len()];
+            let crlf = format!("{good_scheme}://{host}/\r\nX-Injected: 1");
+            assert!(
+                NetworkRoute::from_proxy(Some(&crlf)).aria2_proxy_value().is_err(),
+                "must reject control chars in {crlf:?}"
+            );
+            let valid = format!("{good_scheme}://{host}");
+            assert_eq!(
+                NetworkRoute::from_proxy(Some(&valid)).aria2_proxy_value().unwrap(),
+                Some(valid)
+            );
+        }
     }
 }
