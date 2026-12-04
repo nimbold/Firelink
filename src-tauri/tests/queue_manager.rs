@@ -3174,35 +3174,46 @@ async fn prop_queue_manager_state_machine_preserves_permits_and_epochs() {
             }
         }
 
-        // Drain all remaining tasks first.
-        for _ in 0..20 {
-            for id in &known_ids {
-                let _ = mgr.remove_from_pending(id).await;
-                if let Some(gid) = mgr.aria2_gid_for_download(id) {
-                    mgr.handle_aria2_event(&gid, PendingOutcome::Complete).await;
-                }
-            }
-            if mgr.pending_order(None).await.is_empty() && mgr.available_permits() >= current_cap {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        // Push and complete drain tasks sequentially if lazy shrink debt remains.
-        for drain_idx in 0..6 {
-            if mgr.available_permits() == current_cap {
-                break;
-            }
-            let drain_id = format!("prop-drain-{trial}-{drain_idx}");
-            if mgr.push(sample_task(&drain_id)).await.is_ok() {
-                for _ in 0..20 {
-                    if let Some(gid) = mgr.aria2_gid_for_download(&drain_id) {
+        // Lazy shrink leaves unretired slots in the semaphore. The queue
+        // can have at least current_cap free slots while a dispatch still
+        // holds a permit and has yet to publish its GID.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                for id in &known_ids {
+                    let _ = mgr.remove_from_pending(id).await;
+                    if let Some(gid) = mgr.aria2_gid_for_download(id) {
                         mgr.handle_aria2_event(&gid, PendingOutcome::Complete).await;
-                        break;
+                    }
+                }
+                if mgr.pending_order(None).await.is_empty()
+                    && mgr.available_permits() == current_cap + mgr.slots_to_retire_load()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("original tasks did not drain in trial {trial}"));
+
+        // With all original permits returned, one admission retires all
+        // remaining debt before taking a slot for the new task.
+        if mgr.slots_to_retire_load() > 0 {
+            let drain_id = format!("prop-drain-{trial}");
+            mgr.push(sample_task(&drain_id)).await.unwrap();
+            let gid = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(gid) = mgr.aria2_gid_for_download(&drain_id) {
+                        break gid;
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-            }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("drain task was not admitted in trial {trial}"));
+            mgr.handle_aria2_event(&gid, PendingOutcome::Complete).await;
         }
+        assert_eq!(mgr.slots_to_retire_load(), 0, "retirement debt in trial {trial}");
         assert_eq!(
             mgr.available_permits(),
             current_cap,
