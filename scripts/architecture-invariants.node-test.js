@@ -1,0 +1,234 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+
+const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function readRepoFile(relativePath) {
+  return fs.readFileSync(path.join(repositoryRoot, relativePath), 'utf8');
+}
+
+/**
+ * Extracts a brace-balanced `{ ... }` block starting at `openBraceIndex`,
+ * skipping quoted strings and line or block comments.
+ */
+function extractBraceBlock(source, openBraceIndex) {
+  assert.equal(source[openBraceIndex], '{', 'Expected opening brace at start index');
+  let depth = 0;
+  let i = openBraceIndex;
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === '/' && next === '/') {
+      const nl = source.indexOf('\n', i + 2);
+      i = nl === -1 ? source.length : nl + 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2);
+      i = end === -1 ? source.length : end + 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '\x60') {
+      const quote = ch;
+      i++;
+      while (i < source.length) {
+        if (source[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (source[i] === quote) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return source.slice(openBraceIndex, i + 1);
+    }
+    i++;
+  }
+  throw new Error('Unterminated brace block');
+}
+
+function findUnnegatedSigningClaims(text) {
+  const forbiddenPositiveClaims = [
+    /\bnotarized\b/gi,
+    /\bGatekeeper[- ]approved\b/gi,
+    /\bDeveloper ID signed\b/gi,
+  ];
+  const violations = [];
+  for (const pattern of forbiddenPositiveClaims) {
+    for (const match of text.matchAll(pattern)) {
+      const idx = match.index ?? 0;
+      const before = text.slice(Math.max(0, idx - 80), idx);
+      const lastBoundary = Math.max(
+        before.lastIndexOf('.'),
+        before.lastIndexOf(';'),
+        before.lastIndexOf('\n'),
+      );
+      const clausePrefix = lastBoundary >= 0 ? before.slice(lastBoundary + 1) : before;
+      if (!/\b(not|no|without|never|unnotarized|must not|do not|cannot)\b/i.test(clausePrefix)) {
+        const lineEnd = text.indexOf('\n', idx);
+        const lineStart = text.lastIndexOf('\n', idx) + 1;
+        const line = text.slice(lineStart, lineEnd === -1 ? text.length : lineEnd).trim();
+        violations.push(line);
+      }
+    }
+  }
+  return violations;
+}
+
+test('CI cargo audit gate does not use --ignore or broad audit.toml ignores', () => {
+  const ciWorkflow = readRepoFile('.github/workflows/ci.yml').replace(/\\\r?\n\s*/g, ' ');
+  const auditInvocations = [...ciWorkflow.matchAll(/\bcargo\s+audit\b[^\n]*/g)].map((m) => m[0]);
+  assert.ok(auditInvocations.length > 0, 'Expected `cargo audit` invocation in .github/workflows/ci.yml');
+  for (const invocation of auditInvocations) {
+    assert.equal(
+      /(?:^|\s)(--ignore|-i|--config)(?:\s|=|$)/.test(invocation),
+      false,
+      `CI cargo audit must not bypass advisories with --ignore/-i/--config: ${invocation}`,
+    );
+  }
+
+  for (const relAuditToml of [
+    '.cargo/audit.toml',
+    'audit.toml',
+    'src-tauri/.cargo/audit.toml',
+    'src-tauri/audit.toml',
+  ]) {
+    const auditTomlPath = path.join(repositoryRoot, relAuditToml);
+    if (!fs.existsSync(auditTomlPath)) continue;
+    const auditToml = fs.readFileSync(auditTomlPath, 'utf8');
+    assert.equal(
+      /(^|\.)\s*ignore\s*=/m.test(auditToml),
+      false,
+      `${relAuditToml} must not contain an ignore list`,
+    );
+  }
+});
+
+test('live download progress uses React/store state without imperative DOM mutation', () => {
+  for (const relativePath of ['src/components/DownloadItem.tsx', 'src/store/downloadStore.ts']) {
+    const source = readRepoFile(relativePath);
+    assert.equal(
+      /document\.(getElementById|querySelector|querySelectorAll)\s*\(/.test(source),
+      false,
+      `${relativePath} must not query DOM nodes directly for live progress updates`,
+    );
+    assert.equal(
+      /\.style\.(width\s*=|setProperty\s*\()/.test(source),
+      false,
+      `${relativePath} must not mutate element.style directly`,
+    );
+    assert.equal(
+      /\.(innerHTML|textContent)\s*=/.test(source),
+      false,
+      `${relativePath} must not assign innerHTML or textContent directly`,
+    );
+  }
+});
+
+test('browser extension captures route through Add window and strip media cookies', () => {
+  const storeSource = readRepoFile('src/store/useDownloadStore.ts');
+  const sigMatch = storeSource.match(/handleExtensionDownload:\s*async\s*\([^)]*\)\s*=>\s*\{/);
+  assert.ok(sigMatch, 'handleExtensionDownload must exist in src/store/useDownloadStore.ts');
+  const openBrace = sigMatch.index + sigMatch[0].length - 1;
+  const body = extractBraceBlock(storeSource, openBrace);
+  assert.ok(
+    body.includes('openAddModalWithUrls('),
+    'handleExtensionDownload must route captures through openAddModalWithUrls',
+  );
+  assert.ok(
+    body.includes('request.media === true') && body.includes('stripSensitiveMediaHeaders'),
+    'handleExtensionDownload must strip cookies/sensitive headers for media captures',
+  );
+  assert.equal(
+    /\b(addDownload|addDownloads|startDownload|invokeCommand)\b|\bdownloads:\s*\[/.test(body),
+    false,
+    'handleExtensionDownload must never enqueue or add intercepted URLs directly to downloads',
+  );
+});
+
+test('release and README docs do not make false code-signing or notarization claims', () => {
+  for (const relativePath of ['README.md', 'RELEASE.md']) {
+    if (!fs.existsSync(path.join(repositoryRoot, relativePath))) continue;
+    const violations = findUnnegatedSigningClaims(readRepoFile(relativePath));
+    assert.deepEqual(
+      violations,
+      [],
+      `${relativePath} contains unnegated signing claim(s): ${violations.join(' | ')}`,
+    );
+  }
+  // Self-test: a second unnegated claim after a negated claim on an earlier line must be caught.
+  const synthetic = 'macOS builds are not notarized.\nWindows builds are notarized and Gatekeeper-approved.';
+  assert.equal(findUnnegatedSigningClaims(synthetic).length, 2);
+});
+
+test('release builds never resolve bundled engines from CWD or ambient PATH', () => {
+  const enginesSource = readRepoFile('src-tauri/src/engines.rs');
+
+  const resolveMatch = enginesSource.match(/pub fn resolve_bundled_binary_path\b[\s\S]*?\)\s*->[^{]*\{/);
+  assert.ok(resolveMatch, 'resolve_bundled_binary_path must exist in src-tauri/src/engines.rs');
+  const resolveBody = extractBraceBlock(enginesSource, resolveMatch.index + resolveMatch[0].length - 1);
+  assert.equal(
+    /\bvar(?:_os)?\s*\(\s*"PATH"\s*\)/.test(resolveBody),
+    false,
+    'resolve_bundled_binary_path must never read ambient PATH',
+  );
+
+  const devCandMatch = enginesSource.match(/fn development_candidates_for_runtime\b[\s\S]*?\)\s*->[^{]*\{/);
+  assert.ok(devCandMatch, 'development_candidates_for_runtime must exist in src-tauri/src/engines.rs');
+  const devCandBody = extractBraceBlock(enginesSource, devCandMatch.index + devCandMatch[0].length - 1);
+  const nonDebugMatch = devCandBody.match(/#\[cfg\(not\(debug_assertions\)\)\]\s*\{/);
+  assert.ok(nonDebugMatch, 'development_candidates_for_runtime must have #[cfg(not(debug_assertions))] block');
+  const nonDebugBlock = extractBraceBlock(
+    devCandBody,
+    nonDebugMatch.index + nonDebugMatch[0].length - 1,
+  );
+  assert.ok(
+    nonDebugBlock.includes('Vec::new()') && !nonDebugBlock.includes('development_candidates('),
+    '#[cfg(not(debug_assertions))] branch must return Vec::new() without calling development_candidates',
+  );
+});
+
+test('AGENTS.md does not contain stale hardcoded release version snapshots', () => {
+  const agentsPath = path.join(repositoryRoot, 'AGENTS.md');
+  if (!fs.existsSync(agentsPath)) return;
+  const agentsText = fs.readFileSync(agentsPath, 'utf8');
+  const pkgVersion = JSON.parse(readRepoFile('package.json')).version;
+  for (const match of agentsText.matchAll(/\bFirelink\s+v?(\d+\.\d+\.\d+)\b/g)) {
+    assert.equal(
+      match[1],
+      pkgVersion,
+      `AGENTS.md hardcoded version ${match[1]} drifted from package.json (${pkgVersion})`,
+    );
+  }
+});
+
+test('ExtensionDownloadRequest remains an exact alias of generated ExtensionDownload binding', () => {
+  const storeSource = readRepoFile('src/store/useDownloadStore.ts');
+  assert.match(
+    storeSource,
+    /export\s+type\s+ExtensionDownloadRequest\s*=\s*ExtensionDownload\s*;/,
+    'ExtensionDownloadRequest must remain an exact alias of generated ExtensionDownload binding',
+  );
+});
+
+test('src-tauri/src/lib.rs top-level unit test module is not gated by target_os', () => {
+  const libSource = readRepoFile('src-tauri/src/lib.rs');
+  const modMatch = libSource.match(/\n((?:#\[[^\n]+\]\s*)*)mod\s+tests\s*\{/);
+  assert.ok(modMatch, 'Expected top-level mod tests in src-tauri/src/lib.rs');
+  const attrs = modMatch[1];
+  assert.equal(
+    /\btarget_os\b/.test(attrs),
+    false,
+    `src-tauri/src/lib.rs mod tests must not be gated by target_os (found: ${attrs.trim()})`,
+  );
+});
