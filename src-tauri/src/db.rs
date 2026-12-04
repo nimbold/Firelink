@@ -107,6 +107,12 @@ impl DbState {
             .map_err(|_| "persistence database lock is unavailable".to_string())
     }
 
+    pub fn checkpoint_wal(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+
     /// Acquire the database only when it is immediately available. Shutdown
     /// uses this to keep terminal verification inside its bounded deadline.
     pub fn try_lock(&self) -> Option<std::sync::MutexGuard<'_, Connection>> {
@@ -378,7 +384,25 @@ fn import_legacy_data(
             continue;
         }
         let backup = if !portable {
-            Some(backup_file(&candidate, "legacy-import")?)
+            if candidate
+                .file_name()
+                .is_some_and(|name| name == DATABASE_NAME)
+            {
+                let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                    | OpenFlags::SQLITE_OPEN_EXRESCODE;
+                let vacuum_backup = resolve_database_open_path(&candidate)
+                    .ok()
+                    .and_then(|resolved| Connection::open_with_flags(resolved, ro_flags).ok())
+                    .and_then(|legacy_conn| backup_database(&legacy_conn, &candidate, "legacy-import").ok());
+                match vacuum_backup {
+                    Some(path) => Some(path),
+                    None => Some(backup_file(&candidate, "legacy-import")?),
+                }
+            } else {
+                Some(backup_file(&candidate, "legacy-import")?)
+            }
         } else {
             None
         };
@@ -1927,20 +1951,44 @@ fn remove_persisted_transfer_secrets(value: &mut Value) {
                     mark_portable_download_unresumable(object);
                 }
             } else {
-                let had_query_or_fragment = parsed.query().is_some() || parsed.fragment().is_some();
-                if had_userinfo || had_query_or_fragment {
+                let mut removed_secret_query = false;
+                let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+                for (key, value) in parsed.query_pairs() {
+                    let lower_key = key.to_ascii_lowercase();
+                    let is_safe_public_param = matches!(
+                        lower_key.as_str(),
+                        "v" | "list"
+                            | "index"
+                            | "t"
+                            | "id"
+                            | "file"
+                            | "download"
+                            | "page"
+                            | "format"
+                            | "lang"
+                            | "hl"
+                            | "si"
+                            | "pp"
+                    );
+                    if is_safe_public_param {
+                        serializer.append_pair(&key, &value);
+                    } else {
+                        removed_secret_query = true;
+                    }
+                }
+                let had_fragment = parsed.fragment().is_some();
+                if had_userinfo || removed_secret_query || had_fragment {
+                    let safe_query = serializer.finish();
                     let _ = parsed.set_username("");
                     let _ = parsed.set_password(None);
-                    parsed.set_query(None);
+                    parsed.set_query((!safe_query.is_empty()).then_some(safe_query.as_str()));
                     parsed.set_fragment(None);
                     object.insert("url".to_string(), Value::String(parsed.to_string()));
 
-                    // A queued transfer whose URL depended on query/fragment
-                    // credentials must not silently auto-resume with a truncated
-                    // URL after a portable restart.
-                    if had_userinfo || had_query_or_fragment {
-                        mark_portable_download_unresumable(object);
-                    }
+                    // A queued transfer whose URL depended on userinfo or
+                    // stripped query/fragment parameters must not silently
+                    // auto-resume with a stripped URL.
+                    mark_portable_download_unresumable(object);
                 }
             }
         } else {

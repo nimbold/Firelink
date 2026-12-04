@@ -514,8 +514,9 @@ async fn download_handler(
     let is_hidden = state
         .app_handle
         .get_webview_window("main")
-        .and_then(|window| window.is_visible().ok())
-        .is_some_and(|is_visible| !is_visible);
+        .is_some_and(|window| {
+            !window.is_visible().unwrap_or(true) || window.is_minimized().unwrap_or(false)
+        });
     crate::restore_main_window(&state.app_handle);
     if is_hidden {
         // Sleep briefly to let the webview wake up from macOS App Nap
@@ -698,15 +699,6 @@ async fn deliver_media_discovery_update(
         MediaDiscoveryAdmission::Fresh => {}
     }
 
-    let is_hidden = state
-        .app_handle
-        .get_webview_window("main")
-        .and_then(|window| window.is_visible().ok())
-        .is_some_and(|is_visible| !is_visible);
-    crate::restore_main_window(&state.app_handle);
-    if is_hidden {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    }
     if !wait_for_frontend(&state.frontend_ready).await {
         finish_media_discovery_attempt(
             &state.media_handoffs,
@@ -1488,8 +1480,41 @@ fn canonical_media_header_name(name: &str) -> Option<&'static str> {
 
 fn normalize_url(raw_url: &str) -> Option<String> {
     let url = Url::parse(raw_url.trim()).ok()?;
-    matches!(url.scheme(), "http" | "https" | "ftp" | "sftp" | "magnet")
-        .then(|| url.to_string())
+    match url.scheme() {
+        "http" | "https" | "ftp" | "sftp" => url
+            .host_str()
+            .filter(|host| !host.is_empty())
+            .map(|_| url.to_string()),
+        "magnet" => {
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || url.host_str().is_some_and(|host| !host.is_empty())
+                || url.port().is_some()
+                || url.fragment().is_some()
+            {
+                return None;
+            }
+            let valid_xt = url.query_pairs().any(|(key, value)| {
+                if key != "xt" {
+                    return false;
+                }
+                let lower = value.to_ascii_lowercase();
+                if let Some(hash) = lower.strip_prefix("urn:btih:") {
+                    (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                        || (hash.len() == 32
+                            && hash
+                                .bytes()
+                                .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7')))
+                } else if let Some(hash) = lower.strip_prefix("urn:btmh:1220") {
+                    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                } else {
+                    false
+                }
+            });
+            valid_xt.then(|| url.to_string())
+        }
+        _ => None,
+    }
 }
 
 fn normalize_media_url(raw_url: &str) -> Option<String> {

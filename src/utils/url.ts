@@ -17,9 +17,13 @@ export function extractValidDownloadUrls(text: string): string[] {
           && !url.hostname
           && !url.port
           && !url.hash
-          && url.searchParams.getAll('xt').some(value => /^urn:btih:(?:[0-9a-f]{40}|[a-z2-7]{32})$/i.test(value))
+          && url.searchParams.getAll('xt').some(value =>
+            /^urn:btih:(?:[0-9a-f]{40}|[a-z2-7]{32})$/i.test(value)
+            || /^urn:btmh:1220[0-9a-f]{64}$/i.test(value)
+          )
         );
-        if ((url.protocol === 'http:' || url.protocol === 'https:' || url.protocol === 'ftp:' || url.protocol === 'sftp:' || url.protocol === 'magnet:') && isValidMagnet) {
+        const isValidNetworkHost = url.protocol === 'magnet:' || Boolean(url.hostname);
+        if ((url.protocol === 'http:' || url.protocol === 'https:' || url.protocol === 'ftp:' || url.protocol === 'sftp:' || url.protocol === 'magnet:') && isValidMagnet && isValidNetworkHost) {
           urls.push(url.toString());
         }
       } catch (e) {

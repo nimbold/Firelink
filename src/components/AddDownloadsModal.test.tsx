@@ -354,7 +354,7 @@ describe('AddDownloadsModal link review and dispatch', () => {
 
   it('inspects a magnet even when earlier file links have filled the other metadata lane', async () => {
     const fileUrls = Array.from({ length: 5 }, (_, index) => `https://example.com/file-${index}.bin`);
-    const magnet = 'magnet:?xt=urn:btih:0123456789abcdef&dn=sample.bin';
+    const magnet = 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=sample.bin';
     let finishFileMetadata = () => {};
     const pendingFileMetadata = new Promise(resolve => {
       finishFileMetadata = () => resolve(defaultInvoke('fetch_metadata'));
@@ -377,7 +377,7 @@ describe('AddDownloadsModal link review and dispatch', () => {
   });
 
   it('keeps a magnet Torrent startable when optional metadata inspection fails', async () => {
-    const url = 'magnet:?xt=urn:btih:0123456789abcdef&dn=sample.bin';
+    const url = 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=sample.bin';
     testState.invoke.mockImplementation(async (command: string, args?: any) => {
       if (command === 'inspect_torrent' && args?.source === url) throw new Error('Magnet metadata unavailable');
       return defaultInvoke(command);

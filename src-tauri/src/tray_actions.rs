@@ -156,6 +156,12 @@ impl PendingTrayActionQueue {
         if !self.accepting.load(Ordering::Acquire) {
             return None;
         }
+        if let Some(existing) = pending
+            .back()
+            .filter(|entry| !entry.attempted && entry.delivery.action == action)
+        {
+            return Some(existing.delivery.clone());
+        }
         pending.push_back(PendingTrayActionEntry {
             delivery: delivery.clone(),
             attempted: false,

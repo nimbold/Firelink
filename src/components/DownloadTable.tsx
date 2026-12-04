@@ -1501,7 +1501,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
   const filteredDownloads = useMemo(() => downloads.filter((d: DownloadItem) => {
     const matchesFilter = (() => {
       if (isQueueFilter) {
-        return d.queueId === filter.replace('queue:', '') && d.status !== 'completed';
+        return (d.queueId || MAIN_QUEUE_ID) === filter.replace('queue:', '') && d.status !== 'completed';
       }
       switch (filter) {
         case 'all': return true;

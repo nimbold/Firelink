@@ -272,7 +272,7 @@ pub fn is_transient_network_error(message: &str) -> bool {
 
     let m = message.to_ascii_lowercase();
 
-    const TRANSIENT: [&str; 25] = [
+    const TRANSIENT: [&str; 33] = [
         // socket-layer / HTTP-client phrasing surfaced by aria2 and yt-dlp
         "timed out",
         "timeout",
@@ -293,6 +293,15 @@ pub fn is_transient_network_error(message: &str) -> bool {
         "protocol error",        // aria2 read/protocol failures after a link drop
         "tls handshake failure",
         "ssl/tls handshake failure",
+        // Python / yt-dlp socket & TLS transient phrasing
+        "incompleteread",
+        "remotedisconnected",
+        "remote end closed connection",
+        "unexpected eof",
+        "eof occurred in violation",
+        "temporary failure in name resolution",
+        "getaddrinfo failed",
+        "failed to resolve",
         // HTTP-level transient
         "request timeout",
         "503 service unavailable",

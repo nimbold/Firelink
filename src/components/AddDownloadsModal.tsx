@@ -478,6 +478,21 @@ export const AddDownloadsModal = () => {
     toggleAddModal(false);
   }, [cookies, headers, isSubmitting, parsedItems, pendingAddUrls, showKeychainModal, toggleAddModal, urls]);
 
+  useEffect(() => () => {
+    modalSessionRef.current = false;
+    ++folderPickerRequestRef.current;
+    const storeState = useDownloadStore.getState();
+    if (
+      isSubmittingRef.current
+      || storeState.pendingAddModalBusy
+      || storeState.pendingAddHandoffs.length > 0
+      || storeState.pendingAddMediaDiscoveryUpdates.length > 0
+    ) {
+      isSubmittingRef.current = false;
+      flushQueuedExtensionHandoffs();
+    }
+  }, [flushQueuedExtensionHandoffs]);
+
   useEffect(() => {
     if (!isAddModalOpen) {
       modalSessionRef.current = false;
@@ -599,12 +614,48 @@ export const AddDownloadsModal = () => {
     const observedVersion = observedRequestVersionRef.current;
     observedRequestVersionRef.current = pendingAddRequestVersion;
     // Playlist membership and entry access can depend on the handoff's
-    // browser context. Re-discover playlists when a newer extension context
-    // arrives instead of reusing entries extracted under stale cookies.
-    setPlaylistExpansions({});
-    latestPlaylistRequestRef.current.clear();
-    playlistMediaSelectionsRef.current.clear();
-    setPlaylistMediaTypeSelections({});
+    // browser context. Re-discover only playlists whose request context
+    // updated instead of wiping unrelated expanded playlists.
+    const updatedSourceUrls = new Set(
+      Object.entries(pendingAddRequestContexts)
+        .filter(([, context]) => (context?.version ?? 0) > observedVersion)
+        .map(([url]) => url)
+    );
+    if (updatedSourceUrls.size > 0) {
+      setPlaylistExpansions(current => {
+        let changed = false;
+        const next: typeof current = {};
+        for (const [url, expansion] of Object.entries(current)) {
+          if (updatedSourceUrls.has(url)) {
+            changed = true;
+            latestPlaylistRequestRef.current.delete(url);
+            playlistMediaSelectionsRef.current.delete(url);
+          } else {
+            next[url] = expansion;
+          }
+        }
+        return changed ? next : current;
+      });
+      setPlaylistMediaTypeSelections(current => {
+        let changed = false;
+        const next: typeof current = {};
+        for (const [url, mediaType] of Object.entries(current)) {
+          if (updatedSourceUrls.has(url)) {
+            changed = true;
+          } else {
+            next[url] = mediaType;
+          }
+        }
+        return changed ? next : current;
+      });
+    }
+    if (!headersManuallyEditedRef.current && updatedSourceUrls.size === 1) {
+      const [updatedUrl] = [...updatedSourceUrls];
+      const updatedContext = pendingAddRequestContexts[updatedUrl];
+      if (updatedContext && typeof updatedContext.headers === 'string') {
+        setHeaders(updatedContext.headers);
+      }
+    }
     setUrls(current => appendRequestUrlsAfterVersion(
       current,
       pendingAddRequestContexts,
@@ -632,6 +683,7 @@ export const AddDownloadsModal = () => {
       event.preventDefault();
       if (showingDuplicates) {
         setShowingDuplicates(false);
+        flushQueuedExtensionHandoffs();
       } else if (isQueueMenuOpen) {
         setIsQueueMenuOpen(false);
       } else {
@@ -640,7 +692,7 @@ export const AddDownloadsModal = () => {
     };
     window.addEventListener('keydown', closeOnEscape);
     return () => window.removeEventListener('keydown', closeOnEscape);
-  }, [closeModalFromDismissAction, isAddModalOpen, isQueueMenuOpen, showKeychainModal, showingDuplicates]);
+  }, [closeModalFromDismissAction, flushQueuedExtensionHandoffs, isAddModalOpen, isQueueMenuOpen, showKeychainModal, showingDuplicates]);
 
   useEffect(() => {
     const requestId = ++freeSpaceRequestRef.current;
@@ -1010,9 +1062,9 @@ export const AddDownloadsModal = () => {
                 ...currentRow,
                 downloadUrl: nextDownloadUrl || currentRow.downloadUrl,
                 file: canonicalizeDownloadFileName(
-                  current.length === 1 && suggestedFilenameForRow(contextUrl)
-                    ? suggestedFilenameForRow(contextUrl)
-                    : meta.filename
+                  requestContextForUrl(contextUrl)?.filename
+                    || (current.length === 1 ? suggestedFilenameForRow(contextUrl) : undefined)
+                    || meta.filename
                 ),
                 size: meta.size_bytes ? meta.size : undefined,
                 sizeBytes: meta.size_bytes || undefined,
@@ -2415,7 +2467,10 @@ export const AddDownloadsModal = () => {
           onConfirm={(resolutions) => {
             if (isSubmittingRef.current) return;
             const releaseDownloadWork = beginDownloadWork();
-            if (!releaseDownloadWork) return;
+            if (!releaseDownloadWork) {
+              flushQueuedExtensionHandoffs();
+              return;
+            }
             isSubmittingRef.current = true;
             setShowingDuplicates(false);
             setIsSubmitting(true);

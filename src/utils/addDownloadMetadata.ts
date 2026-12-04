@@ -247,26 +247,45 @@ const parseInputLines = (
   const parsed: ParsedInput[] = [];
 
   for (const rawLine of rawText.split('\n')) {
-    const line = rawLine.trim();
-    if (!line) continue;
+    const trimmedLine = rawLine.trim();
+    if (!trimmedLine) continue;
 
-    let sourceUrl = line;
-    let valid = false;
-    let isTorrent = false;
-    if (isLocalTorrentPath(line)) {
-      valid = true;
-      isTorrent = true;
-    }
-    try {
-      if (!isTorrent) {
-        const url = new URL(line);
-        valid = ALLOWED_SCHEMES.has(url.protocol);
-        isTorrent = valid && (url.protocol === 'magnet:' || isRemoteTorrentUrl(sourceUrl));
-        if (valid) sourceUrl = url.href;
+    const lineParts = isLocalTorrentPath(trimmedLine)
+      ? [trimmedLine]
+      : trimmedLine.split(/\s+(?=(?:https?|ftp|sftp|magnet):)/i).filter(Boolean);
+
+    for (const line of lineParts) {
+      let sourceUrl = line;
+      let valid = false;
+      let isTorrent = false;
+      if (isLocalTorrentPath(line)) {
+        valid = true;
+        isTorrent = true;
       }
-    } catch {
-      valid = false;
-    }
+      try {
+        if (!isTorrent) {
+          const url = new URL(line);
+          if (ALLOWED_SCHEMES.has(url.protocol)) {
+            if (url.protocol === 'magnet:') {
+              valid = !url.username
+                && !url.password
+                && !url.hostname
+                && !url.port
+                && !url.hash
+                && url.searchParams.getAll('xt').some(value =>
+                  /^urn:btih:(?:[0-9a-f]{40}|[a-z2-7]{32})$/i.test(value)
+                  || /^urn:btmh:1220[0-9a-f]{64}$/i.test(value)
+                );
+            } else {
+              valid = Boolean(url.hostname);
+            }
+          }
+          isTorrent = valid && (url.protocol === 'magnet:' || isRemoteTorrentUrl(sourceUrl));
+          if (valid) sourceUrl = url.href;
+        }
+      } catch {
+        valid = false;
+      }
 
     const identity = valid ? sourceUrl : `invalid:${line}`;
     if (seen.has(identity)) continue;
@@ -320,6 +339,7 @@ const parseInputLines = (
       requestContextVersion: valid ? requestContextVersions[sourceUrl] : undefined,
       selected: selectedBySourceUrl[sourceUrl] !== false
     });
+    }
   }
 
   return parsed;

@@ -78,11 +78,19 @@ fn scheduler_run_snapshot(
         let start_minute = minute_of_day(&scheduler.start_time);
         let stop_minute = minute_of_day(&scheduler.stop_time);
         start_minute.zip(stop_minute).and_then(|(start, stop)| {
-            let date = start_key
-                .strip_suffix("-start")
-                .and_then(|date| date.parse::<jiff::civil::Date>().ok())?;
+            let stripped = start_key.strip_suffix("-start")?;
+            let (date_str, has_time_tag) = match stripped.split_once('@') {
+                Some((date_part, _)) => (date_part, true),
+                None => (stripped, false),
+            };
+            let date = date_str.parse::<jiff::civil::Date>().ok()?;
             let stop_date = if stop < start { date.tomorrow().ok()? } else { date };
-            Some((format!("{stop_date}-stop"), stop))
+            let stop_key = if has_time_tag {
+                format!("{stop_date}@{}-stop", scheduler.stop_time)
+            } else {
+                format!("{stop_date}-stop")
+            };
+            Some((stop_key, stop))
         })
     } else {
         None
@@ -93,6 +101,12 @@ fn scheduler_run_snapshot(
         stop_key: stop.as_ref().map(|(key, _)| key.clone()),
         stop_minute: stop.map(|(_, minute)| minute),
     }
+}
+
+fn parse_scheduler_key_date(key: &str, suffix: &str) -> Option<jiff::civil::Date> {
+    let stripped = key.strip_suffix(suffix)?;
+    let date_part = stripped.split('@').next().unwrap_or(stripped);
+    date_part.parse::<jiff::civil::Date>().ok()
 }
 
 fn snapshot_stop_is_due(
@@ -106,12 +120,8 @@ fn snapshot_stop_is_due(
         .as_deref()
         .zip(snapshot.stop_minute)
         .is_some_and(|(stop_key, stop_minute)| {
-            let scheduled_date = stop_key
-                .strip_suffix("-stop")
-                .and_then(|date| date.parse::<jiff::civil::Date>().ok());
-            let current_date = current_stop_key
-                .strip_suffix("-stop")
-                .and_then(|date| date.parse::<jiff::civil::Date>().ok());
+            let scheduled_date = parse_scheduler_key_date(stop_key, "-stop");
+            let current_date = parse_scheduler_key_date(current_stop_key, "-stop");
             scheduled_date
                 .zip(current_date)
                 .is_some_and(|(scheduled, current)| {
@@ -264,6 +274,9 @@ pub fn spawn_scheduler(
         // an overnight stop does not become permanently ineligible. The
         // process-local start key also covers the same-loop event/stop check.
         let mut triggered_start_key = String::new();
+        let mut was_enabled: Option<bool> = None;
+        let mut last_start_time = String::new();
+        let mut suppressed_start_key: Option<String> = None;
         loop {
             interval.tick().await;
 
@@ -290,6 +303,8 @@ pub fn spawn_scheduler(
             )) = settings
             {
                 if !scheduler.enabled {
+                    was_enabled = Some(false);
+                    suppressed_start_key = None;
                     continue;
                 }
 
@@ -300,10 +315,25 @@ pub fn spawn_scheduler(
                 let allowed_today =
                     scheduler.everyday || scheduler.selected_days.contains(&current_day);
                 let date_key = now.date().to_string();
-                let start_key = format!("{date_key}-start");
-                let stop_key = format!("{date_key}-stop");
+                let start_key = format!("{date_key}@{}-start", scheduler.start_time);
+                let stop_key = format!("{date_key}@{}-stop", scheduler.stop_time);
                 let start_minute = minute_of_day(&scheduler.start_time);
                 let stop_minute = minute_of_day(&scheduler.stop_time);
+                let just_enabled = was_enabled == Some(false);
+                let start_time_changed =
+                    !last_start_time.is_empty() && last_start_time != scheduler.start_time;
+                if (just_enabled || start_time_changed)
+                    && allowed_today
+                    && start_minute.is_some_and(|start| current_minute > start)
+                    && scheduler_last_start_key != start_key
+                {
+                    suppressed_start_key = Some(start_key.clone());
+                }
+                was_enabled = Some(true);
+                last_start_time = scheduler.start_time.clone();
+                if scheduler_last_start_key == start_key {
+                    suppressed_start_key = None;
+                }
                 let overnight = start_minute
                     .zip(stop_minute)
                     .is_some_and(|(start, stop)| stop < start);
@@ -336,7 +366,7 @@ pub fn spawn_scheduler(
                             .contains(&u32::from(day.weekday().to_sunday_zero_offset() as u8))
                 });
                 let previous_start_key = previous_day
-                    .map(|day| format!("{day}-start"))
+                    .map(|day| format!("{day}@{}-start", scheduler.start_time))
                     .unwrap_or_default();
                 let overnight_stop_due = overnight_stop_is_due(OvernightStopCheck {
                     stop_time_enabled: scheduler.stop_time_enabled,
@@ -404,6 +434,7 @@ pub fn spawn_scheduler(
                     && start_minute.is_some_and(|start| current_minute >= start)
                     && (overnight || before_stop)
                     && scheduler_last_start_key != start_key
+                    && suppressed_start_key.as_deref() != Some(start_key.as_str())
                     && last_emit
                         .get("start")
                         .is_none_or(|instant| instant.elapsed() >= Duration::from_secs(5));

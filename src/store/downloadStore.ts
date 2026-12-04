@@ -537,11 +537,20 @@ const startDownloadListeners = async () => {
         }
       }
       const sanitizedPayload = payload;
-      useDownloadProgressStore.getState().updateDownloadProgress(payload.id, sanitizedPayload);
+      const isInitialEmptyPoll =
+        (sanitizedPayload.total_bytes === null || sanitizedPayload.total_bytes === undefined)
+        && (sanitizedPayload.downloaded_bytes ?? 0) === 0
+        && sanitizedPayload.fraction === 0
+        && ((current.fraction ?? 0) > 0 || (current.downloadedBytes ?? 0) > 0);
+      if (!isInitialEmptyPoll) {
+        useDownloadProgressStore.getState().updateDownloadProgress(payload.id, sanitizedPayload);
+      }
       const shouldUpdateSize = Boolean(sanitizedPayload.size && (!current.isMedia || sanitizedPayload.size_is_final));
       const updates: Partial<DownloadItem> = {};
       if (current.status === 'downloading' || current.status === 'processing' || current.status === 'verifying' || current.status === 'seeding') {
-        updates.fraction = sanitizedPayload.fraction;
+        if (!isInitialEmptyPoll) {
+          updates.fraction = sanitizedPayload.fraction;
+        }
         updates.speed = current.status === 'seeding'
           ? sanitizedPayload.upload_speed ?? '-'
           : sanitizedPayload.speed;
@@ -550,7 +559,7 @@ const startDownloadListeners = async () => {
       if (shouldUpdateSize && current.size !== sanitizedPayload.size) {
         updates.size = sanitizedPayload.size!;
       }
-      if (sanitizedPayload.downloaded_bytes !== null && sanitizedPayload.downloaded_bytes !== undefined) {
+      if (!isInitialEmptyPoll && sanitizedPayload.downloaded_bytes !== null && sanitizedPayload.downloaded_bytes !== undefined) {
         updates.downloadedBytes = sanitizedPayload.downloaded_bytes;
       }
       if (sanitizedPayload.total_bytes !== null && sanitizedPayload.total_bytes !== undefined) {

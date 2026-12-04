@@ -1837,18 +1837,16 @@ export const useDownloadStore = create<DownloadState>()(
       ];
       set(state => ({ downloads: applyQueueOrder(state.downloads, queueId, reordered) }));
 
+      const pendingList = get().pendingOrder;
+      const targetSet = pendingList.length > 0 ? new Set(pendingList) : get().backendRegisteredIds;
       const registeredIdsToMove = selectedItems
-        .filter(item => get().backendRegisteredIds.has(item.id))
+        .filter(item => targetSet.has(item.id))
         .map(item => item.id);
       if (registeredIdsToMove.length === 0) return;
 
-      // The local queue includes staged rows, but the native pending queue
-      // contains registered rows only. Translate the desired local order to
-      // its registered-only insertion point so keyboard and header moves
-      // cannot leave the UI and dispatcher with different orders.
-      const registeredItems = queueItems.filter(item => get().backendRegisteredIds.has(item.id));
+      const registeredItems = queueItems.filter(item => targetSet.has(item.id));
       const registeredSelectedIds = new Set(registeredIdsToMove);
-      const registeredDesiredOrder = reordered.filter(item => get().backendRegisteredIds.has(item.id));
+      const registeredDesiredOrder = reordered.filter(item => targetSet.has(item.id));
       const backendTargetIndex = targetIndexForDesiredOrder(
         registeredItems,
         registeredSelectedIds,
@@ -1937,17 +1935,16 @@ export const useDownloadStore = create<DownloadState>()(
         : moveSelectedBlockToIndex(queueItems, selectedIds, resolvedTargetIndex);
       set(state => ({ downloads: applyQueueOrder(state.downloads, queueId, reordered) }));
 
+      const pendingList = get().pendingOrder;
+      const targetSet = pendingList.length > 0 ? new Set(pendingList) : get().backendRegisteredIds;
       const registeredIdsToMove = selectedItems
-        .filter(item => get().backendRegisteredIds.has(item.id))
+        .filter(item => targetSet.has(item.id))
         .map(item => item.id);
       if (registeredIdsToMove.length === 0) return;
 
-      // Staged rows are deliberately not registered with the backend. Convert
-      // the desired local order to a registered-only target before IPC so a
-      // staged row never shifts the backend insertion index.
-      const registeredItems = queueItems.filter(item => get().backendRegisteredIds.has(item.id));
+      const registeredItems = queueItems.filter(item => targetSet.has(item.id));
       const registeredSelectedIds = new Set(registeredIdsToMove);
-      const registeredDesiredOrder = reordered.filter(item => get().backendRegisteredIds.has(item.id));
+      const registeredDesiredOrder = reordered.filter(item => targetSet.has(item.id));
       const backendTargetIndex = targetIndexForDesiredOrder(
         registeredItems,
         registeredSelectedIds,
@@ -2221,6 +2218,7 @@ export const useDownloadStore = create<DownloadState>()(
     pendingAddBatchName: '',
     pendingAddRequestContexts: {},
     pendingAddMediaDiscoveryUpdates: [],
+    pendingAddModalBusy: isOpen ? state.pendingAddModalBusy : false,
     // Invalidate any in-flight Add-modal handoff even when the modal is
     // opened or closed without URLs.
     pendingAddRequestVersion: state.pendingAddRequestVersion + 1
@@ -3062,88 +3060,114 @@ export const useDownloadStore = create<DownloadState>()(
 
       const acceptedIds: string[] = [];
       const processedIds = new Set<string>();
-      while (processedIds.size < runnableIds.size) {
-        if (!isCurrentQueueControlGeneration(queueId, requestedGeneration)) break;
+      const holdToken = await invoke('begin_queue_dispatch_hold', { queueId })
+        .catch(() => null);
+      try {
+        while (processedIds.size < runnableIds.size) {
+          if (!isCurrentQueueControlGeneration(queueId, requestedGeneration)) break;
 
-        // Queue rows can be rearranged while a previous dispatch is awaiting
-        // native admission. Re-read their order before selecting each next
-        // row so the in-flight Start Queue operation follows the latest
-        // user-visible order instead of dispatching its stale initial
-        // snapshot.
-        const item = get().downloads
-          .filter(download =>
-            runnableIds.has(download.id) &&
-            !processedIds.has(download.id) &&
-            !get().removalJobs[download.id] &&
-            (download.queueId || MAIN_QUEUE_ID) === queueId &&
-            (download.status === 'queued' || canStartDownload(download.status))
-          )
-          .sort(queuePositionComparator)[0];
-        if (!item) break;
-        processedIds.add(item.id);
+          // Queue rows can be rearranged while a previous dispatch is awaiting
+          // native admission. Re-read their order before selecting each next
+          // row so the in-flight Start Queue operation follows the latest
+          // user-visible order instead of dispatching its stale initial
+          // snapshot.
+          const item = get().downloads
+            .filter(download =>
+              runnableIds.has(download.id) &&
+              !processedIds.has(download.id) &&
+              !get().removalJobs[download.id] &&
+              (download.queueId || MAIN_QUEUE_ID) === queueId &&
+              (download.status === 'queued' || canStartDownload(download.status))
+            )
+            .sort(queuePositionComparator)[0];
+          if (!item) break;
+          processedIds.add(item.id);
 
-        const currentItem = get().downloads.find(download => download.id === item.id);
-        if (!currentItem || currentItem.status === 'completed') continue;
-        const backendRegistered = get().backendRegisteredIds.has(item.id);
-        const backendPending = get().pendingOrder.includes(item.id);
+          const currentItem = get().downloads.find(download => download.id === item.id);
+          if (!currentItem || currentItem.status === 'completed') continue;
+          const backendRegistered = get().backendRegisteredIds.has(item.id);
+          const backendPending = get().pendingOrder.includes(item.id);
 
-        if (currentItem.status === 'paused'
-          || (currentItem.status === 'queued' && backendRegistered && !backendPending)) {
-          const resumed = await get().resumeDownload(item.id, {
-            preserveQueuePosition: true
-          });
-          if (!resumed) continue;
-          if (!isCurrentQueueControlGeneration(queueId, requestedGeneration)) {
-            const afterResume = get().downloads.find(download => download.id === item.id);
-            if (
-              backendDispatchPromises.has(item.id) ||
-              get().backendRegisteredIds.has(item.id) ||
-              (afterResume && canPauseDownload(afterResume.status))
-            ) {
-              await get().pauseDownload(item.id);
-            }
-            continue;
-          }
-          acceptedIds.push(item.id);
-          continue;
-        }
-
-        if (
-          currentItem.status === 'ready' ||
-          currentItem.status === 'staged' ||
-          currentItem.status === 'failed' ||
-          !currentItem.hasBeenDispatched ||
-          !backendRegistered
-        ) {
-          const preDispatchGeneration = currentDownloadLifecycle(item.id);
-          const started = await dispatchItem(item.id, queueProxy);
-          if (started) {
+          if (currentItem.status === 'paused'
+            || (currentItem.status === 'queued' && backendRegistered && !backendPending)) {
+            const resumed = await get().resumeDownload(item.id, {
+              preserveQueuePosition: true
+            });
+            if (!resumed) continue;
             if (!isCurrentQueueControlGeneration(queueId, requestedGeneration)) {
-              const afterDispatch = get().downloads.find(download => download.id === item.id);
+              const afterResume = get().downloads.find(download => download.id === item.id);
               if (
                 backendDispatchPromises.has(item.id) ||
                 get().backendRegisteredIds.has(item.id) ||
-                (afterDispatch && canPauseDownload(afterDispatch.status))
+                (afterResume && canPauseDownload(afterResume.status))
               ) {
                 await get().pauseDownload(item.id);
               }
               continue;
             }
-            const current = get().downloads.find(download => download.id === item.id);
-            const stillLive = current
-              && current.status !== 'completed'
-              && current.status !== 'failed'
-              && currentDownloadLifecycle(item.id) === preDispatchGeneration
-              && get().backendRegisteredIds.has(item.id);
-            get().updateDownload(item.id, {
-              hasBeenDispatched: true,
-              ...(stillLive && current.status === item.status ? { status: 'queued' as const } : {})
-            });
+            acceptedIds.push(item.id);
+            continue;
+          }
+
+          if (
+            currentItem.status === 'ready' ||
+            currentItem.status === 'staged' ||
+            currentItem.status === 'failed' ||
+            !currentItem.hasBeenDispatched ||
+            !backendRegistered
+          ) {
+            const preDispatchGeneration = currentDownloadLifecycle(item.id);
+            const started = await dispatchItem(item.id, queueProxy);
+            if (started) {
+              if (!isCurrentQueueControlGeneration(queueId, requestedGeneration)) {
+                const afterDispatch = get().downloads.find(download => download.id === item.id);
+                if (
+                  backendDispatchPromises.has(item.id) ||
+                  get().backendRegisteredIds.has(item.id) ||
+                  (afterDispatch && canPauseDownload(afterDispatch.status))
+                ) {
+                  await get().pauseDownload(item.id);
+                }
+                continue;
+              }
+              const current = get().downloads.find(download => download.id === item.id);
+              const stillLive = current
+                && current.status !== 'completed'
+                && current.status !== 'failed'
+                && currentDownloadLifecycle(item.id) === preDispatchGeneration
+                && get().backendRegisteredIds.has(item.id);
+              get().updateDownload(item.id, {
+                hasBeenDispatched: true,
+                ...(stillLive && current.status === item.status ? { status: 'queued' as const } : {})
+              });
+              acceptedIds.push(item.id);
+            }
+          } else if (currentItem.status === 'queued') {
+            // If it's queued but already dispatched, it might be waiting.
             acceptedIds.push(item.id);
           }
-        } else if (currentItem.status === 'queued') {
-          // If it's queued but already dispatched, it might be waiting.
-          acceptedIds.push(item.id);
+        }
+
+        if (isCurrentQueueControlGeneration(queueId, requestedGeneration) && acceptedIds.length > 0) {
+          const orderedIds = get().downloads
+            .filter(download =>
+              (download.queueId || MAIN_QUEUE_ID) === queueId
+              && get().pendingOrder.includes(download.id)
+            )
+            .sort(queuePositionComparator)
+            .map(download => download.id);
+          if (orderedIds.length > 1) {
+            await invoke('move_many_in_queue', {
+              ids: orderedIds,
+              queueId,
+              direction: 'up',
+              targetIndex: 0
+            }).catch(() => undefined);
+          }
+        }
+      } finally {
+        if (holdToken) {
+          await invoke('end_queue_dispatch_hold', { queueId, token: holdToken }).catch(() => undefined);
         }
       }
 
@@ -4096,20 +4120,16 @@ const observeDownloadProgressForPersistence = (
   for (const download of state.downloads) {
     const previous = previousById.get(download.id);
     if (download.isMedia === true && download.status === 'processing') {
-      const hadCheckpoint = durableProgressCheckpoints.has(download.id);
-      const entry = durableProgressCheckpoints.get(download.id);
-      if (entry) clearProgressCheckpointTimer(entry);
-      durableProgressCheckpoints.delete(download.id);
-      checkpointChanged ||= hadCheckpoint;
+      continue;
+    }
+    if ((download.status as string) === 'verifying') {
       continue;
     }
     const currentCheckpoint = progressCheckpointForDownload(download);
     const previousCheckpoint = previous ? progressCheckpointForDownload(previous) : null;
     const isTicking = download.status === 'downloading'
-      || download.status === 'verifying'
       || download.status === 'seeding';
     const wasTicking = previous?.status === 'downloading'
-      || previous?.status === 'verifying'
       || previous?.status === 'seeding';
     if (sameProgressCheckpoint(currentCheckpoint, previousCheckpoint)
       && durableProgressCheckpoints.has(download.id)) {
@@ -4145,13 +4165,6 @@ const persistenceSnapshotForState = (state: Pick<DownloadState, 'downloads' | 'q
   // progress checkpoint; secrets remain in memory for the active session.
   const downloadsData = JSON.stringify(state.downloads.map(download => {
     const persisted = redactDownloadForPersistence(download);
-    if (download.isMedia === true && download.status === 'processing') {
-      delete persisted.fraction;
-      delete persisted.downloadedBytes;
-      delete persisted.totalBytes;
-      delete persisted.totalIsEstimate;
-      return persisted;
-    }
     const checkpoint = durableProgressCheckpoints.get(download.id)?.persisted;
     if (checkpoint && download.status !== 'completed') {
       Object.assign(persisted, checkpoint);

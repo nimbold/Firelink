@@ -38,7 +38,14 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     const id = `toast-${nextToastId.current}`;
     setToasts(prev => {
       const next = [...prev, { ...toast, id }];
-      return next.slice(-MAX_VISIBLE_TOASTS);
+      if (next.length <= MAX_VISIBLE_TOASTS) return next;
+      const pinned = next.filter(item => item.isActionable || item.duration === 0);
+      const keptPinned = pinned.slice(-MAX_VISIBLE_TOASTS);
+      const transient = next.filter(item => !item.isActionable && item.duration !== 0);
+      const remainingSlots = Math.max(0, MAX_VISIBLE_TOASTS - keptPinned.length);
+      const keptTransient = remainingSlots > 0 ? transient.slice(-remainingSlots) : [];
+      const keptIds = new Set([...keptPinned, ...keptTransient].map(item => item.id));
+      return next.filter(item => keptIds.has(item.id));
     });
     return id;
   }, []);

@@ -53,6 +53,7 @@ pub(crate) struct Aria2ConnectionSample<'a> {
     pub(crate) effective_connections: i32,
     pub(crate) speed_limited: bool,
     pub(crate) is_torrent: bool,
+    pub(crate) file_allocation_pending: bool,
     pub(crate) now: Instant,
 }
 
@@ -116,6 +117,7 @@ pub(crate) fn observe_aria2_connections(
             effective_connections,
             speed_limited,
             is_torrent: false,
+            file_allocation_pending: false,
             now,
         },
     )
@@ -136,6 +138,7 @@ pub(crate) fn observe_aria2_connections_with_epoch(
         effective_connections,
         speed_limited,
         is_torrent,
+        file_allocation_pending,
         now,
     } = sample;
     if observation.gid != gid || observation.control_epoch != control_epoch {
@@ -159,7 +162,7 @@ pub(crate) fn observe_aria2_connections_with_epoch(
     // lifecycle and was the source of the observed thirty-second restart
     // loop. Missing-GID reconciliation remains owned by the poller and is
     // therefore unaffected by this transfer-kind gate.
-    if is_torrent {
+    if is_torrent || file_allocation_pending {
         observation.started_at.get_or_insert(now);
         observation.degraded_since = None;
         observation.no_progress_since = None;
@@ -167,8 +170,10 @@ pub(crate) fn observe_aria2_connections_with_epoch(
         observation.connection_decline_steps = 0;
         observation.healthy_speed_samples = 0;
         observation.healthy_samples_since_recovery = 0;
-        observation.recovery_attempts = 0;
-        observation.last_refreshed_at = None;
+        if is_torrent {
+            observation.recovery_attempts = 0;
+            observation.last_refreshed_at = None;
+        }
         observation.last_completed = completed;
         return None;
     }
@@ -254,7 +259,10 @@ pub(crate) fn observe_aria2_connections_with_epoch(
                     < observation.peak_speed_bytes * ARIA2_CONNECTION_POOL_DEGRADED_SPEED_FRACTION
                     || observation.connection_decline_steps
                         >= ARIA2_MIN_CONNECTION_DECLINE_STEPS_FOR_PARTIAL_RECOVERY);
+            let min_pool_collapse_remaining =
+                (effective_connections.max(1) as u64).saturating_mul(2 * 1024 * 1024);
             let connection_pool_collapse = !speed_limited
+                && remaining >= min_pool_collapse_remaining
                 && observation.saw_multiple_connections
                 && observation.healthy_speed_samples >= ARIA2_MIN_HEALTHY_SPEED_SAMPLES
                 && (active_connections <= 1 || partial_connection_pool_collapse);

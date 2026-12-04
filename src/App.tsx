@@ -711,7 +711,10 @@ function App() {
       exitRequested = true;
       frontendExitPreparing = true;
       closeDownloadWorkAdmission();
-      setExitPreparing(true);
+      const windowHidden = document.visibilityState === 'hidden';
+      if (!windowHidden) {
+        setExitPreparing(true);
+      }
       bodyWasInertBeforeExit = document.body.inert;
       document.body.inert = true;
       clearPendingPostActionTimer();
@@ -726,7 +729,10 @@ function App() {
         disposePersistence ??= initializeDownloadPersistence('main');
         await flushPendingTrayActionsForExit();
         if (activeExitRequestId !== event.payload.requestId) return;
-        await waitForDownloadLifecycleWork();
+        await Promise.race([
+          waitForDownloadLifecycleWork(),
+          new Promise<void>(resolve => setTimeout(resolve, 1500))
+        ]);
         if (activeExitRequestId !== event.payload.requestId) return;
         await flushSettingsPersistence();
         await flushDownloadPersistence();
@@ -871,9 +877,8 @@ function App() {
       // persisted downloads. Those later startup steps can cause user-facing
       // work to begin; the explanation must already be committed before any
       // path is allowed to reach the credential store.
-      await waitForSettingsHydration();
-      if (!active) return;
-      const [currentAppVersion, currentPlatform] = await Promise.all([
+      const [, currentAppVersion, currentPlatform] = await Promise.all([
+        waitForSettingsHydration(),
         getVersion().catch(() => ''),
         getPlatformInfo().catch(() => null)
       ]);
@@ -963,104 +968,106 @@ function App() {
       }
 
       try {
-        unlistenTrayActionResult = await listen('tray-action-result', event => {
-          const { action, failedCount, operationFailed, persistenceFailed } = event.payload;
-          if (
-            (action !== 'pause-all' && action !== 'resume-all')
-            || !Number.isSafeInteger(failedCount)
-            || failedCount < 0
-            || typeof operationFailed !== 'boolean'
-            || typeof persistenceFailed !== 'boolean'
-          ) return;
-          if (persistenceFailed) {
+        await Promise.all([
+          listen('tray-action-result', event => {
+            const { action, failedCount, operationFailed, persistenceFailed } = event.payload;
+            if (
+              (action !== 'pause-all' && action !== 'resume-all')
+              || !Number.isSafeInteger(failedCount)
+              || failedCount < 0
+              || typeof operationFailed !== 'boolean'
+              || typeof persistenceFailed !== 'boolean'
+            ) return;
+            if (persistenceFailed) {
+              addToast({
+                message: t($ => $.app.trayPersistenceFailed),
+                variant: 'error',
+                isActionable: true
+              });
+              return;
+            }
+            if (failedCount === 0 && !operationFailed) return;
             addToast({
-              message: t($ => $.app.trayPersistenceFailed),
-              variant: 'error',
+              message: failedCount > 0
+                ? action === 'pause-all'
+                  ? t($ => $.app.trayPausePartial, { count: failedCount })
+                  : t($ => $.app.trayResumePartial, { count: failedCount })
+                : t($ => $.app.trayActionFailed),
+              variant: 'warning',
               isActionable: true
             });
-            return;
-          }
-          if (failedCount === 0 && !operationFailed) return;
-          addToast({
-            message: failedCount > 0
-              ? action === 'pause-all'
-                ? t($ => $.app.trayPausePartial, { count: failedCount })
-                : t($ => $.app.trayResumePartial, { count: failedCount })
-              : t($ => $.app.trayActionFailed),
-            variant: 'warning',
-            isActionable: true
-          });
-        });
-        unlistenDownload = await initDownloadListener();
-        unlistenTerminalState = await listen('download-state', (event) => {
-          if (event.payload.status !== 'completed' && event.payload.status !== 'failed') return;
-          const settings = useSettingsStore.getState();
-          if (event.payload.status === 'completed' && settings.playCompletionSound) {
-            playCompletionChime().catch(error => {
-              console.error('Completion sound failed:', error);
-            });
-          }
-          if (!settings.showNotifications) return;
+          }).then(fn => { unlistenTrayActionResult = fn; }),
+          initDownloadListener().then(fn => { unlistenDownload = fn; }),
+          listen('download-state', (event) => {
+            if (event.payload.status !== 'completed' && event.payload.status !== 'failed') return;
+            const settings = useSettingsStore.getState();
+            if (event.payload.status === 'completed' && settings.playCompletionSound) {
+              playCompletionChime().catch(error => {
+                console.error('Completion sound failed:', error);
+              });
+            }
+            if (!settings.showNotifications) return;
 
-          const item = useDownloadStore.getState().downloads.find(d => d.id === event.payload.id);
-          const fileName = item?.fileName || t($ => $.app.unknownFile);
-          if (event.payload.status === 'completed') {
-            try {
-              sendNotification({
-                title: t($ => $.app.downloadCompleteTitle),
-                body: t($ => $.app.downloadCompleteBody, { fileName })
-              });
-            } catch (error) {
-              console.error('Completion notification failed:', error);
+            const item = useDownloadStore.getState().downloads.find(d => d.id === event.payload.id);
+            const fileName = item?.fileName || t($ => $.app.unknownFile);
+            if (event.payload.status === 'completed') {
+              try {
+                sendNotification({
+                  title: t($ => $.app.downloadCompleteTitle),
+                  body: t($ => $.app.downloadCompleteBody, { fileName })
+                });
+              } catch (error) {
+                console.error('Completion notification failed:', error);
+              }
+            } else {
+              try {
+                sendNotification({
+                  title: t($ => $.app.downloadFailedTitle),
+                  body: t($ => $.app.downloadFailedBody, { fileName }),
+                });
+              } catch (error) {
+                console.error('Failure notification failed:', error);
+              }
             }
-          } else {
-            try {
-              sendNotification({
-                title: t($ => $.app.downloadFailedTitle),
-                body: t($ => $.app.downloadFailedBody, { fileName }),
-              });
-            } catch (error) {
-              console.error('Failure notification failed:', error);
+          }).then(fn => { unlistenTerminalState = fn; }),
+          listen('extension-add-download', (event) => {
+            if (
+              !startupInputReady.current
+              || useSettingsStore.getState().showKeychainModal
+              || frontendExitPreparing
+            ) {
+              pendingStartupInputs.current.push({ type: 'extension', payload: event.payload });
+              return;
             }
-          }
-        });
-        unlistenExtension = await listen('extension-add-download', (event) => {
-          if (
-            !startupInputReady.current
-            || useSettingsStore.getState().showKeychainModal
-            || frontendExitPreparing
-          ) {
-            pendingStartupInputs.current.push({ type: 'extension', payload: event.payload });
-            return;
-          }
-          enqueueAddInput(() => processExtensionDownload(event.payload)).catch(error => {
-            console.error('Failed to handle browser extension download:', error);
-          });
-        });
-        unlistenMediaDiscovery = await listen('extension-media-discovery', (event) => {
-          if (
-            !startupInputReady.current
-            || useSettingsStore.getState().showKeychainModal
-            || frontendExitPreparing
-          ) {
-            pendingStartupInputs.current.push({ type: 'extension-media-discovery', payload: event.payload });
-            return;
-          }
-          enqueueMediaDiscoveryInput(() => processExtensionMediaDiscovery(event.payload)).catch(error => {
-            console.error('Failed to handle browser media discovery:', error);
-          });
-        });
-        unlistenDeepLink = await listen('deep-link-add-download', (event) => {
-          if (
-            !startupInputReady.current
-            || useSettingsStore.getState().showKeychainModal
-            || frontendExitPreparing
-          ) {
-            pendingStartupInputs.current.push({ type: 'deep-link', payload: event.payload });
-            return;
-          }
-          enqueueAddInput(() => useDownloadStore.getState().openAddModalWithUrls(event.payload));
-        });
+            enqueueAddInput(() => processExtensionDownload(event.payload)).catch(error => {
+              console.error('Failed to handle browser extension download:', error);
+            });
+          }).then(fn => { unlistenExtension = fn; }),
+          listen('extension-media-discovery', (event) => {
+            if (
+              !startupInputReady.current
+              || useSettingsStore.getState().showKeychainModal
+              || frontendExitPreparing
+            ) {
+              pendingStartupInputs.current.push({ type: 'extension-media-discovery', payload: event.payload });
+              return;
+            }
+            enqueueMediaDiscoveryInput(() => processExtensionMediaDiscovery(event.payload)).catch(error => {
+              console.error('Failed to handle browser media discovery:', error);
+            });
+          }).then(fn => { unlistenMediaDiscovery = fn; }),
+          listen('deep-link-add-download', (event) => {
+            if (
+              !startupInputReady.current
+              || useSettingsStore.getState().showKeychainModal
+              || frontendExitPreparing
+            ) {
+              pendingStartupInputs.current.push({ type: 'deep-link', payload: event.payload });
+              return;
+            }
+            enqueueAddInput(() => useDownloadStore.getState().openAddModalWithUrls(event.payload));
+          }).then(fn => { unlistenDeepLink = fn; }),
+        ]);
 
         cleanupListeners = disposeListeners;
         if (!active) {
@@ -1639,7 +1646,7 @@ function App() {
 
   useEffect(() => {
     const handlePaste = (e: ClipboardEvent) => {
-      if (!coreReady || useSettingsStore.getState().showKeychainModal) return;
+      if (!coreReady || useSettingsStore.getState().showKeychainModal || useDownloadStore.getState().pendingAddModalBusy) return;
       if (
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
@@ -1722,7 +1729,7 @@ function App() {
       const combined = [uriList, plainText].filter(Boolean).join('\n');
       if (!combined.trim()) return;
       const urls = extractValidDownloadUrls(combined);
-      if (urls.length > 0) {
+      if (urls.length > 0 && !useDownloadStore.getState().pendingAddModalBusy) {
         e.preventDefault();
         void enqueueAddInput(() => useDownloadStore.getState().openAddModalWithUrls(urls.join('\n')));
       }
@@ -1741,7 +1748,7 @@ function App() {
           return;
         }
         const torrentPaths = event.payload.paths.filter(path => path.toLowerCase().endsWith('.torrent'));
-        if (torrentPaths.length > 0) {
+        if (torrentPaths.length > 0 && !useDownloadStore.getState().pendingAddModalBusy) {
           void enqueueAddInput(() => useDownloadStore.getState().openAddModalWithUrls(torrentPaths.join('\n')));
         }
       }).then(unlisten => {
@@ -1789,6 +1796,7 @@ function App() {
         if (
           !currentSettings.autoAddClipboardLinks ||
           currentSettings.showKeychainModal ||
+          currentStore.pendingAddModalBusy ||
           currentStore.pendingAddRequestVersion !== requestVersionBeforeRead
         ) {
           return;

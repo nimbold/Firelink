@@ -1180,6 +1180,15 @@ enum SeedAdmissionOutcome {
 /// Args mirroring start_download / start_media_download. Kept untyped-loose
 /// (String/Option) to match the existing command signatures exactly.
 #[derive(Debug, Clone, Default)]
+pub(crate) struct Aria2FallbackFlags {
+    pub(crate) resolver_fallback: bool,
+    pub(crate) disable_ipv6_fallback: bool,
+    pub(crate) browser_ua_fallback: bool,
+    pub(crate) http_403_fallback_used: bool,
+    pub(crate) preflight_retries: u8,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct SpawnPayload {
     pub url: String,
     pub destination: String,
@@ -1427,6 +1436,8 @@ pub struct QueueManager<R: tauri::Runtime = tauri::Wry> {
 
     /// 0-based transient-error strike counter per aria2 download id.
     aria2_retry_strikes: Mutex<HashMap<String, usize>>,
+    /// Per-download adaptive fallback flags (resolver, IPv6, 403 UA/1-conn, preflight).
+    aria2_fallback_flags: Mutex<HashMap<String, Aria2FallbackFlags>>,
 
     /// Download ids whose aria2 retry loop must not create another job.
     aria2_retry_cancelled: Mutex<HashSet<String>>,
@@ -1535,6 +1546,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             aria2_dispatch_notify: Notify::new(),
             aria2_global_speed_limit: Arc::new(StdMutex::new(None)),
             aria2_retry_strikes: Mutex::new(HashMap::new()),
+            aria2_fallback_flags: Mutex::new(HashMap::new()),
             aria2_retry_cancelled: Mutex::new(HashSet::new()),
             aria2_retry_inflight: Mutex::new(HashMap::new()),
             aria2_retrying_gids: Mutex::new(HashSet::new()),
@@ -5686,6 +5698,32 @@ impl<R: tauri::Runtime> QueueManager<R> {
                                 .await;
                                 return;
                             }
+                            let transient_preflight = (error.contains("preflight is retryable")
+                                || is_transient_network_error(&error))
+                                && {
+                                    let mut flags = self.aria2_fallback_flags.lock().await;
+                                    let entry = flags.entry(id.clone()).or_default();
+                                    if entry.preflight_retries < 2 {
+                                        entry.preflight_retries += 1;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                            if transient_preflight {
+                                self.finish_aria2_dispatch(&id, lifecycle_epoch).await;
+                                self.restore_dispatch_task_to_pending(
+                                    pending_index,
+                                    pending_ordinal,
+                                    task,
+                                    previous_cursor,
+                                    None,
+                                )
+                                .await;
+                                drop(_control_guard);
+                                drop(_handoff_guard);
+                                return;
+                            }
                             self.forget_pending_order_ordinal(&id, lifecycle_generation)
                                 .await;
                             self.next_aria2_control_epoch(&id).await;
@@ -6372,6 +6410,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
         self.aria2_magnet_payload_gids.lock().await.remove(id);
         self.aria2_payloads.lock().await.remove(id);
         self.aria2_retry_strikes.lock().await.remove(id);
+        self.aria2_fallback_flags.lock().await.remove(id);
         self.aria2_connection_options.lock().await.remove(id);
     }
 
@@ -7539,7 +7578,24 @@ impl<R: tauri::Runtime> QueueManager<R> {
             *entry
         };
 
-        let retry_action = aria2_retry_action(&payload, &error, strike);
+        let route_contract_available = self
+            .app_handle
+            .try_state::<crate::Aria2DaemonGuard>()
+            .is_some_and(|guard| guard.route_contract_available());
+        let mut fallback_flags = self
+            .aria2_fallback_flags
+            .lock()
+            .await
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+        let retry_action = aria2_retry_action_with_fallbacks(
+            &payload,
+            &error,
+            strike,
+            route_contract_available,
+            &mut fallback_flags,
+        );
         let requested_connections = self
             .aria2_requested_connections(&id)
             .await
@@ -7550,6 +7606,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             .unwrap_or(requested_connections);
         let action = match retry_action {
             Aria2RetryAction::OrdinaryRetry => "ordinary_retry",
+            Aria2RetryAction::ResolverFallback => "resolver_fallback",
             Aria2RetryAction::Terminal => "terminal",
         };
         let error_code = aria2_error_code(&error)
@@ -7576,6 +7633,10 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 .await;
             return;
         }
+        self.aria2_fallback_flags
+            .lock()
+            .await
+            .insert(id.clone(), fallback_flags.clone());
 
         self.aria2_retrying_gids
             .lock()
@@ -7597,18 +7658,27 @@ impl<R: tauri::Runtime> QueueManager<R> {
         }
         let retry_gid = gid.to_string();
 
-        if is_aria2_range_mode_error(&error) {
+        let step_down_single_connection = !payload.is_torrent
+            && (is_aria2_range_mode_error(&error)
+                || is_aria2_416_error(&error)
+                || is_aria2_rate_or_overload_error(&error)
+                || is_aria2_http_403_error(&error)
+                || (strike > 0 && error.to_ascii_lowercase().contains("connection reset")));
+        if step_down_single_connection {
             log::warn!(
-                "aria2 range mode [{}]: server rejected bounded chunk ranges; restarting with a single connection",
-                id
+                "aria2 adaptive fallback [{}]: stepping down to 1 connection on retry ({})",
+                id,
+                diagnostic_error_code(&error)
             );
             payload.connections = Some(1);
-            if let Err(cleanup_error) = remove_incompatible_aria2_range_state(self, &id).await {
-                log::warn!(
-                    "aria2 range mode [{}]: failed to remove incompatible partial state: {}",
-                    id,
-                    cleanup_error
-                );
+            if is_aria2_range_mode_error(&error) || is_aria2_416_error(&error) {
+                if let Err(cleanup_error) = remove_incompatible_aria2_range_state(self, &id).await {
+                    log::warn!(
+                        "aria2 range mode [{}]: failed to remove incompatible partial state: {}",
+                        id,
+                        cleanup_error
+                    );
+                }
             }
             self.aria2_payloads
                 .lock()
@@ -7620,6 +7690,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
         let id_for_task = id.clone();
         let error_for_emit = error.clone();
         let progress_for_retry = progress.clone();
+        let is_resolver_fallback = retry_action == Aria2RetryAction::ResolverFallback;
         tauri::async_runtime::spawn(async move {
             let retry_cancel = async {
                 loop {
@@ -7637,7 +7708,12 @@ impl<R: tauri::Runtime> QueueManager<R> {
             };
             let outcome = backoff_and_emit(strike, error_for_emit, retry_cancel, |reason| {
                 use tauri::Emitter;
-                let event = DownloadStateEvent::retrying(&id_for_task, reason).with_aria2_owner(
+                let event = if is_resolver_fallback {
+                    DownloadStateEvent::retrying_with_resolver_fallback(&id_for_task, reason)
+                } else {
+                    DownloadStateEvent::retrying(&id_for_task, reason)
+                }
+                .with_aria2_owner(
                     &retry_gid,
                     retry_lifecycle_generation,
                     retry_epoch,
@@ -8248,17 +8324,96 @@ fn is_retryable_aria2_error_for_payload(payload: &SpawnPayload, error: &str) -> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Aria2RetryAction {
     OrdinaryRetry,
+    ResolverFallback,
     Terminal,
 }
 
-fn aria2_retry_action(payload: &SpawnPayload, error: &str, strike: usize) -> Aria2RetryAction {
-    if is_retryable_aria2_error_for_payload(payload, error)
-        && strike < automatic_retry_limit(payload.max_tries)
+fn is_aria2_http_403_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("errorcode=22") && lower.contains("403")
+        || lower.contains("status=403")
+        || lower.contains("http/1.1 403")
+        || lower.contains("http error 403")
+}
+
+fn is_aria2_416_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("status=416")
+        || lower.contains("http/1.1 416")
+        || lower.contains("http error 416")
+        || lower.contains("range not satisfiable")
+}
+
+fn is_aria2_rate_or_overload_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("status=429")
+        || lower.contains("status=503")
+        || lower.contains("429 too many requests")
+        || lower.contains("503 service unavailable")
+}
+
+fn is_aria2_ipv6_unreachable_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("network is unreachable")
+        || lower.contains("network unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("host unreachable")
+}
+
+fn aria2_retry_action_with_fallbacks(
+    payload: &SpawnPayload,
+    error: &str,
+    strike: usize,
+    route_contract_available: bool,
+    flags: &mut Aria2FallbackFlags,
+) -> Aria2RetryAction {
+    let limit = automatic_retry_limit(payload.max_tries);
+    if strike >= limit {
+        return Aria2RetryAction::Terminal;
+    }
+
+    if route_contract_available
+        && !flags.resolver_fallback
+        && matches!(
+            crate::network::NetworkRoute::from_proxy(payload.proxy.as_deref()),
+            crate::network::NetworkRoute::Direct
+        )
+        && crate::retry::is_aria2_name_resolution_error(error)
     {
+        flags.resolver_fallback = true;
+        return Aria2RetryAction::ResolverFallback;
+    }
+
+    if is_aria2_ipv6_unreachable_error(error) {
+        flags.disable_ipv6_fallback = true;
+    }
+
+    if !payload.is_torrent
+        && is_aria2_http_403_error(error)
+        && !flags.http_403_fallback_used
+        && (payload.connections.unwrap_or(1) > 1
+            || payload.user_agent.as_deref().is_none_or(|ua| ua.trim().is_empty()))
+    {
+        flags.http_403_fallback_used = true;
+        flags.browser_ua_fallback = true;
+        return Aria2RetryAction::OrdinaryRetry;
+    }
+
+    if is_aria2_416_error(error) {
+        return Aria2RetryAction::OrdinaryRetry;
+    }
+
+    if is_retryable_aria2_error_for_payload(payload, error) {
         Aria2RetryAction::OrdinaryRetry
     } else {
         Aria2RetryAction::Terminal
     }
+}
+
+#[cfg(test)]
+fn aria2_retry_action(payload: &SpawnPayload, error: &str, strike: usize) -> Aria2RetryAction {
+    let mut flags = Aria2FallbackFlags::default();
+    aria2_retry_action_with_fallbacks(payload, error, strike, false, &mut flags)
 }
 
 fn is_aria2_rpc_unavailable(error: &str) -> bool {
@@ -8941,10 +9096,6 @@ fn apply_payload_headers(
     {
         request = request.header(reqwest::header::USER_AGENT, user_agent);
     }
-    if include_credentials {
-        if let Some(cookies) = payload.cookies.as_deref().filter(|value| !value.is_empty()) {
-            request = request.header(reqwest::header::COOKIE, cookies);
-        }
         if let Some(headers) = payload.headers.as_deref() {
             for line in headers
                 .lines()
@@ -8954,10 +9105,19 @@ fn apply_payload_headers(
                 let Some((name, value)) = line.split_once(':') else {
                     continue;
                 };
-                if name.trim().eq_ignore_ascii_case("range") {
+                let trimmed_name = name.trim();
+                if trimmed_name.eq_ignore_ascii_case("range") {
                     continue;
                 }
-                let Ok(name) = reqwest::header::HeaderName::from_bytes(name.trim().as_bytes()) else {
+                if !include_credentials
+                    && !matches!(
+                        trimmed_name.to_ascii_lowercase().as_str(),
+                        "referer" | "accept" | "accept-language"
+                    )
+                {
+                    continue;
+                }
+                let Ok(name) = reqwest::header::HeaderName::from_bytes(trimmed_name.as_bytes()) else {
                     continue;
                 };
                 let Ok(value) = reqwest::header::HeaderValue::from_str(value.trim()) else {
@@ -8965,6 +9125,10 @@ fn apply_payload_headers(
                 };
                 request = request.header(name, value);
             }
+        }
+    if include_credentials {
+        if let Some(cookies) = payload.cookies.as_deref().filter(|value| !value.is_empty()) {
+            request = request.header(reqwest::header::COOKIE, cookies);
         }
         if let Some(username) = payload
             .username
@@ -9073,10 +9237,12 @@ fn classify_bounded_range_response(
     content_range: Option<(u64, u64, Option<u64>)>,
 ) -> BoundedRangeSupport {
     match status {
-        // The server returned the full representation or rejected the range.
-        reqwest::StatusCode::OK | reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
-            BoundedRangeSupport::Unsupported
-        }
+        // The server returned the full representation or rejected the range probe.
+        reqwest::StatusCode::OK
+        | reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+        | reqwest::StatusCode::METHOD_NOT_ALLOWED
+        | reqwest::StatusCode::NOT_IMPLEMENTED
+        | reqwest::StatusCode::BAD_REQUEST => BoundedRangeSupport::Unsupported,
         reqwest::StatusCode::PARTIAL_CONTENT
             if matches!(content_range, Some((0, 0, _))) =>
         {
@@ -9113,7 +9279,7 @@ pub struct ProductionSpawner {
 }
 
 const ARIA2_MIN_SPLIT_SIZE: &str = "1M";
-const ARIA2_STREAM_PIECE_SELECTOR: &str = "inorder";
+const ARIA2_STREAM_PIECE_SELECTOR: &str = "default";
 const ARIA2_DEFAULT_TORRENT_MAX_PEERS: u32 = 55;
 const ARIA2_DEFAULT_TORRENT_PEER_SPEED_LIMIT: &str = "50K";
 const MAX_TORRENT_MAX_PEERS: u32 = 1000;
@@ -9143,10 +9309,9 @@ fn apply_aria2_connection_options(
         "min-split-size".to_string(),
         serde_json::json!(ARIA2_MIN_SPLIT_SIZE),
     );
-    // Aria2's default selector deliberately reduces the number of established
-    // connections over time. Keep a segmented HTTP transfer replenishing its
-    // requested ranges so a healthy host does not degrade from (for example)
-    // 16 active connections to one or two after early pieces finish.
+    // Use aria2's default sparse midpoint selector so active connections spread
+    // across the file, stream continuously on persistent sockets, and bisect the
+    // largest remaining unrequested gap whenever a faster connection finishes.
     options.insert(
         "stream-piece-selector".to_string(),
         serde_json::json!(ARIA2_STREAM_PIECE_SELECTOR),
@@ -10214,18 +10379,33 @@ fn apply_aria2_header_options(
     payload: &SpawnPayload,
     credentials_allowed: bool,
 ) {
-    if !credentials_allowed {
+    if payload.is_torrent {
         return;
     }
     let mut header_list = Vec::new();
-    if let Some(cookies) = &payload.cookies {
-        header_list.push(format!("Cookie: {cookies}"));
+    if credentials_allowed {
+        if let Some(cookies) = &payload.cookies {
+            header_list.push(format!("Cookie: {cookies}"));
+        }
     }
     if let Some(headers) = &payload.headers {
         for line in headers.lines() {
-            if !line.trim().is_empty() {
-                header_list.push(line.trim().to_string());
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
             }
+            if !credentials_allowed {
+                let is_safe_header = trimmed.split_once(':').is_some_and(|(name, _)| {
+                    matches!(
+                        name.trim().to_ascii_lowercase().as_str(),
+                        "referer" | "accept" | "accept-language"
+                    )
+                });
+                if !is_safe_header {
+                    continue;
+                }
+            }
+            header_list.push(trimmed.to_string());
         }
     }
     if !header_list.is_empty() {
@@ -10366,10 +10546,25 @@ impl SidecarSpawner for ProductionSpawner {
             .app_handle
             .state::<crate::Aria2DaemonGuard>()
             .route_contract_available();
-        crate::network::apply_aria2_transfer_resolver(
-            &mut options,
-            route_contract_available,
-        );
+        let fallback_flags = state
+            .queue_manager
+            .aria2_fallback_flags
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .unwrap_or_default();
+        if fallback_flags.resolver_fallback {
+            crate::network::apply_aria2_system_resolver_for_daemon(&mut options, true);
+        } else {
+            crate::network::apply_aria2_transfer_resolver(
+                &mut options,
+                route_contract_available,
+            );
+        }
+        if fallback_flags.disable_ipv6_fallback {
+            options.insert("disable-ipv6".to_string(), serde_json::json!("true"));
+        }
         let mut connection_options = None;
         let resolved_dest = crate::resolve_path(&payload.destination, &self.app_handle);
         if !crate::is_safe_path(&resolved_dest, &self.app_handle) {
@@ -10474,8 +10669,18 @@ impl SidecarSpawner for ProductionSpawner {
             }
             apply_checksum_options(&mut options, payload.checksum.as_deref());
         }
-        if let Some(ua) = &payload.user_agent {
+        if let Some(ua) = payload
+            .user_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|ua| !ua.is_empty())
+        {
             options.insert("user-agent".to_string(), serde_json::json!(ua));
+        } else if fallback_flags.browser_ua_fallback {
+            options.insert(
+                "user-agent".to_string(),
+                serde_json::json!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+            );
         }
         apply_aria2_header_options(&mut options, payload, credentials_allowed);
         if let Some(prox) = proxy_value {
@@ -12684,7 +12889,7 @@ mod tests {
         );
         assert_eq!(
             options.get("stream-piece-selector"),
-            Some(&serde_json::json!("inorder"))
+            Some(&serde_json::json!("default"))
         );
     }
 
