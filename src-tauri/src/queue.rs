@@ -6529,7 +6529,8 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 continue;
             };
             let file_path = std::path::PathBuf::from(raw_path);
-            let (rel_path, ownership_check_path) = if !file_path.is_absolute() {
+            let is_anchored = file_path.is_absolute() || file_path.has_root();
+            let (rel_path, ownership_check_path) = if !is_anchored {
                 let check_path = dir_path
                     .as_ref()
                     .map(|base_dir| base_dir.join(&file_path))
