@@ -23,47 +23,39 @@
 
 ## What is Firelink?
 
-Firelink manages direct downloads, browser captures, media, playlists, queues, and scheduling from one desktop app.
+Firelink handles direct files, BitTorrent, media, and playlists. Organize transfers in queues or send them from your browser.
 
-It uses a Rust and Tauri backend with a React and TypeScript interface. Required download and media engines are bundled with the app.
+The app bundles its download and media engines, so you can start downloading after installation.
 
 ## Status
 
-Firelink `1.5.2` is the latest desktop release.
+Firelink `1.5.3` adds search, drag-and-drop input, and a bulk-action toolbar.
 
-Use [the latest Firelink Companion release, `2.2.5`](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.5) with Firelink. The Companion is maintained in the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension).
+Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.5.3 pairs with [Companion 2.2.6](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.6).
 
 Current stack and engine baseline:
 
-- **Desktop**: Tauri 2, Rust, React 19, TypeScript, Zustand, and SQLite.
+- **Desktop**: Tauri 2.13, Rust, React 19, TypeScript, Zustand, and SQLite.
 - **Bundled engines**: `aria2 1.37.0` (Firelink native-async DNS and network target policy patch set), `yt-dlp 2026.11.23`, `Deno 2.9.8`, and `FFmpeg 9.1`.
-- **Platforms & CI**: Maintained for macOS Apple silicon, Windows 10 22H2+ x64, and Linux x64, with frontend checks verified across Node 22, 24, and 26 LTS lines.
+- **Platforms & CI**: Maintained for macOS Apple silicon, Windows 10 22H2+ x64, and Linux x64, with frontend checks on Node 22, 24, and 26.
 
-The project is actively maintained. See the [changelog](CHANGELOG.md) for release history and current work.
+See the [changelog](CHANGELOG.md) for release history.
 
 Translations are available for English, Simplified Chinese, Hebrew, Persian, Ukrainian, and Russian. Translation corrections are welcome.
 
 ## Features
 
-- Segmented HTTP and HTTPS downloads with retries, speed limits, and connection controls.
-- Media and playlist downloads through the bundled yt-dlp, FFmpeg, and Deno
-  path, including direct manifest links and supported streams discovered in
-  browser pages.
-- Choose a custom browser profile folder for media cookies, including browsers
-  with a different profile location such as Opera GX.
-- BitTorrent downloads from `.torrent` files, magnet links, and browser handoff, with file selection, web seeds, seeding, and live diagnostics.
-- Standalone Download and Torrent Properties windows with live controls, transfer details, and safe Torrent relocation.
-- Multi-mirror segmented downloads with simultaneous chunk distribution, mirror probing, and mirror editing in Properties.
-- An Add window for metadata, duplicate handling, save locations, and download options.
-- Persistent queues with pause, resume, retry, redownload, and scheduling.
-- Visible allocation and resume status with clearer transfer diagnostics.
-- Live speed and connection controls for active downloads.
-- A customizable download table with sorting, column selection, reordering, and bulk actions.
-- File organization with categories, default folders, and per-download locations.
-- Appearance preferences with window styles, multilingual fonts, and localized calendar dates.
-- Browser handoff for downloads, detected media, and Torrents through local pairing and signed requests.
-- Start Firelink at login, with tray controls, notifications, sounds, sleep prevention, and secure credential storage.
-- RTL support for Hebrew and Persian.
+- ⚡ **Segmented downloads** over HTTP and HTTPS, with retries, speed limits, and live connection controls.
+- **Multi-mirror downloads** split segments across active sources. Probe mirrors before starting and edit them in Properties.
+- 🎬 **Media and playlists** with bundled yt-dlp, FFmpeg, and Deno. Open direct manifests or supported streams found in your browser, and choose a custom browser profile for media cookies.
+- 🧲 **BitTorrent** from `.torrent` files, magnet links, and browser handoffs, with file selection, web seeds, and seeding controls.
+- **Download and Torrent Properties** show live transfer details, allocation and resume status, and Torrent diagnostics. Torrent data can be relocated from Properties.
+- 📥 **Add window** for previewing metadata, handling duplicates, and choosing where to save. Drop links, text containing URLs, or local `.torrent` files to open it.
+- 📅 **Persistent queues** with pause, resume, retry, redownload, and scheduling. Organize files with categories and custom locations.
+- 🔎 **Search and bulk actions** in the download table. Find entries in downloads or logs with **Cmd/Ctrl+F**, or select multiple downloads to resume, pause, or remove them.
+- **Customizable display** with sortable and reorderable columns, window styles, multilingual fonts, localized dates, and RTL support.
+- 🌐 **Browser handoff** for downloads, media, and Torrents through local pairing and signed requests.
+- **Desktop controls** for starting at login, managing downloads from the tray, notifications, sounds, sleep prevention, and secure credential storage.
 
 ## Installation
 
@@ -110,7 +102,7 @@ Only use these steps for Firelink downloaded from the [official GitHub release p
 
 ## Browser integration
 
-[Firelink Companion `2.2.5`](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.5) connects browser downloads, links, detected media, magnets, and Torrent metadata to Firelink. Use the [latest Companion release](https://github.com/nimbold/Firelink-Extension/releases/latest) with the [latest Firelink release](https://github.com/nimbold/Firelink/releases/latest).
+Firelink Companion sends browser downloads, links, detected media, magnets, and Torrent files to Firelink. Get the [latest Companion release](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension).
 
 Captured links open Firelink's Add window for review before they are started or queued.
 
@@ -129,10 +121,11 @@ See the [Companion README](https://github.com/nimbold/Firelink-Extension#readme)
 
 ### Requirements
 
-- Node.js 22.12 or newer (CI tests Node 22, 24, and 26 LTS)
+- Node.js 22.12 or newer (CI tests Node 22, 24, and 26)
 - npm
 - Rust and Cargo
 - [Tauri 2 platform prerequisites](https://v2.tauri.app/start/prerequisites/)
+- Windows engine builds also need [MSYS2 UCRT64 and the Aria2 build dependencies](RELEASE.md#windows-source-build-prerequisites).
 
 ### Quick start
 

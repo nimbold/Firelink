@@ -45,6 +45,30 @@ Linux `.deb` and `.rpm` packages are built with the complete verified engine pay
 
 yt-dlp must remain its official PyInstaller **onedir** distribution: launcher plus adjacent `_internal` runtime. Onefile builds are rejected because repeated extraction caused roughly 17-second startup latency.
 
+## Windows source build prerequisites
+
+Install the standard [Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/#windows)
+and [MSYS2](https://www.msys2.org/). Open the **MSYS2 UCRT64** shell and install
+the same Aria2 build dependencies used by the Windows release job.
+
+```sh
+pacman -S --needed base-devel autoconf automake libtool gettext-devel pkgconf \
+  mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils \
+  mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-openssl \
+  mingw-w64-ucrt-x86_64-libssh2 mingw-w64-ucrt-x86_64-c-ares \
+  mingw-w64-ucrt-x86_64-expat mingw-w64-ucrt-x86_64-sqlite3 \
+  mingw-w64-ucrt-x86_64-zlib
+```
+
+From PowerShell in the Firelink checkout, install the application dependencies
+and build the Windows installer. If MSYS2 lives outside `C:\msys64`, set
+`$env:FIRELINK_MSYS2_ROOT` to its installation directory before running the build.
+
+```powershell
+npm ci
+npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis
+```
+
 ## Linux compatibility
 
 Linux releases are built on Ubuntu 22.04 with WebKitGTK 4.1, following
@@ -60,8 +84,8 @@ assumes libc is provided by the host system.
 
 Keep versions aligned:
 
-- `package.json`
-- `src-tauri/Cargo.toml`
+- `package.json` and both root version fields in `package-lock.json`
+- `src-tauri/Cargo.toml` and the `firelink` package entry in `src-tauri/Cargo.lock`
 - `src-tauri/tauri.conf.json`
 
 ## Local macOS build

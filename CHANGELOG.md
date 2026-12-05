@@ -5,6 +5,49 @@ All notable changes to Firelink will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.3] - 2026-12-05
+
+Find downloads and log entries faster, drop links or Torrent files into Firelink, and manage several transfers at once. This release also improves transfer recovery, queue scheduling, and startup and shutdown.
+
+### New features
+
+- **Search downloads and logs**
+  - Press **Cmd/Ctrl+F** in the download table or Logs to jump to search.
+  - Use several search terms to narrow the download list. Logs shows matching entries and updates the result count as you type.
+- **Bulk-action toolbar**
+  - Select multiple downloads to show **Resume**, **Pause**, and **Remove Selected**.
+  - See which actions are available for the current selection.
+- **Drag and drop into Add Downloads**
+  - Drop a local `.torrent` file, a URL, or text containing URLs into Firelink.
+  - Review the detected downloads and choose their destinations before starting or queueing them.
+- **Keyboard shortcuts**
+  - Use **Cmd/Ctrl+N** for Add Downloads, **Cmd/Ctrl+,** for Settings, and **Cmd/Ctrl+B** to toggle the sidebar.
+  - Use **Cmd/Ctrl+I** to open the selected download’s Properties.
+
+### Improvements
+
+- Keep download speeds steadier, particularly when only a few segments remain. Recover more reliably from timeouts, server throttling, broken range responses, and connection or DNS problems.
+- Improve Torrent peer discovery when bootstrap servers or trackers fail. Try alternate media formats and retry interrupted fragments when a media download cannot continue normally.
+- Make the download list more responsive during active transfers and reduce background engine traffic when idle. Start and quit from the tray faster.
+- Make the download table, menus, icon buttons, and progress indicators easier to use with a screen reader. Announce fewer repetitive status updates.
+- Group project links and app information in the Settings About panel. Keep the sidebar footer focused on Settings.
+- Check for updates through the configured proxy and keep proxy credentials out of update errors.
+- Update bundled FFmpeg builds for Windows and Linux and refresh application dependencies. Strengthen package and transfer checks across platforms, including Windows build verification and Linux engine compatibility.
+- Document the MSYS2 UCRT64 steps for building Firelink on Windows, following the [Windows build feedback in #47](https://github.com/nimbold/Firelink/issues/47#issuecomment-7130970349).
+
+### Fixes
+
+- Preserve queue order during startup and keep scheduled starts, stops, and power actions in sync after schedule changes. This improves queued-start reliability related to the symptoms reported in [#45](https://github.com/nimbold/Firelink/issues/45).
+- Keep download progress and terminal states consistent through restarts, shutdown, and overlapping start or stop actions. Keep partial-file cleanup scoped to the intended download.
+- Keep file allocation from being treated as a stalled transfer and report allocation more accurately when using an engine without Firelink’s enhanced telemetry.
+- Prevent the Add window from staying busy after failed metadata work. Keep newer input and playlist changes in control, and avoid stealing focus when a browser media update arrives.
+- Keep magnet downloads inside the selected destination on Windows and reject invalid control characters in filenames and proxy settings.
+- Preserve portable session data and make older session databases safer to import. Improve localized Torrent network messages.
+
+### Compatibility
+
+- Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension). Firelink 1.5.3 is paired with [Companion 2.2.6](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.6), which improves startup capture, media handoff, and temporary tab cleanup.
+
 ## [1.5.2] - 2026-11-24
 
 This patch release fixes stuck download removals, updates bundled media engines and dependencies, and strengthens cross-platform release packaging.
