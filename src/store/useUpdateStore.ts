@@ -56,6 +56,10 @@ interface UpdateStoreState {
   setAvailableUpdate: (update: AvailableReleaseUpdate) => void;
   checkForUpdates: (messages: UpdateErrorMessages) => Promise<void>;
   installUpdate: (messages: Pick<UpdateErrorMessages, 'installFailed'>) => Promise<void>;
+  openDownloadedPackage: (
+    revealOnly: boolean,
+    messages: Pick<UpdateErrorMessages, 'installFailed'>,
+  ) => Promise<void>;
 }
 
 let activeProgressUnlisten: UnlistenFn | null = null;
@@ -65,6 +69,16 @@ function clearProgressListener() {
     activeProgressUnlisten();
     activeProgressUnlisten = null;
   }
+}
+
+async function pauseActiveTransfersAndFlushDb(): Promise<void> {
+  const downloadStore = useDownloadStore.getState();
+  const activeCount = countActiveTransfersForUpdate(downloadStore.downloads);
+  if (activeCount > 0) {
+    await downloadStore.pauseAll();
+  }
+  await waitForDownloadLifecycleWork();
+  await flushDownloadPersistence();
 }
 
 export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
@@ -93,6 +107,7 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
         version: update.version,
         releaseUrl: update.release_url,
         canInstallInApp: update.can_install_in_app,
+        canDownloadPackage: update.can_download_package,
         installCapability: update.install_capability,
         releaseNotes: update.release_notes,
         publishedAt: update.published_at,
@@ -152,12 +167,14 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
       return;
     }
 
-    const canRetryFromError =
-      status.type === 'error' && Boolean(lastUpdate?.can_install_in_app);
-    const canInstallFromAvailable =
-      status.type === 'update-available' && status.canInstallInApp;
+    const useInAppInstall =
+      (status.type === 'update-available' && status.canInstallInApp) ||
+      (status.type === 'error' && Boolean(lastUpdate?.can_install_in_app));
+    const usePackageDownload =
+      (status.type === 'update-available' && Boolean(status.canDownloadPackage)) ||
+      (status.type === 'error' && Boolean(lastUpdate?.can_download_package));
 
-    if (!canInstallFromAvailable && !canRetryFromError) {
+    if (!useInAppInstall && !usePackageDownload) {
       return;
     }
 
@@ -175,29 +192,33 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
 
     set({
       isModalOpen: true,
-      status: {
-        type: 'pausing',
-        version: targetVersion,
-        activeCount,
-      },
+      status: useInAppInstall
+        ? {
+            type: 'pausing',
+            version: targetVersion,
+            activeCount,
+          }
+        : {
+            type: 'downloading',
+            version: targetVersion,
+            downloadedBytes: 0,
+            totalBytes: null,
+          },
     });
 
     clearProgressListener();
     try {
-      if (activeCount > 0) {
-        await downloadStore.pauseAll();
+      if (useInAppInstall) {
+        await pauseActiveTransfersAndFlushDb();
+        set({
+          status: {
+            type: 'downloading',
+            version: targetVersion,
+            downloadedBytes: 0,
+            totalBytes: null,
+          },
+        });
       }
-      await waitForDownloadLifecycleWork();
-      await flushDownloadPersistence();
-
-      set({
-        status: {
-          type: 'downloading',
-          version: targetVersion,
-          downloadedBytes: 0,
-          totalBytes: null,
-        },
-      });
 
       activeProgressUnlisten = await listen<AppUpdateProgressEvent>(
         'app-update-progress',
@@ -241,7 +262,22 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
       );
 
       const proxy = await getProxyArgs(useSettingsStore.getState());
-      await invoke('install_app_update', { proxy });
+      if (useInAppInstall) {
+        await invoke('install_app_update', { proxy });
+      } else {
+        const downloaded = await invoke('download_package_update', {
+          version: targetVersion,
+          proxy,
+        });
+        set({
+          status: {
+            type: 'package-ready',
+            version: downloaded.version,
+            fileName: downloaded.file_name,
+            packageKind: downloaded.package_kind,
+          },
+        });
+      }
     } catch (error) {
       set({
         status: {
@@ -251,6 +287,30 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
       });
     } finally {
       clearProgressListener();
+    }
+  },
+
+  openDownloadedPackage: async (revealOnly, messages) => {
+    const { status } = get();
+    if (status.type !== 'package-ready') {
+      return;
+    }
+
+    try {
+      if (
+        !revealOnly &&
+        (status.packageKind === 'LinuxDeb' || status.packageKind === 'LinuxRpm')
+      ) {
+        await pauseActiveTransfersAndFlushDb();
+      }
+      await invoke('open_downloaded_update_package', { revealOnly });
+    } catch (error) {
+      set({
+        status: {
+          type: 'error',
+          message: messages.installFailed(String(error)),
+        },
+      });
     }
   },
 }));

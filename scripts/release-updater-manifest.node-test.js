@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import {
   generateUpdaterManifest,
@@ -164,6 +165,19 @@ test('generateUpdaterManifest writes valid Tauri v2 latest.json for all 3 self-u
         }),
       /failed Ed25519 payload signature verification/,
     );
+
+    // --verify-file CLI validates SHA256SUMS + SHA256SUMS.sig
+    const sumsPath = path.join(assetsDir, 'SHA256SUMS');
+    const sumsBytes = Buffer.from('deadbeef  Firelink_1.5.4_Linux-x64.deb\n', 'utf8');
+    fs.writeFileSync(sumsPath, sumsBytes);
+    fs.writeFileSync(`${sumsPath}.sig`, signContent(sumsBytes, 'file:SHA256SUMS'));
+    execFileSync(process.execPath, [
+      path.join(import.meta.dirname, 'release-updater-manifest.js'),
+      '--verify-file',
+      sumsPath,
+      '--pubkey',
+      pubkeyBase64,
+    ]);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

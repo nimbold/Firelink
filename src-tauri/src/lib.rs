@@ -26586,6 +26586,8 @@ pub fn run() {
         parity::get_file_category,
         parity::check_for_updates,
         updater::install_app_update,
+        updater::download_package_update,
+        updater::open_downloaded_update_package,
         parity::is_supported_media,
         parity::get_supported_media_domains,
         parity::create_category_directories,
@@ -26730,6 +26732,8 @@ pub fn run() {
                 | "get_file_category"
                 | "check_for_updates"
                 | "install_app_update"
+                | "download_package_update"
+                | "open_downloaded_update_package"
                 | "is_supported_media"
                 | "get_supported_media_domains"
                 | "create_category_directories" => parity_handler(invoke),

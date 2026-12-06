@@ -106,6 +106,7 @@ const sampleUpdate: AvailableReleaseUpdate = {
   release_url: 'https://github.com/nimbold/Firelink/releases/tag/v1.6.0',
   published_at: null,
   can_install_in_app: true,
+  can_download_package: false,
   install_capability: { type: 'SelfUpdate' },
 };
 
@@ -170,5 +171,27 @@ describe('UpdateModal', () => {
     const markup = renderToStaticMarkup(<UpdateModal appVersion="1.5.3" />);
     expect(markup).toContain('Connection reset');
     expect(markup).toContain(enCatalog.settings.about.retryUpdate);
+  });
+
+  it('renders Install Package and Show in Folder when Linux .deb package is ready', () => {
+    mocks.updateState.isModalOpen = true;
+    mocks.updateState.lastUpdate = {
+      ...sampleUpdate,
+      can_install_in_app: false,
+      can_download_package: true,
+      install_capability: { type: 'PackageDownload', package_kind: 'LinuxDeb' },
+    };
+    mocks.updateState.status = {
+      type: 'package-ready',
+      version: '1.6.0',
+      fileName: 'Firelink_1.6.0_Linux-x64.deb',
+      packageKind: 'LinuxDeb',
+    };
+
+    const markup = renderToStaticMarkup(<UpdateModal appVersion="1.5.3" />);
+    expect(markup).toContain('Verified &amp; ready to install');
+    expect(markup).toContain('Firelink_1.6.0_Linux-x64.deb');
+    expect(markup).toContain(enCatalog.settings.about.installPackage);
+    expect(markup).toContain(enCatalog.settings.about.showInFolder);
   });
 });

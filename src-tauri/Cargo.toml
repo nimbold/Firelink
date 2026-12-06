@@ -24,6 +24,8 @@ tauri-build = { version = "2.8.0", features = [] }
 [dependencies]
 tauri = { version = "2.13.0", features = ["tray-icon", "image-png"] }
 tauri-plugin-updater = "2.14.1"
+minisign-verify = "0.3.0"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 tauri-plugin-opener = "2.7.3"
 tauri-plugin-dialog = "2.9.0"
 tauri-plugin-shell = "2.6.0"

@@ -894,6 +894,7 @@ pub struct AvailableReleaseUpdate {
     pub release_url: String,
     pub published_at: Option<String>,
     pub can_install_in_app: bool,
+    pub can_download_package: bool,
     pub install_capability: crate::updater::UpdateInstallCapability,
 }
 
@@ -931,7 +932,17 @@ pub async fn check_for_updates(
     let current_version = app_handle.package_info().version.to_string();
     let install_capability = crate::updater::detect_install_capability(&app_handle);
 
-    if install_capability == crate::updater::UpdateInstallCapability::SelfUpdate {
+    let supports_self_update = matches!(
+        install_capability,
+        crate::updater::UpdateInstallCapability::SelfUpdate
+            | crate::updater::UpdateInstallCapability::PortableAutoUpdate
+    );
+    let supports_package_download = matches!(
+        install_capability,
+        crate::updater::UpdateInstallCapability::PackageDownload { .. }
+    );
+
+    if supports_self_update {
         match crate::updater::check_updater_endpoint(&app_handle, proxy.as_deref()).await {
             Ok(Some(update)) => {
                 let latest_version = update.version.trim_start_matches(['v', 'V']).to_string();
@@ -952,6 +963,7 @@ pub async fn check_for_updates(
                         ),
                         published_at: update.published_at,
                         can_install_in_app: true,
+                        can_download_package: false,
                         install_capability,
                     },
                 });
@@ -1017,6 +1029,7 @@ pub async fn check_for_updates(
                 release_url: release.html_url,
                 published_at: release.published_at,
                 can_install_in_app: false,
+                can_download_package: supports_package_download,
                 install_capability,
             },
         })

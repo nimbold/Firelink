@@ -584,8 +584,27 @@ jobs:
           cd release-assets
           checksum_tmp="$RUNNER_TEMP/Firelink-SHA256SUMS"
           trap 'rm -f "$checksum_tmp"' EXIT
-          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > "$checksum_tmp"
+          find . -type f ! -name SHA256SUMS ! -name 'SHA256SUMS.sig' -print0 | sort -z | xargs -0 sha256sum > "$checksum_tmp"
           mv "$checksum_tmp" SHA256SUMS
+      - name: Sign and verify release checksums
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is required to sign SHA256SUMS."
+            exit 1
+          fi
+          KEY_FILE="$RUNNER_TEMP/firelink-publish-signing.key"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s' "$TAURI_SIGNING_PRIVATE_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          export TAURI_SIGNING_PRIVATE_KEY_PATH="$KEY_FILE"
+          unset TAURI_SIGNING_PRIVATE_KEY
+          VERSION="${GITHUB_REF_NAME#v}"
+          node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$VERSION" release-assets/SHA256SUMS
+          node scripts/release-updater-manifest.js --verify-file release-assets/SHA256SUMS
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           files: release-assets/**

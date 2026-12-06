@@ -301,6 +301,21 @@ function main() {
     return;
   }
 
+  if (hasFlag('--verify-file')) {
+    const filePath = argValue('--verify-file');
+    if (!filePath) {
+      throw new Error('Pass --verify-file <path>.');
+    }
+    const sigPath = argValue('--sig') || `${filePath}.sig`;
+    const configPath = argValue('--config') || defaultTauriConfigPath;
+    const pubkey = (argValue('--pubkey') ?? readPubkeyFromConfig(configPath)).trim();
+    const payloadBytes = fs.readFileSync(filePath);
+    const sigContent = fs.readFileSync(sigPath, 'utf8');
+    verifySignatureMatchesPubkey(sigContent, pubkey, path.basename(sigPath), payloadBytes);
+    console.log(`[OK] Verified ${sigPath} against ${path.basename(filePath)}.`);
+    return;
+  }
+
   if (hasFlag('--generate')) {
     const version = argValue('--version');
     const assetsDir = argValue('--assets-dir');

@@ -2,6 +2,7 @@ import { AlertCircle, BadgeCheck, Code, Download, ExternalLink, HeartHandshake, 
 import { useTranslation } from 'react-i18next';
 import type { UpdateInstallCapability } from '../../bindings/UpdateInstallCapability';
 import type { UpdateManualReason } from '../../bindings/UpdateManualReason';
+import type { UpdatePackageKind } from '../../bindings/UpdatePackageKind';
 import appIcon from '../../assets/app-icon.png';
 import { useSettingsStore } from '../../store/useSettingsStore';
 
@@ -17,9 +18,16 @@ export type ManualUpdateStatus =
       version: string;
       releaseUrl: string;
       canInstallInApp: boolean;
+      canDownloadPackage?: boolean;
       installCapability: UpdateInstallCapability;
       releaseNotes?: string;
       publishedAt?: string | null;
+    }
+  | {
+      type: 'package-ready';
+      version: string;
+      fileName: string;
+      packageKind: UpdatePackageKind;
     }
   | {
       type: 'pausing';
@@ -174,19 +182,23 @@ export const AboutSettingsTab = ({
                     : manualUpdateStatus.stage === 'preparing'
                       ? t($ => $.settings.about.preparingUpdateRestart)
                       : t($ => $.settings.about.installingUpdate))}
+                {manualUpdateStatus.type === 'package-ready' &&
+                  t($ => $.settings.about.packageReadyMessage, { fileName: manualUpdateStatus.fileName })}
                 {manualUpdateStatus.type === 'error' && manualUpdateStatus.message}
               </span>
             </div>
             {manualUpdateStatus.type === 'update-available' && (
               <div className="flex items-center gap-2 shrink-0">
-                {manualUpdateStatus.canInstallInApp && onInstallUpdate && (
+                {(manualUpdateStatus.canInstallInApp || manualUpdateStatus.canDownloadPackage) && onInstallUpdate && (
                   <button
                     type="button"
                     onClick={onInstallUpdate}
                     className="app-button app-button-primary px-3 py-1 text-xs shrink-0 flex items-center gap-1.5"
                   >
                     <Download size={12} />
-                    {t($ => $.settings.about.downloadAndInstall)}
+                    {manualUpdateStatus.canInstallInApp
+                      ? t($ => $.settings.about.downloadAndInstall)
+                      : t($ => $.settings.about.downloadPackage)}
                   </button>
                 )}
                 <button

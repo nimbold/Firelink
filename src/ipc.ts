@@ -14,6 +14,7 @@ import type { MediaPlaylistMetadata } from './bindings/MediaPlaylistMetadata';
 import type { MetadataResponse } from './bindings/MetadataResponse';
 import type { EngineStatusItem } from './bindings/EngineStatusItem';
 import type { PostQueueAction } from './bindings/PostQueueAction';
+import type { DownloadedUpdatePackage } from './bindings/DownloadedUpdatePackage';
 import type { ReleaseCheckOutcome } from './bindings/ReleaseCheckOutcome';
 import type { PairingTokenHydration } from './bindings/PairingTokenHydration';
 import type { KeychainGrantStatus } from './bindings/KeychainGrantStatus';
@@ -211,6 +212,14 @@ type CommandMap = {
   get_file_category: { args: { filename: string }; result: DownloadCategory };
   check_for_updates: { args: { proxy?: string | null } | undefined; result: ReleaseCheckOutcome };
   install_app_update: { args: { proxy?: string | null } | undefined; result: void };
+  download_package_update: {
+    args: { version: string; proxy?: string | null };
+    result: DownloadedUpdatePackage;
+  };
+  open_downloaded_update_package: {
+    args: { revealOnly: boolean };
+    result: void;
+  };
   get_supported_media_domains: { args: undefined; result: string[] };
   is_supported_media: { args: { url: string }; result: boolean };
   db_save_settings: { args: { data: string }; result: void };

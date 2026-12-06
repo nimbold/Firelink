@@ -1233,7 +1233,7 @@ function App() {
             message: (
               <div className="flex items-center gap-3">
                 <span>{t($ => $.app.updateAvailable, { version: result.update.version })}</span>
-                {result.update.can_install_in_app ? (
+                {result.update.can_install_in_app || result.update.can_download_package ? (
                   <button
                     type="button"
                     className="app-button app-button-primary px-2 py-1"

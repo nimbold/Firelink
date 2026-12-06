@@ -25,7 +25,7 @@ const {
     mockFlushPersistence: vi.fn(async () => {
       callOrder.push('flushDownloadPersistence');
     }),
-    mockInvoke: vi.fn(async (command: string) => {
+    mockInvoke: vi.fn(async (command: string): Promise<unknown> => {
       callOrder.push(`invoke:${command}`);
       return undefined;
     }),
@@ -72,6 +72,7 @@ const sampleUpdate = {
   release_url: 'https://github.com/nimbold/Firelink/releases/tag/v1.6.0',
   published_at: '2026-12-06T00:00:00Z',
   can_install_in_app: true,
+  can_download_package: false,
   install_capability: { type: 'SelfUpdate' } as const,
 };
 
@@ -155,5 +156,51 @@ describe('useUpdateStore', () => {
       installFailed: detail => `Install failed: ${detail}`,
     });
     expect(mockInvoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('downloads verified package and pauses active transfers before opening .deb/.rpm', async () => {
+    useUpdateStore.getState().setAvailableUpdate({
+      ...sampleUpdate,
+      can_install_in_app: false,
+      can_download_package: true,
+      install_capability: { type: 'PackageDownload', package_kind: 'LinuxDeb' },
+    });
+
+    mockInvoke.mockImplementationOnce(async (command: string) => {
+      callOrder.push(`invoke:${command}`);
+      return {
+        version: '1.6.0',
+        file_name: 'Firelink_1.6.0_Linux-x64.deb',
+        package_kind: 'LinuxDeb',
+      };
+    });
+
+    await useUpdateStore.getState().installUpdate({
+      installFailed: detail => `Install failed: ${detail}`,
+    });
+    expect(useUpdateStore.getState().status).toEqual({
+      type: 'package-ready',
+      version: '1.6.0',
+      fileName: 'Firelink_1.6.0_Linux-x64.deb',
+      packageKind: 'LinuxDeb',
+    });
+
+    state.downloads = [{ status: 'downloading' }];
+    callOrder.length = 0;
+    mockInvoke.mockImplementationOnce(async (command: string) => {
+      callOrder.push(`invoke:${command}`);
+      return undefined;
+    });
+
+    await useUpdateStore.getState().openDownloadedPackage(false, {
+      installFailed: detail => `Install failed: ${detail}`,
+    });
+
+    expect(callOrder).toEqual([
+      'pauseAll',
+      'waitForDownloadLifecycleWork',
+      'flushDownloadPersistence',
+      'invoke:open_downloaded_update_package',
+    ]);
   });
 });

@@ -110,4 +110,6 @@ test('release workflow configures Ed25519 updater signing and verifies macOS/Win
   const repackIndex = releaseWorkflow.indexOf('node scripts/repack-linux-appimage-engines.js');
   const signAppImageIndex = releaseWorkflow.indexOf('node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$APP_VERSION" "$APPIMAGE"');
   assert.ok(repackIndex > 0 && signAppImageIndex > repackIndex, 'Linux AppImage must be signed AFTER engine repacking');
+  assert.match(releaseWorkflow, /node node_modules\/@tauri-apps\/cli\/tauri\.js signer sign --app-version "\$VERSION" release-assets\/SHA256SUMS/);
+  assert.match(releaseWorkflow, /node scripts\/release-updater-manifest\.js --verify-file release-assets\/SHA256SUMS/);
 });

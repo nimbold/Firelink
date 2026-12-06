@@ -8,6 +8,7 @@ import {
   Database,
   Download,
   ExternalLink,
+  FolderOpen,
   PauseCircle,
   RefreshCw,
   RotateCcw,
@@ -74,6 +75,7 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
   const lastUpdate = useUpdateStore(state => state.lastUpdate);
   const closeModal = useUpdateStore(state => state.closeModal);
   const installUpdate = useUpdateStore(state => state.installUpdate);
+  const openDownloadedPackage = useUpdateStore(state => state.openDownloadedPackage);
   const downloads = useDownloadStore(state => state.downloads);
 
   const isBusy = isUpdateInstallBusy(status);
@@ -94,7 +96,8 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
     status.type === 'update-available' ||
     status.type === 'pausing' ||
     status.type === 'downloading' ||
-    status.type === 'installing'
+    status.type === 'installing' ||
+    status.type === 'package-ready'
       ? status.version
       : (lastUpdate?.version ?? '');
 
@@ -112,6 +115,11 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
     status.type === 'update-available'
       ? status.canInstallInApp
       : Boolean(lastUpdate?.can_install_in_app);
+
+  const canDownloadPackage =
+    status.type === 'update-available'
+      ? Boolean(status.canDownloadPackage)
+      : Boolean(lastUpdate?.can_download_package);
 
   const installCapability =
     status.type === 'update-available'
@@ -142,6 +150,12 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
 
   const handleInstall = () => {
     void installUpdate({
+      installFailed: detail => t($ => $.settings.common.updateInstallFailed, { detail }),
+    });
+  };
+
+  const handleOpenPackage = (revealOnly: boolean) => {
+    void openDownloadedPackage(revealOnly, {
       installFailed: detail => t($ => $.settings.common.updateInstallFailed, { detail }),
     });
   };
@@ -332,6 +346,19 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
             </div>
           )}
 
+          {/* Package ready card (Linux .deb/.rpm & macOS .dmg fallback) */}
+          {status.type === 'package-ready' && (
+            <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-3 space-y-1.5 text-[12px]">
+              <div className="flex items-center gap-2 font-semibold text-emerald-500">
+                <ShieldCheck size={16} className="shrink-0" aria-hidden="true" />
+                <span>{t($ => $.settings.about.packageReadyTitle)}</span>
+              </div>
+              <p className="text-text-secondary leading-snug">
+                {t($ => $.settings.about.packageReadyMessage, { fileName: status.fileName })}
+              </p>
+            </div>
+          )}
+
           {/* Error banner */}
           {status.type === 'error' && (
             <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 flex items-start gap-2.5 text-[12px] text-red-400">
@@ -341,7 +368,7 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
           )}
 
           {/* Manual-only explanation */}
-          {!canInstallInApp && installCapability?.type === 'ManualOnly' && (
+          {!canInstallInApp && !canDownloadPackage && installCapability?.type === 'ManualOnly' && (
             <div className="rounded-lg border border-border-modal bg-bg-modal/70 px-3.5 py-2.5 flex items-start gap-2.5 text-[12px] text-text-secondary">
               <ShieldCheck size={16} className="text-text-muted shrink-0 mt-0.5" aria-hidden="true" />
               <span className="leading-snug">{manualReasonLabel(installCapability.reason)}</span>
@@ -387,7 +414,28 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
                 <ExternalLink size={12} aria-hidden="true" />
               </button>
             )}
-            {canInstallInApp && !isBusy && (
+            {status.type === 'package-ready' ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleOpenPackage(true)}
+                  className="app-button px-3 py-1.5 text-xs flex items-center gap-1.5"
+                >
+                  <FolderOpen size={12} aria-hidden="true" />
+                  {t($ => $.settings.about.showInFolder)}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenPackage(false)}
+                  className="app-button app-button-primary px-3.5 py-1.5 text-xs flex items-center gap-1.5"
+                >
+                  <Download size={12} aria-hidden="true" />
+                  {status.packageKind === 'MacOsDmg'
+                    ? t($ => $.settings.about.openDiskImage)
+                    : t($ => $.settings.about.installPackage)}
+                </button>
+              </>
+            ) : (canInstallInApp || canDownloadPackage) && !isBusy && (
               <button
                 type="button"
                 onClick={handleInstall}
@@ -401,7 +449,9 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
                 ) : (
                   <>
                     <Download size={12} aria-hidden="true" />
-                    {t($ => $.settings.about.downloadAndInstall)}
+                    {canInstallInApp
+                      ? t($ => $.settings.about.downloadAndInstall)
+                      : t($ => $.settings.about.downloadPackage)}
                   </>
                 )}
               </button>
