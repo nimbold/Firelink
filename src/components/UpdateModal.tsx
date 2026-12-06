@@ -32,18 +32,17 @@ export interface UpdateModalProps {
   appVersion?: string;
 }
 
-type PipelineStepId = 'pause' | 'download' | 'verify' | 'install';
+type PipelineStepId = 'download' | 'verify' | 'save' | 'install';
 
 const formatMegabytes = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1);
 
 function activePipelineStepIndex(status: ManualUpdateStatus): number {
   switch (status.type) {
-    case 'pausing':
-      return 0;
     case 'downloading':
-      return 1;
+      return 0;
     case 'installing':
-      if (status.stage === 'verifying') return 2;
+      if (status.stage === 'verifying') return 1;
+      if (status.stage === 'preparing') return 2;
       return 3;
     default:
       return -1;
@@ -74,11 +73,15 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
   const status = useUpdateStore(state => state.status);
   const lastUpdate = useUpdateStore(state => state.lastUpdate);
   const closeModal = useUpdateStore(state => state.closeModal);
+  const checkForUpdates = useUpdateStore(state => state.checkForUpdates);
   const installUpdate = useUpdateStore(state => state.installUpdate);
   const openDownloadedPackage = useUpdateStore(state => state.openDownloadedPackage);
+  const isOpeningPackage = useUpdateStore(state => state.isOpeningPackage);
   const downloads = useDownloadStore(state => state.downloads);
 
-  const isBusy = isUpdateInstallBusy(status);
+  const isBusy = isUpdateInstallBusy(status) || status.type === 'checking';
+  const isVerified = status.type === 'package-ready' ||
+    (status.type === 'installing' && status.stage !== 'verifying');
   const activeTransfers = countActiveTransfersForUpdate(downloads);
 
   useEffect(() => {
@@ -94,7 +97,6 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
 
   const targetVersion =
     status.type === 'update-available' ||
-    status.type === 'pausing' ||
     status.type === 'downloading' ||
     status.type === 'installing' ||
     status.type === 'package-ready'
@@ -148,6 +150,15 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
     void openUrl(releaseUrl);
   };
 
+  const handleCheckForUpdates = () => {
+    void checkForUpdates({
+      untrustedReleaseUrl: t($ => $.settings.common.updateUntrustedReleaseUrl),
+      unexpectedResponse: t($ => $.settings.common.updateUnexpectedResponse),
+      checkFailed: detail => t($ => $.settings.common.updateFailed, { detail }),
+      installFailed: detail => t($ => $.settings.common.updateInstallFailed, { detail }),
+    });
+  };
+
   const handleInstall = () => {
     void installUpdate({
       installFailed: detail => t($ => $.settings.common.updateInstallFailed, { detail }),
@@ -169,11 +180,21 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
 
   const currentStepIndex = activePipelineStepIndex(status);
   const pipelineSteps: ReadonlyArray<{ id: PipelineStepId; label: string }> = [
-    { id: 'pause', label: t($ => $.settings.about.stepPauseAndSave) },
     { id: 'download', label: t($ => $.settings.about.stepDownloadPayload) },
     { id: 'verify', label: t($ => $.settings.about.stepVerifySignature) },
-    { id: 'install', label: t($ => $.settings.about.stepInstallRestart) },
+    ...(canInstallInApp ? [
+      { id: 'save' as const, label: t($ => $.settings.about.preparingUpdateRestart) },
+      { id: 'install' as const, label: t($ => $.settings.about.stepInstallRestart) },
+    ] : []),
   ];
+
+  const showSafetyNotice =
+    canInstallInApp ||
+    (status.type === 'package-ready' &&
+      (status.packageKind === 'LinuxDeb' || status.packageKind === 'LinuxRpm')) ||
+    (installCapability?.type === 'PackageDownload' &&
+      (installCapability.package_kind === 'LinuxDeb' ||
+        installCapability.package_kind === 'LinuxRpm'));
 
   return (
     <div
@@ -223,9 +244,11 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
                   </span>
                 )}
               </div>
-              <p className="text-[12px] text-text-muted leading-snug">
-                {t($ => $.settings.about.updateModalSubtitle)}
-              </p>
+              {canInstallInApp && (
+                <p className="text-[12px] text-text-muted leading-snug">
+                  {t($ => $.settings.about.updateModalSubtitle)}
+                </p>
+              )}
             </div>
           </div>
           <button
@@ -240,8 +263,7 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
         </div>
 
         <div className="p-5 overflow-y-auto space-y-4">
-          {/* Live downloads & session safety notice */}
-          <div
+          {showSafetyNotice && <div
             className={`rounded-lg border px-3.5 py-2.5 flex items-start gap-2.5 text-[12px] ${
               activeTransfers > 0
                 ? 'border-amber-500/30 bg-amber-500/10 text-text-primary'
@@ -258,10 +280,8 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
                 ? t($ => $.settings.about.activeDownloadsPauseNotice, { count: activeTransfers })
                 : t($ => $.settings.about.databaseIntactNotice)}
             </span>
-          </div>
-
-          {/* Animated 4-step pipeline stepper when installing */}
-          {isBusy && (
+          </div>}
+          {isUpdateInstallBusy(status) && (
             <div className="rounded-lg border border-border-modal/60 bg-bg-modal/70 p-4 space-y-3">
               <ol className="space-y-2.5">
                 {pipelineSteps.map((step, index) => {
@@ -328,12 +348,6 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
                 </div>
               )}
 
-              {status.type === 'pausing' && (
-                <p className="text-[11px] text-text-secondary">
-                  {t($ => $.settings.about.pausingDownloads)}
-                </p>
-              )}
-
               {status.type === 'installing' && (
                 <p className="text-[11px] text-text-secondary">
                   {status.stage === 'verifying'
@@ -359,6 +373,11 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
             </div>
           )}
 
+          {status.type === 'checking' && <p role="status">{t($ => $.settings.about.checking)}</p>}
+          {status.type === 'up-to-date' && (
+            <p role="status">{t($ => $.settings.about.upToDate, { version: status.latestVersion })}</p>
+          )}
+
           {/* Error banner */}
           {status.type === 'error' && (
             <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 flex items-start gap-2.5 text-[12px] text-red-400">
@@ -368,6 +387,12 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
           )}
 
           {/* Manual-only explanation */}
+          {status.type === 'package-ready' && status.packageKind === 'WindowsPortableZip' && (
+            <p className="text-[12px] leading-snug text-text-secondary">
+              {t($ => $.settings.about.portableUpdateInstructions)}
+            </p>
+          )}
+
           {!canInstallInApp && !canDownloadPackage && installCapability?.type === 'ManualOnly' && (
             <div className="rounded-lg border border-border-modal bg-bg-modal/70 px-3.5 py-2.5 flex items-start gap-2.5 text-[12px] text-text-secondary">
               <ShieldCheck size={16} className="text-text-muted shrink-0 mt-0.5" aria-hidden="true" />
@@ -389,11 +414,13 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
         </div>
 
         <div className="px-5 py-3.5 border-t border-border-modal flex flex-wrap items-center justify-between gap-2 bg-bg-modal/40">
-          <div className="flex items-center gap-1.5 text-[11px] text-text-muted">
-            <ShieldCheck size={13} className="text-emerald-500 shrink-0" aria-hidden="true" />
-            <span>{t($ => $.settings.about.ed25519VerifiedBadge)}</span>
-          </div>
-          <div className="flex items-center gap-2">
+          {isVerified && (
+            <div className="flex items-center gap-1.5 text-[11px] text-text-muted">
+              <ShieldCheck size={13} className="text-emerald-500 shrink-0" aria-hidden="true" />
+              <span>{t($ => $.settings.about.ed25519VerifiedBadge)}</span>
+            </div>
+          )}
+          <div className="ms-auto flex flex-wrap items-center gap-2">
             {!isBusy && (
               <button
                 type="button"
@@ -401,6 +428,11 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
                 className="app-button px-3 py-1.5 text-xs"
               >
                 {t($ => $.settings.about.later)}
+              </button>
+            )}
+            {status.type === 'error' && (
+              <button type="button" onClick={handleCheckForUpdates} className="app-button px-3 py-1.5 text-xs">
+                {t($ => $.settings.about.checkNow)}
               </button>
             )}
             {releaseUrl && (
@@ -418,22 +450,26 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
               <>
                 <button
                   type="button"
+                  disabled={isOpeningPackage}
                   onClick={() => handleOpenPackage(true)}
                   className="app-button px-3 py-1.5 text-xs flex items-center gap-1.5"
                 >
                   <FolderOpen size={12} aria-hidden="true" />
                   {t($ => $.settings.about.showInFolder)}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => handleOpenPackage(false)}
-                  className="app-button app-button-primary px-3.5 py-1.5 text-xs flex items-center gap-1.5"
-                >
-                  <Download size={12} aria-hidden="true" />
-                  {status.packageKind === 'MacOsDmg'
-                    ? t($ => $.settings.about.openDiskImage)
-                    : t($ => $.settings.about.installPackage)}
-                </button>
+                {status.packageKind !== 'WindowsPortableZip' && (
+                  <button
+                    type="button"
+                    disabled={isOpeningPackage}
+                    onClick={() => handleOpenPackage(false)}
+                    className="app-button app-button-primary px-3.5 py-1.5 text-xs flex items-center gap-1.5"
+                  >
+                    <Download size={12} aria-hidden="true" />
+                    {status.packageKind === 'MacOsDmg'
+                      ? t($ => $.settings.about.openDiskImage)
+                      : t($ => $.settings.about.installPackage)}
+                  </button>
+                )}
               </>
             ) : (canInstallInApp || canDownloadPackage) && !isBusy && (
               <button

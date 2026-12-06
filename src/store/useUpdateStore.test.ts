@@ -2,37 +2,35 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
   callOrder,
-  mockPauseAll,
-  mockWaitForLifecycle,
-  mockFlushPersistence,
   mockInvoke,
   mockUnlisten,
   mockListen,
-  state,
+  mockPauseDownload,
+  mockFlushDownloadPersistence,
+  mockFlushSettingsPersistence,
+  mockDownloads,
 } = vi.hoisted(() => {
   const callOrder: string[] = [];
   const mockUnlisten = vi.fn();
+  const mockDownloads: Array<{ id: string; status: string }> = [];
   return {
     callOrder,
     mockUnlisten,
-    mockPauseAll: vi.fn(async () => {
-      callOrder.push('pauseAll');
-      return 1;
+    mockDownloads,
+    mockPauseDownload: vi.fn(async (id: string) => {
+      callOrder.push(`pause:${id}`);
     }),
-    mockWaitForLifecycle: vi.fn(async () => {
-      callOrder.push('waitForDownloadLifecycleWork');
+    mockFlushDownloadPersistence: vi.fn(async () => {
+      callOrder.push('flushDownloads');
     }),
-    mockFlushPersistence: vi.fn(async () => {
-      callOrder.push('flushDownloadPersistence');
+    mockFlushSettingsPersistence: vi.fn(async () => {
+      callOrder.push('flushSettings');
     }),
     mockInvoke: vi.fn(async (command: string): Promise<unknown> => {
       callOrder.push(`invoke:${command}`);
       return undefined;
     }),
     mockListen: vi.fn(async () => mockUnlisten),
-    state: {
-      downloads: [] as Array<{ status: string }>,
-    },
   };
 });
 
@@ -45,19 +43,19 @@ vi.mock('../ipc', () => ({
 }));
 
 vi.mock('./useSettingsStore', () => ({
+  flushSettingsPersistence: mockFlushSettingsPersistence,
   useSettingsStore: {
     getState: () => ({}),
   },
 }));
 
 vi.mock('./useDownloadStore', () => ({
+  flushDownloadPersistence: mockFlushDownloadPersistence,
   getProxyArgs: vi.fn(async () => null),
-  flushDownloadPersistence: mockFlushPersistence,
-  waitForDownloadLifecycleWork: mockWaitForLifecycle,
   useDownloadStore: {
     getState: () => ({
-      downloads: state.downloads,
-      pauseAll: mockPauseAll,
+      downloads: mockDownloads,
+      pauseDownload: mockPauseDownload,
     }),
   },
 }));
@@ -79,7 +77,7 @@ const sampleUpdate = {
 describe('useUpdateStore', () => {
   beforeEach(() => {
     callOrder.length = 0;
-    state.downloads = [];
+    mockDownloads.length = 0;
     vi.clearAllMocks();
     useUpdateStore.setState({
       status: { type: 'idle' },
@@ -102,20 +100,15 @@ describe('useUpdateStore', () => {
     ).toBe(3);
   });
 
-  it('pauses active downloads, drains lifecycle, flushes DB persistence, then invokes install_app_update', async () => {
-    state.downloads = [{ status: 'downloading' }, { status: 'completed' }];
+  it('requests the displayed version without pausing transfers before download', async () => {
     useUpdateStore.getState().setAvailableUpdate(sampleUpdate);
 
     await useUpdateStore.getState().installUpdate({
       installFailed: detail => `Install failed: ${detail}`,
     });
 
-    expect(callOrder).toEqual([
-      'pauseAll',
-      'waitForDownloadLifecycleWork',
-      'flushDownloadPersistence',
-      'invoke:install_app_update',
-    ]);
+    expect(callOrder).toEqual(['invoke:install_app_update']);
+    expect(mockInvoke).toHaveBeenCalledWith('install_app_update', { version: '1.6.0', proxy: null });
     expect(mockListen).toHaveBeenCalledWith('app-update-progress', expect.any(Function));
     expect(mockUnlisten).toHaveBeenCalledTimes(1);
   });
@@ -158,7 +151,7 @@ describe('useUpdateStore', () => {
     expect(mockInvoke).toHaveBeenCalledTimes(2);
   });
 
-  it('downloads verified package and pauses active transfers before opening .deb/.rpm', async () => {
+  it('opens the downloaded package for the displayed version', async () => {
     useUpdateStore.getState().setAvailableUpdate({
       ...sampleUpdate,
       can_install_in_app: false,
@@ -185,8 +178,11 @@ describe('useUpdateStore', () => {
       packageKind: 'LinuxDeb',
     });
 
-    state.downloads = [{ status: 'downloading' }];
     callOrder.length = 0;
+    mockDownloads.push(
+      { id: 'dl-1', status: 'downloading' },
+      { id: 'dl-2', status: 'paused' },
+    );
     mockInvoke.mockImplementationOnce(async (command: string) => {
       callOrder.push(`invoke:${command}`);
       return undefined;
@@ -197,10 +193,64 @@ describe('useUpdateStore', () => {
     });
 
     expect(callOrder).toEqual([
-      'pauseAll',
-      'waitForDownloadLifecycleWork',
-      'flushDownloadPersistence',
+      'pause:dl-1',
+      'flushSettings',
+      'flushDownloads',
       'invoke:open_downloaded_update_package',
     ]);
+    expect(mockInvoke).toHaveBeenLastCalledWith('open_downloaded_update_package', { version: '1.6.0', revealOnly: false });
+
+    // Reveal-only and MacOsDmg should not pause active transfers.
+    callOrder.length = 0;
+    mockInvoke.mockImplementationOnce(async (command: string) => {
+      callOrder.push(`invoke:${command}`);
+      return undefined;
+    });
+    await useUpdateStore.getState().openDownloadedPackage(true, {
+      installFailed: detail => `Install failed: ${detail}`,
+    });
+    expect(callOrder).toEqual(['invoke:open_downloaded_update_package']);
+
+    callOrder.length = 0;
+    useUpdateStore.setState({
+      status: {
+        type: 'package-ready',
+        version: '1.6.0',
+        fileName: 'Firelink_1.6.0_macOS-ARM64.dmg',
+        packageKind: 'MacOsDmg',
+      },
+    });
+    mockInvoke.mockImplementationOnce(async (command: string) => {
+      callOrder.push(`invoke:${command}`);
+      return undefined;
+    });
+    await useUpdateStore.getState().openDownloadedPackage(false, {
+      installFailed: detail => `Install failed: ${detail}`,
+    });
+    expect(callOrder).toEqual(['invoke:open_downloaded_update_package']);
   });
+  it('shares the check lock between startup and Settings and blocks stale installs', async () => {
+    const messages = {
+      untrustedReleaseUrl: 'Untrusted release',
+      unexpectedResponse: 'Unexpected response',
+      checkFailed: String,
+      installFailed: String,
+    };
+    let finishCheck!: (result: unknown) => void;
+    mockInvoke.mockImplementationOnce(() => new Promise(resolve => { finishCheck = resolve; }));
+
+    const startupCheck = useUpdateStore.getState().checkForUpdates(messages, true);
+    await useUpdateStore.getState().checkForUpdates(messages);
+    await useUpdateStore.getState().installUpdate(messages);
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
+    finishCheck({ type: 'UpdateAvailable', update: sampleUpdate });
+    await expect(startupCheck).resolves.toEqual(sampleUpdate);
+
+    mockInvoke.mockRejectedValueOnce(new Error('network drop'));
+    await useUpdateStore.getState().checkForUpdates(messages);
+    expect(useUpdateStore.getState().lastUpdate).toBeNull();
+    await useUpdateStore.getState().installUpdate(messages);
+    expect(mockInvoke).toHaveBeenCalledTimes(2);
+  });
+
 });

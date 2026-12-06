@@ -1,17 +1,12 @@
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { listen } from '@tauri-apps/api/event';
 import { create } from 'zustand';
 import type { AppUpdateProgressEvent } from '../bindings/AppUpdateProgressEvent';
 import type { AvailableReleaseUpdate } from '../bindings/AvailableReleaseUpdate';
 import type { DownloadStatus } from '../bindings/DownloadStatus';
 import type { ManualUpdateStatus } from '../components/settings/AboutSettingsTab';
 import { invokeCommand as invoke } from '../ipc';
-import {
-  flushDownloadPersistence,
-  getProxyArgs,
-  useDownloadStore,
-  waitForDownloadLifecycleWork,
-} from './useDownloadStore';
-import { useSettingsStore } from './useSettingsStore';
+import { flushDownloadPersistence, getProxyArgs, useDownloadStore } from './useDownloadStore';
+import { flushSettingsPersistence, useSettingsStore } from './useSettingsStore';
 import { isTrustedFirelinkReleaseUrl } from '../utils/releaseUrls';
 
 export interface UpdateErrorMessages {
@@ -40,10 +35,21 @@ export function countActiveTransfersForUpdate(
 
 export function isUpdateInstallBusy(status: ManualUpdateStatus): boolean {
   return (
-    status.type === 'pausing' ||
     status.type === 'downloading' ||
     status.type === 'installing'
   );
+}
+
+async function pauseActiveTransfersAndFlushDb(): Promise<void> {
+  const { downloads, pauseDownload } = useDownloadStore.getState();
+  const activeIds = downloads
+    .filter(item => PAUSABLE_STATUSES.has(item.status))
+    .map(item => item.id);
+  if (activeIds.length > 0) {
+    await Promise.allSettled(activeIds.map(id => pauseDownload(id)));
+  }
+  await flushSettingsPersistence();
+  await flushDownloadPersistence();
 }
 
 interface UpdateStoreState {
@@ -54,7 +60,8 @@ interface UpdateStoreState {
   openModal: () => void;
   closeModal: () => void;
   setAvailableUpdate: (update: AvailableReleaseUpdate) => void;
-  checkForUpdates: (messages: UpdateErrorMessages) => Promise<void>;
+  checkForUpdates: (messages: UpdateErrorMessages, automatic?: boolean) => Promise<AvailableReleaseUpdate | undefined>;
+  isOpeningPackage: boolean;
   installUpdate: (messages: Pick<UpdateErrorMessages, 'installFailed'>) => Promise<void>;
   openDownloadedPackage: (
     revealOnly: boolean,
@@ -62,28 +69,10 @@ interface UpdateStoreState {
   ) => Promise<void>;
 }
 
-let activeProgressUnlisten: UnlistenFn | null = null;
-
-function clearProgressListener() {
-  if (activeProgressUnlisten) {
-    activeProgressUnlisten();
-    activeProgressUnlisten = null;
-  }
-}
-
-async function pauseActiveTransfersAndFlushDb(): Promise<void> {
-  const downloadStore = useDownloadStore.getState();
-  const activeCount = countActiveTransfersForUpdate(downloadStore.downloads);
-  if (activeCount > 0) {
-    await downloadStore.pauseAll();
-  }
-  await waitForDownloadLifecycleWork();
-  await flushDownloadPersistence();
-}
-
 export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
   status: { type: 'idle' },
   isChecking: false,
+  isOpeningPackage: false,
   isModalOpen: false,
   lastUpdate: null,
 
@@ -115,19 +104,20 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
     });
   },
 
-  checkForUpdates: async (messages) => {
-    const { isChecking, status } = get();
-    if (isChecking || isUpdateInstallBusy(status)) {
+  checkForUpdates: async (messages, automatic = false) => {
+    const { isChecking, isOpeningPackage, status } = get();
+    if (isChecking || isOpeningPackage || isUpdateInstallBusy(status) || (automatic && status.type !== 'idle')) {
       return;
     }
 
-    set({ isChecking: true, status: { type: 'checking' } });
+    set(automatic ? { isChecking: true } : { isChecking: true, lastUpdate: null, status: { type: 'checking' } });
 
     try {
       const proxy = await getProxyArgs(useSettingsStore.getState());
       const result = await invoke('check_for_updates', { proxy });
 
       if (result.type === 'UpToDate') {
+        if (automatic) return;
         set({
           lastUpdate: null,
           status: {
@@ -141,15 +131,12 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
           throw new Error(messages.untrustedReleaseUrl);
         }
         get().setAvailableUpdate(result.update);
+        return result.update;
       } else {
-        set({
-          status: {
-            type: 'error',
-            message: messages.unexpectedResponse,
-          },
-        });
+        throw new Error(messages.unexpectedResponse);
       }
     } catch (error) {
+      if (automatic) throw error;
       set({
         status: {
           type: 'error',
@@ -162,8 +149,8 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
   },
 
   installUpdate: async (messages) => {
-    const { status, lastUpdate } = get();
-    if (isUpdateInstallBusy(status)) {
+    const { status, lastUpdate, isChecking, isOpeningPackage } = get();
+    if (isChecking || isOpeningPackage || isUpdateInstallBusy(status)) {
       return;
     }
 
@@ -187,42 +174,23 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
       return;
     }
 
-    const downloadStore = useDownloadStore.getState();
-    const activeCount = countActiveTransfersForUpdate(downloadStore.downloads);
-
     set({
       isModalOpen: true,
-      status: useInAppInstall
-        ? {
-            type: 'pausing',
-            version: targetVersion,
-            activeCount,
-          }
-        : {
-            type: 'downloading',
-            version: targetVersion,
-            downloadedBytes: 0,
-            totalBytes: null,
-          },
+      status: {
+        type: 'downloading',
+        version: targetVersion,
+        downloadedBytes: 0,
+        totalBytes: null,
+      },
     });
 
-    clearProgressListener();
+    let listening = true;
+    let unlisten: (() => void) | undefined;
     try {
-      if (useInAppInstall) {
-        await pauseActiveTransfersAndFlushDb();
-        set({
-          status: {
-            type: 'downloading',
-            version: targetVersion,
-            downloadedBytes: 0,
-            totalBytes: null,
-          },
-        });
-      }
-
-      activeProgressUnlisten = await listen<AppUpdateProgressEvent>(
+      unlisten = await listen<AppUpdateProgressEvent>(
         'app-update-progress',
         (event) => {
+          if (!listening) return;
           const payload = event.payload;
           if (payload.stage === 'Downloading') {
             set({
@@ -263,7 +231,7 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
 
       const proxy = await getProxyArgs(useSettingsStore.getState());
       if (useInAppInstall) {
-        await invoke('install_app_update', { proxy });
+        await invoke('install_app_update', { version: targetVersion, proxy });
       } else {
         const downloaded = await invoke('download_package_update', {
           version: targetVersion,
@@ -286,24 +254,23 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
         },
       });
     } finally {
-      clearProgressListener();
+      listening = false;
+      unlisten?.();
     }
   },
 
   openDownloadedPackage: async (revealOnly, messages) => {
-    const { status } = get();
-    if (status.type !== 'package-ready') {
+    const { status, isOpeningPackage, isChecking } = get();
+    if (status.type !== 'package-ready' || isOpeningPackage || isChecking) {
       return;
     }
 
+    set({ isOpeningPackage: true });
     try {
-      if (
-        !revealOnly &&
-        (status.packageKind === 'LinuxDeb' || status.packageKind === 'LinuxRpm')
-      ) {
+      if (!revealOnly && (status.packageKind === 'LinuxDeb' || status.packageKind === 'LinuxRpm')) {
         await pauseActiveTransfersAndFlushDb();
       }
-      await invoke('open_downloaded_update_package', { revealOnly });
+      await invoke('open_downloaded_update_package', { version: status.version, revealOnly });
     } catch (error) {
       set({
         status: {
@@ -311,6 +278,8 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
           message: messages.installFailed(String(error)),
         },
       });
+    } finally {
+      set({ isOpeningPackage: false });
     }
   },
 }));

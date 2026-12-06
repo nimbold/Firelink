@@ -1217,6 +1217,7 @@ const he = {
       packageReadyMessage: 'הקובץ {{fileName}} הורד ואומת בהצלחה.',
       installPackage: 'התקן חבילה',
       openDiskImage: 'פתח דמות דיסק',
+      portableUpdateInstructions: 'כדי לעדכן, צאו מ־Firelink, חלצו את קובץ ה־ZIP לתיקייה חדשה והעתיקו אליה את תיקיית data הקיימת לפני ההפעלה.',
       showInFolder: 'הצג בתיקייה',
       pausingDownloads: 'משהה הורדות פעילות ושומר את ההפעלה...',
       updateModalTitle: 'עדכון זמין',

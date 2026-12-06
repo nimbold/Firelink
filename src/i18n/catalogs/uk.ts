@@ -1217,6 +1217,7 @@ const uk = {
       packageReadyMessage: 'Файл {{fileName}} завантажено та перевірено.',
       installPackage: 'Встановити пакунок',
       openDiskImage: 'Відкрити образ диска',
+      portableUpdateInstructions: 'Щоб оновити програму, закрийте Firelink, розпакуйте ZIP у нову папку й перед запуском скопіюйте туди наявну папку data.',
       showInFolder: 'Показати у теці',
       pausingDownloads: 'Призупинення активних завантажень і збереження сеансу...',
       updateModalTitle: 'Доступне оновлення',

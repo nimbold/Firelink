@@ -1217,6 +1217,7 @@ const zhCN = {
       packageReadyMessage: '已下载并验证 {{fileName}}。',
       installPackage: '安装软件包',
       openDiskImage: '打开磁盘映像',
+      portableUpdateInstructions: '要更新，请退出 Firelink，将 ZIP 解压到新文件夹，再将原有的 data 文件夹复制进去，然后启动。',
       showInFolder: '在文件夹中显示',
       pausingDownloads: '正在暂停活动下载并保存会话...',
       updateModalTitle: '发现可用更新',

@@ -1217,6 +1217,7 @@ const ru = {
       packageReadyMessage: 'Файл {{fileName}} загружен и проверен.',
       installPackage: 'Установить пакет',
       openDiskImage: 'Открыть образ диска',
+      portableUpdateInstructions: 'Для обновления закройте Firelink, распакуйте ZIP в новую папку и перед запуском скопируйте в неё существующую папку data.',
       showInFolder: 'Показать в папке',
       pausingDownloads: 'Приостановка активных загрузок и сохранение сеанса...',
       updateModalTitle: 'Доступно обновление',

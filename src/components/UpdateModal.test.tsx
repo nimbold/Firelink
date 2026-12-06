@@ -66,7 +66,7 @@ vi.mock('../store/useUpdateStore', () => ({
   countActiveTransfersForUpdate: (downloads: ReadonlyArray<{ status: string }>) =>
     downloads.filter(item => item.status === 'downloading' || item.status === 'queued').length,
   isUpdateInstallBusy: (status: ManualUpdateStatus) =>
-    status.type === 'pausing' || status.type === 'downloading' || status.type === 'installing',
+    status.type === 'downloading' || status.type === 'installing',
   useUpdateStore: Object.assign(
     (selector: (state: typeof mocks.updateState) => unknown) => selector(mocks.updateState),
     {
@@ -143,6 +143,7 @@ describe('UpdateModal', () => {
     expect(markup).toContain('v1.6.0');
     expect(markup).toContain('2 active transfer(s) will be safely paused');
     expect(markup).toContain('Added animated in-app updater.');
+    expect(markup).not.toContain(enCatalog.settings.about.ed25519VerifiedBadge);
     expect(markup).toContain('Download &amp; Install');
   });
 
@@ -157,7 +158,7 @@ describe('UpdateModal', () => {
     };
 
     const markup = renderToStaticMarkup(<UpdateModal appVersion="1.5.3" />);
-    expect(markup).toContain('Pause &amp; save active transfers');
+    expect(markup).toContain(enCatalog.settings.about.preparingUpdateRestart);
     expect(markup).toContain(enCatalog.settings.about.stepDownloadPayload);
     expect(markup).toContain('update-progress-shimmer');
     expect(markup).toContain('50%');

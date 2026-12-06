@@ -920,6 +920,14 @@ struct GitHubRelease {
     draft: bool,
     prerelease: bool,
     published_at: Option<String>,
+    assets: Vec<GitHubReleaseAsset>,
+}
+
+#[derive(Deserialize)]
+struct GitHubReleaseAsset {
+    name: String,
+    size: u64,
+    state: String,
 }
 
 #[tauri::command]
@@ -935,11 +943,6 @@ pub async fn check_for_updates(
     let supports_self_update = matches!(
         install_capability,
         crate::updater::UpdateInstallCapability::SelfUpdate
-            | crate::updater::UpdateInstallCapability::PortableAutoUpdate
-    );
-    let supports_package_download = matches!(
-        install_capability,
-        crate::updater::UpdateInstallCapability::PackageDownload { .. }
     );
 
     if supports_self_update {
@@ -968,12 +971,7 @@ pub async fn check_for_updates(
                     },
                 });
             }
-            Ok(None) => {
-                return Ok(ReleaseCheckOutcome::UpToDate {
-                    latest_version: current_version.clone(),
-                    local_version: current_version,
-                });
-            }
+            Ok(None) => {}
             Err(error) => {
                 log::warn!(
                     "Updater endpoint check failed, falling back to GitHub Releases API: {error}"
@@ -982,32 +980,22 @@ pub async fn check_for_updates(
         }
     }
 
-    crate::ensure_reqwest_crypto_provider();
-    let route = crate::network::NetworkRoute::from_proxy(proxy.as_deref());
-    let client = route
-        .configure_reqwest(reqwest::Client::builder().timeout(Duration::from_secs(15)))?
-        .build()
-        .map_err(|e| crate::redact_sensitive_text(&e.to_string()))?;
-    let res = client
-        .get("https://api.github.com/repos/nimbold/Firelink/releases?per_page=30")
-        .header("User-Agent", "Firelink")
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| crate::redact_sensitive_text(&e.to_string()))?;
-
-    if !res.status().is_success() {
-        return Err(format!("GitHub returned HTTP {}", res.status().as_u16()));
-    }
-
-    let releases: Vec<GitHubRelease> = res
-        .json()
-        .await
-        .map_err(|e| crate::redact_sensitive_text(&e.to_string()))?;
+    let releases: Vec<GitHubRelease> = crate::updater::fetch_release_json(
+        "https://api.github.com/repos/nimbold/Firelink/releases?per_page=30",
+        proxy.as_deref(),
+    )
+    .await?;
 
     let latest_stable = releases
         .into_iter()
-        .filter(|r| !r.draft && !r.prerelease)
+        .filter(|r| {
+            !r.draft
+                && !r.prerelease
+                && r.tag_name
+                    .strip_prefix('v')
+                    .and_then(|version| semver::Version::parse(version).ok())
+                    .is_some_and(|version| version.pre.is_empty() && version.build.is_empty())
+        })
         .max_by(|a, b| cmp_versions(&a.tag_name, &b.tag_name));
 
     let release = match latest_stable {
@@ -1015,9 +1003,32 @@ pub async fn check_for_updates(
         None => return Err("No stable release was found.".to_string()),
     };
 
-    let latest_version = release.tag_name.trim_start_matches(['v', 'V']).to_string();
+    let latest_version = release.tag_name.trim_start_matches('v').to_string();
 
     if cmp_versions(&latest_version, &current_version) == std::cmp::Ordering::Greater {
+        let has_verified_package = |package_kind| {
+            let filename = crate::updater::release_asset_filename_for_package(
+                &latest_version,
+                package_kind,
+            );
+            [filename.as_str(), "SHA256SUMS", "SHA256SUMS.sig"]
+                .iter()
+                .all(|name| {
+                    release.assets.iter().any(|asset| {
+                        asset.name == *name && asset.state == "uploaded" && asset.size > 0
+                    })
+                })
+        };
+        let (can_install_in_app, can_download_package) = match install_capability {
+            crate::updater::UpdateInstallCapability::PortableAutoUpdate => (
+                has_verified_package(crate::updater::UpdatePackageKind::WindowsPortableZip),
+                false,
+            ),
+            crate::updater::UpdateInstallCapability::PackageDownload { package_kind } => {
+                (false, has_verified_package(package_kind))
+            }
+            _ => (false, false),
+        };
         Ok(ReleaseCheckOutcome::UpdateAvailable {
             update: AvailableReleaseUpdate {
                 version: latest_version.clone(),
@@ -1028,8 +1039,8 @@ pub async fn check_for_updates(
                 }),
                 release_url: release.html_url,
                 published_at: release.published_at,
-                can_install_in_app: false,
-                can_download_package: supports_package_download,
+                can_install_in_app,
+                can_download_package,
                 install_capability,
             },
         })

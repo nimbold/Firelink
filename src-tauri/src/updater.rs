@@ -1,7 +1,9 @@
+#[cfg(any(target_os = "windows", test))]
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +26,7 @@ pub enum UpdatePackageKind {
     LinuxDeb,
     LinuxRpm,
     MacOsDmg,
+    WindowsPortableZip,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, TS)]
@@ -74,15 +77,128 @@ pub(crate) struct AvailableUpdaterRelease {
     pub published_at: Option<String>,
 }
 
-struct PendingUpdateEntry {
-    update: Update,
+struct VerifiedPackage {
+    path: PathBuf,
+    version: String,
+    sha256: String,
+    package_kind: UpdatePackageKind,
+}
+
+#[cfg(any(target_os = "windows", test))]
+struct PortableStageDir(Option<PathBuf>);
+
+#[cfg(any(target_os = "windows", test))]
+impl PortableStageDir {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("portable stage dir still armed")
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl Drop for PortableStageDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+enum UpdateAtExitPayload {
+    TauriUpdate(Update, Vec<u8>),
+    #[cfg(target_os = "windows")]
+    WindowsPortable {
+        install_dir: PathBuf,
+        stage_dir: PortableStageDir,
+        payload_dir: PathBuf,
+        entries_to_replace: Vec<String>,
+        entries_to_install: Vec<String>,
+    },
+}
+
+pub(crate) struct UpdateAtExit {
+    payload: Option<UpdateAtExitPayload>,
+    restart_after_apply: bool,
+    result: tokio::sync::oneshot::Sender<Result<(), String>>,
+    _operation: InstallInProgressGuard,
 }
 
 #[derive(Default)]
 pub struct PendingAppUpdateState {
-    pending: tokio::sync::Mutex<Option<PendingUpdateEntry>>,
-    downloaded_package: Mutex<Option<PathBuf>>,
+    downloaded_package: Mutex<Option<VerifiedPackage>>,
     in_progress: Arc<AtomicBool>,
+}
+
+impl UpdateAtExit {
+    pub(crate) fn should_restart_after_apply(&self) -> bool {
+        self.restart_after_apply
+    }
+
+    pub(crate) fn preparing_restart(&self, app: &tauri::AppHandle) {
+        let _ = app.emit(
+            APP_UPDATE_PROGRESS_EVENT,
+            AppUpdateProgressEvent::PreparingRestart,
+        );
+    }
+
+    pub(crate) async fn apply(&mut self, app: &tauri::AppHandle) -> Result<(), String> {
+        let payload = self.payload.take().expect("update applied once");
+        let app = app.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = app.state::<crate::db::DbState>();
+            db.create_pre_update_backup(&app.package_info().version.to_string())
+                .map_err(|error| {
+                    format!("Could not back up the database before updating: {error}")
+                })?;
+
+            let _ = app.emit(
+                APP_UPDATE_PROGRESS_EVENT,
+                AppUpdateProgressEvent::Installing,
+            );
+            match payload {
+                UpdateAtExitPayload::TauriUpdate(update, bytes) => {
+                    #[cfg(target_os = "linux")]
+                    return replace_appimage(&update, &bytes);
+                    #[cfg(not(target_os = "linux"))]
+                    update
+                        .install(bytes)
+                        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))
+                }
+                #[cfg(target_os = "windows")]
+                UpdateAtExitPayload::WindowsPortable {
+                    install_dir,
+                    mut stage_dir,
+                    payload_dir,
+                    entries_to_replace,
+                    entries_to_install,
+                } => {
+                    spawn_portable_swap_helper(
+                        &install_dir,
+                        stage_dir.path(),
+                        &payload_dir,
+                        &entries_to_replace,
+                        &entries_to_install,
+                    )?;
+                    stage_dir.disarm();
+                    Ok(())
+                }
+            }
+        })
+        .await
+        .map_err(|error| format!("Update installer task failed: {error}"))?
+    }
+
+    pub(crate) fn complete(self, result: Result<(), String>) {
+        let _ = self.result.send(result);
+    }
 }
 
 struct InstallInProgressGuard {
@@ -153,6 +269,7 @@ pub(crate) fn is_updater_pubkey_configured(app_handle: &tauri::AppHandle) -> boo
     read_updater_pubkey(app_handle).is_some()
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn is_dir_writable(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
@@ -162,16 +279,16 @@ fn is_dir_writable(dir: &Path) -> bool {
 
 #[cfg(any(target_os = "macos", test))]
 fn find_enclosing_app_bundle(exe_path: &Path) -> Option<PathBuf> {
-    for ancestor in exe_path.ancestors() {
-        if ancestor
+    let executables = exe_path.parent()?;
+    let contents = executables.parent()?;
+    let bundle = contents.parent()?;
+    (executables.file_name() == Some(OsStr::new("MacOS"))
+        && contents.file_name() == Some(OsStr::new("Contents"))
+        && bundle
             .extension()
             .and_then(OsStr::to_str)
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-        {
-            return Some(ancestor.to_path_buf());
-        }
-    }
-    None
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("app")))
+    .then(|| bundle.to_path_buf())
 }
 
 #[cfg(target_os = "macos")]
@@ -235,23 +352,35 @@ fn detect_macos_capability_for_exe(exe_path: Option<&Path>) -> UpdateInstallCapa
 }
 
 #[cfg(any(target_os = "windows", test))]
+fn detect_windows_capability_with_writable_check(
+    is_portable: bool,
+    exe_path: Option<&Path>,
+    is_writable: impl FnOnce(&Path) -> bool,
+) -> UpdateInstallCapability {
+    if is_portable
+        || exe_path
+            .and_then(Path::parent)
+            .is_some_and(|parent| parent.join(crate::storage::PORTABLE_MARKER).is_file())
+    {
+        if exe_path
+            .and_then(Path::parent)
+            .is_some_and(is_writable)
+        {
+            return UpdateInstallCapability::PortableAutoUpdate;
+        }
+        return UpdateInstallCapability::PackageDownload {
+            package_kind: UpdatePackageKind::WindowsPortableZip,
+        };
+    }
+    UpdateInstallCapability::SelfUpdate
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn detect_windows_capability_for_portable(
     is_portable: bool,
     exe_path: Option<&Path>,
 ) -> UpdateInstallCapability {
-    let portable_dir = exe_path
-        .and_then(Path::parent)
-        .filter(|_| is_portable || exe_path.and_then(Path::parent).is_some_and(|p| p.join(crate::storage::PORTABLE_MARKER).is_file()));
-
-    if let Some(dir) = portable_dir {
-        if is_dir_writable(dir) {
-            return UpdateInstallCapability::PortableAutoUpdate;
-        }
-        return UpdateInstallCapability::ManualOnly {
-            reason: UpdateManualReason::ReadOnlyInstallLocation,
-        };
-    }
-    UpdateInstallCapability::SelfUpdate
+    detect_windows_capability_with_writable_check(is_portable, exe_path, is_dir_writable)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -260,7 +389,8 @@ fn parse_linux_os_release_package_kind(os_release: &str) -> Option<UpdatePackage
     for line in lower.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("id=") || trimmed.starts_with("id_like=") {
-            if trimmed.contains("debian") || trimmed.contains("ubuntu") || trimmed.contains("mint") {
+            if trimmed.contains("debian") || trimmed.contains("ubuntu") || trimmed.contains("mint")
+            {
                 return Some(UpdatePackageKind::LinuxDeb);
             }
             if trimmed.contains("fedora")
@@ -336,6 +466,14 @@ fn detect_linux_capability_for_appimage(
 }
 
 pub(crate) fn detect_install_capability(app_handle: &tauri::AppHandle) -> UpdateInstallCapability {
+    if !matches!(
+        (std::env::consts::OS, std::env::consts::ARCH),
+        ("macos", "aarch64") | ("linux" | "windows", "x86_64")
+    ) {
+        return UpdateInstallCapability::ManualOnly {
+            reason: UpdateManualReason::UnsupportedPlatform,
+        };
+    }
     if !is_updater_pubkey_configured(app_handle) {
         return UpdateInstallCapability::ManualOnly {
             reason: UpdateManualReason::UpdaterNotConfigured,
@@ -359,9 +497,9 @@ pub(crate) fn detect_install_capability(app_handle: &tauri::AppHandle) -> Update
 
     #[cfg(target_os = "linux")]
     {
-        let appimage_env = std::env::var_os("APPIMAGE");
+        let appimage_env = running_appimage();
         return detect_linux_capability_for_appimage(
-            appimage_env.as_deref(),
+            appimage_env.as_deref().map(Path::as_os_str),
             detect_linux_package_kind(),
         );
     }
@@ -374,38 +512,28 @@ pub(crate) fn detect_install_capability(app_handle: &tauri::AppHandle) -> Update
     }
 }
 
-fn build_updater(
-    app_handle: &tauri::AppHandle,
+async fn load_update(
+    app: &tauri::AppHandle,
     proxy: Option<&str>,
-) -> Result<tauri_plugin_updater::Updater, String> {
-    crate::ensure_reqwest_crypto_provider();
-    let route = crate::network::NetworkRoute::from_proxy(proxy);
-    let mut builder = app_handle.updater_builder();
-
-    match route {
-        crate::network::NetworkRoute::Inherited => {}
-        crate::network::NetworkRoute::Direct => {
-            builder = builder.no_proxy();
-        }
-        crate::network::NetworkRoute::Proxy(proxy_value) => {
-            let parsed = url::Url::parse(&proxy_value).map_err(|error| {
-                crate::redact_sensitive_text(&format!("invalid proxy URL: {error}"))
-            })?;
-            builder = builder.proxy(parsed);
-        }
-    }
-
+) -> Result<Option<Update>, String> {
+    let endpoint = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|config| config.get("endpoints"))
+        .and_then(|endpoints| endpoints.get(0))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "No update manifest endpoint is configured.".to_string())?;
+    let metadata = fetch_release_json(endpoint, proxy).await?;
+    let builder = app.updater_builder();
+    // The default Windows hook hides windows and drops Tauri resources before
+    // ShellExecute reports whether it launched. Keep them intact for recovery.
+    #[cfg(target_os = "windows")]
+    let builder = builder.on_before_exit(|| {});
     builder
         .build()
-        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))
-}
-
-async fn check_with_timeout(
-    updater: &tauri_plugin_updater::Updater,
-) -> Result<Option<Update>, String> {
-    tokio::time::timeout(Duration::from_secs(15), updater.check())
-        .await
-        .map_err(|_| "Update check timed out after 15 seconds.".to_string())?
+        .and_then(|updater| updater.restore_update(metadata))
         .map_err(|error| crate::redact_sensitive_text(&error.to_string()))
 }
 
@@ -413,39 +541,54 @@ pub(crate) async fn check_updater_endpoint(
     app_handle: &tauri::AppHandle,
     proxy: Option<&str>,
 ) -> Result<Option<AvailableUpdaterRelease>, String> {
-    let updater = build_updater(app_handle, proxy)?;
-    let update = check_with_timeout(&updater).await?;
+    let Some(update) = load_update(app_handle, proxy).await? else {
+        return Ok(None);
+    };
+    validate_update_target(&update, &app_handle.package_info().version)?;
+    Ok(Some(AvailableUpdaterRelease {
+        version: update.version,
+        release_notes: update.body,
+        published_at: update.date.map(|date| date.to_string()),
+    }))
+}
 
-    let state = app_handle.state::<PendingAppUpdateState>();
-    let mut guard = state.pending.lock().await;
-    match update {
-        Some(update) => {
-            let summary = AvailableUpdaterRelease {
-                version: update.version.clone(),
-                release_notes: update.body.clone(),
-                published_at: update.date.map(|d| d.to_string()),
-            };
-            *guard = Some(PendingUpdateEntry { update });
-            Ok(Some(summary))
-        }
-        None => {
-            *guard = None;
-            Ok(None)
-        }
+fn validate_update_target(update: &Update, current: &semver::Version) -> Result<(), String> {
+    let version = newer_stable_version(&update.version, current)?;
+    let asset = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => format!("Firelink_{version}_macOS-ARM64.app.tar.gz"),
+        ("windows", "x86_64") => format!("Firelink_{version}_Windows-x64-setup.exe"),
+        ("linux", "x86_64") => format!("Firelink-{version}-x86_64.AppImage"),
+        _ => return Err("No updater payload is available for this platform.".to_string()),
+    };
+    if update.download_url.as_str() != release_asset_url(&version.to_string(), &asset) {
+        return Err("The updater manifest contains an unexpected payload URL.".to_string());
     }
+    Ok(())
 }
 
 fn verify_signed_sha256sums(
     sums_bytes: &[u8],
     sig_text: &str,
     pubkey_b64: &str,
+    version: &str,
 ) -> Result<HashMap<String, String>, String> {
-    let pk = minisign_verify::PublicKey::from_base64(pubkey_b64.trim())
+    let key_text = decode_tauri_signature_text(pubkey_b64)
         .map_err(|error| format!("Invalid updater public key: {error}"))?;
-    let sig = minisign_verify::Signature::decode(sig_text.trim())
+    let pk = minisign_verify::PublicKey::decode(&key_text)
+        .map_err(|error| format!("Invalid updater public key: {error}"))?;
+    let signature_text = decode_tauri_signature_text(sig_text)
+        .map_err(|error| format!("Invalid SHA256SUMS signature: {error}"))?;
+    let sig = minisign_verify::Signature::decode(&signature_text)
         .map_err(|error| format!("Invalid SHA256SUMS signature: {error}"))?;
     pk.verify(sums_bytes, &sig, false)
         .map_err(|error| format!("SHA256SUMS signature verification failed: {error}"))?;
+    let mut signed_versions = sig
+        .trusted_comment()
+        .split('\t')
+        .filter_map(|field| field.strip_prefix("version:"));
+    if signed_versions.next() != Some(version) || signed_versions.next().is_some() {
+        return Err("Signed release checksums are for a different version.".to_string());
+    }
 
     let text = std::str::from_utf8(sums_bytes)
         .map_err(|_| "SHA256SUMS is not valid UTF-8.".to_string())?;
@@ -465,129 +608,124 @@ fn verify_signed_sha256sums(
         let file_name = rest.trim().trim_start_matches('*').trim_start_matches("./");
         if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && !file_name.is_empty()
         {
-            map.insert(file_name.to_string(), hash.to_ascii_lowercase());
+            if map
+                .insert(file_name.to_string(), hash.to_ascii_lowercase())
+                .is_some()
+            {
+                return Err("Signed release checksums contain duplicate filenames.".to_string());
+            }
         }
     }
     Ok(map)
 }
 
-fn sanitize_release_version(version: &str) -> Result<String, String> {
-    let clean = version.trim().trim_start_matches(['v', 'V']);
-    semver::Version::parse(clean)
-        .map(|parsed| parsed.to_string())
-        .map_err(|_| format!("Invalid release version '{version}'."))
+fn decode_tauri_signature_text(encoded: &str) -> Result<String, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|error| error.to_string())?;
+    String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
-fn release_asset_filename_for_package(version: &str, kind: UpdatePackageKind) -> String {
+fn newer_stable_version(
+    version: &str,
+    current: &semver::Version,
+) -> Result<semver::Version, String> {
+    let version = semver::Version::parse(version)
+        .map_err(|_| "The requested update version is invalid.".to_string())?;
+    if !version.pre.is_empty()
+        || !version.build.is_empty()
+        || !version.cmp_precedence(current).is_gt()
+    {
+        return Err("The requested update must be a newer stable release.".to_string());
+    }
+    Ok(version)
+}
+
+fn release_asset_url(version: &str, name: &str) -> String {
+    format!("https://github.com/nimbold/Firelink/releases/download/v{version}/{name}")
+}
+
+pub(crate) fn release_asset_filename_for_package(version: &str, kind: UpdatePackageKind) -> String {
     match kind {
         UpdatePackageKind::LinuxDeb => format!("Firelink_{version}_Linux-x64.deb"),
         UpdatePackageKind::LinuxRpm => format!("Firelink_{version}_Linux-x64.rpm"),
         UpdatePackageKind::MacOsDmg => format!("Firelink_{version}_macOS-ARM64.dmg"),
+        UpdatePackageKind::WindowsPortableZip => {
+            format!("Firelink_{version}_Windows-x64-portable.zip")
+        }
     }
 }
 
-async fn download_verified_release_asset(
-    app_handle: &tauri::AppHandle,
-    version: &str,
-    asset_name: &str,
-    dest_path: &Path,
+const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_CHECKSUM_BYTES: u64 = 64 * 1024;
+const MAX_RELEASE_JSON_BYTES: u64 = 2 * 1024 * 1024;
+
+pub(crate) async fn fetch_release_json<T: serde::de::DeserializeOwned>(
+    url: &str,
     proxy: Option<&str>,
-) -> Result<(), String> {
-    let pubkey = read_updater_pubkey(app_handle)
-        .ok_or_else(|| "Updater public key is not configured.".to_string())?;
-    let clean_version = sanitize_release_version(version)?;
-    let base_url = format!(
-        "https://github.com/nimbold/Firelink/releases/download/v{clean_version}"
-    );
+) -> Result<T, String> {
+    let client = update_http_client(proxy, Duration::from_secs(15))?;
+    let mut bytes = Vec::new();
+    download_release_bytes(&client, url, MAX_RELEASE_JSON_BYTES, |chunk, _, _| {
+        bytes.extend_from_slice(chunk);
+        Ok(())
+    })
+    .await?;
+    serde_json::from_slice(&bytes).map_err(|error| format!("Invalid release metadata: {error}"))
+}
 
+fn update_http_client(proxy: Option<&str>, timeout: Duration) -> Result<reqwest::Client, String> {
     crate::ensure_reqwest_crypto_provider();
-    let route = crate::network::NetworkRoute::from_proxy(proxy);
-    let metadata_client = route
-        .configure_reqwest(reqwest::Client::builder().timeout(Duration::from_secs(15)))?
+    crate::network::NetworkRoute::from_proxy(proxy)
+        .configure_reqwest(
+            reqwest::Client::builder()
+                .user_agent("Firelink")
+                .https_only(true)
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(30))
+                .timeout(timeout),
+        )?
         .build()
-        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
+        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))
+}
 
-    let sums_bytes = metadata_client
-        .get(format!("{base_url}/SHA256SUMS"))
-        .header("User-Agent", "Firelink")
+async fn download_release_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    limit: u64,
+    mut write_chunk: impl FnMut(&[u8], u64, Option<u64>) -> Result<(), String>,
+) -> Result<(), String> {
+    let response = client
+        .get(url)
         .send()
         .await
-        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?
-        .error_for_status()
-        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?
-        .bytes()
-        .await
+        .and_then(reqwest::Response::error_for_status)
         .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
-
-    let sig_text = metadata_client
-        .get(format!("{base_url}/SHA256SUMS.sig"))
-        .header("User-Agent", "Firelink")
-        .send()
-        .await
-        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?
-        .error_for_status()
-        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?
-        .text()
-        .await
-        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
-
-    let checksums = verify_signed_sha256sums(&sums_bytes, &sig_text, &pubkey)?;
-    let expected_sha256 = checksums.get(asset_name).cloned().ok_or_else(|| {
-        format!("Release checksums do not contain an entry for '{asset_name}'.")
-    })?;
-
-    let download_client = route
-        .configure_reqwest(reqwest::Client::builder())?
-        .build()
-        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
-
-    let response = download_client
-        .get(format!("{base_url}/{asset_name}"))
-        .header("User-Agent", "Firelink")
-        .send()
-        .await
-        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?
-        .error_for_status()
-        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
-
     let total_bytes = response.content_length();
-    if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Failed to prepare update directory: {error}"))?;
+    if total_bytes.is_some_and(|length| length > limit) {
+        return Err("Update response exceeds its size limit.".to_string());
     }
-    let tmp_path = dest_path.with_extension("part");
-    let _ = fs::remove_file(&tmp_path);
-
-    let mut file = File::create(&tmp_path)
-        .map_err(|error| format!("Failed to create temporary update file: {error}"))?;
-    let mut hasher = Sha256::new();
-    let mut downloaded_bytes: u64 = 0;
-    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut downloaded_bytes = 0;
     let mut stream = response.bytes_stream();
-
-    while let Some(chunk_result) = stream.next().await {
-        let chunk = match chunk_result {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                drop(file);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(crate::redact_sensitive_text(&error.to_string()));
-            }
-        };
-        if let Err(error) = file.write_all(&chunk) {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Failed writing update file: {error}"));
-        }
-        hasher.update(&chunk);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
         downloaded_bytes += chunk.len() as u64;
+        if downloaded_bytes > limit {
+            return Err("Update response exceeds its size limit.".to_string());
+        }
+        write_chunk(&chunk, downloaded_bytes, total_bytes)?;
+    }
+    Ok(())
+}
 
-        let now = Instant::now();
-        if now.duration_since(last_emit) >= Duration::from_millis(100)
-            || total_bytes.is_some_and(|total| downloaded_bytes >= total)
+fn update_progress(app: &tauri::AppHandle) -> impl FnMut(u64, Option<u64>) + '_ {
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    move |downloaded_bytes, total_bytes| {
+        if last_emit.elapsed() >= Duration::from_millis(100)
+            || total_bytes == Some(downloaded_bytes)
         {
-            last_emit = now;
-            let _ = app_handle.emit(
+            last_emit = Instant::now();
+            let _ = app.emit(
                 APP_UPDATE_PROGRESS_EVENT,
                 AppUpdateProgressEvent::Downloading {
                     downloaded_bytes,
@@ -596,354 +734,592 @@ async fn download_verified_release_asset(
             );
         }
     }
+}
 
-    if let Err(error) = file.sync_all() {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Failed flushing update file: {error}"));
+async fn download_verified_release_asset(
+    app: &tauri::AppHandle,
+    version: &str,
+    name: &str,
+    destination: &Path,
+    proxy: Option<&str>,
+) -> Result<String, String> {
+    let pubkey = read_updater_pubkey(app)
+        .ok_or_else(|| "Updater public key is not configured.".to_string())?;
+    let metadata = update_http_client(proxy, Duration::from_secs(15))?;
+    let mut sums = Vec::new();
+    let mut signature = Vec::new();
+    for (name, buffer) in [
+        ("SHA256SUMS", &mut sums),
+        ("SHA256SUMS.sig", &mut signature),
+    ] {
+        download_release_bytes(
+            &metadata,
+            &release_asset_url(version, name),
+            MAX_CHECKSUM_BYTES,
+            |chunk, _, _| {
+                buffer.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .await?;
     }
-    drop(file);
+    let signature = std::str::from_utf8(&signature)
+        .map_err(|_| "SHA256SUMS signature is not valid UTF-8.".to_string())?;
+    let expected = verify_signed_sha256sums(&sums, signature, &pubkey, version)?
+        .remove(name)
+        .ok_or_else(|| format!("Release checksums do not contain an entry for '{name}'."))?;
+    let mut file =
+        tempfile::NamedTempFile::new_in(destination.parent().expect("package directory"))
+            .map_err(|error| format!("Failed to create temporary update file: {error}"))?;
+    let mut hash = Sha256::new();
+    let mut progress = update_progress(app);
+    let client = update_http_client(proxy, Duration::from_secs(30 * 60))?;
+    download_release_bytes(
+        &client,
+        &release_asset_url(version, name),
+        MAX_UPDATE_BYTES,
+        |chunk, received, total| {
+            file.write_all(chunk)
+                .map_err(|error| format!("Failed writing update file: {error}"))?;
+            hash.update(chunk);
+            progress(received, total);
+            Ok(())
+        },
+    )
+    .await?;
 
-    let _ = app_handle.emit(APP_UPDATE_PROGRESS_EVENT, AppUpdateProgressEvent::Verifying);
-    let digest = hasher.finalize();
-    let actual_sha256: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    if actual_sha256 != expected_sha256 {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Downloaded update checksum mismatch for '{asset_name}'."
+    let _ = app.emit(APP_UPDATE_PROGRESS_EVENT, AppUpdateProgressEvent::Verifying);
+    if sha256_hex(hash) != expected {
+        return Err(format!("Downloaded update checksum mismatch for '{name}'."));
+    }
+    file.as_file()
+        .sync_all()
+        .map_err(|error| format!("Failed flushing update file: {error}"))?;
+    file.persist_noclobber(destination)
+        .map_err(|error| format!("Failed to finalize verified update file: {error}"))?;
+    Ok(expected)
+}
+
+#[cfg(target_os = "linux")]
+fn replace_appimage(update: &Update, bytes: &[u8]) -> Result<(), String> {
+    let path = running_appimage()
+        .ok_or_else(|| "The running AppImage is no longer available.".to_string())?;
+    update
+        .verify(bytes)
+        .map_err(|error| format!("AppImage signature verification failed: {error}"))?;
+    replace_appimage_file(&path, bytes)
+        .map_err(|error| format!("Could not replace the running AppImage: {error}"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn replace_appimage_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if !has_appimage_header(bytes) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid AppImage header",
         ));
     }
-
-    if dest_path.exists() {
-        let _ = fs::remove_file(dest_path);
-    }
-    fs::rename(&tmp_path, dest_path)
-        .map_err(|error| format!("Failed to finalize verified update file: {error}"))?;
+    let mut staged =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    staged.write_all(bytes)?;
+    staged
+        .as_file()
+        .set_permissions(path.metadata()?.permissions())?;
+    staged.as_file().sync_all()?;
+    // The running image remains available until the fully written replacement is renamed over it.
+    staged.persist(path).map_err(|error| error.error)?;
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn has_appimage_header(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x7fELF") && bytes.get(8..11) == Some(b"AI\x02")
+}
+
+#[cfg(target_os = "linux")]
+fn running_appimage() -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os("APPIMAGE")?);
+    let appdir = fs::canonicalize(std::env::var_os("APPDIR")?).ok()?;
+    if !std::env::current_exe().ok()?.starts_with(appdir)
+        || !path.is_absolute()
+        || !fs::symlink_metadata(&path).ok()?.file_type().is_file()
+    {
+        return None;
+    }
+    let mut header = [0; 11];
+    File::open(&path).ok()?.read_exact(&mut header).ok()?;
+    has_appimage_header(&header).then_some(path)
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn extract_portable_zip_preserving_data(zip_path: &Path, stage_dir: &Path) -> Result<(), String> {
-    let file = File::open(zip_path)
-        .map_err(|error| format!("Failed to open portable update archive: {error}"))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|error| format!("Invalid portable update archive: {error}"))?;
+const PORTABLE_MANIFEST_FILENAME: &str = ".firelink-portable-manifest.json";
+#[cfg(any(target_os = "windows", test))]
+const MAX_PORTABLE_ZIP_ENTRIES: usize = 2_000;
+#[cfg(any(target_os = "windows", test))]
+const MAX_PORTABLE_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 
-    fs::create_dir_all(stage_dir)
+#[cfg(any(target_os = "windows", test))]
+#[derive(Serialize, Deserialize)]
+struct PortableManifest {
+    version: String,
+    entries: Vec<String>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_safe_portable_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name != "."
+        && name != ".."
+        && !name.eq_ignore_ascii_case("data")
+        && !name.to_ascii_lowercase().starts_with(".firelink-update-")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn extract_portable_zip_safely(zip_path: &Path, extract_dir: &Path) -> Result<Vec<String>, String> {
+    let file = File::open(zip_path)
+        .map_err(|error| format!("Failed to open downloaded portable update ZIP: {error}"))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|error| format!("Invalid portable update ZIP archive: {error}"))?;
+    if archive.is_empty() || archive.len() > MAX_PORTABLE_ZIP_ENTRIES {
+        return Err("Portable update archive entry count is invalid.".to_string());
+    }
+
+    fs::create_dir_all(extract_dir)
         .map_err(|error| format!("Failed to create portable staging directory: {error}"))?;
 
-    for idx in 0..archive.len() {
+    let mut total_uncompressed: u64 = 0;
+    let mut top_level_entries = BTreeSet::new();
+
+    for index in 0..archive.len() {
         let mut entry = archive
-            .by_index(idx)
-            .map_err(|error| format!("Failed reading archive entry: {error}"))?;
-        let Some(enclosed) = entry.enclosed_name() else {
-            return Err("Portable archive contains an unsafe path.".to_string());
-        };
-        let mut components = enclosed.components();
-        let Some(first_component) = components.next() else {
-            continue;
-        };
-        let first_name = first_component.as_os_str().to_string_lossy();
-        if first_name.eq_ignore_ascii_case("data")
-            || first_name.eq_ignore_ascii_case(crate::storage::PORTABLE_MARKER)
-            || first_name.eq_ignore_ascii_case(".firelink-update-staging")
-        {
-            continue;
-        }
+            .by_index(index)
+            .map_err(|error| format!("Failed reading portable update entry: {error}"))?;
         if entry.is_symlink() {
-            continue;
+            return Err("Portable update archive contains an unsupported symbolic link.".to_string());
         }
+        let Some(rel_path) = entry.enclosed_name().map(PathBuf::from) else {
+            return Err("Portable update archive contains an unsafe entry path.".to_string());
+        };
+        let Some(first_component) = rel_path.components().next().and_then(|component| match component {
+            std::path::Component::Normal(part) => part.to_str(),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if !is_safe_portable_entry_name(first_component)
+            || first_component.eq_ignore_ascii_case(PORTABLE_MANIFEST_FILENAME)
+        {
+            return Err(format!(
+                "Portable update archive contains a reserved entry '{first_component}'."
+            ));
+        }
+        top_level_entries.insert(first_component.to_string());
 
-        let target_path = stage_dir.join(&enclosed);
+        let dest_path = extract_dir.join(&rel_path);
         if entry.is_dir() {
-            fs::create_dir_all(&target_path)
-                .map_err(|error| format!("Failed creating staged directory: {error}"))?;
+            fs::create_dir_all(&dest_path)
+                .map_err(|error| format!("Failed creating portable update directory: {error}"))?;
             continue;
         }
-
-        if let Some(parent) = target_path.parent() {
+        if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent)
-                .map_err(|error| format!("Failed creating staged parent directory: {error}"))?;
+                .map_err(|error| format!("Failed creating portable update directory: {error}"))?;
         }
-        let mut out_file = File::create(&target_path)
-            .map_err(|error| format!("Failed creating staged file: {error}"))?;
-        std::io::copy(&mut entry, &mut out_file)
-            .map_err(|error| format!("Failed extracting staged file: {error}"))?;
+        let mut out = File::create(&dest_path)
+            .map_err(|error| format!("Failed creating portable update file: {error}"))?;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let count = entry
+                .read(&mut buffer)
+                .map_err(|error| format!("Failed extracting portable update file: {error}"))?;
+            if count == 0 {
+                break;
+            }
+            total_uncompressed = total_uncompressed.saturating_add(count as u64);
+            if total_uncompressed > MAX_PORTABLE_UNCOMPRESSED_BYTES {
+                return Err("Portable update archive exceeds the maximum extracted size.".to_string());
+            }
+            out.write_all(&buffer[..count])
+                .map_err(|error| format!("Failed writing portable update file: {error}"))?;
+        }
+        out.sync_all()
+            .map_err(|error| format!("Failed flushing portable update file: {error}"))?;
     }
 
-    if !stage_dir.join("firelink.exe").is_file() {
-        return Err("Portable update archive is missing firelink.exe.".to_string());
+    if !extract_dir.join("firelink.exe").is_file()
+        || !extract_dir.join(crate::storage::PORTABLE_MARKER).is_file()
+    {
+        return Err(
+            "Portable update archive is missing required Firelink executable or portable marker."
+                .to_string(),
+        );
     }
-    Ok(())
+
+    Ok(top_level_entries.into_iter().collect())
 }
 
-#[cfg(target_os = "windows")]
-fn escape_powershell_single_quoted(value: &Path) -> String {
-    value.to_string_lossy().replace('\'', "''")
+#[cfg(any(target_os = "windows", test))]
+fn read_existing_portable_manifest(install_dir: &Path) -> Vec<String> {
+    let manifest_path = install_dir.join(PORTABLE_MANIFEST_FILENAME);
+    let Ok(raw) = fs::read_to_string(&manifest_path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<PortableManifest>(&raw) else {
+        return Vec::new();
+    };
+    parsed
+        .entries
+        .into_iter()
+        .filter(|entry| is_safe_portable_entry_name(entry))
+        .collect()
 }
 
-#[cfg(target_os = "windows")]
-async fn install_windows_portable_update(
-    app_handle: &tauri::AppHandle,
-    proxy: Option<&str>,
-) -> Result<(), String> {
-    let exe_path = std::env::current_exe()
-        .map_err(|error| format!("Failed to locate running executable: {error}"))?;
-    let portable_root = exe_path
-        .parent()
-        .ok_or_else(|| "Failed to locate portable directory.".to_string())?
-        .to_path_buf();
+#[cfg(any(target_os = "windows", test))]
+fn write_portable_manifest(payload_dir: &Path, version: &str, entries: &[String]) -> Result<(), String> {
+    let manifest = PortableManifest {
+        version: version.to_string(),
+        entries: entries
+            .iter()
+            .filter(|entry| is_safe_portable_entry_name(entry))
+            .cloned()
+            .collect(),
+    };
+    let serialized = serde_json::to_vec_pretty(&manifest)
+        .map_err(|error| format!("Failed to serialize portable manifest: {error}"))?;
+    let mut file = File::create(payload_dir.join(PORTABLE_MANIFEST_FILENAME))
+        .map_err(|error| format!("Failed to write portable manifest: {error}"))?;
+    file.write_all(&serialized)
+        .map_err(|error| format!("Failed to write portable manifest: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("Failed to flush portable manifest: {error}"))
+}
 
-    let latest_version = {
-        let updater = build_updater(app_handle, proxy)?;
-        let maybe_update = check_with_timeout(&updater).await?;
-        maybe_update
-            .map(|update| update.version)
-            .ok_or_else(|| "No update is currently available.".to_string())?
+#[cfg(any(target_os = "windows", test))]
+fn compute_portable_swap_plan(
+    existing_manifest: &[String],
+    new_entries: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut replace_set = BTreeSet::new();
+    let mut install_set = BTreeSet::new();
+
+    for entry in existing_manifest {
+        if is_safe_portable_entry_name(entry) {
+            replace_set.insert(entry.clone());
+        }
+    }
+    for entry in new_entries {
+        if is_safe_portable_entry_name(entry) {
+            replace_set.insert(entry.clone());
+            install_set.insert(entry.clone());
+        }
+    }
+    replace_set.insert(PORTABLE_MANIFEST_FILENAME.to_string());
+    install_set.insert(PORTABLE_MANIFEST_FILENAME.to_string());
+
+    (
+        replace_set.into_iter().collect(),
+        install_set.into_iter().collect(),
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn escape_powershell_single_quoted(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_portable_swap_script(
+    pid: u32,
+    install_dir: &Path,
+    stage_dir: &Path,
+    payload_dir: &Path,
+    backup_dir: &Path,
+    entries_to_replace: &[String],
+    entries_to_install: &[String],
+) -> String {
+    let format_ps_array = |items: &[String]| -> String {
+        if items.is_empty() {
+            return "@()".to_string();
+        }
+        let joined = items
+            .iter()
+            .map(|item| format!("'{}'", escape_powershell_single_quoted(item)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("@({joined})")
     };
 
-    let clean_version = sanitize_release_version(&latest_version)?;
-    let asset_name = format!("Firelink_{clean_version}_Windows-x64-portable.zip");
-    let staging_root = portable_root.join(".firelink-update-staging");
-    let _ = fs::remove_dir_all(&staging_root);
-    fs::create_dir_all(&staging_root)
-        .map_err(|error| format!("Failed to create staging directory: {error}"))?;
+    let install_dir_ps = escape_powershell_single_quoted(&install_dir.to_string_lossy());
+    let stage_dir_ps = escape_powershell_single_quoted(&stage_dir.to_string_lossy());
+    let payload_dir_ps = escape_powershell_single_quoted(&payload_dir.to_string_lossy());
+    let backup_dir_ps = escape_powershell_single_quoted(&backup_dir.to_string_lossy());
+    let replace_arr = format_ps_array(entries_to_replace);
+    let install_arr = format_ps_array(entries_to_install);
 
-    let zip_path = staging_root.join(&asset_name);
-    if let Err(error) =
-        download_verified_release_asset(app_handle, &clean_version, &asset_name, &zip_path, proxy)
-            .await
-    {
-        let _ = fs::remove_dir_all(&staging_root);
-        return Err(error);
-    }
-
-    let payload_dir = staging_root.join("payload");
-    let zip_for_extract = zip_path.clone();
-    let payload_for_extract = payload_dir.clone();
-    if let Err(error) = tokio::task::spawn_blocking(move || {
-        extract_portable_zip_preserving_data(&zip_for_extract, &payload_for_extract)
-    })
-    .await
-    .map_err(|error| format!("Portable extraction task failed: {error}"))
-    .and_then(|res| res)
-    {
-        let _ = fs::remove_dir_all(&staging_root);
-        return Err(error);
-    }
-
-    let _ = app_handle.emit(
-        APP_UPDATE_PROGRESS_EVENT,
-        AppUpdateProgressEvent::PreparingRestart,
-    );
-    let shutdown_generation = crate::prepare_for_update_shutdown(app_handle, false).await;
-
-    let script_path = staging_root.join("apply-portable-update.ps1");
-    let pid = std::process::id();
-    let root_esc = escape_powershell_single_quoted(&portable_root);
-    let payload_esc = escape_powershell_single_quoted(&payload_dir);
-    let staging_esc = escape_powershell_single_quoted(&staging_root);
-    let exe_esc = escape_powershell_single_quoted(&portable_root.join("firelink.exe"));
-
-    let ps_script = format!(
+    format!(
         r#"$ErrorActionPreference = 'Stop'
 $targetPid = {pid}
-for ($i = 0; $i -lt 120; $i++) {{
-  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
-  Start-Sleep -Milliseconds 250
+$installDir = '{install_dir_ps}'
+$stageDir = '{stage_dir_ps}'
+$payloadDir = '{payload_dir_ps}'
+$backupDir = '{backup_dir_ps}'
+$entriesToReplace = {replace_arr}
+$entriesToInstall = {install_arr}
+
+$exited = $false
+for ($i = 0; $i -lt 240; $i++) {{
+    $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+    if (-not $proc -or $proc.ProcessName -ne 'firelink') {{
+        $exited = $true
+        break
+    }}
+    Start-Sleep -Milliseconds 250
 }}
-$root = '{root_esc}'
-$payload = '{payload_esc}'
-$staging = '{staging_esc}'
-Get-ChildItem -LiteralPath $root -Force | Where-Object {{
-  $_.Name -notin @('data', 'portable.flag', '.firelink-update-staging')
-}} | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-Copy-Item -Path (Join-Path $payload '*') -Destination $root -Recurse -Force
-Start-Process -FilePath '{exe_esc}' -WorkingDirectory $root
-Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+if (-not $exited) {{
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    exit 1
+}}
+
+function Move-WithRetry([string]$src, [string]$dst) {{
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {{
+        try {{
+            Move-Item -LiteralPath $src -Destination $dst -Force
+            return
+        }} catch {{
+            if ($attempt -eq 19) {{ throw }}
+            Start-Sleep -Milliseconds 250
+        }}
+    }}
+}}
+
+New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+$backedUp = @()
+$installed = @()
+
+try {{
+    foreach ($name in $entriesToReplace) {{
+        $existingPath = Join-Path $installDir $name
+        if (Test-Path -LiteralPath $existingPath) {{
+            Move-WithRetry $existingPath (Join-Path $backupDir $name)
+            $backedUp += $name
+        }}
+    }}
+    foreach ($name in $entriesToInstall) {{
+        $stagedPath = Join-Path $payloadDir $name
+        Move-WithRetry $stagedPath (Join-Path $installDir $name)
+        $installed += $name
+    }}
+}} catch {{
+    foreach ($name in $installed) {{
+        $installedPath = Join-Path $installDir $name
+        if (Test-Path -LiteralPath $installedPath) {{
+            Remove-Item -LiteralPath $installedPath -Recurse -Force -ErrorAction SilentlyContinue
+        }}
+    }}
+    foreach ($name in $backedUp) {{
+        $backupPath = Join-Path $backupDir $name
+        if (Test-Path -LiteralPath $backupPath) {{
+            Move-Item -LiteralPath $backupPath -Destination (Join-Path $installDir $name) -Force -ErrorAction SilentlyContinue
+        }}
+    }}
+    Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    $exePath = Join-Path $installDir 'firelink.exe'
+    if (Test-Path -LiteralPath $exePath) {{
+        Start-Process -FilePath $exePath -WorkingDirectory $installDir -ErrorAction SilentlyContinue
+    }}
+    exit 1
+}}
+
+Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+$newExe = Join-Path $installDir 'firelink.exe'
+Start-Process -FilePath $newExe -WorkingDirectory $installDir
+Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
 "#
-    );
+    )
+}
 
-    if let Err(error) = fs::write(&script_path, ps_script) {
-        crate::recover_from_failed_update_shutdown(app_handle, shutdown_generation);
-        let _ = fs::remove_dir_all(&staging_root);
-        return Err(format!("Failed to write portable swap helper: {error}"));
-    }
-
-    let _ = app_handle.emit(APP_UPDATE_PROGRESS_EVENT, AppUpdateProgressEvent::Installing);
-
+#[cfg(target_os = "windows")]
+fn spawn_portable_swap_helper(
+    install_dir: &Path,
+    stage_dir: &Path,
+    payload_dir: &Path,
+    entries_to_replace: &[String],
+    entries_to_install: &[String],
+) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
+
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
 
-    let spawn_result = std::process::Command::new("powershell.exe")
+    let backup_dir = install_dir.join(format!(".firelink-update-backup-{}", uuid::Uuid::new_v4()));
+    let script_path = stage_dir.join("apply-portable-update.ps1");
+    let script = build_portable_swap_script(
+        std::process::id(),
+        install_dir,
+        stage_dir,
+        payload_dir,
+        &backup_dir,
+        entries_to_replace,
+        entries_to_install,
+    );
+    fs::write(&script_path, script.as_bytes())
+        .map_err(|error| format!("Failed to write portable update script: {error}"))?;
+
+    std::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
             "-ExecutionPolicy",
             "Bypass",
+            "-WindowStyle",
+            "Hidden",
             "-File",
         ])
         .arg(&script_path)
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn();
-
-    if let Err(error) = spawn_result {
-        crate::recover_from_failed_update_shutdown(app_handle, shutdown_generation);
-        let _ = fs::remove_dir_all(&staging_root);
-        return Err(format!("Failed to launch portable updater helper: {error}"));
-    }
-
-    if let Some(generation) = shutdown_generation {
-        if let Some(guard) = app_handle.try_state::<crate::Aria2DaemonGuard>() {
-            let _ = guard.allow_exit(generation);
-        }
-    }
-    if let Some(app_state) = app_handle.try_state::<crate::AppState>() {
-        app_state.queue_manager.notify_aria2_exit_allowed();
-        let _ = app_state.extension_server_shutdown.send(true);
-    }
-
-    std::process::exit(0);
+        .spawn()
+        .map_err(|error| format!("Failed to launch portable update helper: {error}"))?;
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn install_app_update(
     caller: tauri::WebviewWindow,
     app_handle: tauri::AppHandle,
+    version: String,
     proxy: Option<String>,
 ) -> Result<(), String> {
     crate::properties_window::ensure_main_window(&caller)?;
-
     let capability = detect_install_capability(&app_handle);
     match capability {
-        UpdateInstallCapability::SelfUpdate => {}
+        UpdateInstallCapability::SelfUpdate => {
+            let state = app_handle.state::<PendingAppUpdateState>();
+            let operation = InstallInProgressGuard::try_acquire(&state.in_progress)?;
+            let current = &app_handle.package_info().version;
+            let expected = newer_stable_version(&version, current)?;
+            let update = load_update(&app_handle, proxy.as_deref())
+                .await?
+                .ok_or_else(|| {
+                    "No update is currently available. Check again for updates.".to_string()
+                })?;
+            validate_update_target(&update, current)?;
+            if update.version != expected.to_string() {
+                return Err("The available version changed. Check again for updates.".to_string());
+            }
+
+            let mut bytes = Vec::new();
+            let mut progress = update_progress(&app_handle);
+            let client = update_http_client(proxy.as_deref(), Duration::from_secs(30 * 60))?;
+            download_release_bytes(
+                &client,
+                update.download_url.as_str(),
+                MAX_UPDATE_BYTES,
+                |chunk, received, total| {
+                    bytes
+                        .try_reserve(chunk.len())
+                        .map_err(|_| "Could not allocate memory for the update.".to_string())?;
+                    bytes.extend_from_slice(chunk);
+                    progress(received, total);
+                    Ok(())
+                },
+            )
+            .await?;
+            let _ = app_handle.emit(APP_UPDATE_PROGRESS_EVENT, AppUpdateProgressEvent::Verifying);
+            let (update, bytes) = tokio::task::spawn_blocking(move || {
+                update
+                    .verify(&bytes)
+                    .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
+                Ok::<_, String>((update, bytes))
+            })
+            .await
+            .map_err(|error| format!("Update verification task failed: {error}"))??;
+
+            let (result, completion) = tokio::sync::oneshot::channel();
+            crate::request_app_shutdown(
+                &app_handle,
+                None,
+                Some(UpdateAtExit {
+                    payload: Some(UpdateAtExitPayload::TauriUpdate(update, bytes)),
+                    restart_after_apply: true,
+                    result,
+                    _operation: operation,
+                }),
+            );
+            completion
+                .await
+                .map_err(|_| "Firelink could not safely finish shutdown for the update.".to_string())?
+        }
         #[cfg(target_os = "windows")]
         UpdateInstallCapability::PortableAutoUpdate => {
             let state = app_handle.state::<PendingAppUpdateState>();
-            let _in_progress_guard = InstallInProgressGuard::try_acquire(&state.in_progress)?;
-            return install_windows_portable_update(&app_handle, proxy.as_deref()).await;
-        }
-        _ => {
-            return Err(
-                "In-app update installation is not supported for this installation.".to_string(),
+            let operation = InstallInProgressGuard::try_acquire(&state.in_progress)?;
+            let clean_version =
+                newer_stable_version(&version, &app_handle.package_info().version)?.to_string();
+            let exe_path = std::env::current_exe()
+                .map_err(|error| format!("Failed to locate Firelink executable: {error}"))?;
+            let install_dir = exe_path
+                .parent()
+                .ok_or_else(|| "Failed to locate Firelink portable folder.".to_string())?
+                .to_path_buf();
+            let file_name = release_asset_filename_for_package(
+                &clean_version,
+                UpdatePackageKind::WindowsPortableZip,
             );
-        }
-    }
+            let stage_temp = tempfile::Builder::new()
+                .prefix(".firelink-update-stage-")
+                .tempdir_in(&install_dir)
+                .map_err(|error| format!("Failed to create portable staging folder: {error}"))?;
+            let zip_path = stage_temp.path().join(&file_name);
+            download_verified_release_asset(
+                &app_handle,
+                &clean_version,
+                &file_name,
+                &zip_path,
+                proxy.as_deref(),
+            )
+            .await?;
 
-    let state = app_handle.state::<PendingAppUpdateState>();
-    let _in_progress_guard = InstallInProgressGuard::try_acquire(&state.in_progress)?;
-
-    let pending_entry = {
-        let mut guard = state.pending.lock().await;
-        guard.take()
-    };
-
-    let update = match pending_entry {
-        Some(entry) => entry.update,
-        None => {
-            let updater = build_updater(&app_handle, proxy.as_deref())?;
-            check_with_timeout(&updater)
-                .await?
-                .ok_or_else(|| "No update is currently available.".to_string())?
-        }
-    };
-
-    let downloaded_total = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
-
-    let app_for_chunk = app_handle.clone();
-    let downloaded_for_chunk = Arc::clone(&downloaded_total);
-    let last_emit_for_chunk = Arc::clone(&last_emit);
-
-    let app_for_finish = app_handle.clone();
-    let downloaded_for_finish = Arc::clone(&downloaded_total);
-
-    let bytes = update
-        .download(
-            move |chunk_len, content_length| {
-                let total_downloaded = downloaded_for_chunk
-                    .fetch_add(chunk_len as u64, Ordering::Relaxed)
-                    + chunk_len as u64;
-                let now = Instant::now();
-                let should_emit = {
-                    let mut last = last_emit_for_chunk
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    if now.duration_since(*last) >= Duration::from_millis(100)
-                        || content_length.is_some_and(|total| total_downloaded >= total)
-                    {
-                        *last = now;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if should_emit {
-                    let _ = app_for_chunk.emit(
-                        APP_UPDATE_PROGRESS_EVENT,
-                        AppUpdateProgressEvent::Downloading {
-                            downloaded_bytes: total_downloaded,
-                            total_bytes: content_length,
-                        },
-                    );
-                }
-            },
-            move || {
-                let _ = downloaded_for_finish.load(Ordering::Relaxed);
-                let _ = app_for_finish.emit(
-                    APP_UPDATE_PROGRESS_EVENT,
-                    AppUpdateProgressEvent::Verifying,
-                );
-            },
-        )
-        .await
-        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
-
-    #[cfg(target_os = "windows")]
-    {
-        let _ = app_handle.emit(
-            APP_UPDATE_PROGRESS_EVENT,
-            AppUpdateProgressEvent::PreparingRestart,
-        );
-        let shutdown_generation = crate::prepare_for_update_shutdown(&app_handle, false).await;
-
-        let _ = app_handle.emit(
-            APP_UPDATE_PROGRESS_EVENT,
-            AppUpdateProgressEvent::Installing,
-        );
-        let install_result = tokio::task::spawn_blocking(move || update.install(bytes))
+            let _ = app_handle.emit(APP_UPDATE_PROGRESS_EVENT, AppUpdateProgressEvent::Verifying);
+            let payload_dir = stage_temp.path().join("payload");
+            let install_dir_for_extract = install_dir.clone();
+            let payload_dir_for_extract = payload_dir.clone();
+            let version_for_manifest = clean_version.clone();
+            let (entries_to_replace, entries_to_install) = tokio::task::spawn_blocking(move || {
+                let new_entries = extract_portable_zip_safely(&zip_path, &payload_dir_for_extract)?;
+                write_portable_manifest(&payload_dir_for_extract, &version_for_manifest, &new_entries)?;
+                let existing_manifest = read_existing_portable_manifest(&install_dir_for_extract);
+                let _ = fs::remove_file(&zip_path);
+                Ok::<_, String>(compute_portable_swap_plan(&existing_manifest, &new_entries))
+            })
             .await
-            .map_err(|error| format!("Update installer task failed: {error}"))
-            .and_then(|res| res.map_err(|error| crate::redact_sensitive_text(&error.to_string())));
+            .map_err(|error| format!("Portable update extraction failed: {error}"))??;
 
-        if let Err(error) = install_result {
-            crate::recover_from_failed_update_shutdown(&app_handle, shutdown_generation);
-            return Err(error);
+            let stage_dir = PortableStageDir::new(stage_temp.keep());
+            let (result, completion) = tokio::sync::oneshot::channel();
+            crate::request_app_shutdown(
+                &app_handle,
+                None,
+                Some(UpdateAtExit {
+                    payload: Some(UpdateAtExitPayload::WindowsPortable {
+                        install_dir,
+                        stage_dir,
+                        payload_dir,
+                        entries_to_replace,
+                        entries_to_install,
+                    }),
+                    restart_after_apply: false,
+                    result,
+                    _operation: operation,
+                }),
+            );
+            completion
+                .await
+                .map_err(|_| "Firelink could not safely finish shutdown for the update.".to_string())?
         }
-
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = app_handle.emit(
-            APP_UPDATE_PROGRESS_EVENT,
-            AppUpdateProgressEvent::Installing,
-        );
-        tokio::task::spawn_blocking(move || update.install(bytes))
-            .await
-            .map_err(|error| format!("Update installer task failed: {error}"))?
-            .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
-
-        let _ = app_handle.emit(
-            APP_UPDATE_PROGRESS_EVENT,
-            AppUpdateProgressEvent::PreparingRestart,
-        );
-        let _ = crate::prepare_for_update_shutdown(&app_handle, true).await;
-        app_handle.restart();
+        _ => Err("In-app update installation is not supported for this installation.".to_string()),
     }
 }
 
@@ -959,35 +1335,53 @@ pub async fn download_package_update(
     let UpdateInstallCapability::PackageDownload { package_kind } =
         detect_install_capability(&app_handle)
     else {
-        return Err("Background package download is not applicable for this installation.".to_string());
+        return Err(
+            "Background package download is not applicable for this installation.".to_string(),
+        );
     };
 
     let state = app_handle.state::<PendingAppUpdateState>();
     let _in_progress_guard = InstallInProgressGuard::try_acquire(&state.in_progress)?;
 
-    let clean_version = sanitize_release_version(&version)?;
+    let clean_version =
+        newer_stable_version(&version, &app_handle.package_info().version)?.to_string();
     let file_name = release_asset_filename_for_package(&clean_version, package_kind);
 
     let dest_dir = app_handle
         .path()
         .download_dir()
-        .or_else(|_| app_handle.path().app_cache_dir().map(|dir| dir.join("updates")))
+        .or_else(|_| {
+            app_handle
+                .path()
+                .app_cache_dir()
+                .map(|dir| dir.join("updates"))
+        })
         .map_err(|error| format!("Failed to locate download folder: {error}"))?;
-    let dest_path = dest_dir.join(&file_name);
-
-    download_verified_release_asset(
+    fs::create_dir_all(&dest_dir)
+        .map_err(|error| format!("Failed to prepare the update download folder: {error}"))?;
+    let download = tempfile::Builder::new()
+        .prefix("Firelink-update-")
+        .tempdir_in(dest_dir)
+        .map_err(|error| format!("Failed to create an update download folder: {error}"))?;
+    let path = download.path().join(&file_name);
+    let sha256 = download_verified_release_asset(
         &app_handle,
         &clean_version,
         &file_name,
-        &dest_path,
+        &path,
         proxy.as_deref(),
     )
     .await?;
-
+    let path = download.keep().join(&file_name);
     *state
         .downloaded_package
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(dest_path);
+        .unwrap_or_else(|error| error.into_inner()) = Some(VerifiedPackage {
+        path,
+        version: clean_version.clone(),
+        sha256,
+        package_kind,
+    });
 
     Ok(DownloadedUpdatePackage {
         version: clean_version,
@@ -1000,21 +1394,49 @@ pub async fn download_package_update(
 pub async fn open_downloaded_update_package(
     caller: tauri::WebviewWindow,
     app_handle: tauri::AppHandle,
+    version: String,
     reveal_only: bool,
 ) -> Result<(), String> {
     crate::properties_window::ensure_main_window(&caller)?;
 
-    let path = app_handle
-        .state::<PendingAppUpdateState>()
-        .downloaded_package
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone()
-        .ok_or_else(|| "No verified update package has been downloaded yet.".to_string())?;
-
-    if !path.is_file() {
-        return Err("Downloaded update package is no longer available on disk.".to_string());
-    }
+    let state = app_handle.state::<PendingAppUpdateState>();
+    let _operation = InstallInProgressGuard::try_acquire(&state.in_progress)?;
+    let (path, expected, package_kind) = {
+        let package = state
+            .downloaded_package
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let package = package
+            .as_ref()
+            .filter(|package| package.version == version)
+            .ok_or_else(|| {
+                "No verified package for this version has been downloaded.".to_string()
+            })?;
+        (
+            package.path.clone(),
+            package.sha256.clone(),
+            package.package_kind,
+        )
+    };
+    let app_for_backup = app_handle.clone();
+    let path = tokio::task::spawn_blocking(move || {
+        verify_saved_package(&path, &expected)?;
+        if !reveal_only
+            && matches!(
+                package_kind,
+                UpdatePackageKind::LinuxDeb | UpdatePackageKind::LinuxRpm
+            )
+        {
+            let db = app_for_backup.state::<crate::db::DbState>();
+            db.create_pre_update_backup(&app_for_backup.package_info().version.to_string())
+                .map_err(|error| {
+                    format!("Could not back up the database before opening the update package: {error}")
+                })?;
+        }
+        Ok::<_, String>(path)
+    })
+    .await
+    .map_err(|error| format!("Update package check failed: {error}"))??;
 
     if reveal_only {
         app_handle
@@ -1029,6 +1451,39 @@ pub async fn open_downloaded_update_package(
     }
 }
 
+fn verify_saved_package(path: &Path, expected: &str) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("Downloaded update package is unavailable: {error}"))?;
+    if !metadata.is_file() || metadata.len() > MAX_UPDATE_BYTES {
+        return Err("Downloaded update package has been replaced.".to_string());
+    }
+    let mut file = File::open(path)
+        .map_err(|error| format!("Failed to open the downloaded update package: {error}"))?;
+    let mut hash = Sha256::new();
+    let mut reader = (&mut file).take(MAX_UPDATE_BYTES + 1);
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = reader
+            .read(&mut buffer)
+            .map_err(|error| format!("Failed to read the downloaded update package: {error}"))?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    if sha256_hex(hash) != expected {
+        return Err("Downloaded update package has changed. Download it again.".to_string());
+    }
+    Ok(())
+}
+
+fn sha256_hex(hash: Sha256) -> String {
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1038,7 +1493,9 @@ mod tests {
         assert!(!is_valid_updater_pubkey(""));
         assert!(!is_valid_updater_pubkey("   "));
         assert!(!is_valid_updater_pubkey("not!valid!base64"));
-        assert!(!is_valid_updater_pubkey("dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduCg=="));
+        assert!(!is_valid_updater_pubkey(
+            "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduCg=="
+        ));
 
         let mut payload = vec![0u8; 42];
         payload[..2].copy_from_slice(b"Ed");
@@ -1067,9 +1524,7 @@ mod tests {
         );
 
         let temp_dir = tempfile::tempdir().expect("tempdir");
-        let exe_path = temp_dir
-            .path()
-            .join("Firelink.app/Contents/MacOS/firelink");
+        let exe_path = temp_dir.path().join("Firelink.app/Contents/MacOS/firelink");
         fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
         assert_eq!(
             detect_macos_capability_with_ro_check(Some(&exe_path), |_| false),
@@ -1084,13 +1539,19 @@ mod tests {
     }
 
     #[test]
-    fn windows_capability_enables_portable_auto_update_when_writable() {
+    fn windows_capability_keeps_portable_installs_out_of_the_nsis_updater() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let exe_path = temp_dir.path().join("firelink.exe");
 
         assert_eq!(
-            detect_windows_capability_for_portable(true, Some(&exe_path)),
+            detect_windows_capability_with_writable_check(true, Some(&exe_path), |_| true),
             UpdateInstallCapability::PortableAutoUpdate
+        );
+        assert_eq!(
+            detect_windows_capability_with_writable_check(true, Some(&exe_path), |_| false),
+            UpdateInstallCapability::PackageDownload {
+                package_kind: UpdatePackageKind::WindowsPortableZip
+            }
         );
 
         assert_eq!(
@@ -1098,8 +1559,11 @@ mod tests {
             UpdateInstallCapability::SelfUpdate
         );
 
-        fs::write(temp_dir.path().join(crate::storage::PORTABLE_MARKER), b"portable")
-            .expect("write marker");
+        fs::write(
+            temp_dir.path().join(crate::storage::PORTABLE_MARKER),
+            b"portable",
+        )
+        .expect("write marker");
         assert_eq!(
             detect_windows_capability_for_portable(false, Some(&exe_path)),
             UpdateInstallCapability::PortableAutoUpdate
@@ -1143,52 +1607,208 @@ mod tests {
     }
 
     #[test]
-    fn extract_portable_zip_preserves_data_and_blocks_zip_slip() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let zip_path = temp_dir.path().join("portable.zip");
-        let stage_dir = temp_dir.path().join("stage");
+    fn verifies_tauri_signer_output_and_rejects_replay_and_changed_checksums() {
+        // Generated with the repository's Tauri CLI and a disposable key.
+        let key = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE2QjZGNTkyMjEzQjNERUIKUldUclBUc2hrdlcyRm0wekFzQ0IrTHJMUWxBTy9YTXNUNG5EUUk0UXh1MkQ5dXpVTUM1VDZwemsK";
+        let signature = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUclBUc2hrdlcyRmliZHJDMGkzZkdWU2JxbG1CVmJhOUxxViswZlNoUHVJdllFdUhqdS9lQWRKOTBFZTVuTmRWY1hnRDJjZDIreWh2T3MvdHBIZ0FxOFBKUEFJSmk4Y1FRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NTY0MjIxCWZpbGU6U0hBMjU2U1VNUwl2ZXJzaW9uOjEuNi4wCnJUSXRnNVJGbUp3UVF3ZGhZbWduM3dTWHZIQTZhNVZNZm1MVSsrcnMwSmVWbllKNTRMZXBLYU13SnphQndxZ3Rid05oTGxXRFRnbjdYOW9KdlQ0aEN3PT0K";
+        let name = "Firelink_1.6.0_Linux-x64.deb";
+        let checksum = "0".repeat(64);
+        let sums = format!("{checksum}  ./{name}\n");
+        let verified = verify_signed_sha256sums(sums.as_bytes(), signature, key, "1.6.0").unwrap();
+        assert_eq!(verified.get(name), Some(&checksum));
+        assert!(verify_signed_sha256sums(sums.as_bytes(), signature, key, "1.7.0").is_err());
+        assert!(verify_signed_sha256sums(b"modified", signature, key, "1.6.0").is_err());
+    }
 
-        {
-            let file = File::create(&zip_path).expect("create zip");
-            let mut writer = zip::ZipWriter::new(file);
-            let options = zip::write::SimpleFileOptions::default();
-
-            writer.start_file("firelink.exe", options).expect("exe");
-            writer.write_all(b"new-exe").expect("write exe");
-
-            writer.start_file("data/firelink.sqlite", options).expect("data");
-            writer.write_all(b"should-not-overwrite").expect("write data");
-
-            writer.start_file("portable.flag", options).expect("flag");
-            writer.write_all(b"portable").expect("write flag");
-
-            writer.finish().expect("finish zip");
+    #[test]
+    fn version_gate_rejects_stale_prerelease_and_noncanonical_requests() {
+        let current = semver::Version::new(1, 5, 3);
+        for version in [
+            "1.5.2",
+            "1.5.3",
+            "1.6.0-beta.1",
+            "1.6.0+abc",
+            "v1.6.0",
+            "../1.6.0",
+        ] {
+            assert!(
+                newer_stable_version(version, &current).is_err(),
+                "{version}"
+            );
         }
+        assert_eq!(
+            newer_stable_version("1.6.0", &current).unwrap(),
+            semver::Version::new(1, 6, 0)
+        );
+    }
 
-        extract_portable_zip_preserving_data(&zip_path, &stage_dir).expect("extract");
-        assert_eq!(fs::read(stage_dir.join("firelink.exe")).expect("read"), b"new-exe");
-        assert!(!stage_dir.join("data").exists());
-        assert!(!stage_dir.join("portable.flag").exists());
+    #[test]
+    fn package_reopen_requires_the_original_verified_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Firelink.deb");
+        fs::write(&path, b"verified").unwrap();
+        let mut hash = Sha256::new();
+        hash.update(b"verified");
+        let expected = sha256_hex(hash);
+        verify_saved_package(&path, &expected).unwrap();
+        fs::write(&path, b"modified").unwrap();
+        assert!(verify_saved_package(&path, &expected).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(verify_saved_package(&path, &expected).is_err());
+    }
 
-        // Verify Zip-Slip is rejected
-        let bad_zip = temp_dir.path().join("bad.zip");
-        {
-            let file = File::create(&bad_zip).expect("create bad zip");
-            let mut writer = zip::ZipWriter::new(file);
-            let options = zip::write::SimpleFileOptions::default();
-            writer.start_file("../escape.txt", options).expect("bad entry");
-            writer.write_all(b"evil").expect("write");
-            writer.finish().expect("finish");
-        }
-        let err = extract_portable_zip_preserving_data(&bad_zip, &temp_dir.path().join("bad_stage"))
-            .expect_err("zip slip must fail");
-        assert!(err.contains("unsafe path"));
+    #[test]
+    fn appimage_replacement_preserves_the_previous_image_on_rejection() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Firelink.AppImage");
+        let original = b"\x7fELF0000AI\x02old";
+        let replacement = b"\x7fELF0000AI\x02new";
+        fs::write(&path, original).unwrap();
+        assert!(replace_appimage_file(&path, b"bad payload").is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        replace_appimage_file(&path, replacement).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), replacement);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]
     fn verify_signed_sha256sums_rejects_invalid_keys_and_signatures() {
-        let err = verify_signed_sha256sums(b"abc  file.deb\n", "bad-sig", "bad-key")
+        let err = verify_signed_sha256sums(b"abc  file.deb\n", "bad-sig", "bad-key", "1.6.0")
             .expect_err("invalid key must fail");
         assert!(err.contains("Invalid updater public key"));
+    }
+
+    fn write_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).expect("create zip");
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in entries {
+            writer.start_file(*name, options).expect("start zip entry");
+            writer.write_all(bytes).expect("write zip entry");
+        }
+        writer.finish().expect("finish zip");
+    }
+
+    #[test]
+    fn portable_zip_extraction_validates_entries_and_rejects_reserved_or_traversal_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid_zip = dir.path().join("valid.zip");
+        write_test_zip(
+            &valid_zip,
+            &[
+                ("firelink.exe", b"exe-bytes"),
+                ("portable.flag", b"portable"),
+                ("binaries/aria2c.exe", b"aria2"),
+            ],
+        );
+        let extract_valid = dir.path().join("valid_out");
+        let top_level = extract_portable_zip_safely(&valid_zip, &extract_valid).expect("valid zip");
+        assert_eq!(
+            top_level,
+            vec!["binaries".to_string(), "firelink.exe".to_string(), "portable.flag".to_string()]
+        );
+
+        let traversal_zip = dir.path().join("traversal.zip");
+        write_test_zip(
+            &traversal_zip,
+            &[
+                ("../evil.txt", b"bad"),
+                ("firelink.exe", b"exe"),
+                ("portable.flag", b"portable"),
+            ],
+        );
+        assert!(extract_portable_zip_safely(&traversal_zip, &dir.path().join("t_out")).is_err());
+
+        let data_zip = dir.path().join("data.zip");
+        write_test_zip(
+            &data_zip,
+            &[
+                ("data/firelink.db", b"overwrite"),
+                ("firelink.exe", b"exe"),
+                ("portable.flag", b"portable"),
+            ],
+        );
+        assert!(extract_portable_zip_safely(&data_zip, &dir.path().join("d_out")).is_err());
+
+        let missing_marker_zip = dir.path().join("missing_marker.zip");
+        write_test_zip(&missing_marker_zip, &[("firelink.exe", b"exe")]);
+        assert!(extract_portable_zip_safely(&missing_marker_zip, &dir.path().join("m_out")).is_err());
+    }
+
+    #[test]
+    fn portable_swap_plan_is_manifest_scoped_and_excludes_data_and_unrelated_files() {
+        let existing = vec![
+            "old-dll.dll".to_string(),
+            "data".to_string(),
+            "../escape".to_string(),
+            "firelink.exe".to_string(),
+        ];
+        let new_entries = vec![
+            "binaries".to_string(),
+            "firelink.exe".to_string(),
+            "portable.flag".to_string(),
+        ];
+        let (to_replace, to_install) = compute_portable_swap_plan(&existing, &new_entries);
+        assert_eq!(
+            to_replace,
+            vec![
+                ".firelink-portable-manifest.json".to_string(),
+                "binaries".to_string(),
+                "firelink.exe".to_string(),
+                "old-dll.dll".to_string(),
+                "portable.flag".to_string(),
+            ]
+        );
+        assert_eq!(
+            to_install,
+            vec![
+                ".firelink-portable-manifest.json".to_string(),
+                "binaries".to_string(),
+                "firelink.exe".to_string(),
+                "portable.flag".to_string(),
+            ]
+        );
+        assert!(!to_replace.iter().any(|item| item.eq_ignore_ascii_case("data")));
+        assert!(!to_replace.iter().any(|item| item.contains("..")));
+
+        let manifest_dir = tempfile::tempdir().expect("tempdir");
+        write_portable_manifest(manifest_dir.path(), "1.6.0", &new_entries).expect("write manifest");
+        assert_eq!(read_existing_portable_manifest(manifest_dir.path()), new_entries);
+
+        let script = build_portable_swap_script(
+            4242,
+            Path::new(r"C:\Users\O'Connor\Firelink"),
+            Path::new(r"C:\Users\O'Connor\Firelink\.firelink-update-stage-1"),
+            Path::new(r"C:\Users\O'Connor\Firelink\.firelink-update-stage-1\payload"),
+            Path::new(r"C:\Users\O'Connor\Firelink\.firelink-update-backup-4242"),
+            &to_replace,
+            &to_install,
+        );
+        assert!(script.contains("C:\\Users\\O''Connor\\Firelink"));
+        assert!(script.contains("$targetPid = 4242"));
+        assert!(script.contains("$proc.ProcessName -ne 'firelink'"));
+        assert!(script.contains("old-dll.dll"));
+        assert!(script.contains("catch {"));
+        assert!(script.contains("Start-Process -FilePath $newExe"));
+        assert!(!script.contains("Get-ChildItem $installDir"));
+    }
+
+    #[test]
+    fn portable_stage_dir_cleans_up_unless_disarmed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let armed_path = root.path().join("armed");
+        fs::create_dir_all(&armed_path).expect("mkdir armed");
+        {
+            let _guard = PortableStageDir::new(armed_path.clone());
+        }
+        assert!(!armed_path.exists());
+
+        let disarmed_path = root.path().join("disarmed");
+        fs::create_dir_all(&disarmed_path).expect("mkdir disarmed");
+        {
+            let mut guard = PortableStageDir::new(disarmed_path.clone());
+            guard.disarm();
+        }
+        assert!(disarmed_path.exists());
     }
 }

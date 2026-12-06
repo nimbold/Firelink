@@ -11,8 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **In-app updater (`tauri-plugin-updater`)**
   - Download, Ed25519-verify, and install updates directly from **Settings -> About** on macOS `.app` (writable locations such as `Applications`), Windows NSIS installs, and Linux AppImage builds.
-  - Show live download progress, signature verification, and restart preparation stages, with automatic graceful shutdown of `aria2c`, active media tasks, the extension server, and SQLite WAL before applying updates.
-  - Automatically detect non-self-updatable installations (Windows portable ZIP, Linux `.deb`/`.rpm` system packages, macOS App Translocation / read-only mounts, or builds with an unconfigured updater public key) and fall back cleanly to manual GitHub Releases / package-manager updates with localized explanations.
+  - Keep transfers running while the update downloads and verifies. Reuse Firelink’s normal shutdown checks to drain transfers and persist state, then back up the database before applying an in-app update.
+  - Offer verified Windows portable ZIP, Linux `.deb`/`.rpm`, and macOS DMG downloads for installations that require manual application. Builds without an updater public key link to GitHub Releases.
 
 ### Improvements
 

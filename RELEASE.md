@@ -29,7 +29,7 @@ In-app updates use Tauri's free Ed25519 (minisign) payload verification (`tauri-
 3. Add the private key contents to GitHub repository secrets as `TAURI_SIGNING_PRIVATE_KEY` (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if password-protected).
 4. Never commit the private key. Local developer builds keep `bundle.createUpdaterArtifacts` set to `false` in `src-tauri/tauri.conf.json`; `.github/workflows/release.yml` enables updater artifacts, signs the macOS `.app.tar.gz`, Windows NSIS `-setup.exe`, and post-repack Linux `.AppImage`, verifies the keypair with `scripts/release-updater-manifest.js --verify-key`, and publishes `latest.json`.
 
-Windows portable ZIP builds and Linux `.deb`/`.rpm` system packages intentionally fall back to manual GitHub Releases / package-manager updates rather than overwriting themselves in place.
+Firelink verifies fallback downloads against release-version-bound `SHA256SUMS.sig`. Windows portable installs perform an automatic manifest-scoped in-place update after pausing transfers and backing up the database (keeping `data/` and any unrelated files intact, with transactional rollback on failure), falling back to a verified ZIP download only when running from a read-only location. Linux `.deb`/`.rpm` users pause transfers, back up the database, and complete installation in their package manager, and macOS DMG users finish in Finder.
 
 ### Next-release checklist
 

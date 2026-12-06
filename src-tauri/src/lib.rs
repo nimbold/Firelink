@@ -24315,71 +24315,397 @@ async fn cleanup_startup_torrent_artifacts(
     }
 }
 
-pub(crate) async fn prepare_for_update_shutdown(
-    app: &tauri::AppHandle,
-    finalize_exit: bool,
-) -> Option<u64> {
-    let shutdown_generation = app
-        .try_state::<Aria2DaemonGuard>()
-        .and_then(|guard| guard.begin_shutdown());
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
-
-    if let Some(app_state) = app.try_state::<AppState>() {
-        let _ = tokio::time::timeout(
-            Duration::from_millis(800),
-            app_state
+pub(crate) fn request_app_shutdown(
+    app_handle: &tauri::AppHandle,
+    code: Option<i32>,
+    mut update_at_exit: Option<updater::UpdateAtExit>,
+) {
+    let guard = app_handle.state::<Aria2DaemonGuard>();
+    let Some(shutdown_generation) = guard.begin_shutdown() else {
+        if let Some(update) = update_at_exit {
+            update.complete(Err("Firelink is already shutting down.".to_string()));
+        }
+        return;
+    };
+    if let Some(update) = &update_at_exit {
+        update.preparing_restart(app_handle);
+    }
+    let shutdown_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    app_handle
+        .state::<AppState>()
+        .queue_manager
+        .close_aria2_handoffs_for_shutdown();
+    let app = app_handle.clone();
+    tauri::async_runtime::spawn(async move {
+        let exit_started = Instant::now();
+        app.state::<PendingTrayActionQueue>().close_for_exit();
+        let frontend_exit_flush = app.state::<AppState>().frontend_exit_flush.clone();
+        let extension_server_shutdown = app.state::<AppState>().extension_server_shutdown.clone();
+        let request = frontend_exit_flush.request();
+        let mut completed = frontend_exit_flush.completed.subscribe();
+        if let Err(error) = app.emit_to(
+            "main",
+            "app-exit-requested",
+            serde_json::json!({
+                "requestId": request.to_string()
+            }),
+        ) {
+            log::warn!("app_shutdown_phase=frontend_flush signal failed: {error}");
+            frontend_exit_flush.finish(request, false);
+            reject_app_exit_request(&app, request, shutdown_generation, "signal-failed", &[]).await;
+            log::info!(
+                "app_shutdown_phase=total outcome=cancelled elapsed_ms={}",
+                exit_started.elapsed().as_millis()
+            );
+            return;
+        }
+        let flush_wait = async move {
+            loop {
+                let status = *completed.borrow_and_update();
+                if status.request == request {
+                    if let Some(succeeded) = status.succeeded {
+                        break succeeded;
+                    }
+                }
+                if completed.changed().await.is_err() {
+                    break false;
+                }
+            }
+        };
+        let flush_started = Instant::now();
+        let flush_result = tokio::time::timeout_at(shutdown_deadline, flush_wait).await;
+        let timed_out = flush_result.is_err();
+        let mut flush_succeeded = matches!(&flush_result, Ok(true));
+        if timed_out && !flush_succeeded {
+            // Linearize timeout against a just-arriving
+            // frontend ACK. If the ACK won the status lock,
+            // preserve the accepted shutdown instead of
+            // restoring a live window with its persistence
+            // already sealed.
+            let timeout_won = frontend_exit_flush.finish(request, false);
+            if !timeout_won {
+                let current = frontend_exit_flush.current();
+                flush_succeeded = current.request == request && current.succeeded == Some(true);
+            }
+        }
+        if flush_succeeded {
+            log::info!(
+                "app_shutdown_phase=frontend_flush outcome=complete elapsed_ms={}",
+                flush_started.elapsed().as_millis()
+            );
+        } else if timed_out {
+            log::warn!(
+                "app_shutdown_phase=frontend_flush outcome=timeout elapsed_ms={}",
+                flush_started.elapsed().as_millis()
+            );
+        } else {
+            log::warn!(
+                "app_shutdown_phase=frontend_flush outcome=rejected elapsed_ms={}",
+                flush_started.elapsed().as_millis()
+            );
+        }
+        if !flush_succeeded {
+            let cancel_reason = if timed_out { "timeout" } else { "rejected" };
+            reject_app_exit_request(&app, request, shutdown_generation, cancel_reason, &[]).await;
+            log::info!(
+                "app_shutdown_phase=total outcome=cancelled elapsed_ms={}",
+                exit_started.elapsed().as_millis()
+            );
+            return;
+        }
+        // Drain Aria2 mutations admitted before the
+        // shutdown fence. This includes dispatch, resume,
+        // retry, seed, recovery, and user control work. If
+        // any cannot settle promptly, reject this exit
+        // while the existing daemon is still available.
+        let handoff_drain_started = Instant::now();
+        let handoff_drain = tokio::time::timeout_at(
+            shutdown_deadline,
+            app.state::<AppState>()
+                .queue_manager
+                .wait_for_aria2_handoffs(),
+        )
+        .await;
+        if !matches!(handoff_drain, Ok(true)) {
+            log::warn!(
+                "app_shutdown_phase=aria2_handoff_drain outcome=timeout-or-incomplete elapsed_ms={}",
+                handoff_drain_started.elapsed().as_millis()
+            );
+            reject_app_exit_request(
+                &app,
+                request,
+                shutdown_generation,
+                "aria2-handoff-drain-failed",
+                &[],
+            )
+            .await;
+            return;
+        }
+        log::info!(
+            "app_shutdown_phase=aria2_handoff_drain outcome=complete elapsed_ms={}",
+            handoff_drain_started.elapsed().as_millis()
+        );
+        // Close media registration and drain accepted
+        // workers before stopping aria2. A successful
+        // yt-dlp result then stays inside the terminal
+        // barrier through its durable journal and row
+        // update, and cancellation leaves the active row
+        // restartable if this exit is later rejected.
+        let media_cancel_started = Instant::now();
+        let interrupted_media_ids = match tokio::time::timeout_at(
+            shutdown_deadline,
+            app.state::<AppState>()
                 .download_coordinator
                 .cancel_active_media_for_shutdown(),
         )
-        .await;
-    }
+        .await
+        {
+            Ok(Ok(interrupted)) => {
+                log::info!(
+                    "app_shutdown_phase=media_cancel outcome=complete elapsed_ms={}",
+                    media_cancel_started.elapsed().as_millis()
+                );
+                interrupted
+                    .into_iter()
+                    .map(|(id, _generation)| id)
+                    .collect::<Vec<_>>()
+            }
+            Ok(Err(error)) => {
+                log::error!(
+                    "app_shutdown_phase=media_cancel outcome=failed elapsed_ms={} error={error}",
+                    media_cancel_started.elapsed().as_millis()
+                );
+                let aria2_dispatch_was_held =
+                    app.state::<AppState>().queue_manager.aria2_dispatch_held();
+                app.state::<AppState>()
+                    .queue_manager
+                    .set_aria2_dispatch_hold(true);
+                reject_app_exit_request_preserving_media_ownership(
+                    &app,
+                    request,
+                    shutdown_generation,
+                    "media-shutdown-failed",
+                )
+                .await;
+                schedule_media_recovery_after_rejected_shutdown(
+                    app.clone(),
+                    request,
+                    shutdown_generation,
+                    aria2_dispatch_was_held,
+                );
+                return;
+            }
+            Err(_) => {
+                log::warn!(
+                    "app_shutdown_phase=media_cancel outcome=deadline-expired elapsed_ms={}",
+                    media_cancel_started.elapsed().as_millis()
+                );
+                let aria2_dispatch_was_held =
+                    app.state::<AppState>().queue_manager.aria2_dispatch_held();
+                app.state::<AppState>()
+                    .queue_manager
+                    .set_aria2_dispatch_hold(true);
+                reject_app_exit_request_preserving_media_ownership(
+                    &app,
+                    request,
+                    shutdown_generation,
+                    "media-shutdown-deadline-expired",
+                )
+                .await;
+                schedule_media_recovery_after_rejected_shutdown(
+                    app.clone(),
+                    request,
+                    shutdown_generation,
+                    aria2_dispatch_was_held,
+                );
+                return;
+            }
+        };
+        // The accepted snapshot durably reconciles any
+        // journal failure left by a rejected prior exit.
+        let aria2_shutdown_started = Instant::now();
+        if let Err(error) = shutdown_aria2_daemon(app.clone(), shutdown_deadline).await {
+            log::error!(
+                "app_shutdown_phase=aria2_child outcome=unconfirmed elapsed_ms={} error={error}",
+                aria2_shutdown_started.elapsed().as_millis()
+            );
+            app.state::<AppState>()
+                .queue_manager
+                .set_aria2_dispatch_hold(true);
+            reject_app_exit_request(
+                &app,
+                request,
+                shutdown_generation,
+                "aria2-shutdown-deadline-expired",
+                &interrupted_media_ids,
+            )
+            .await;
+            schedule_aria2_recovery_after_rejected_shutdown(app.clone(), shutdown_generation);
+            return;
+        }
+        log::info!(
+            "app_shutdown_phase=aria2_child outcome=complete elapsed_ms={}",
+            aria2_shutdown_started.elapsed().as_millis()
+        );
+        let terminal_barrier = Arc::clone(&app.state::<AppState>().shutdown_terminal_barrier);
+        let terminal_drain_started = Instant::now();
+        let terminal_drained =
+            tokio::time::timeout_at(shutdown_deadline, terminal_barrier.seal_and_wait())
+                .await
+                .is_ok();
+        log::info!(
+            "app_shutdown_phase=terminal_drain outcome={} elapsed_ms={}",
+            if terminal_drained {
+                "complete"
+            } else {
+                "timeout"
+            },
+            terminal_drain_started.elapsed().as_millis()
+        );
 
-    if app.try_state::<Aria2DaemonGuard>().is_some() {
-        let _ = shutdown_aria2_daemon(app.clone(), deadline).await;
-    }
-
-    if finalize_exit {
-        if let Some(generation) = shutdown_generation {
-            if let Some(guard) = app.try_state::<Aria2DaemonGuard>() {
-                let _ = guard.allow_exit(generation);
+        let final_flush_started = Instant::now();
+        let mut final_completed = frontend_exit_flush.completed.subscribe();
+        let final_flush_emitted = app.emit_to(
+            "main",
+            "app-exit-final-flush-requested",
+            serde_json::json!({
+                "requestId": request.to_string()
+            }),
+        );
+        let mut final_flush_succeeded = false;
+        if let Err(error) = final_flush_emitted {
+            log::warn!("app_shutdown_phase=final_flush signal failed: {error}");
+        } else {
+            let final_flush_wait = async move {
+                loop {
+                    let status = *final_completed.borrow_and_update();
+                    if status.request == request && status.succeeded == Some(true) {
+                        if let Some(succeeded) = status.finalized {
+                            break succeeded;
+                        }
+                    }
+                    if final_completed.changed().await.is_err() {
+                        break false;
+                    }
+                }
+            };
+            match tokio::time::timeout_at(shutdown_deadline, final_flush_wait).await {
+                Ok(true) => {
+                    final_flush_succeeded = true;
+                    log::info!(
+                        "app_shutdown_phase=final_flush outcome=complete elapsed_ms={}",
+                        final_flush_started.elapsed().as_millis()
+                    );
+                }
+                Ok(false) => log::warn!(
+                    "app_shutdown_phase=final_flush outcome=failed elapsed_ms={}",
+                    final_flush_started.elapsed().as_millis()
+                ),
+                Err(_) => log::warn!(
+                    "app_shutdown_phase=final_flush outcome=timeout elapsed_ms={}",
+                    final_flush_started.elapsed().as_millis()
+                ),
             }
         }
-
-        if let Some(app_state) = app.try_state::<AppState>() {
-            app_state.queue_manager.notify_aria2_exit_allowed();
-            let _ = app_state.extension_server_shutdown.send(true);
+        let shutdown_guard = app.state::<Aria2DaemonGuard>();
+        let failed_rows_are_durably_completed = shutdown_failed_rows_are_durably_completed(
+            &shutdown_guard,
+            app.try_state::<crate::db::DbState>().as_deref(),
+        );
+        let finalization_started = Instant::now();
+        let finalization_checks_passed = tokio::time::Instant::now() < shutdown_deadline
+            && terminal_drained
+            && shutdown_finalization_allowed(
+                shutdown_guard.shutdown_journal_failed(),
+                final_flush_succeeded,
+                failed_rows_are_durably_completed,
+            );
+        let finalization_allowed = finalization_checks_passed && terminal_barrier.try_finalize();
+        if !finalization_allowed {
+            log::error!(
+                "app_shutdown_phase=finalization outcome=blocked elapsed_ms={} reason=terminal-state-not-durable-or-event-drain-failed",
+                finalization_started.elapsed().as_millis()
+            );
+            app.state::<AppState>()
+                .queue_manager
+                .set_aria2_dispatch_hold(true);
+            reject_app_exit_request(
+                &app,
+                request,
+                shutdown_generation,
+                "terminal-journal-failed",
+                &interrupted_media_ids,
+            )
+            .await;
+            schedule_aria2_recovery_after_rejected_shutdown(app.clone(), shutdown_generation);
+            return;
         }
-    }
-
-    if let Some(db_state) = app.try_state::<crate::db::DbState>() {
-        if let Err(error) =
-            db_state.create_pre_update_backup(&app.package_info().version.to_string())
+        if final_flush_succeeded {
+            app.state::<Aria2DaemonGuard>()
+                .clear_shutdown_journal_failure();
+        }
+        if let Some(update) = update_at_exit.as_mut() {
+            if let Err(error) = update.apply(&app).await {
+                app.state::<AppState>()
+                    .queue_manager
+                    .set_aria2_dispatch_hold(true);
+                reject_app_exit_request(
+                    &app,
+                    request,
+                    shutdown_generation,
+                    "update-install-failed",
+                    &interrupted_media_ids,
+                )
+                .await;
+                schedule_aria2_recovery_after_rejected_shutdown(app.clone(), shutdown_generation);
+                if let Some(update) = update_at_exit.take() {
+                    update.complete(Err(error));
+                }
+                return;
+            }
+        }
+        if !app
+            .state::<Aria2DaemonGuard>()
+            .allow_exit(shutdown_generation)
         {
-            log::warn!("pre-update database backup skipped: {error}");
+            log::error!(
+                "app_shutdown_phase=finalization outcome=blocked elapsed_ms={} reason=shutdown-attempt-changed",
+                finalization_started.elapsed().as_millis()
+            );
+            reject_app_exit_request(
+                &app,
+                request,
+                shutdown_generation,
+                "terminal-journal-failed",
+                &interrupted_media_ids,
+            )
+            .await;
+            return;
         }
-        db_state.checkpoint_wal();
-    }
-
-    shutdown_generation
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn recover_from_failed_update_shutdown(
-    app: &tauri::AppHandle,
-    shutdown_generation: Option<u64>,
-) {
-    let Some(generation) = shutdown_generation else {
-        return;
-    };
-    let Some(guard) = app.try_state::<Aria2DaemonGuard>() else {
-        return;
-    };
-    if !guard.begin_shutdown_recovery(generation) {
-        return;
-    }
-    if guard.finish_shutdown_recovery(generation) {
-        schedule_aria2_recovery_after_rejected_shutdown(app.clone(), generation);
-    }
+        app.state::<AppState>()
+            .queue_manager
+            .notify_aria2_exit_allowed();
+        let _ = extension_server_shutdown.send(true);
+        log::info!(
+            "app_shutdown_phase=finalization outcome=complete elapsed_ms={}",
+            finalization_started.elapsed().as_millis()
+        );
+        log::info!(
+            "app_shutdown_phase=total elapsed_ms={}",
+            exit_started.elapsed().as_millis()
+        );
+        if let Some(update) = update_at_exit {
+            let should_restart = update.should_restart_after_apply();
+            update.complete(Ok(()));
+            if should_restart {
+                app.request_restart();
+            } else {
+                app.exit(0);
+            }
+        } else {
+            app.exit(code.unwrap_or(0));
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -26814,394 +27140,7 @@ pub fn run() {
                 );
                 if !guard.exit_allowed() {
                     api.prevent_exit();
-                    if let Some(shutdown_generation) = guard.begin_shutdown() {
-                        let shutdown_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-                        app_handle
-                            .state::<AppState>()
-                            .queue_manager
-                            .close_aria2_handoffs_for_shutdown();
-                        let app = app_handle.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let exit_started = Instant::now();
-                            app.state::<PendingTrayActionQueue>().close_for_exit();
-                            let frontend_exit_flush = app.state::<AppState>().frontend_exit_flush.clone();
-                            let extension_server_shutdown = app
-                                .state::<AppState>()
-                                .extension_server_shutdown
-                                .clone();
-                            let request = frontend_exit_flush.request();
-                            let mut completed = frontend_exit_flush.completed.subscribe();
-                            if let Err(error) = app.emit_to("main", "app-exit-requested", serde_json::json!({
-                                "requestId": request.to_string()
-                            })) {
-                                log::warn!("app_shutdown_phase=frontend_flush signal failed: {error}");
-                                frontend_exit_flush.finish(request, false);
-                                reject_app_exit_request(
-                                    &app,
-                                    request,
-                                    shutdown_generation,
-                                    "signal-failed",
-                                    &[],
-                                )
-                                .await;
-                                log::info!(
-                                    "app_shutdown_phase=total outcome=cancelled elapsed_ms={}",
-                                    exit_started.elapsed().as_millis()
-                                );
-                                return;
-                            }
-                            let flush_wait = async move {
-                                loop {
-                                    let status = *completed.borrow_and_update();
-                                    if status.request == request {
-                                        if let Some(succeeded) = status.succeeded {
-                                            break succeeded;
-                                        }
-                                    }
-                                    if completed.changed().await.is_err() {
-                                        break false;
-                                    }
-                                }
-                            };
-                            let flush_started = Instant::now();
-                            let flush_result =
-                                tokio::time::timeout_at(shutdown_deadline, flush_wait).await;
-                            let timed_out = flush_result.is_err();
-                            let mut flush_succeeded = matches!(&flush_result, Ok(true));
-                            if timed_out && !flush_succeeded {
-                                // Linearize timeout against a just-arriving
-                                // frontend ACK. If the ACK won the status lock,
-                                // preserve the accepted shutdown instead of
-                                // restoring a live window with its persistence
-                                // already sealed.
-                                let timeout_won = frontend_exit_flush.finish(request, false);
-                                if !timeout_won {
-                                    let current = frontend_exit_flush.current();
-                                    flush_succeeded = current.request == request
-                                        && current.succeeded == Some(true);
-                                }
-                            }
-                            if flush_succeeded {
-                                log::info!(
-                                    "app_shutdown_phase=frontend_flush outcome=complete elapsed_ms={}",
-                                    flush_started.elapsed().as_millis()
-                                );
-                            } else if timed_out {
-                                log::warn!(
-                                    "app_shutdown_phase=frontend_flush outcome=timeout elapsed_ms={}",
-                                    flush_started.elapsed().as_millis()
-                                );
-                            } else {
-                                log::warn!(
-                                    "app_shutdown_phase=frontend_flush outcome=rejected elapsed_ms={}",
-                                    flush_started.elapsed().as_millis()
-                                );
-                            }
-                            if !flush_succeeded {
-                                let cancel_reason = if timed_out {
-                                    "timeout"
-                                } else {
-                                    "rejected"
-                                };
-                                reject_app_exit_request(
-                                    &app,
-                                    request,
-                                    shutdown_generation,
-                                    cancel_reason,
-                                    &[],
-                                )
-                                .await;
-                                log::info!(
-                                    "app_shutdown_phase=total outcome=cancelled elapsed_ms={}",
-                                    exit_started.elapsed().as_millis()
-                                );
-                                return;
-                            }
-                            // Drain Aria2 mutations admitted before the
-                            // shutdown fence. This includes dispatch, resume,
-                            // retry, seed, recovery, and user control work. If
-                            // any cannot settle promptly, reject this exit
-                            // while the existing daemon is still available.
-                            let handoff_drain_started = Instant::now();
-                            let handoff_drain = tokio::time::timeout_at(
-                                shutdown_deadline,
-                                app.state::<AppState>()
-                                    .queue_manager
-                                    .wait_for_aria2_handoffs(),
-                            )
-                            .await;
-                            if !matches!(handoff_drain, Ok(true)) {
-                                log::warn!(
-                                    "app_shutdown_phase=aria2_handoff_drain outcome=timeout-or-incomplete elapsed_ms={}",
-                                    handoff_drain_started.elapsed().as_millis()
-                                );
-                                reject_app_exit_request(
-                                    &app,
-                                    request,
-                                    shutdown_generation,
-                                    "aria2-handoff-drain-failed",
-                                    &[],
-                                )
-                                .await;
-                                return;
-                            }
-                            log::info!(
-                                "app_shutdown_phase=aria2_handoff_drain outcome=complete elapsed_ms={}",
-                                handoff_drain_started.elapsed().as_millis()
-                            );
-                            // Close media registration and drain accepted
-                            // workers before stopping aria2. A successful
-                            // yt-dlp result then stays inside the terminal
-                            // barrier through its durable journal and row
-                            // update, and cancellation leaves the active row
-                            // restartable if this exit is later rejected.
-                            let media_cancel_started = Instant::now();
-                            let interrupted_media_ids = match tokio::time::timeout_at(
-                                shutdown_deadline,
-                                app.state::<AppState>()
-                                    .download_coordinator
-                                    .cancel_active_media_for_shutdown(),
-                            )
-                            .await
-                            {
-                                Ok(Ok(interrupted)) => {
-                                    log::info!(
-                                        "app_shutdown_phase=media_cancel outcome=complete elapsed_ms={}",
-                                        media_cancel_started.elapsed().as_millis()
-                                    );
-                                    interrupted
-                                        .into_iter()
-                                        .map(|(id, _generation)| id)
-                                        .collect::<Vec<_>>()
-                                }
-                                Ok(Err(error)) => {
-                                    log::error!(
-                                        "app_shutdown_phase=media_cancel outcome=failed elapsed_ms={} error={error}",
-                                        media_cancel_started.elapsed().as_millis()
-                                    );
-                                    let aria2_dispatch_was_held = app
-                                        .state::<AppState>()
-                                        .queue_manager
-                                        .aria2_dispatch_held();
-                                    app.state::<AppState>()
-                                        .queue_manager
-                                        .set_aria2_dispatch_hold(true);
-                                    reject_app_exit_request_preserving_media_ownership(
-                                        &app,
-                                        request,
-                                        shutdown_generation,
-                                        "media-shutdown-failed",
-                                    )
-                                    .await;
-                                    schedule_media_recovery_after_rejected_shutdown(
-                                        app.clone(),
-                                        request,
-                                        shutdown_generation,
-                                        aria2_dispatch_was_held,
-                                    );
-                                    return;
-                                }
-                                Err(_) => {
-                                    log::warn!(
-                                        "app_shutdown_phase=media_cancel outcome=deadline-expired elapsed_ms={}",
-                                        media_cancel_started.elapsed().as_millis()
-                                    );
-                                    let aria2_dispatch_was_held = app
-                                        .state::<AppState>()
-                                        .queue_manager
-                                        .aria2_dispatch_held();
-                                    app.state::<AppState>()
-                                        .queue_manager
-                                        .set_aria2_dispatch_hold(true);
-                                    reject_app_exit_request_preserving_media_ownership(
-                                        &app,
-                                        request,
-                                        shutdown_generation,
-                                        "media-shutdown-deadline-expired",
-                                    )
-                                    .await;
-                                    schedule_media_recovery_after_rejected_shutdown(
-                                        app.clone(),
-                                        request,
-                                        shutdown_generation,
-                                        aria2_dispatch_was_held,
-                                    );
-                                    return;
-                                }
-                            };
-                            // The accepted snapshot durably reconciles any
-                            // journal failure left by a rejected prior exit.
-                            let aria2_shutdown_started = Instant::now();
-                            if let Err(error) =
-                                shutdown_aria2_daemon(app.clone(), shutdown_deadline).await
-                            {
-                                log::error!(
-                                    "app_shutdown_phase=aria2_child outcome=unconfirmed elapsed_ms={} error={error}",
-                                    aria2_shutdown_started.elapsed().as_millis()
-                                );
-                                app.state::<AppState>()
-                                    .queue_manager
-                                    .set_aria2_dispatch_hold(true);
-                                reject_app_exit_request(
-                                    &app,
-                                    request,
-                                    shutdown_generation,
-                                    "aria2-shutdown-deadline-expired",
-                                    &interrupted_media_ids,
-                                )
-                                .await;
-                                schedule_aria2_recovery_after_rejected_shutdown(
-                                    app.clone(),
-                                    shutdown_generation,
-                                );
-                                return;
-                            }
-                            log::info!(
-                                "app_shutdown_phase=aria2_child outcome=complete elapsed_ms={}",
-                                aria2_shutdown_started.elapsed().as_millis()
-                            );
-                            let terminal_barrier = Arc::clone(
-                                &app.state::<AppState>().shutdown_terminal_barrier,
-                            );
-                            let terminal_drain_started = Instant::now();
-                            let terminal_drained = tokio::time::timeout_at(
-                                shutdown_deadline,
-                                terminal_barrier.seal_and_wait(),
-                            )
-                            .await
-                            .is_ok();
-                            log::info!(
-                                "app_shutdown_phase=terminal_drain outcome={} elapsed_ms={}",
-                                if terminal_drained { "complete" } else { "timeout" },
-                                terminal_drain_started.elapsed().as_millis()
-                            );
-
-                            let final_flush_started = Instant::now();
-                            let mut final_completed = frontend_exit_flush.completed.subscribe();
-                            let final_flush_emitted = app.emit_to(
-                                "main",
-                                "app-exit-final-flush-requested",
-                                serde_json::json!({
-                                    "requestId": request.to_string()
-                                }),
-                            );
-                            let mut final_flush_succeeded = false;
-                            if let Err(error) = final_flush_emitted {
-                                log::warn!("app_shutdown_phase=final_flush signal failed: {error}");
-                            } else {
-                                let final_flush_wait = async move {
-                                    loop {
-                                        let status = *final_completed.borrow_and_update();
-                                        if status.request == request
-                                            && status.succeeded == Some(true)
-                                        {
-                                            if let Some(succeeded) = status.finalized {
-                                                break succeeded;
-                                            }
-                                        }
-                                        if final_completed.changed().await.is_err() {
-                                            break false;
-                                        }
-                                    }
-                                };
-                                match tokio::time::timeout_at(
-                                    shutdown_deadline,
-                                    final_flush_wait,
-                                )
-                                .await
-                                {
-                                    Ok(true) => {
-                                        final_flush_succeeded = true;
-                                        log::info!(
-                                            "app_shutdown_phase=final_flush outcome=complete elapsed_ms={}",
-                                            final_flush_started.elapsed().as_millis()
-                                        );
-                                    }
-                                    Ok(false) => log::warn!(
-                                        "app_shutdown_phase=final_flush outcome=failed elapsed_ms={}",
-                                        final_flush_started.elapsed().as_millis()
-                                    ),
-                                    Err(_) => log::warn!(
-                                        "app_shutdown_phase=final_flush outcome=timeout elapsed_ms={}",
-                                        final_flush_started.elapsed().as_millis()
-                                    ),
-                                }
-                            }
-                            let shutdown_guard = app.state::<Aria2DaemonGuard>();
-                            let failed_rows_are_durably_completed =
-                                shutdown_failed_rows_are_durably_completed(
-                                    &shutdown_guard,
-                                    app.try_state::<crate::db::DbState>().as_deref(),
-                                );
-                            let finalization_started = Instant::now();
-                            let finalization_checks_passed =
-                                tokio::time::Instant::now() < shutdown_deadline
-                                && terminal_drained
-                                && shutdown_finalization_allowed(
-                                shutdown_guard.shutdown_journal_failed(),
-                                final_flush_succeeded,
-                                failed_rows_are_durably_completed,
-                            );
-                            let finalization_allowed = finalization_checks_passed
-                                && terminal_barrier.try_finalize();
-                            if !finalization_allowed {
-                                log::error!(
-                                    "app_shutdown_phase=finalization outcome=blocked elapsed_ms={} reason=terminal-state-not-durable-or-event-drain-failed",
-                                    finalization_started.elapsed().as_millis()
-                                );
-                                app.state::<AppState>()
-                                    .queue_manager
-                                    .set_aria2_dispatch_hold(true);
-                                reject_app_exit_request(
-                                    &app,
-                                    request,
-                                    shutdown_generation,
-                                    "terminal-journal-failed",
-                                    &interrupted_media_ids,
-                                )
-                                .await;
-                                schedule_aria2_recovery_after_rejected_shutdown(
-                                    app.clone(),
-                                    shutdown_generation,
-                                );
-                                return;
-                            }
-                            if final_flush_succeeded {
-                                app.state::<Aria2DaemonGuard>().clear_shutdown_journal_failure();
-                            }
-                            if !app
-                                .state::<Aria2DaemonGuard>()
-                                .allow_exit(shutdown_generation)
-                            {
-                                log::error!(
-                                    "app_shutdown_phase=finalization outcome=blocked elapsed_ms={} reason=shutdown-attempt-changed",
-                                    finalization_started.elapsed().as_millis()
-                                );
-                                reject_app_exit_request(
-                                    &app,
-                                    request,
-                                    shutdown_generation,
-                                    "terminal-journal-failed",
-                                    &interrupted_media_ids,
-                                )
-                                .await;
-                                return;
-                            }
-                            app.state::<AppState>()
-                                .queue_manager
-                                .notify_aria2_exit_allowed();
-                            let _ = extension_server_shutdown.send(true);
-                            log::info!(
-                                "app_shutdown_phase=finalization outcome=complete elapsed_ms={}",
-                                finalization_started.elapsed().as_millis()
-                            );
-                            log::info!(
-                                "app_shutdown_phase=total elapsed_ms={}",
-                                exit_started.elapsed().as_millis()
-                            );
-                            app.exit(code.unwrap_or(0));
-                        });
-                    }
+                    request_app_shutdown(app_handle, code, None);
                 }
             }
             tauri::RunEvent::Exit => {

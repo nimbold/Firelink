@@ -1217,6 +1217,7 @@ const common = {
       packageReadyMessage: 'Downloaded and verified {{fileName}}.',
       installPackage: 'Install Package',
       openDiskImage: 'Open Disk Image',
+      portableUpdateInstructions: 'To update, quit Firelink, extract the ZIP to a new folder, then copy your existing data folder into it before launching.',
       showInFolder: 'Show in Folder',
       pausingDownloads: 'Pausing active downloads and saving session...',
       updateModalTitle: 'Update Available',

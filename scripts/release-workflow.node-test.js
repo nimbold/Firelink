@@ -72,7 +72,7 @@ test('release workflow scopes write permissions to publish and bounds all jobs',
 test('CI covers the declared Node floor and current runtimes while native jobs use Node 24 LTS', () => {
   assert.match(ciWorkflow, /node: \[22\.23\.5, 24\.22\.3, 26\.13\.1\]/);
   assert.equal((ciWorkflow.match(/node-version: 24\.22\.3/g) || []).length, 1);
-  assert.equal((releaseWorkflow.match(/node-version: 24\.22\.3/g) || []).length, 1);
+  assert.equal((releaseWorkflow.match(/node-version: 24\.22\.3/g) || []).length, 3);
   assert.doesNotMatch(`${ciWorkflow}\n${releaseWorkflow}`, /node-version: 24\.22\.0/);
 });
 

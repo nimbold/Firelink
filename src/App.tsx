@@ -12,7 +12,7 @@ import { extractValidDownloadUrls } from './utils/url';
 import { takeSettledStartupInputs } from './utils/startupInputs';
 import { readClipboardDownloadUrls, writeClipboardSecret } from './utils/clipboard';
 import { listenEvent as listen, invokeCommand as invoke } from "./ipc";
-import { flushDownloadPersistence, getProxyArgs, initializeDownloadPersistence, useDownloadStore, waitForDownloadLifecycleWork, MAIN_QUEUE_ID, type ExtensionDownloadRequest } from './store/useDownloadStore';
+import { flushDownloadPersistence, initializeDownloadPersistence, useDownloadStore, waitForDownloadLifecycleWork, MAIN_QUEUE_ID, type ExtensionDownloadRequest } from './store/useDownloadStore';
 import { closeDownloadWorkAdmission, reopenDownloadWorkAdmission } from './store/downloadWorkBarrier';
 import type { ExtensionMediaDiscoveryUpdate } from './bindings/ExtensionMediaDiscoveryUpdate';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -45,7 +45,6 @@ import { getVersion } from '@tauri-apps/api/app';
 import type { PostQueueAction } from './bindings/PostQueueAction';
 import { PanelLeft } from 'lucide-react';
 import { useUpdateStore } from './store/useUpdateStore';
-import { isTrustedFirelinkReleaseUrl } from './utils/releaseUrls';
 import { changeAppLocale, localeDirection, resolveAppLocale, syncDocumentLocale } from './i18n';
 import { useTranslation } from 'react-i18next';
 import { formatDownloadBytes } from './utils/downloadProgress';
@@ -1219,21 +1218,21 @@ function App() {
       if (!useSettingsStore.getState().autoCheckUpdates || automaticUpdateCheckStarted) return;
       automaticUpdateCheckStarted = true;
 
-      getProxyArgs(useSettingsStore.getState())
-        .then(proxy => invoke('check_for_updates', { proxy }))
-        .then(result => {
-          if (result.type !== 'UpdateAvailable') return;
-          if (!isTrustedFirelinkReleaseUrl(result.update.release_url)) {
-            throw new Error(t($ => $.settings.common.updateUntrustedReleaseUrl));
-          }
-          useUpdateStore.getState().setAvailableUpdate(result.update);
+      useUpdateStore.getState().checkForUpdates({
+        untrustedReleaseUrl: t($ => $.settings.common.updateUntrustedReleaseUrl),
+        unexpectedResponse: t($ => $.settings.common.updateUnexpectedResponse),
+        checkFailed: detail => t($ => $.settings.common.updateFailed, { detail }),
+        installFailed: detail => t($ => $.settings.common.updateInstallFailed, { detail }),
+      }, true)
+        .then(update => {
+          if (!update) return;
           addToast({
             variant: 'info',
             isActionable: true,
             message: (
               <div className="flex items-center gap-3">
-                <span>{t($ => $.app.updateAvailable, { version: result.update.version })}</span>
-                {result.update.can_install_in_app || result.update.can_download_package ? (
+                <span>{t($ => $.app.updateAvailable, { version: update.version })}</span>
+                {update.can_install_in_app || update.can_download_package ? (
                   <button
                     type="button"
                     className="app-button app-button-primary px-2 py-1"
@@ -1248,7 +1247,7 @@ function App() {
                     type="button"
                     className="app-button px-2 py-1"
                     onClick={() => {
-                      void openUrl(result.update.release_url);
+                      void openUrl(update.release_url);
                     }}
                   >
                     {t($ => $.app.viewRelease)}
@@ -1269,7 +1268,7 @@ function App() {
       return;
     }
     return useSettingsStore.persist.onFinishHydration(checkForUpdate);
-  }, [addToast, autoCheckUpdates]);
+  }, [addToast, autoCheckUpdates, t]);
 
   useEffect(() => {
     invoke('set_concurrent_limit', { limit: maxConcurrentDownloads }).catch(console.error);

@@ -211,13 +211,13 @@ type CommandMap = {
   get_system_proxy: { args: undefined; result: string | null };
   get_file_category: { args: { filename: string }; result: DownloadCategory };
   check_for_updates: { args: { proxy?: string | null } | undefined; result: ReleaseCheckOutcome };
-  install_app_update: { args: { proxy?: string | null } | undefined; result: void };
+  install_app_update: { args: { version: string; proxy?: string | null }; result: void };
   download_package_update: {
     args: { version: string; proxy?: string | null };
     result: DownloadedUpdatePackage;
   };
   open_downloaded_update_package: {
-    args: { revealOnly: boolean };
+    args: { version: string; revealOnly: boolean };
     result: void;
   };
   get_supported_media_domains: { args: undefined; result: string[] };

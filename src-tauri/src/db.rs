@@ -1334,8 +1334,12 @@ fn backup_database(connection: &Connection, path: &Path, reason: &str) -> Result
             raw_backup_path.display()
         )
     })?;
+    let parent = backup_path.parent().ok_or_else(|| "invalid database backup directory".to_string())?;
+    let temporary = tempfile::tempdir_in(parent)
+        .map_err(|error| format!("failed to stage database backup: {error}"))?;
+    let staged_path = temporary.path().join("backup.sqlite");
     connection
-        .execute("VACUUM INTO ?1", params![backup_path.to_string_lossy()])
+        .execute("VACUUM INTO ?1", params![staged_path.to_string_lossy()])
         .map_err(|error| {
             format!(
                 "failed to back up database '{}' to '{}': {error}",
@@ -1343,6 +1347,10 @@ fn backup_database(connection: &Connection, path: &Path, reason: &str) -> Result
                 backup_path.display()
             )
         })?;
+    fs::File::options().write(true).open(&staged_path)
+        .and_then(|file| file.sync_all())
+        .and_then(|()| fs::rename(&staged_path, &backup_path))
+        .map_err(|error| format!("failed to finalize database backup: {error}"))?;
     Ok(backup_path)
 }
 

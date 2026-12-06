@@ -62,6 +62,7 @@
     },
     "updater": {
       "pubkey": "",
+      "requireSignedVersion": true,
       "endpoints": [
         "https://github.com/nimbold/Firelink/releases/latest/download/latest.json"
       ],

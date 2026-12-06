@@ -101,7 +101,7 @@ test('generateUpdaterManifest writes valid Tauri v2 latest.json for all 3 self-u
     for (const { asset, sig } of Object.values(targets)) {
       const data = Buffer.from(`payload:${asset}`);
       fs.writeFileSync(path.join(assetsDir, asset), data);
-      fs.writeFileSync(path.join(assetsDir, sig), signContent(data, `file:${asset}`));
+      fs.writeFileSync(path.join(assetsDir, sig), signContent(data, `file:${asset}\tversion:1.5.4`));
     }
 
     const outputPath = path.join(assetsDir, 'latest.json');
@@ -134,6 +134,16 @@ test('generateUpdaterManifest writes valid Tauri v2 latest.json for all 3 self-u
       manifest.platforms['linux-x86_64'].url,
       'https://github.com/nimbold/Firelink/releases/download/v1.5.4/Firelink-1.5.4-x86_64.AppImage',
     );
+
+    const windows = manifest.platforms['windows-x86_64'];
+    assert.ok(Buffer.from(windows.signature, 'base64').toString('utf8').startsWith('untrusted comment:'));
+    const macSig = path.join(assetsDir, targets['darwin-aarch64'].sig);
+    const original = fs.readFileSync(macSig);
+    const macPayload = fs.readFileSync(path.join(assetsDir, targets['darwin-aarch64'].asset));
+    fs.writeFileSync(macSig, signContent(macPayload, 'version:1.5.3'));
+    assert.throws(() => generateUpdaterManifest({ version: '1.5.4', assetsDir, outputPath, pubkey: pubkeyBase64 }),
+      /must have a prehashed signature for version 1.5.4/);
+    fs.writeFileSync(macSig, original);
 
     // Missing file fails cleanly
     const linuxSigPath = path.join(assetsDir, targets['linux-x86_64'].sig);
@@ -170,11 +180,13 @@ test('generateUpdaterManifest writes valid Tauri v2 latest.json for all 3 self-u
     const sumsPath = path.join(assetsDir, 'SHA256SUMS');
     const sumsBytes = Buffer.from('deadbeef  Firelink_1.5.4_Linux-x64.deb\n', 'utf8');
     fs.writeFileSync(sumsPath, sumsBytes);
-    fs.writeFileSync(`${sumsPath}.sig`, signContent(sumsBytes, 'file:SHA256SUMS'));
+    fs.writeFileSync(`${sumsPath}.sig`, Buffer.from(signContent(sumsBytes, 'file:SHA256SUMS\tversion:1.5.4')).toString('base64'));
     execFileSync(process.execPath, [
       path.join(import.meta.dirname, 'release-updater-manifest.js'),
       '--verify-file',
       sumsPath,
+      '--version',
+      '1.5.4',
       '--pubkey',
       pubkeyBase64,
     ]);

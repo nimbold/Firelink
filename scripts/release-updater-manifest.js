@@ -209,11 +209,25 @@ export function verifySigningKeyMatchesConfig({
   }
 }
 
-export function platformArtifactsForVersion(version) {
-  const cleanVersion = String(version || '').replace(/^v/i, '').trim();
-  if (!cleanVersion) {
-    throw new Error('Release version is required.');
+function stableVersion(version) {
+  const cleanVersion = String(version || '').trim().replace(/^v/, '');
+  if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(cleanVersion)) {
+    throw new Error('Updater artifacts require a stable major.minor.patch release version.');
   }
+  return cleanVersion;
+}
+
+function requireSignedVersion(signature, version, label) {
+  const versions = signature.trustedComment.split('\t')
+    .filter(field => field.startsWith('version:'))
+    .map(field => field.slice('version:'.length));
+  if (versions.length !== 1 || versions[0] !== version || signature.alg !== 'ED') {
+    throw new Error(`${label} must have a prehashed signature for version ${version}.`);
+  }
+}
+
+export function platformArtifactsForVersion(version) {
+  const cleanVersion = stableVersion(version);
 
   return {
     'darwin-aarch64': {
@@ -240,9 +254,9 @@ export function generateUpdaterManifest({
   pubDate = new Date().toISOString(),
   repository = 'nimbold/Firelink',
 }) {
-  const cleanVersion = String(version || '').replace(/^v/i, '').trim();
-  if (!cleanVersion) {
-    throw new Error('Version is required to generate latest.json.');
+  const cleanVersion = stableVersion(version);
+  if (!assetsDir || !outputPath) {
+    throw new Error('assets-dir and output are required to generate latest.json.');
   }
 
   const notes = notesFile
@@ -269,13 +283,20 @@ export function generateUpdaterManifest({
     }
 
     const sigRaw = fs.readFileSync(sigPath, 'utf8');
-    const payloadBytes = fs.readFileSync(assetPath);
+    if (fs.statSync(assetPath).size > 512 * 1024 * 1024) {
+      throw new Error(`Updater payload exceeds the client size limit: ${assetPath}`);
+    }
+    const payloadBytes = expectedPubkey ? fs.readFileSync(assetPath) : undefined;
     const parsedSig = expectedPubkey
       ? verifySignatureMatchesPubkey(sigRaw, expectedPubkey, files.sig, payloadBytes)
       : parseMinisignSignature(sigRaw, files.sig);
 
+    requireSignedVersion(parsedSig, cleanVersion, files.sig);
+    const signature = parsedSig.normalizedText.startsWith('untrusted comment:')
+      ? Buffer.from(parsedSig.normalizedText, 'utf8').toString('base64')
+      : parsedSig.normalizedText;
     platforms[platformKey] = {
-      signature: parsedSig.normalizedText,
+      signature,
       url: `https://github.com/${repository}/releases/download/v${cleanVersion}/${files.asset}`,
     };
   }
@@ -287,8 +308,12 @@ export function generateUpdaterManifest({
     platforms,
   };
 
+  const json = `${JSON.stringify(manifest, null, 2)}\n`;
+  if (Buffer.byteLength(json, 'utf8') > 2 * 1024 * 1024) {
+    throw new Error('Update manifest exceeds the client size limit.');
+  }
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  fs.writeFileSync(outputPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(outputPath, json, 'utf8');
   return manifest;
 }
 
@@ -311,7 +336,12 @@ function main() {
     const pubkey = (argValue('--pubkey') ?? readPubkeyFromConfig(configPath)).trim();
     const payloadBytes = fs.readFileSync(filePath);
     const sigContent = fs.readFileSync(sigPath, 'utf8');
-    verifySignatureMatchesPubkey(sigContent, pubkey, path.basename(sigPath), payloadBytes);
+    const label = path.basename(sigPath);
+    const signature = verifySignatureMatchesPubkey(sigContent, pubkey, label, payloadBytes);
+    const version = argValue('--version');
+    if (version !== undefined) {
+      requireSignedVersion(signature, stableVersion(version), label);
+    }
     console.log(`[OK] Verified ${sigPath} against ${path.basename(filePath)}.`);
     return;
   }
@@ -323,14 +353,14 @@ function main() {
     const outputPath = argValue('--output');
     const pubDate = argValue('--pub-date') || new Date().toISOString();
     const configPath = argValue('--config') || defaultTauriConfigPath;
-    const allowUnconfiguredPubkey = hasFlag('--allow-unconfigured-pubkey');
+    const structureOnly = hasFlag('--structure-only');
 
     if (!version || !assetsDir || !outputPath) {
       throw new Error('Pass --version <ver> --assets-dir <dir> --output <path>.');
     }
 
-    let pubkey = argValue('--pubkey') ?? readPubkeyFromConfig(configPath);
-    if (!pubkey && !allowUnconfiguredPubkey) {
+    const pubkey = structureOnly ? '' : (argValue('--pubkey') ?? readPubkeyFromConfig(configPath));
+    if (!pubkey && !structureOnly) {
       throw new Error(
         `plugins.updater.pubkey in ${configPath} is empty. Generate a keypair with 'npx tauri signer generate' and commit the public key before publishing.`,
       );

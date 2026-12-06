@@ -1217,6 +1217,7 @@ const fa = {
       packageReadyMessage: 'فایل {{fileName}} دانلود و تأیید شد.',
       installPackage: 'نصب بسته',
       openDiskImage: 'باز کردن ایمیج دیسک',
+      portableUpdateInstructions: 'برای به‌روزرسانی، از Firelink خارج شوید، فایل ZIP را در پوشه‌ای جدید باز کنید و قبل از اجرا پوشهٔ data فعلی را به آنجا کپی کنید.',
       showInFolder: 'نمایش در پوشه',
       pausingDownloads: 'در حال توقف موقت دانلودهای فعال و ذخیره نشست...',
       updateModalTitle: 'به‌روزرسانی موجود است',
