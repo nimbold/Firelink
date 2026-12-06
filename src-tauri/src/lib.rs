@@ -24315,7 +24315,10 @@ async fn cleanup_startup_torrent_artifacts(
     }
 }
 
-pub(crate) async fn prepare_for_update_shutdown(app: &tauri::AppHandle) {
+pub(crate) async fn prepare_for_update_shutdown(
+    app: &tauri::AppHandle,
+    finalize_exit: bool,
+) -> Option<u64> {
     let shutdown_generation = app
         .try_state::<Aria2DaemonGuard>()
         .and_then(|guard| guard.begin_shutdown());
@@ -24335,19 +24338,41 @@ pub(crate) async fn prepare_for_update_shutdown(app: &tauri::AppHandle) {
         let _ = shutdown_aria2_daemon(app.clone(), deadline).await;
     }
 
-    if let Some(generation) = shutdown_generation {
-        if let Some(guard) = app.try_state::<Aria2DaemonGuard>() {
-            let _ = guard.allow_exit(generation);
+    if finalize_exit {
+        if let Some(generation) = shutdown_generation {
+            if let Some(guard) = app.try_state::<Aria2DaemonGuard>() {
+                let _ = guard.allow_exit(generation);
+            }
         }
-    }
 
-    if let Some(app_state) = app.try_state::<AppState>() {
-        app_state.queue_manager.notify_aria2_exit_allowed();
-        let _ = app_state.extension_server_shutdown.send(true);
+        if let Some(app_state) = app.try_state::<AppState>() {
+            app_state.queue_manager.notify_aria2_exit_allowed();
+            let _ = app_state.extension_server_shutdown.send(true);
+        }
     }
 
     if let Some(db_state) = app.try_state::<crate::db::DbState>() {
         db_state.checkpoint_wal();
+    }
+
+    shutdown_generation
+}
+
+pub(crate) fn recover_from_failed_update_shutdown(
+    app: &tauri::AppHandle,
+    shutdown_generation: Option<u64>,
+) {
+    let Some(generation) = shutdown_generation else {
+        return;
+    };
+    let Some(guard) = app.try_state::<Aria2DaemonGuard>() else {
+        return;
+    };
+    if !guard.begin_shutdown_recovery(generation) {
+        return;
+    }
+    if guard.finish_shutdown_recovery(generation) {
+        schedule_aria2_recovery_after_rejected_shutdown(app.clone(), generation);
     }
 }
 

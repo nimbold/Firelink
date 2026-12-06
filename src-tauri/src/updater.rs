@@ -145,8 +145,27 @@ fn find_enclosing_app_bundle(exe_path: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "macos")]
+fn is_mount_read_only(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return true;
+    };
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return true;
+    }
+    (stat.f_flag & libc::ST_RDONLY as libc::c_ulong) != 0
+}
+
 #[cfg(any(target_os = "macos", test))]
-fn detect_macos_capability_for_exe(exe_path: Option<&Path>) -> UpdateInstallCapability {
+fn detect_macos_capability_with_ro_check(
+    exe_path: Option<&Path>,
+    is_read_only: impl FnOnce(&Path) -> bool,
+) -> UpdateInstallCapability {
     let Some(exe) = exe_path else {
         return UpdateInstallCapability::ManualOnly {
             reason: UpdateManualReason::ReadOnlyInstallLocation,
@@ -172,13 +191,18 @@ fn detect_macos_capability_for_exe(exe_path: Option<&Path>) -> UpdateInstallCapa
         };
     };
 
-    if is_dir_writable(parent_dir) {
-        UpdateInstallCapability::SelfUpdate
-    } else {
+    if is_read_only(parent_dir) {
         UpdateInstallCapability::ManualOnly {
             reason: UpdateManualReason::ReadOnlyInstallLocation,
         }
+    } else {
+        UpdateInstallCapability::SelfUpdate
     }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_capability_for_exe(exe_path: Option<&Path>) -> UpdateInstallCapability {
+    detect_macos_capability_with_ro_check(exe_path, |dir| !dir.is_dir() || is_mount_read_only(dir))
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -419,15 +443,21 @@ pub async fn install_app_update(
             APP_UPDATE_PROGRESS_EVENT,
             AppUpdateProgressEvent::PreparingRestart,
         );
-        crate::prepare_for_update_shutdown(&app_handle).await;
+        let shutdown_generation = crate::prepare_for_update_shutdown(&app_handle, false).await;
 
         let _ = app_handle.emit(
             APP_UPDATE_PROGRESS_EVENT,
             AppUpdateProgressEvent::Installing,
         );
-        update
-            .install(bytes)
-            .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
+        let install_result = tokio::task::spawn_blocking(move || update.install(bytes))
+            .await
+            .map_err(|error| format!("Update installer task failed: {error}"))
+            .and_then(|res| res.map_err(|error| crate::redact_sensitive_text(&error.to_string())));
+
+        if let Err(error) = install_result {
+            crate::recover_from_failed_update_shutdown(&app_handle, shutdown_generation);
+            return Err(error);
+        }
 
         Ok(())
     }
@@ -438,15 +468,16 @@ pub async fn install_app_update(
             APP_UPDATE_PROGRESS_EVENT,
             AppUpdateProgressEvent::Installing,
         );
-        update
-            .install(bytes)
+        tokio::task::spawn_blocking(move || update.install(bytes))
+            .await
+            .map_err(|error| format!("Update installer task failed: {error}"))?
             .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
 
         let _ = app_handle.emit(
             APP_UPDATE_PROGRESS_EVENT,
             AppUpdateProgressEvent::PreparingRestart,
         );
-        crate::prepare_for_update_shutdown(&app_handle).await;
+        let _ = crate::prepare_for_update_shutdown(&app_handle, true).await;
         app_handle.restart();
     }
 }
@@ -478,12 +509,12 @@ mod tests {
     }
 
     #[test]
-    fn macos_capability_detects_translocation_and_writable_bundle_parent() {
+    fn macos_capability_detects_translocation_and_read_only_mounts() {
         let translocated = Path::new(
             "/private/var/folders/xx/AppTranslocation/1234/d/Firelink.app/Contents/MacOS/firelink",
         );
         assert_eq!(
-            detect_macos_capability_for_exe(Some(translocated)),
+            detect_macos_capability_with_ro_check(Some(translocated), |_| false),
             UpdateInstallCapability::ManualOnly {
                 reason: UpdateManualReason::MacOsTranslocated
             }
@@ -495,13 +526,19 @@ mod tests {
             .join("Firelink.app/Contents/MacOS/firelink");
         std::fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir");
         assert_eq!(
-            detect_macos_capability_for_exe(Some(&exe_path)),
+            detect_macos_capability_with_ro_check(Some(&exe_path), |_| false),
             UpdateInstallCapability::SelfUpdate
+        );
+        assert_eq!(
+            detect_macos_capability_with_ro_check(Some(&exe_path), |_| true),
+            UpdateInstallCapability::ManualOnly {
+                reason: UpdateManualReason::ReadOnlyInstallLocation
+            }
         );
 
         let non_bundle = temp_dir.path().join("firelink");
         assert_eq!(
-            detect_macos_capability_for_exe(Some(&non_bundle)),
+            detect_macos_capability_with_ro_check(Some(&non_bundle), |_| false),
             UpdateInstallCapability::ManualOnly {
                 reason: UpdateManualReason::ReadOnlyInstallLocation
             }

@@ -4,7 +4,7 @@ import type { AppUpdateProgressEvent } from '../bindings/AppUpdateProgressEvent'
 import type { AvailableReleaseUpdate } from '../bindings/AvailableReleaseUpdate';
 import type { ManualUpdateStatus } from '../components/settings/AboutSettingsTab';
 import { invokeCommand as invoke } from '../ipc';
-import { getProxyArgs } from './useDownloadStore';
+import { flushDownloadPersistence, getProxyArgs } from './useDownloadStore';
 import { useSettingsStore } from './useSettingsStore';
 import { isTrustedFirelinkReleaseUrl } from '../utils/releaseUrls';
 
@@ -114,48 +114,49 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
     });
 
     clearProgressListener();
-    activeProgressUnlisten = await listen<AppUpdateProgressEvent>(
-      'app-update-progress',
-      (event) => {
-        const payload = event.payload;
-        if (payload.stage === 'Downloading') {
-          set({
-            status: {
-              type: 'downloading',
-              version: targetVersion,
-              downloadedBytes: Number(payload.downloaded_bytes),
-              totalBytes: payload.total_bytes === null ? null : Number(payload.total_bytes),
-            },
-          });
-        } else if (payload.stage === 'Verifying') {
-          set({
-            status: {
-              type: 'installing',
-              version: targetVersion,
-              stage: 'verifying',
-            },
-          });
-        } else if (payload.stage === 'PreparingRestart') {
-          set({
-            status: {
-              type: 'installing',
-              version: targetVersion,
-              stage: 'preparing',
-            },
-          });
-        } else if (payload.stage === 'Installing') {
-          set({
-            status: {
-              type: 'installing',
-              version: targetVersion,
-              stage: 'installing',
-            },
-          });
-        }
-      },
-    );
-
     try {
+      activeProgressUnlisten = await listen<AppUpdateProgressEvent>(
+        'app-update-progress',
+        (event) => {
+          const payload = event.payload;
+          if (payload.stage === 'Downloading') {
+            set({
+              status: {
+                type: 'downloading',
+                version: targetVersion,
+                downloadedBytes: Number(payload.downloaded_bytes),
+                totalBytes: payload.total_bytes === null ? null : Number(payload.total_bytes),
+              },
+            });
+          } else if (payload.stage === 'Verifying') {
+            set({
+              status: {
+                type: 'installing',
+                version: targetVersion,
+                stage: 'verifying',
+              },
+            });
+          } else if (payload.stage === 'PreparingRestart') {
+            set({
+              status: {
+                type: 'installing',
+                version: targetVersion,
+                stage: 'preparing',
+              },
+            });
+          } else if (payload.stage === 'Installing') {
+            set({
+              status: {
+                type: 'installing',
+                version: targetVersion,
+                stage: 'installing',
+              },
+            });
+          }
+        },
+      );
+
+      await flushDownloadPersistence().catch(() => undefined);
       const proxy = await getProxyArgs(useSettingsStore.getState());
       await invoke('install_app_update', { proxy });
     } catch (error) {

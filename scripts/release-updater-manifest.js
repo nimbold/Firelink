@@ -112,6 +112,7 @@ export function parseMinisignSignature(sigContent, label = 'signature') {
   }
 
   return {
+    alg,
     keyId,
     signature,
     trustedComment,
@@ -121,11 +122,15 @@ export function parseMinisignSignature(sigContent, label = 'signature') {
 }
 
 /**
- * Verifies that a parsed minisign signature matches the given public key (key ID + Ed25519 global signature).
- * Note: Tauri's `tauri signer sign` uses prehashed Ed25519 (ED) over BLAKE2b-512 of the file for `signature`,
- * while `globalSignature` is always pure Ed25519 over `(signature || trustedComment)`.
+ * Verifies that a parsed minisign signature matches the given public key (key ID,
+ * Ed25519 global signature, and when `payloadBytes` is provided, the payload signature itself).
  */
-export function verifySignatureMatchesPubkey(sigContent, pubkeyBase64, label = 'signature') {
+export function verifySignatureMatchesPubkey(
+  sigContent,
+  pubkeyBase64,
+  label = 'signature',
+  payloadBytes = undefined,
+) {
   const pub = parseMinisignPublicKey(pubkeyBase64);
   const sig = parseMinisignSignature(sigContent, label);
 
@@ -133,6 +138,16 @@ export function verifySignatureMatchesPubkey(sigContent, pubkeyBase64, label = '
     throw new Error(
       `${label} key ID (${sig.keyId.toString('hex')}) does not match updater public key ID (${pub.keyId.toString('hex')}).`,
     );
+  }
+
+  if (payloadBytes !== undefined) {
+    const signedPayload = sig.alg === 'ED'
+      ? crypto.createHash('blake2b512').update(payloadBytes).digest()
+      : payloadBytes;
+    const payloadOk = crypto.verify(null, signedPayload, pub.keyObject, sig.signature);
+    if (!payloadOk) {
+      throw new Error(`${label} failed Ed25519 payload signature verification against the configured updater public key.`);
+    }
   }
 
   const signedGlobalData = Buffer.concat([
@@ -187,7 +202,8 @@ export function verifySigningKeyMatchesConfig({
       throw new Error(`Expected signature file at ${sigPath}`);
     }
     const sigContent = fs.readFileSync(sigPath, 'utf8');
-    verifySignatureMatchesPubkey(sigContent, pubkey, 'probe.bin.sig');
+    const probeBytes = fs.readFileSync(probeFile);
+    verifySignatureMatchesPubkey(sigContent, pubkey, 'probe.bin.sig', probeBytes);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
@@ -253,8 +269,9 @@ export function generateUpdaterManifest({
     }
 
     const sigRaw = fs.readFileSync(sigPath, 'utf8');
+    const payloadBytes = fs.readFileSync(assetPath);
     const parsedSig = expectedPubkey
-      ? verifySignatureMatchesPubkey(sigRaw, expectedPubkey, files.sig)
+      ? verifySignatureMatchesPubkey(sigRaw, expectedPubkey, files.sig, payloadBytes)
       : parseMinisignSignature(sigRaw, files.sig);
 
     platforms[platformKey] = {

@@ -22,7 +22,8 @@ function createSyntheticMinisignPair(keyIdBytes = Buffer.from('1122334455667788'
   const pubkeyBase64 = Buffer.from(pubText, 'utf8').toString('base64');
 
   const signContent = (payloadBytes, comment = 'timestamp:1700000000\tfile:test') => {
-    const fileSig = crypto.sign(null, payloadBytes, privateKey);
+    const prehashed = crypto.createHash('blake2b512').update(payloadBytes).digest();
+    const fileSig = crypto.sign(null, prehashed, privateKey);
     const sigPayload = Buffer.concat([Buffer.from('ED', 'ascii'), keyIdBytes, fileSig]);
     const globalSig = crypto.sign(
       null,
@@ -58,8 +59,13 @@ test('verifySignatureMatchesPubkey accepts valid signatures and rejects tampered
   const pairB = createSyntheticMinisignPair(Buffer.from('8877665544332211', 'hex'));
 
   const sig = pairA.signContent(Buffer.from('hello firelink'));
-  const parsed = verifySignatureMatchesPubkey(sig, pairA.pubkeyBase64, 'test.sig');
+  const parsed = verifySignatureMatchesPubkey(sig, pairA.pubkeyBase64, 'test.sig', Buffer.from('hello firelink'));
   assert.equal(parsed.normalizedText, sig);
+
+  assert.throws(
+    () => verifySignatureMatchesPubkey(sig, pairA.pubkeyBase64, 'test.sig', Buffer.from('tampered')),
+    /failed Ed25519 payload signature verification/,
+  );
 
   // Also accept base64-wrapped .sig format
   const b64Sig = Buffer.from(sig, 'utf8').toString('base64');
@@ -129,7 +135,9 @@ test('generateUpdaterManifest writes valid Tauri v2 latest.json for all 3 self-u
     );
 
     // Missing file fails cleanly
-    fs.rmSync(path.join(assetsDir, targets['linux-x86_64'].sig));
+    const linuxSigPath = path.join(assetsDir, targets['linux-x86_64'].sig);
+    const linuxSigBackup = fs.readFileSync(linuxSigPath);
+    fs.rmSync(linuxSigPath);
     assert.throws(
       () =>
         generateUpdaterManifest({
@@ -140,6 +148,21 @@ test('generateUpdaterManifest writes valid Tauri v2 latest.json for all 3 self-u
           pubkey: pubkeyBase64,
         }),
       /Missing updater signature for linux-x86_64/,
+    );
+    fs.writeFileSync(linuxSigPath, linuxSigBackup);
+
+    // Tampered payload file fails verification
+    fs.writeFileSync(path.join(assetsDir, targets['windows-x86_64'].asset), Buffer.from('tampered-exe'));
+    assert.throws(
+      () =>
+        generateUpdaterManifest({
+          version: '1.5.4',
+          assetsDir,
+          notesFile: notesPath,
+          outputPath,
+          pubkey: pubkeyBase64,
+        }),
+      /failed Ed25519 payload signature verification/,
     );
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
