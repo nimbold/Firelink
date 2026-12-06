@@ -98,6 +98,7 @@ fn open_existing_database(path: &Path) -> Result<Connection, rusqlite::Error> {
 pub struct DbState {
     conn: Mutex<Connection>,
     portable: bool,
+    path: PathBuf,
 }
 
 impl DbState {
@@ -111,6 +112,63 @@ impl DbState {
         if let Ok(conn) = self.conn.lock() {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         }
+    }
+
+    /// Create an atomic `VACUUM INTO` snapshot before an in-app update and prune
+    /// older `pre-update-` backups (retaining the 2 most recent). Portable builds
+    /// skip raw backups to preserve their zero-secret-duplication invariant.
+    pub fn create_pre_update_backup(&self, current_version: &str) -> Result<Option<PathBuf>, String> {
+        if self.portable {
+            return Ok(None);
+        }
+        let sanitized_version: String = current_version
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let reason = if sanitized_version.is_empty() {
+            "pre-update".to_string()
+        } else {
+            format!("pre-update-v{sanitized_version}")
+        };
+
+        let backup_path = {
+            let conn = self.lock()?;
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            backup_database(&conn, &self.path, &reason)?
+        };
+
+        if let Some(parent) = self.path.parent() {
+            let prefix = format!("{DATABASE_NAME}.backup-pre-update-");
+            if let Ok(entries) = fs::read_dir(parent) {
+                let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| {
+                        let name = entry.file_name().to_str()?.to_string();
+                        if !name.starts_with(&prefix) {
+                            return None;
+                        }
+                        let meta = entry.metadata().ok()?;
+                        if !meta.is_file() {
+                            return None;
+                        }
+                        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                        Some((modified, entry.path()))
+                    })
+                    .collect();
+                candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                for (_, stale_path) in candidates.into_iter().skip(2) {
+                    let _ = fs::remove_file(stale_path);
+                }
+            }
+        }
+
+        Ok(Some(backup_path))
     }
 
     /// Acquire the database only when it is immediately available. Shutdown
@@ -203,6 +261,7 @@ fn init_at_path_internal(
     Ok(DbState {
         conn: Mutex::new(connection),
         portable,
+        path: database_path,
     })
 }
 
@@ -6121,5 +6180,69 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ordered_first, "bench-0001");
+    }
+
+    #[test]
+    fn pre_update_backup_creates_valid_snapshot_prunes_old_copies_and_skips_portable() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let standard_dir = temp_dir.path().join("standard");
+        let db_state = init_at_path_internal(&standard_dir, false).expect("init standard db");
+
+        {
+            let conn = db_state.lock().expect("lock");
+            conn.execute(
+                "INSERT INTO settings (id, data) VALUES (1, '{\"theme\":\"dark\"}')",
+                [],
+            )
+            .expect("insert settings");
+        }
+
+        let first = db_state
+            .create_pre_update_backup("1.5.3")
+            .expect("first backup")
+            .expect("standard backup path");
+        assert!(first.is_file());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let second = db_state
+            .create_pre_update_backup("1.5.4")
+            .expect("second backup")
+            .expect("standard backup path");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let third = db_state
+            .create_pre_update_backup("1.5.5")
+            .expect("third backup")
+            .expect("standard backup path");
+        assert!(third.is_file());
+
+        let canonical_dir = fs::canonicalize(&standard_dir).expect("canonicalize");
+        let prefix = format!("{DATABASE_NAME}.backup-pre-update-");
+        let remaining_backups: Vec<PathBuf> = fs::read_dir(&canonical_dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&prefix))
+            })
+            .collect();
+        assert_eq!(remaining_backups.len(), 2);
+        assert!(remaining_backups.contains(&second));
+        assert!(remaining_backups.contains(&third));
+
+        let snapshot_conn = open_existing_database(&third).expect("open snapshot");
+        let data: String = snapshot_conn
+            .query_row("SELECT data FROM settings WHERE id = 1", [], |row| row.get(0))
+            .expect("query snapshot settings");
+        assert_eq!(data, "{\"theme\":\"dark\"}");
+
+        let portable_dir = temp_dir.path().join("portable");
+        let portable_state = init_at_path_internal(&portable_dir, true).expect("init portable db");
+        assert_eq!(
+            portable_state
+                .create_pre_update_backup("1.5.3")
+                .expect("portable call"),
+            None
+        );
     }
 }

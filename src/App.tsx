@@ -93,6 +93,9 @@ const DeleteConfirmationModal = lazy(() => import('./components/DeleteConfirmati
 const DonateModal = lazy(() => import('./components/DonateModal').then(module => ({
   default: module.DonateModal,
 })));
+const UpdateModal = lazy(() => import('./components/UpdateModal').then(module => ({
+  default: module.UpdateModal,
+})));
 const preloadPageChunks = async () => {
   for (const load of pageChunkLoaders) {
     try {
@@ -201,6 +204,7 @@ function App() {
   const isWindowMaximized = useWindowMaximizedState();
   const [filter, setFilter] = useState<SidebarFilter>('all');
   const [isDonateModalOpen, setIsDonateModalOpen] = useState(false);
+  const isUpdateModalOpen = useUpdateStore(state => state.isModalOpen);
   const handleOpenDonate = useCallback(() => setIsDonateModalOpen(true), []);
   const handleCloseDonate = useCallback(() => setIsDonateModalOpen(false), []);
   const [downloadTableSummary, setDownloadTableSummary] = useState<DownloadTableStatusSummary | null>(null);
@@ -1234,9 +1238,7 @@ function App() {
                     type="button"
                     className="app-button app-button-primary px-2 py-1"
                     onClick={() => {
-                      const settings = useSettingsStore.getState();
-                      settings.setActiveSettingsTab('about');
-                      settings.setActiveView('settings');
+                      useUpdateStore.getState().openModal();
                     }}
                   >
                     {t($ => $.app.updateNow)}
@@ -1989,6 +1991,11 @@ function App() {
       {isDonateModalOpen && (
         <Suspense fallback={null}>
           <DonateModal isOpen={isDonateModalOpen} onClose={handleCloseDonate} />
+        </Suspense>
+      )}
+      {isUpdateModalOpen && (
+        <Suspense fallback={null}>
+          <UpdateModal />
         </Suspense>
       )}
       {showKeychainModal && <KeychainPermissionModal consentVersion={keychainConsentVersion} />}

@@ -1625,6 +1625,30 @@ html[data-list-density="relaxed"] {
     max-height: min(640px, 100%);
   }
 
+  .update-modal {
+    max-width: 540px;
+    max-height: min(660px, 100%);
+  }
+
+  .update-progress-shimmer {
+    background-image: linear-gradient(
+      90deg,
+      transparent 0%,
+      hsl(0 0% 100% / 0.28) 50%,
+      transparent 100%
+    );
+    background-size: 200% 100%;
+    animation: update-progress-shimmer 1.6s linear infinite;
+  }
+
+  .update-step-check-pop {
+    animation: update-check-pop 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .update-step-active-ring {
+    animation: update-step-pulse 1.8s ease-in-out infinite;
+  }
+
   /* Add Download window */
   .add-download-modal {
     width: min(900px, 100%);
@@ -4951,6 +4975,22 @@ html[dir="rtl"] .download-context-menu-chevron {
   0% { box-shadow: inset 0 0 0 0 hsl(var(--accent-color) / 0); }
   40% { box-shadow: inset 0 0 0 1px hsl(var(--accent-color) / 0.65); }
   100% { box-shadow: inset 0 0 0 0 hsl(var(--accent-color) / 0); }
+}
+
+@keyframes update-progress-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+@keyframes update-check-pop {
+  0% { transform: scale(0.75); opacity: 0; }
+  65% { transform: scale(1.08); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+@keyframes update-step-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 hsl(var(--accent-color) / 0.28); }
+  50% { box-shadow: 0 0 0 5px hsl(var(--accent-color) / 0); }
 }
 
 @media (prefers-reduced-motion: reduce) {

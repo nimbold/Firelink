@@ -18,6 +18,13 @@ export type ManualUpdateStatus =
       releaseUrl: string;
       canInstallInApp: boolean;
       installCapability: UpdateInstallCapability;
+      releaseNotes?: string;
+      publishedAt?: string | null;
+    }
+  | {
+      type: 'pausing';
+      version: string;
+      activeCount: number;
     }
   | {
       type: 'downloading';
@@ -76,6 +83,7 @@ export const AboutSettingsTab = ({
 
   const isBusy =
     isCheckingForUpdates ||
+    manualUpdateStatus.type === 'pausing' ||
     manualUpdateStatus.type === 'downloading' ||
     manualUpdateStatus.type === 'installing';
 
@@ -136,7 +144,7 @@ export const AboutSettingsTab = ({
                 <BadgeCheck size={16} className="shrink-0" />
               ) : manualUpdateStatus.type === 'error' ? (
                 <AlertCircle size={16} className="shrink-0" />
-              ) : manualUpdateStatus.type === 'downloading' || manualUpdateStatus.type === 'installing' ? (
+              ) : manualUpdateStatus.type === 'pausing' || manualUpdateStatus.type === 'downloading' || manualUpdateStatus.type === 'installing' ? (
                 <RefreshCw size={16} className="shrink-0 animate-spin" />
               ) : (
                 <Info size={16} className="shrink-0" />
@@ -146,6 +154,8 @@ export const AboutSettingsTab = ({
                   t($ => $.settings.about.upToDate, { version: manualUpdateStatus.latestVersion })}
                 {manualUpdateStatus.type === 'update-available' &&
                   t($ => $.settings.about.updateAvailable, { version: manualUpdateStatus.version })}
+                {manualUpdateStatus.type === 'pausing' &&
+                  t($ => $.settings.about.pausingDownloads)}
                 {manualUpdateStatus.type === 'downloading' &&
                   (manualUpdateStatus.totalBytes && downloadPercent !== null
                     ? t($ => $.settings.about.downloadingUpdateProgress, {

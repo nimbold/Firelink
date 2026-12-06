@@ -2,9 +2,15 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { create } from 'zustand';
 import type { AppUpdateProgressEvent } from '../bindings/AppUpdateProgressEvent';
 import type { AvailableReleaseUpdate } from '../bindings/AvailableReleaseUpdate';
+import type { DownloadStatus } from '../bindings/DownloadStatus';
 import type { ManualUpdateStatus } from '../components/settings/AboutSettingsTab';
 import { invokeCommand as invoke } from '../ipc';
-import { flushDownloadPersistence, getProxyArgs } from './useDownloadStore';
+import {
+  flushDownloadPersistence,
+  getProxyArgs,
+  useDownloadStore,
+  waitForDownloadLifecycleWork,
+} from './useDownloadStore';
 import { useSettingsStore } from './useSettingsStore';
 import { isTrustedFirelinkReleaseUrl } from '../utils/releaseUrls';
 
@@ -15,9 +21,38 @@ export interface UpdateErrorMessages {
   installFailed: (detail: string) => string;
 }
 
+const PAUSABLE_STATUSES = new Set<DownloadStatus>([
+  'downloading',
+  'processing',
+  'retrying',
+  'verifying',
+  'queued',
+  'seeding',
+  'waitingToSeed',
+  'moving',
+]);
+
+export function countActiveTransfersForUpdate(
+  downloads: ReadonlyArray<{ status: DownloadStatus }>,
+): number {
+  return downloads.filter(item => PAUSABLE_STATUSES.has(item.status)).length;
+}
+
+export function isUpdateInstallBusy(status: ManualUpdateStatus): boolean {
+  return (
+    status.type === 'pausing' ||
+    status.type === 'downloading' ||
+    status.type === 'installing'
+  );
+}
+
 interface UpdateStoreState {
   status: ManualUpdateStatus;
   isChecking: boolean;
+  isModalOpen: boolean;
+  lastUpdate: AvailableReleaseUpdate | null;
+  openModal: () => void;
+  closeModal: () => void;
   setAvailableUpdate: (update: AvailableReleaseUpdate) => void;
   checkForUpdates: (messages: UpdateErrorMessages) => Promise<void>;
   installUpdate: (messages: Pick<UpdateErrorMessages, 'installFailed'>) => Promise<void>;
@@ -35,26 +70,39 @@ function clearProgressListener() {
 export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
   status: { type: 'idle' },
   isChecking: false,
+  isModalOpen: false,
+  lastUpdate: null,
+
+  openModal: () => set({ isModalOpen: true }),
+
+  closeModal: () => {
+    if (isUpdateInstallBusy(get().status)) {
+      return;
+    }
+    set({ isModalOpen: false });
+  },
 
   setAvailableUpdate: (update) => {
-    const currentStatus = get().status;
-    if (currentStatus.type === 'downloading' || currentStatus.type === 'installing') {
+    if (isUpdateInstallBusy(get().status)) {
       return;
     }
     set({
+      lastUpdate: update,
       status: {
         type: 'update-available',
         version: update.version,
         releaseUrl: update.release_url,
         canInstallInApp: update.can_install_in_app,
         installCapability: update.install_capability,
+        releaseNotes: update.release_notes,
+        publishedAt: update.published_at,
       },
     });
   },
 
   checkForUpdates: async (messages) => {
     const { isChecking, status } = get();
-    if (isChecking || status.type === 'downloading' || status.type === 'installing') {
+    if (isChecking || isUpdateInstallBusy(status)) {
       return;
     }
 
@@ -66,6 +114,7 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
 
       if (result.type === 'UpToDate') {
         set({
+          lastUpdate: null,
           status: {
             type: 'up-to-date',
             latestVersion: result.latest_version,
@@ -98,23 +147,58 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
   },
 
   installUpdate: async (messages) => {
-    const current = get().status;
-    if (current.type !== 'update-available' || !current.canInstallInApp) {
+    const { status, lastUpdate } = get();
+    if (isUpdateInstallBusy(status)) {
       return;
     }
 
-    const targetVersion = current.version;
+    const canRetryFromError =
+      status.type === 'error' && Boolean(lastUpdate?.can_install_in_app);
+    const canInstallFromAvailable =
+      status.type === 'update-available' && status.canInstallInApp;
+
+    if (!canInstallFromAvailable && !canRetryFromError) {
+      return;
+    }
+
+    const targetVersion =
+      status.type === 'update-available'
+        ? status.version
+        : (lastUpdate?.version ?? '');
+
+    if (!targetVersion) {
+      return;
+    }
+
+    const downloadStore = useDownloadStore.getState();
+    const activeCount = countActiveTransfersForUpdate(downloadStore.downloads);
+
     set({
+      isModalOpen: true,
       status: {
-        type: 'downloading',
+        type: 'pausing',
         version: targetVersion,
-        downloadedBytes: 0,
-        totalBytes: null,
+        activeCount,
       },
     });
 
     clearProgressListener();
     try {
+      if (activeCount > 0) {
+        await downloadStore.pauseAll();
+      }
+      await waitForDownloadLifecycleWork();
+      await flushDownloadPersistence();
+
+      set({
+        status: {
+          type: 'downloading',
+          version: targetVersion,
+          downloadedBytes: 0,
+          totalBytes: null,
+        },
+      });
+
       activeProgressUnlisten = await listen<AppUpdateProgressEvent>(
         'app-update-progress',
         (event) => {
@@ -156,7 +240,6 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
         },
       );
 
-      await flushDownloadPersistence().catch(() => undefined);
       const proxy = await getProxyArgs(useSettingsStore.getState());
       await invoke('install_app_update', { proxy });
     } catch (error) {

@@ -93,6 +93,25 @@ describe('AboutSettingsTab update states', () => {
     expect(markup).toContain('disabled=""');
   });
 
+  it('renders pausing stage message and disables Check Now', () => {
+    const markup = renderToStaticMarkup(
+      <AboutSettingsTab
+        appVersion="1.5.3"
+        manualUpdateStatus={{
+          type: 'pausing',
+          version: '1.6.0',
+          activeCount: 2,
+        }}
+        isCheckingForUpdates={false}
+        onCheckForUpdates={() => undefined}
+        openExternalUrl={async () => undefined}
+      />,
+    );
+
+    expect(markup).toContain(enCatalog.settings.about.pausingDownloads);
+    expect(markup).toContain('disabled=""');
+  });
+
   it('renders installing stage messages', () => {
     for (const [stage, expected] of [
       ['verifying', enCatalog.settings.about.verifyingUpdate],

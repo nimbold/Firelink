@@ -24352,12 +24352,18 @@ pub(crate) async fn prepare_for_update_shutdown(
     }
 
     if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+        if let Err(error) =
+            db_state.create_pre_update_backup(&app.package_info().version.to_string())
+        {
+            log::warn!("pre-update database backup skipped: {error}");
+        }
         db_state.checkpoint_wal();
     }
 
     shutdown_generation
 }
 
+#[cfg(target_os = "windows")]
 pub(crate) fn recover_from_failed_update_shutdown(
     app: &tauri::AppHandle,
     shutdown_generation: Option<u64>,
