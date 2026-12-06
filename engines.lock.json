@@ -4,12 +4,12 @@
     "aarch64-apple-darwin": {
       "engines": {
         "yt-dlp": {
-          "version": "2026.11.23",
+          "version": "2026.12.06",
           "source": "https://github.com/yt-dlp/yt-dlp",
           "build": "PyInstaller onedir distribution with embedded Python and yt_dlp_ejs",
-          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp_macos.zip",
-          "sourceSha256": "43fc87fc581f64b48c366ce20b9cacb9c2949cc1ac4b9eca56fe25ac52dbb63b",
-          "sha256": "fae70018cfafec300fed62716b006a86b5ea306f15e4771c48338d8d3bc041d1"
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_macos.zip",
+          "sourceSha256": "c3cbf6c48e3bfcee55a645b4d801b3840641ba49e1223afc2c2db42e7d91f58a",
+          "sha256": "0387cfb6df2f0dc0d00cf9d6a6645ab88d2765c744507cb43a7224a9f112228c"
         },
         "aria2c": {
           "version": "1.37.0-firelink-native-dns-v1",
@@ -45,7 +45,7 @@
       "runtimeTrees": {
         "_internal": {
           "files": 133,
-          "sha256": "a46057caea5eb98ae5e2534c92320b52f80645c2f52ebd51f94b6c80473a0200"
+          "sha256": "1616233fd481a88a32dafaca79d542ce77281a00be2de1ac46a911947d626d8e"
         },
         "aria2-libs": {
           "files": 7,
