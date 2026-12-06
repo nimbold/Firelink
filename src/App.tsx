@@ -44,6 +44,7 @@ import {
 import { getVersion } from '@tauri-apps/api/app';
 import type { PostQueueAction } from './bindings/PostQueueAction';
 import { PanelLeft } from 'lucide-react';
+import { useUpdateStore } from './store/useUpdateStore';
 import { isTrustedFirelinkReleaseUrl } from './utils/releaseUrls';
 import { changeAppLocale, localeDirection, resolveAppLocale, syncDocumentLocale } from './i18n';
 import { useTranslation } from 'react-i18next';
@@ -1221,21 +1222,36 @@ function App() {
           if (!isTrustedFirelinkReleaseUrl(result.update.release_url)) {
             throw new Error(t($ => $.settings.common.updateUntrustedReleaseUrl));
           }
+          useUpdateStore.getState().setAvailableUpdate(result.update);
           addToast({
             variant: 'info',
             isActionable: true,
             message: (
               <div className="flex items-center gap-3">
                 <span>{t($ => $.app.updateAvailable, { version: result.update.version })}</span>
-                <button
-                  type="button"
-                  className="app-button px-2 py-1"
-                  onClick={() => {
-                    void openUrl(result.update.release_url);
-                  }}
-                >
-                  {t($ => $.app.viewRelease)}
-                </button>
+                {result.update.can_install_in_app ? (
+                  <button
+                    type="button"
+                    className="app-button app-button-primary px-2 py-1"
+                    onClick={() => {
+                      const settings = useSettingsStore.getState();
+                      settings.setActiveSettingsTab('about');
+                      settings.setActiveView('settings');
+                    }}
+                  >
+                    {t($ => $.app.updateNow)}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="app-button px-2 py-1"
+                    onClick={() => {
+                      void openUrl(result.update.release_url);
+                    }}
+                  >
+                    {t($ => $.app.viewRelease)}
+                  </button>
+                )}
               </div>
             )
           });

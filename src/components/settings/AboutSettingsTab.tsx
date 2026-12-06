@@ -1,5 +1,7 @@
-import { AlertCircle, BadgeCheck, Code, ExternalLink, HeartHandshake, Info, RefreshCw } from 'lucide-react';
+import { AlertCircle, BadgeCheck, Code, Download, ExternalLink, HeartHandshake, Info, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import type { UpdateInstallCapability } from '../../bindings/UpdateInstallCapability';
+import type { UpdateManualReason } from '../../bindings/UpdateManualReason';
 import appIcon from '../../assets/app-icon.png';
 import { useSettingsStore } from '../../store/useSettingsStore';
 
@@ -10,7 +12,24 @@ export type ManualUpdateStatus =
   | { type: 'idle' }
   | { type: 'checking' }
   | { type: 'up-to-date'; latestVersion: string; localVersion: string }
-  | { type: 'update-available'; version: string; releaseUrl: string }
+  | {
+      type: 'update-available';
+      version: string;
+      releaseUrl: string;
+      canInstallInApp: boolean;
+      installCapability: UpdateInstallCapability;
+    }
+  | {
+      type: 'downloading';
+      version: string;
+      downloadedBytes: number;
+      totalBytes: number | null;
+    }
+  | {
+      type: 'installing';
+      version: string;
+      stage: 'verifying' | 'preparing' | 'installing';
+    }
   | { type: 'error'; message: string };
 
 interface AboutSettingsTabProps {
@@ -18,21 +37,54 @@ interface AboutSettingsTabProps {
   manualUpdateStatus: ManualUpdateStatus;
   isCheckingForUpdates: boolean;
   onCheckForUpdates: () => void;
+  onInstallUpdate?: () => void;
   openExternalUrl: (url: string, label: string) => Promise<void>;
   onOpenDonate?: () => void;
 }
+
+const formatMegabytes = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1);
 
 export const AboutSettingsTab = ({
   appVersion,
   manualUpdateStatus,
   isCheckingForUpdates,
   onCheckForUpdates,
+  onInstallUpdate,
   openExternalUrl,
   onOpenDonate,
 }: AboutSettingsTabProps) => {
   const { t } = useTranslation();
   const autoCheckUpdates = useSettingsStore(state => state.autoCheckUpdates);
   const setAutoCheckUpdates = useSettingsStore(state => state.setAutoCheckUpdates);
+
+  const manualReasonLabel = (reason: UpdateManualReason): string => {
+    switch (reason) {
+      case 'PortableInstall':
+        return t($ => $.settings.about.manualReasonPortable);
+      case 'LinuxSystemPackage':
+        return t($ => $.settings.about.manualReasonLinuxPackage);
+      case 'MacOsTranslocated':
+        return t($ => $.settings.about.manualReasonMacOsTranslocated);
+      case 'ReadOnlyInstallLocation':
+        return t($ => $.settings.about.manualReasonReadOnly);
+      case 'UpdaterNotConfigured':
+        return t($ => $.settings.about.manualReasonNotConfigured);
+      case 'UnsupportedPlatform':
+        return t($ => $.settings.about.manualReasonUnsupported);
+    }
+  };
+
+  const isBusy =
+    isCheckingForUpdates ||
+    manualUpdateStatus.type === 'downloading' ||
+    manualUpdateStatus.type === 'installing';
+
+  const downloadPercent =
+    manualUpdateStatus.type === 'downloading' &&
+    manualUpdateStatus.totalBytes &&
+    manualUpdateStatus.totalBytes > 0
+      ? Math.min(100, Math.round((manualUpdateStatus.downloadedBytes / manualUpdateStatus.totalBytes) * 100))
+      : null;
 
   return (
     <div className="settings-pane space-y-6 max-w-[760px]">
@@ -70,39 +122,90 @@ export const AboutSettingsTab = ({
 
       {manualUpdateStatus.type !== 'idle' && manualUpdateStatus.type !== 'checking' && (
         <div
-          className={`rounded-lg border px-4 py-3 flex items-center justify-between gap-3 text-[12px] ${
+          className={`rounded-lg border px-4 py-3 text-[12px] space-y-2 ${
             manualUpdateStatus.type === 'up-to-date'
               ? 'bg-green-500/10 border-green-500/20 text-green-500'
-              : manualUpdateStatus.type === 'update-available'
-                ? 'bg-blue-500/10 border-blue-500/20 text-blue-400'
-                : 'bg-red-500/10 border-red-500/20 text-red-400'
+              : manualUpdateStatus.type === 'error'
+                ? 'bg-red-500/10 border-red-500/20 text-red-400'
+                : 'bg-blue-500/10 border-blue-500/20 text-blue-400'
           }`}
         >
-          <div className="flex items-center gap-2 min-w-0">
-            {manualUpdateStatus.type === 'up-to-date' ? (
-              <BadgeCheck size={16} className="shrink-0" />
-            ) : manualUpdateStatus.type === 'update-available' ? (
-              <Info size={16} className="shrink-0" />
-            ) : (
-              <AlertCircle size={16} className="shrink-0" />
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              {manualUpdateStatus.type === 'up-to-date' ? (
+                <BadgeCheck size={16} className="shrink-0" />
+              ) : manualUpdateStatus.type === 'error' ? (
+                <AlertCircle size={16} className="shrink-0" />
+              ) : manualUpdateStatus.type === 'downloading' || manualUpdateStatus.type === 'installing' ? (
+                <RefreshCw size={16} className="shrink-0 animate-spin" />
+              ) : (
+                <Info size={16} className="shrink-0" />
+              )}
+              <span className="font-medium">
+                {manualUpdateStatus.type === 'up-to-date' &&
+                  t($ => $.settings.about.upToDate, { version: manualUpdateStatus.latestVersion })}
+                {manualUpdateStatus.type === 'update-available' &&
+                  t($ => $.settings.about.updateAvailable, { version: manualUpdateStatus.version })}
+                {manualUpdateStatus.type === 'downloading' &&
+                  (manualUpdateStatus.totalBytes && downloadPercent !== null
+                    ? t($ => $.settings.about.downloadingUpdateProgress, {
+                        version: manualUpdateStatus.version,
+                        percent: downloadPercent,
+                        downloaded: formatMegabytes(manualUpdateStatus.downloadedBytes),
+                        total: formatMegabytes(manualUpdateStatus.totalBytes),
+                      })
+                    : t($ => $.settings.about.downloadingUpdate, {
+                        version: manualUpdateStatus.version,
+                        downloaded: formatMegabytes(manualUpdateStatus.downloadedBytes),
+                      }))}
+                {manualUpdateStatus.type === 'installing' &&
+                  (manualUpdateStatus.stage === 'verifying'
+                    ? t($ => $.settings.about.verifyingUpdate)
+                    : manualUpdateStatus.stage === 'preparing'
+                      ? t($ => $.settings.about.preparingUpdateRestart)
+                      : t($ => $.settings.about.installingUpdate))}
+                {manualUpdateStatus.type === 'error' && manualUpdateStatus.message}
+              </span>
+            </div>
+            {manualUpdateStatus.type === 'update-available' && (
+              <div className="flex items-center gap-2 shrink-0">
+                {manualUpdateStatus.canInstallInApp && onInstallUpdate && (
+                  <button
+                    type="button"
+                    onClick={onInstallUpdate}
+                    className="app-button app-button-primary px-3 py-1 text-xs shrink-0 flex items-center gap-1.5"
+                  >
+                    <Download size={12} />
+                    {t($ => $.settings.about.downloadAndInstall)}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void openExternalUrl(manualUpdateStatus.releaseUrl, t($ => $.settings.about.viewRelease))}
+                  className="app-button px-3 py-1 text-xs text-text-primary shrink-0 flex items-center gap-1.5"
+                >
+                  {t($ => $.settings.about.viewRelease)}
+                  <ExternalLink size={12} />
+                </button>
+              </div>
             )}
-            <span className="font-medium">
-              {manualUpdateStatus.type === 'up-to-date' &&
-                t($ => $.settings.about.upToDate, { version: manualUpdateStatus.latestVersion })}
-              {manualUpdateStatus.type === 'update-available' &&
-                t($ => $.settings.about.updateAvailable, { version: manualUpdateStatus.version })}
-              {manualUpdateStatus.type === 'error' && manualUpdateStatus.message}
-            </span>
           </div>
-          {manualUpdateStatus.type === 'update-available' && (
-            <button
-              type="button"
-              onClick={() => void openExternalUrl(manualUpdateStatus.releaseUrl, t($ => $.settings.about.viewRelease))}
-              className="app-button px-3 py-1 text-xs text-text-primary shrink-0 flex items-center gap-1.5"
-            >
-              {t($ => $.settings.about.viewRelease)}
-              <ExternalLink size={12} />
-            </button>
+
+          {manualUpdateStatus.type === 'update-available' &&
+            !manualUpdateStatus.canInstallInApp &&
+            manualUpdateStatus.installCapability.type === 'ManualOnly' && (
+              <p className="text-[11px] text-text-secondary pl-6">
+                {manualReasonLabel(manualUpdateStatus.installCapability.reason)}
+              </p>
+            )}
+
+          {manualUpdateStatus.type === 'downloading' && downloadPercent !== null && (
+            <div className="w-full h-1.5 rounded-full bg-blue-500/20 overflow-hidden">
+              <div
+                className="h-full bg-blue-400 transition-all duration-150"
+                style={{ width: `${downloadPercent}%` }}
+              />
+            </div>
           )}
         </div>
       )}
@@ -118,7 +221,7 @@ export const AboutSettingsTab = ({
             <button
               type="button"
               onClick={onCheckForUpdates}
-              disabled={isCheckingForUpdates}
+              disabled={isBusy}
               className="app-button px-4 text-xs disabled:opacity-50"
             >
               {isCheckingForUpdates ? (

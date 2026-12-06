@@ -70,7 +70,7 @@ test('release workflow scopes write permissions to publish and bounds all jobs',
 });
 
 test('CI covers the declared Node floor and current runtimes while native jobs use Node 24 LTS', () => {
-  assert.match(ciWorkflow, /node: \[22\.23\.5, 24\.22\.3, 26\.13\.1\]/);
+  assert.match(ciWorkflow, /node: \$\{\{ fromJSON\(needs\.scope\.outputs\.node-versions\) \}\}/);
   assert.equal((ciWorkflow.match(/node-version: 24\.22\.3/g) || []).length, 1);
   assert.equal((releaseWorkflow.match(/node-version: 24\.22\.3/g) || []).length, 1);
   assert.doesNotMatch(`${ciWorkflow}\n${releaseWorkflow}`, /node-version: 24\.22\.0/);
@@ -93,4 +93,21 @@ test('Windows release job packages portable ZIP with portable.flag and data clea
   assert.match(releaseWorkflow, /Remove-Item -Recurse -Force \$portableDataDir/);
   assert.match(releaseWorkflow, /refusing to package a ZIP containing runtime data/);
   assert.match(releaseWorkflow, /& 7z a -tzip \$portableZip "\$portableRoot\\\*" -y\s*\n\s*if \(\$LASTEXITCODE -ne 0\)/);
+});
+
+test('release workflow configures Ed25519 updater signing and verifies macOS/Windows/Linux updater artifacts', () => {
+  assert.match(releaseWorkflow, /node scripts\/release-updater-manifest\.js --verify-key/);
+  assert.match(releaseWorkflow, /TAURI_SIGNING_PRIVATE_KEY_PATH=/);
+  assert.match(releaseWorkflow, /createUpdaterArtifacts:true/);
+  assert.match(releaseWorkflow, /--config "\$FIRELINK_UPDATER_CONFIG_PATH"/);
+  assert.match(releaseWorkflow, /npm run verify:macos-signing -- --app "\$UPDATER_APP"/);
+  assert.match(releaseWorkflow, /rename_asset '\*\.app\.tar\.gz' "Firelink_\$\{VERSION\}_macOS-ARM64\.app\.tar\.gz"/);
+  assert.match(releaseWorkflow, /rename_asset '\*\.app\.tar\.gz\.sig' "Firelink_\$\{VERSION\}_macOS-ARM64\.app\.tar\.gz\.sig"/);
+  assert.match(releaseWorkflow, /rename_asset '\*\.exe\.sig' "Firelink_\$\{VERSION\}_Windows-x64-setup\.exe\.sig"/);
+  assert.match(releaseWorkflow, /rename_asset '\*\.AppImage\.sig' "Firelink-\$\{VERSION\}-x86_64\.AppImage\.sig"/);
+  assert.match(releaseWorkflow, /node scripts\/release-updater-manifest\.js --generate/);
+
+  const repackIndex = releaseWorkflow.indexOf('node scripts/repack-linux-appimage-engines.js');
+  const signAppImageIndex = releaseWorkflow.indexOf('node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$APP_VERSION" "$APPIMAGE"');
+  assert.ok(repackIndex > 0 && signAppImageIndex > repackIndex, 'Linux AppImage must be signed AFTER engine repacking');
 });

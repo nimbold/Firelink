@@ -5515,6 +5515,7 @@ pub mod error;
 pub mod ipc;
 mod network;
 mod parity;
+mod updater;
 mod power;
 mod platform;
 mod login_start;
@@ -24314,6 +24315,42 @@ async fn cleanup_startup_torrent_artifacts(
     }
 }
 
+pub(crate) async fn prepare_for_update_shutdown(app: &tauri::AppHandle) {
+    let shutdown_generation = app
+        .try_state::<Aria2DaemonGuard>()
+        .and_then(|guard| guard.begin_shutdown());
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+
+    if let Some(app_state) = app.try_state::<AppState>() {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(800),
+            app_state
+                .download_coordinator
+                .cancel_active_media_for_shutdown(),
+        )
+        .await;
+    }
+
+    if app.try_state::<Aria2DaemonGuard>().is_some() {
+        let _ = shutdown_aria2_daemon(app.clone(), deadline).await;
+    }
+
+    if let Some(generation) = shutdown_generation {
+        if let Some(guard) = app.try_state::<Aria2DaemonGuard>() {
+            let _ = guard.allow_exit(generation);
+        }
+    }
+
+    if let Some(app_state) = app.try_state::<AppState>() {
+        app_state.queue_manager.notify_aria2_exit_allowed();
+        let _ = app_state.extension_server_shutdown.send(true);
+    }
+
+    if let Some(db_state) = app.try_state::<crate::db::DbState>() {
+        db_state.checkpoint_wal();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     ensure_reqwest_crypto_provider();
@@ -24368,6 +24405,7 @@ pub fn run() {
         .manage(properties_window::PropertiesWindowRegistry::default())
         .manage(PendingTrayActionQueue::default())
         .manage(TrayMenuLabelState::default())
+        .manage(updater::PendingAppUpdateState::default())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             let is_autostart = crate::login_start::has_autostart_argument(args.iter());
             let paths = collect_opened_torrent_paths(args);
@@ -26310,6 +26348,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
             if properties_window::is_properties_window_label(window.label()) {
                 let resize = match event {
@@ -26515,6 +26554,7 @@ pub fn run() {
         parity::get_system_proxy,
         parity::get_file_category,
         parity::check_for_updates,
+        updater::install_app_update,
         parity::is_supported_media,
         parity::get_supported_media_domains,
         parity::create_category_directories,
@@ -26658,6 +26698,7 @@ pub fn run() {
                 "get_system_proxy"
                 | "get_file_category"
                 | "check_for_updates"
+                | "install_app_update"
                 | "is_supported_media"
                 | "get_supported_media_domains"
                 | "create_category_directories" => parity_handler(invoke),

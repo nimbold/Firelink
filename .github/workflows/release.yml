@@ -129,6 +129,54 @@ jobs:
             libsqlite3-dev \
             zlib1g-dev
       - run: npm ci
+      - name: Configure updater signing key
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          IS_PUBLISHING: ${{ github.event_name == 'push' || inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          KEY_FILE="$RUNNER_TEMP/firelink-updater-signing.key"
+          CONFIG_FILE="$RUNNER_TEMP/firelink-updater-config.json"
+          rm -f "$KEY_FILE" "$KEY_FILE.pub" "$CONFIG_FILE"
+
+          if [ "$IS_PUBLISHING" = "true" ]; then
+            if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+              echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is required for publishing releases."
+              exit 1
+            fi
+            printf '%s' "$TAURI_SIGNING_PRIVATE_KEY" > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+            export TAURI_SIGNING_PRIVATE_KEY_PATH="$KEY_FILE"
+            unset TAURI_SIGNING_PRIVATE_KEY
+            node scripts/release-updater-manifest.js --verify-key
+            printf '%s\n' '{"bundle":{"createUpdaterArtifacts":true}}' > "$CONFIG_FILE"
+          elif [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && node -e "const fs=require('fs');const c=JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json','utf8'));process.exit(c?.plugins?.updater?.pubkey?.trim()?0:1)"; then
+            printf '%s' "$TAURI_SIGNING_PRIVATE_KEY" > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+            export TAURI_SIGNING_PRIVATE_KEY_PATH="$KEY_FILE"
+            unset TAURI_SIGNING_PRIVATE_KEY
+            node scripts/release-updater-manifest.js --verify-key
+            printf '%s\n' '{"bundle":{"createUpdaterArtifacts":true}}' > "$CONFIG_FILE"
+          else
+            node node_modules/@tauri-apps/cli/tauri.js signer generate --ci -w "$KEY_FILE" >/dev/null
+            chmod 600 "$KEY_FILE"
+            PUBKEY="$(tr -d '\r\n' < "$KEY_FILE.pub")"
+            node -e "const fs=require('fs');fs.writeFileSync(process.argv[1],JSON.stringify({bundle:{createUpdaterArtifacts:true},plugins:{updater:{pubkey:process.argv[2]}}})+'\n');" "$CONFIG_FILE" "$PUBKEY"
+            echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=" >> "$GITHUB_ENV"
+            echo "Generated ephemeral updater signing keypair for non-publishing verification."
+          fi
+
+          echo "TAURI_SIGNING_PRIVATE_KEY_PATH=$KEY_FILE" >> "$GITHUB_ENV"
+          echo "FIRELINK_UPDATER_CONFIG_PATH=$CONFIG_FILE" >> "$GITHUB_ENV"
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]; then
+            {
+              echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD<<FIRELINK_PWD_EOF"
+              printf '%s\n' "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+              echo "FIRELINK_PWD_EOF"
+            } >> "$GITHUB_ENV"
+          fi
       - name: Install Aria2 source build dependencies (Windows)
         id: aria2-msys
         if: runner.os == 'Windows'
@@ -189,7 +237,10 @@ jobs:
         run: node scripts/provision-engines.js --target ${{ matrix.target }}
       - name: Build package
         if: runner.os != 'Linux'
-        run: node scripts/tauri-command.js build -vv --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/tauri-command.js build -vv --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config "$FIRELINK_UPDATER_CONFIG_PATH"
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1
       - name: Build Linux native packages
@@ -258,6 +309,19 @@ jobs:
           test -n "$ARIA2"
           node scripts/smoke-aria2-transfers.js --binary "$ARIA2"
           node scripts/smoke-packaged-app.js --executable "$APP/Contents/MacOS/firelink"
+
+          UPDATER_ARCHIVE="$(find src-tauri/target/${{ matrix.target }}/release/bundle/macos -name '*.app.tar.gz' -print -quit)"
+          UPDATER_SIG="$(find src-tauri/target/${{ matrix.target }}/release/bundle/macos -name '*.app.tar.gz.sig' -print -quit)"
+          test -n "$UPDATER_ARCHIVE"
+          test -s "$UPDATER_ARCHIVE"
+          test -n "$UPDATER_SIG"
+          test -s "$UPDATER_SIG"
+          UPDATER_EXTRACT="$(mktemp -d "$RUNNER_TEMP/firelink-updater-app.XXXXXX")"
+          tar -xzf "$UPDATER_ARCHIVE" -C "$UPDATER_EXTRACT"
+          UPDATER_APP="$(find "$UPDATER_EXTRACT" -maxdepth 2 -type d -name 'Firelink.app' -print -quit)"
+          test -n "$UPDATER_APP"
+          npm run verify:macos-signing -- --app "$UPDATER_APP"
+          rm -rf "$UPDATER_EXTRACT"
       - name: Verify Windows installer payload and launch
         if: runner.os == 'Windows'
         shell: pwsh
@@ -345,10 +409,36 @@ jobs:
           test -n "$ARIA2"
           node scripts/smoke-aria2-transfers.js --binary "$ARIA2"
           xvfb-run -a node scripts/smoke-packaged-app.js --executable "$RUNNER_TEMP/squashfs-root/AppRun"
+          APP_VERSION="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
+          node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$APP_VERSION" "$APPIMAGE"
+          test -s "${APPIMAGE}.sig"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: Firelink-${{ matrix.label }}-${{ github.ref_name }}
           path: ${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v7.0.2
+        if: runner.os == 'macOS'
+        with:
+          name: Firelink-macOS-arm64-updater-${{ github.ref_name }}
+          path: |
+            src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz
+            src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz.sig
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v7.0.2
+        if: runner.os == 'Windows'
+        with:
+          name: Firelink-Windows-x64-updater-sig-${{ github.ref_name }}
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe.sig
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: Firelink-Linux-x64-updater-sig-${{ github.ref_name }}
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage.sig
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@v7.0.2
@@ -393,13 +483,13 @@ jobs:
           while IFS= read -r -d '' file; do
             files+=("$file")
           done < <(find release-assets -maxdepth 1 -type f -print0)
-          if (( ${#files[@]} != 6 )); then
-            echo "::error::Expected six release artifacts after download, found ${#files[@]}"
+          if (( ${#files[@]} != 10 )); then
+            echo "::error::Expected ten release artifacts after download, found ${#files[@]}"
             find release-assets -maxdepth 1 -type f -print
             exit 1
           fi
 
-          for pattern in '*.dmg' '*.exe' '*.zip' '*.AppImage' '*.deb' '*.rpm'; do
+          for pattern in '*.dmg' '*.app.tar.gz' '*.app.tar.gz.sig' '*.exe' '*.exe.sig' '*.zip' '*.AppImage' '*.AppImage.sig' '*.deb' '*.rpm'; do
             matches=()
             while IFS= read -r -d '' file; do
               matches+=("$file")
@@ -410,6 +500,23 @@ jobs:
             fi
             printf 'Verified downloaded artifact: %s\n' "${matches[0]}"
           done
+
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$VERSION" == "$GITHUB_REF_NAME" ]] || [[ -z "$VERSION" ]]; then
+            VERSION="0.0.0-dryrun"
+          fi
+          mkdir -p normalized-updater-test
+          cp release-assets/*.app.tar.gz "normalized-updater-test/Firelink_${VERSION}_macOS-ARM64.app.tar.gz"
+          cp release-assets/*.app.tar.gz.sig "normalized-updater-test/Firelink_${VERSION}_macOS-ARM64.app.tar.gz.sig"
+          cp release-assets/*.exe "normalized-updater-test/Firelink_${VERSION}_Windows-x64-setup.exe"
+          cp release-assets/*.exe.sig "normalized-updater-test/Firelink_${VERSION}_Windows-x64-setup.exe.sig"
+          cp release-assets/*.AppImage "normalized-updater-test/Firelink-${VERSION}-x86_64.AppImage"
+          cp release-assets/*.AppImage.sig "normalized-updater-test/Firelink-${VERSION}-x86_64.AppImage.sig"
+          node scripts/release-updater-manifest.js --generate \
+            --version "$VERSION" \
+            --assets-dir normalized-updater-test \
+            --output normalized-updater-test/latest.json \
+            --allow-unconfigured-pubkey
 
   publish:
     name: Publish GitHub release
@@ -454,11 +561,23 @@ jobs:
           }
 
           rename_asset '*.dmg' "Firelink_${VERSION}_macOS-ARM64.dmg"
+          rename_asset '*.app.tar.gz' "Firelink_${VERSION}_macOS-ARM64.app.tar.gz"
+          rename_asset '*.app.tar.gz.sig' "Firelink_${VERSION}_macOS-ARM64.app.tar.gz.sig"
           rename_asset '*.AppImage' "Firelink-${VERSION}-x86_64.AppImage"
+          rename_asset '*.AppImage.sig' "Firelink-${VERSION}-x86_64.AppImage.sig"
           rename_asset '*.deb' "Firelink_${VERSION}_Linux-x64.deb"
           rename_asset '*.rpm' "Firelink_${VERSION}_Linux-x64.rpm"
           rename_asset '*.exe' "Firelink_${VERSION}_Windows-x64-setup.exe"
+          rename_asset '*.exe.sig' "Firelink_${VERSION}_Windows-x64-setup.exe.sig"
           rename_asset '*.zip' "Firelink_${VERSION}_Windows-x64-portable.zip"
+      - name: Generate updater manifest
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node scripts/release-updater-manifest.js --generate \
+            --version "$VERSION" \
+            --assets-dir release-assets \
+            --notes-file release_notes.md \
+            --output release-assets/latest.json
       - name: Generate checksums
         run: |
           set -euo pipefail

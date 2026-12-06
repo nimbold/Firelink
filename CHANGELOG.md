@@ -5,6 +5,19 @@ All notable changes to Firelink will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### New features
+
+- **In-app updater (`tauri-plugin-updater`)**
+  - Download, Ed25519-verify, and install updates directly from **Settings -> About** on macOS `.app` (writable locations such as `Applications`), Windows NSIS installs, and Linux AppImage builds.
+  - Show live download progress, signature verification, and restart preparation stages, with automatic graceful shutdown of `aria2c`, active media tasks, the extension server, and SQLite WAL before applying updates.
+  - Automatically detect non-self-updatable installations (Windows portable ZIP, Linux `.deb`/`.rpm` system packages, macOS App Translocation / read-only mounts, or builds with an unconfigured updater public key) and fall back cleanly to manual GitHub Releases / package-manager updates with localized explanations.
+
+### Improvements
+
+- Sign macOS `.app.tar.gz`, Windows NSIS `-setup.exe`, and post-repack Linux `.AppImage` updater payloads in `.github/workflows/release.yml`, verify key matching and `latest.json` generation via `scripts/release-updater-manifest.js`, and support ephemeral keypairs on non-publishing `workflow_dispatch` dry-runs.
+
 ## [1.5.3] - 2026-12-05
 
 Find downloads and log entries faster, drop links or Torrent files into Firelink, and manage several transfers at once. This release also improves transfer recovery, queue scheduling, and startup and shutdown.

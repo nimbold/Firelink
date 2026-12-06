@@ -210,6 +210,7 @@ type CommandMap = {
   get_system_proxy: { args: undefined; result: string | null };
   get_file_category: { args: { filename: string }; result: DownloadCategory };
   check_for_updates: { args: { proxy?: string | null } | undefined; result: ReleaseCheckOutcome };
+  install_app_update: { args: { proxy?: string | null } | undefined; result: void };
   get_supported_media_domains: { args: undefined; result: string[] };
   is_supported_media: { args: { url: string }; result: boolean };
   db_save_settings: { args: { data: string }; result: void };

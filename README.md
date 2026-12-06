@@ -70,6 +70,8 @@ Download the [latest Firelink release](https://github.com/nimbold/Firelink/relea
 
 All packages include aria2, yt-dlp, FFmpeg, Deno, and SQLite support. No separate engine installation is required.
 
+In-app updates are supported for macOS `.app` (installed in a writable location such as `Applications`), Windows NSIS installs, and Linux AppImage builds using Ed25519-verified GitHub Release payloads. Windows portable ZIP and Linux `.deb`/`.rpm` builds use manual/package-manager updates.
+
 <details>
 <summary><strong>macOS security warning and first launch</strong></summary>
 

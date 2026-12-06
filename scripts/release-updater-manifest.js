@@ -1,0 +1,332 @@
+#!/usr/bin/env node
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+const defaultTauriConfigPath = path.join(repoRoot, 'src-tauri', 'tauri.conf.json');
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+
+function argValue(name) {
+  const index = process.argv.indexOf(name);
+  return index >= 0 ? process.argv[index + 1] : undefined;
+}
+
+function hasFlag(name) {
+  return process.argv.includes(name);
+}
+
+/**
+ * Parses a Tauri/minisign public key (base64-encoded 2-line minisign pubkey).
+ * Returns { keyId: Buffer(8), rawPubkey: Buffer(32), keyObject: KeyObject }.
+ */
+export function parseMinisignPublicKey(pubkeyBase64) {
+  const trimmed = String(pubkeyBase64 || '').trim();
+  if (!trimmed) {
+    throw new Error('Updater public key is empty.');
+  }
+
+  let decoded;
+  try {
+    decoded = Buffer.from(trimmed, 'base64').toString('utf8');
+  } catch (error) {
+    throw new Error(`Updater public key is not valid base64: ${error.message}`);
+  }
+
+  const lines = decoded
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean);
+  if (lines.length < 2 || !lines[0].startsWith('untrusted comment:')) {
+    throw new Error('Updater public key does not have the expected minisign comment/payload format.');
+  }
+
+  const keyBytes = Buffer.from(lines[1], 'base64');
+  if (keyBytes.length !== 42) {
+    throw new Error(`Updater public key payload must be 42 bytes, got ${keyBytes.length}.`);
+  }
+
+  const alg = keyBytes.subarray(0, 2).toString('ascii');
+  if (alg !== 'Ed') {
+    throw new Error(`Unsupported minisign public key algorithm: ${alg}`);
+  }
+
+  const keyId = keyBytes.subarray(2, 10);
+  const rawPubkey = keyBytes.subarray(10, 42);
+  const spki = Buffer.concat([ED25519_SPKI_PREFIX, rawPubkey]);
+  const keyObject = crypto.createPublicKey({ key: spki, format: 'der', type: 'spki' });
+
+  return { keyId, rawPubkey, keyObject };
+}
+
+/**
+ * Parses a Tauri `.sig` file (either raw 4-line minisign text or base64-encoded 4-line minisign text).
+ * Returns { keyId: Buffer(8), signature: Buffer(64), trustedComment: string, globalSignature: Buffer(64), normalizedText: string }.
+ */
+export function parseMinisignSignature(sigContent, label = 'signature') {
+  const trimmed = String(sigContent || '').trim();
+  if (!trimmed) {
+    throw new Error(`${label} is empty.`);
+  }
+
+  let text = trimmed;
+  if (!text.startsWith('untrusted comment:')) {
+    const maybeDecoded = Buffer.from(trimmed, 'base64').toString('utf8').trim();
+    if (maybeDecoded.startsWith('untrusted comment:')) {
+      text = maybeDecoded;
+    }
+  }
+
+  const lines = text
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean);
+  if (
+    lines.length < 4
+    || !lines[0].startsWith('untrusted comment:')
+    || !lines[2].startsWith('trusted comment:')
+  ) {
+    throw new Error(`${label} is not a valid 4-line minisign signature.`);
+  }
+
+  const sigPayload = Buffer.from(lines[1], 'base64');
+  if (sigPayload.length !== 74) {
+    throw new Error(`${label} signature payload must be 74 bytes, got ${sigPayload.length}.`);
+  }
+
+  const alg = sigPayload.subarray(0, 2).toString('ascii');
+  if (alg !== 'ED' && alg !== 'Ed') {
+    throw new Error(`${label} has unsupported minisign signature algorithm: ${alg}`);
+  }
+
+  const keyId = sigPayload.subarray(2, 10);
+  const signature = sigPayload.subarray(10, 74);
+  const trustedComment = lines[2].slice('trusted comment:'.length).trimStart();
+  const globalSignature = Buffer.from(lines[3], 'base64');
+  if (globalSignature.length !== 64) {
+    throw new Error(`${label} global signature must be 64 bytes, got ${globalSignature.length}.`);
+  }
+
+  return {
+    keyId,
+    signature,
+    trustedComment,
+    globalSignature,
+    normalizedText: trimmed,
+  };
+}
+
+/**
+ * Verifies that a parsed minisign signature matches the given public key (key ID + Ed25519 global signature).
+ * Note: Tauri's `tauri signer sign` uses prehashed Ed25519 (ED) over BLAKE2b-512 of the file for `signature`,
+ * while `globalSignature` is always pure Ed25519 over `(signature || trustedComment)`.
+ */
+export function verifySignatureMatchesPubkey(sigContent, pubkeyBase64, label = 'signature') {
+  const pub = parseMinisignPublicKey(pubkeyBase64);
+  const sig = parseMinisignSignature(sigContent, label);
+
+  if (!pub.keyId.equals(sig.keyId)) {
+    throw new Error(
+      `${label} key ID (${sig.keyId.toString('hex')}) does not match updater public key ID (${pub.keyId.toString('hex')}).`,
+    );
+  }
+
+  const signedGlobalData = Buffer.concat([
+    sig.signature,
+    Buffer.from(sig.trustedComment, 'utf8'),
+  ]);
+
+  const ok = crypto.verify(null, signedGlobalData, pub.keyObject, sig.globalSignature);
+  if (!ok) {
+    throw new Error(`${label} failed Ed25519 global signature verification against the configured updater public key.`);
+  }
+
+  return sig;
+}
+
+export function readPubkeyFromConfig(configPath = defaultTauriConfigPath) {
+  const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  return String(config?.plugins?.updater?.pubkey ?? '').trim();
+}
+
+export function verifySigningKeyMatchesConfig({
+  configPath = defaultTauriConfigPath,
+  pubkeyOverride,
+} = {}) {
+  const pubkey = (pubkeyOverride ?? readPubkeyFromConfig(configPath)).trim();
+  parseMinisignPublicKey(pubkey);
+
+  if (!process.env.TAURI_SIGNING_PRIVATE_KEY && !process.env.TAURI_SIGNING_PRIVATE_KEY_PATH) {
+    throw new Error('TAURI_SIGNING_PRIVATE_KEY or TAURI_SIGNING_PRIVATE_KEY_PATH must be set.');
+  }
+
+  const tauriCli = path.join(repoRoot, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'firelink-updater-keycheck-'));
+  try {
+    const probeFile = path.join(tempDir, 'probe.bin');
+    fs.writeFileSync(probeFile, 'firelink-updater-key-verification\n', 'utf8');
+    const result = spawnSync(process.execPath, [tauriCli, 'signer', 'sign', probeFile], {
+      cwd: repoRoot,
+      env: process.env,
+      encoding: 'utf8',
+    });
+    if (result.error) {
+      throw new Error(`Failed to run tauri signer sign: ${result.error.message}`);
+    }
+    if (result.status !== 0) {
+      throw new Error(
+        `tauri signer sign failed (exit ${result.status}): ${result.stderr || result.stdout || ''}`.trim(),
+      );
+    }
+    const sigPath = `${probeFile}.sig`;
+    if (!fs.existsSync(sigPath)) {
+      throw new Error(`Expected signature file at ${sigPath}`);
+    }
+    const sigContent = fs.readFileSync(sigPath, 'utf8');
+    verifySignatureMatchesPubkey(sigContent, pubkey, 'probe.bin.sig');
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+export function platformArtifactsForVersion(version) {
+  const cleanVersion = String(version || '').replace(/^v/i, '').trim();
+  if (!cleanVersion) {
+    throw new Error('Release version is required.');
+  }
+
+  return {
+    'darwin-aarch64': {
+      asset: `Firelink_${cleanVersion}_macOS-ARM64.app.tar.gz`,
+      sig: `Firelink_${cleanVersion}_macOS-ARM64.app.tar.gz.sig`,
+    },
+    'windows-x86_64': {
+      asset: `Firelink_${cleanVersion}_Windows-x64-setup.exe`,
+      sig: `Firelink_${cleanVersion}_Windows-x64-setup.exe.sig`,
+    },
+    'linux-x86_64': {
+      asset: `Firelink-${cleanVersion}-x86_64.AppImage`,
+      sig: `Firelink-${cleanVersion}-x86_64.AppImage.sig`,
+    },
+  };
+}
+
+export function generateUpdaterManifest({
+  version,
+  assetsDir,
+  notesFile,
+  outputPath,
+  pubkey,
+  pubDate = new Date().toISOString(),
+  repository = 'nimbold/Firelink',
+}) {
+  const cleanVersion = String(version || '').replace(/^v/i, '').trim();
+  if (!cleanVersion) {
+    throw new Error('Version is required to generate latest.json.');
+  }
+
+  const notes = notesFile
+    ? fs.readFileSync(notesFile, 'utf8').trim()
+    : '';
+
+  const expectedPubkey = pubkey ? pubkey.trim() : '';
+  if (expectedPubkey) {
+    parseMinisignPublicKey(expectedPubkey);
+  }
+
+  const targets = platformArtifactsForVersion(cleanVersion);
+  const platforms = {};
+
+  for (const [platformKey, files] of Object.entries(targets)) {
+    const assetPath = path.join(assetsDir, files.asset);
+    const sigPath = path.join(assetsDir, files.sig);
+
+    if (!fs.existsSync(assetPath) || !fs.statSync(assetPath).isFile() || fs.statSync(assetPath).size === 0) {
+      throw new Error(`Missing or empty updater payload for ${platformKey}: ${assetPath}`);
+    }
+    if (!fs.existsSync(sigPath) || !fs.statSync(sigPath).isFile()) {
+      throw new Error(`Missing updater signature for ${platformKey}: ${sigPath}`);
+    }
+
+    const sigRaw = fs.readFileSync(sigPath, 'utf8');
+    const parsedSig = expectedPubkey
+      ? verifySignatureMatchesPubkey(sigRaw, expectedPubkey, files.sig)
+      : parseMinisignSignature(sigRaw, files.sig);
+
+    platforms[platformKey] = {
+      signature: parsedSig.normalizedText,
+      url: `https://github.com/${repository}/releases/download/v${cleanVersion}/${files.asset}`,
+    };
+  }
+
+  const manifest = {
+    version: cleanVersion,
+    notes,
+    pub_date: pubDate,
+    platforms,
+  };
+
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  fs.writeFileSync(outputPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  return manifest;
+}
+
+function main() {
+  if (hasFlag('--verify-key')) {
+    const configPath = argValue('--config') || defaultTauriConfigPath;
+    const pubkeyOverride = argValue('--pubkey');
+    verifySigningKeyMatchesConfig({ configPath, pubkeyOverride });
+    console.log('[OK] Updater signing private key matches configured public key.');
+    return;
+  }
+
+  if (hasFlag('--generate')) {
+    const version = argValue('--version');
+    const assetsDir = argValue('--assets-dir');
+    const notesFile = argValue('--notes-file');
+    const outputPath = argValue('--output');
+    const pubDate = argValue('--pub-date') || new Date().toISOString();
+    const configPath = argValue('--config') || defaultTauriConfigPath;
+    const allowUnconfiguredPubkey = hasFlag('--allow-unconfigured-pubkey');
+
+    if (!version || !assetsDir || !outputPath) {
+      throw new Error('Pass --version <ver> --assets-dir <dir> --output <path>.');
+    }
+
+    let pubkey = argValue('--pubkey') ?? readPubkeyFromConfig(configPath);
+    if (!pubkey && !allowUnconfiguredPubkey) {
+      throw new Error(
+        `plugins.updater.pubkey in ${configPath} is empty. Generate a keypair with 'npx tauri signer generate' and commit the public key before publishing.`,
+      );
+    }
+
+    const manifest = generateUpdaterManifest({
+      version,
+      assetsDir,
+      notesFile,
+      outputPath,
+      pubkey,
+      pubDate,
+    });
+    console.log(
+      `[OK] Generated ${outputPath} for v${manifest.version} (${Object.keys(manifest.platforms).join(', ')}).`,
+    );
+    return;
+  }
+
+  throw new Error('Pass --verify-key or --generate.');
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  try {
+    main();
+  } catch (error) {
+    console.error(`[FAIL] ${error.message}`);
+    process.exit(1);
+  }
+}

@@ -15,6 +15,31 @@ Firelink does not use an Apple Developer account. macOS releases are ad-hoc sign
 
 Windows releases are currently unsigned. SmartScreen may warn until code signing is added.
 
+## In-app updater signing (Ed25519)
+
+In-app updates use Tauri's free Ed25519 (minisign) payload verification (`tauri-plugin-updater`) with `latest.json` published to GitHub Releases. This verifies update integrity independently of Apple/Microsoft OS code signing:
+
+1. Generate a one-time keypair locally:
+
+   ```bash
+   npx tauri signer generate -w ~/.tauri/firelink-updater.key
+   ```
+
+2. Copy the generated public key (`firelink-updater.key.pub`) into `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` and commit it.
+3. Add the private key contents to GitHub repository secrets as `TAURI_SIGNING_PRIVATE_KEY` (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if password-protected).
+4. Never commit the private key. Local developer builds keep `bundle.createUpdaterArtifacts` set to `false` in `src-tauri/tauri.conf.json`; `.github/workflows/release.yml` enables updater artifacts, signs the macOS `.app.tar.gz`, Windows NSIS `-setup.exe`, and post-repack Linux `.AppImage`, verifies the keypair with `scripts/release-updater-manifest.js --verify-key`, and publishes `latest.json`.
+
+Windows portable ZIP builds and Linux `.deb`/`.rpm` system packages intentionally fall back to manual GitHub Releases / package-manager updates rather than overwriting themselves in place.
+
+### Next-release checklist
+
+Before cutting the next `v*` release tag:
+
+1. Ensure `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` and `TAURI_SIGNING_PRIVATE_KEY` (plus `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if used) in GitHub Secrets are populated.
+2. Promote `## [Unreleased]` in `CHANGELOG.md` to the new `## [<version>] - YYYY-MM-DD` section (the `publish` job extracts release notes directly from that heading).
+3. Bump and align all 6 version manifests (`package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`) and verify with `node scripts/verify-release-version.js --allow-untagged`.
+4. Optionally run a non-publishing `workflow_dispatch` (`publish_release=false`) to verify all 10 artifacts (`.dmg`, `.app.tar.gz`, `.app.tar.gz.sig`, `-setup.exe`, `-setup.exe.sig`, `-portable.zip`, `.AppImage`, `.AppImage.sig`, `.deb`, `.rpm`) and `latest.json` generation end-to-end.
+
 ## Engine supply chain
 
 Firelink never falls back to system-installed media tools.

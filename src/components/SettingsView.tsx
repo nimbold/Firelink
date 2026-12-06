@@ -25,7 +25,8 @@ import type { EngineStatusItem } from '../bindings/EngineStatusItem';
 import { WindowDragRegion } from './WindowDragRegion';
 import { TorrentNetworkTextInput } from './settings/TorrentNetworkSettingInput';
 import { PowerSettingsTab } from './settings/PowerSettingsTab';
-import { AboutSettingsTab, type ManualUpdateStatus } from './settings/AboutSettingsTab';
+import { AboutSettingsTab } from './settings/AboutSettingsTab';
+import { useUpdateStore } from '../store/useUpdateStore';
 import {
   DEFAULT_CATEGORY_SUBFOLDERS,
   DOWNLOAD_CATEGORIES,
@@ -38,8 +39,7 @@ import {
   getBrowserCookieSourceOptions,
   isMediaCookieSourceSupported
 } from '../utils/mediaCookieSources';
-import { isTrustedFirelinkReleaseUrl } from '../utils/releaseUrls';
-import { getProxyArgs, normalizeCustomProxy } from '../store/useDownloadStore';
+import { normalizeCustomProxy } from '../store/useDownloadStore';
 import {
   DEFAULT_TORRENT_DHT_MESSAGE_TIMEOUT,
   MAX_TORRENT_DHT_MESSAGE_TIMEOUT,
@@ -541,8 +541,10 @@ const engineRunId = useRef(0);
       });
     });
   };
-  const [isCheckingForUpdates, setIsCheckingForUpdates] = useState(false);
-  const [manualUpdateStatus, setManualUpdateStatus] = useState<ManualUpdateStatus>({ type: 'idle' });
+  const isCheckingForUpdates = useUpdateStore(state => state.isChecking);
+  const manualUpdateStatus = useUpdateStore(state => state.status);
+  const checkForUpdatesAction = useUpdateStore(state => state.checkForUpdates);
+  const installUpdateAction = useUpdateStore(state => state.installUpdate);
 
 useEffect(() => {
 getVersion().then(setAppVersion).catch(() => undefined);
@@ -692,44 +694,18 @@ runEngineChecks(false);
   };
 
   const handleCheckForUpdates = async () => {
-    if (isCheckingForUpdates) return;
+    await checkForUpdatesAction({
+      untrustedReleaseUrl: t($ => $.settings.common.updateUntrustedReleaseUrl),
+      unexpectedResponse: t($ => $.settings.common.updateUnexpectedResponse),
+      checkFailed: detail => t($ => $.settings.common.updateFailed, { detail }),
+      installFailed: detail => t($ => $.settings.common.updateInstallFailed, { detail }),
+    });
+  };
 
-    setIsCheckingForUpdates(true);
-    setManualUpdateStatus({ type: 'checking' });
-
-    try {
-      const proxy = await getProxyArgs(useSettingsStore.getState());
-      const result = await invoke('check_for_updates', { proxy });
-
-      if (result.type === 'UpToDate') {
-        setManualUpdateStatus({
-          type: 'up-to-date',
-          latestVersion: result.latest_version,
-          localVersion: result.local_version
-        });
-      } else if (result.type === 'UpdateAvailable') {
-        if (!isTrustedFirelinkReleaseUrl(result.update.release_url)) {
-          throw new Error(t($ => $.settings.common.updateUntrustedReleaseUrl));
-        }
-        setManualUpdateStatus({
-          type: 'update-available',
-          version: result.update.version,
-          releaseUrl: result.update.release_url
-        });
-      } else {
-        setManualUpdateStatus({
-          type: 'error',
-          message: t($ => $.settings.common.updateUnexpectedResponse)
-        });
-      }
-    } catch (error) {
-      setManualUpdateStatus({
-        type: 'error',
-        message: t($ => $.settings.common.updateFailed, { detail: String(error) })
-      });
-    } finally {
-      setIsCheckingForUpdates(false);
-    }
+  const handleInstallUpdate = async () => {
+    await installUpdateAction({
+      installFailed: detail => t($ => $.settings.common.updateInstallFailed, { detail }),
+    });
   };
 
   const handleBrowseCategory = async (category: string) => {
@@ -2436,6 +2412,7 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
               manualUpdateStatus={manualUpdateStatus}
               isCheckingForUpdates={isCheckingForUpdates}
               onCheckForUpdates={handleCheckForUpdates}
+              onInstallUpdate={handleInstallUpdate}
               openExternalUrl={openExternalUrl}
               onOpenDonate={onOpenDonate}
             />

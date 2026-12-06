@@ -1,0 +1,147 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  generateUpdaterManifest,
+  parseMinisignPublicKey,
+  parseMinisignSignature,
+  platformArtifactsForVersion,
+  verifySignatureMatchesPubkey,
+} from './release-updater-manifest.js';
+
+function createSyntheticMinisignPair(keyIdBytes = Buffer.from('1122334455667788', 'hex')) {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const spkiDer = publicKey.export({ format: 'der', type: 'spki' });
+  const rawPubkey = spkiDer.subarray(spkiDer.length - 32);
+
+  const pubPayload = Buffer.concat([Buffer.from('Ed', 'ascii'), keyIdBytes, rawPubkey]);
+  const pubText = `untrusted comment: minisign public key\n${pubPayload.toString('base64')}\n`;
+  const pubkeyBase64 = Buffer.from(pubText, 'utf8').toString('base64');
+
+  const signContent = (payloadBytes, comment = 'timestamp:1700000000\tfile:test') => {
+    const fileSig = crypto.sign(null, payloadBytes, privateKey);
+    const sigPayload = Buffer.concat([Buffer.from('ED', 'ascii'), keyIdBytes, fileSig]);
+    const globalSig = crypto.sign(
+      null,
+      Buffer.concat([fileSig, Buffer.from(comment, 'utf8')]),
+      privateKey,
+    );
+    return [
+      'untrusted comment: signature from tauri secret key',
+      sigPayload.toString('base64'),
+      `trusted comment: ${comment}`,
+      globalSig.toString('base64'),
+    ].join('\n');
+  };
+
+  return { pubkeyBase64, signContent };
+}
+
+test('parseMinisignPublicKey validates format and rejects malformed keys', () => {
+  const { pubkeyBase64 } = createSyntheticMinisignPair();
+  const parsed = parseMinisignPublicKey(pubkeyBase64);
+  assert.equal(parsed.rawPubkey.length, 32);
+  assert.equal(parsed.keyId.length, 8);
+
+  assert.throws(() => parseMinisignPublicKey(''), /empty/);
+  assert.throws(
+    () => parseMinisignPublicKey(Buffer.from('bad key').toString('base64')),
+    /minisign comment\/payload format/,
+  );
+});
+
+test('verifySignatureMatchesPubkey accepts valid signatures and rejects tampered or mismatched keys', () => {
+  const pairA = createSyntheticMinisignPair(Buffer.from('0102030405060708', 'hex'));
+  const pairB = createSyntheticMinisignPair(Buffer.from('8877665544332211', 'hex'));
+
+  const sig = pairA.signContent(Buffer.from('hello firelink'));
+  const parsed = verifySignatureMatchesPubkey(sig, pairA.pubkeyBase64, 'test.sig');
+  assert.equal(parsed.normalizedText, sig);
+
+  // Also accept base64-wrapped .sig format
+  const b64Sig = Buffer.from(sig, 'utf8').toString('base64');
+  const parsedB64 = parseMinisignSignature(b64Sig, 'test.b64.sig');
+  assert.equal(parsedB64.trustedComment, parsed.trustedComment);
+
+  // Mismatched key ID
+  assert.throws(
+    () => verifySignatureMatchesPubkey(sig, pairB.pubkeyBase64, 'test.sig'),
+    /does not match updater public key ID/,
+  );
+
+  // Tampered trusted comment breaks Ed25519 global signature
+  const tampered = sig.replace('file:test', 'file:evil');
+  assert.throws(
+    () => verifySignatureMatchesPubkey(tampered, pairA.pubkeyBase64, 'test.sig'),
+    /failed Ed25519 global signature verification/,
+  );
+});
+
+test('generateUpdaterManifest writes valid Tauri v2 latest.json for all 3 self-update platforms', () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'firelink-manifest-test-'));
+  try {
+    const assetsDir = path.join(tempDir, 'assets');
+    fs.mkdirSync(assetsDir, { recursive: true });
+    const notesPath = path.join(tempDir, 'notes.md');
+    fs.writeFileSync(notesPath, 'Release notes for 1.5.4\n', 'utf8');
+
+    const { pubkeyBase64, signContent } = createSyntheticMinisignPair();
+    const targets = platformArtifactsForVersion('v1.5.4');
+
+    for (const { asset, sig } of Object.values(targets)) {
+      const data = Buffer.from(`payload:${asset}`);
+      fs.writeFileSync(path.join(assetsDir, asset), data);
+      fs.writeFileSync(path.join(assetsDir, sig), signContent(data, `file:${asset}`));
+    }
+
+    const outputPath = path.join(assetsDir, 'latest.json');
+    const manifest = generateUpdaterManifest({
+      version: 'v1.5.4',
+      assetsDir,
+      notesFile: notesPath,
+      outputPath,
+      pubkey: pubkeyBase64,
+      pubDate: '2026-12-06T00:00:00Z',
+    });
+
+    assert.equal(manifest.version, '1.5.4');
+    assert.equal(manifest.notes, 'Release notes for 1.5.4');
+    assert.equal(manifest.pub_date, '2026-12-06T00:00:00Z');
+    assert.deepEqual(Object.keys(manifest.platforms).sort(), [
+      'darwin-aarch64',
+      'linux-x86_64',
+      'windows-x86_64',
+    ]);
+    assert.equal(
+      manifest.platforms['darwin-aarch64'].url,
+      'https://github.com/nimbold/Firelink/releases/download/v1.5.4/Firelink_1.5.4_macOS-ARM64.app.tar.gz',
+    );
+    assert.equal(
+      manifest.platforms['windows-x86_64'].url,
+      'https://github.com/nimbold/Firelink/releases/download/v1.5.4/Firelink_1.5.4_Windows-x64-setup.exe',
+    );
+    assert.equal(
+      manifest.platforms['linux-x86_64'].url,
+      'https://github.com/nimbold/Firelink/releases/download/v1.5.4/Firelink-1.5.4-x86_64.AppImage',
+    );
+
+    // Missing file fails cleanly
+    fs.rmSync(path.join(assetsDir, targets['linux-x86_64'].sig));
+    assert.throws(
+      () =>
+        generateUpdaterManifest({
+          version: '1.5.4',
+          assetsDir,
+          notesFile: notesPath,
+          outputPath,
+          pubkey: pubkeyBase64,
+        }),
+      /Missing updater signature for linux-x86_64/,
+    );
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

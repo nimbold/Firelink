@@ -893,6 +893,8 @@ pub struct AvailableReleaseUpdate {
     pub release_notes: String,
     pub release_url: String,
     pub published_at: Option<String>,
+    pub can_install_in_app: bool,
+    pub install_capability: crate::updater::UpdateInstallCapability,
 }
 
 #[derive(Serialize, TS)]
@@ -927,6 +929,46 @@ pub async fn check_for_updates(
 ) -> Result<ReleaseCheckOutcome, String> {
     crate::properties_window::ensure_main_window(&caller)?;
     let current_version = app_handle.package_info().version.to_string();
+    let install_capability = crate::updater::detect_install_capability(&app_handle);
+
+    if install_capability == crate::updater::UpdateInstallCapability::SelfUpdate {
+        match crate::updater::check_updater_endpoint(&app_handle, proxy.as_deref()).await {
+            Ok(Some(update)) => {
+                let latest_version = update.version.trim_start_matches(['v', 'V']).to_string();
+                let tag_name = format!("v{latest_version}");
+                return Ok(ReleaseCheckOutcome::UpdateAvailable {
+                    update: AvailableReleaseUpdate {
+                        version: latest_version.clone(),
+                        tag_name: tag_name.clone(),
+                        title: format!("Firelink {tag_name}"),
+                        release_notes: update
+                            .release_notes
+                            .filter(|notes| !notes.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                "No release notes were provided for this version.".to_string()
+                            }),
+                        release_url: format!(
+                            "https://github.com/nimbold/Firelink/releases/tag/{tag_name}"
+                        ),
+                        published_at: update.published_at,
+                        can_install_in_app: true,
+                        install_capability,
+                    },
+                });
+            }
+            Ok(None) => {
+                return Ok(ReleaseCheckOutcome::UpToDate {
+                    latest_version: current_version.clone(),
+                    local_version: current_version,
+                });
+            }
+            Err(error) => {
+                log::warn!(
+                    "Updater endpoint check failed, falling back to GitHub Releases API: {error}"
+                );
+            }
+        }
+    }
 
     crate::ensure_reqwest_crypto_provider();
     let route = crate::network::NetworkRoute::from_proxy(proxy.as_deref());
@@ -974,6 +1016,8 @@ pub async fn check_for_updates(
                 }),
                 release_url: release.html_url,
                 published_at: release.published_at,
+                can_install_in_app: false,
+                install_capability,
             },
         })
     } else {
