@@ -391,9 +391,23 @@ jobs:
           if (Test-Path $portableDataDir) {
             throw "Portable test data could not be removed after smoke; refusing to package a ZIP containing runtime data."
           }
+          $version = node -p "require('./package.json').version"
+          if ($LASTEXITCODE -ne 0) { throw "Could not read the portable release version." }
+          $portableFiles = @(Get-ChildItem -LiteralPath $portableRoot -Recurse -File -Force | ForEach-Object {
+            @{
+              path = $_.FullName.Substring($portableRoot.Length + 1).Replace('\', '/')
+              sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+          })
+          @{ version = $version; files = $portableFiles } | ConvertTo-Json -Depth 4 -Compress |
+            Set-Content -LiteralPath (Join-Path $portableRoot '.firelink-portable-manifest.json') -Encoding utf8NoBOM
           $portableZip = "$portableArtifactDir/Firelink_${{ github.ref_name }}_Windows-x64-portable.zip"
           & 7z a -tzip $portableZip "$portableRoot\*" -y
           if ($LASTEXITCODE -ne 0) { throw "7z failed to package the Windows portable archive (exit code $LASTEXITCODE)." }
+          $env:FIRELINK_RELEASE_PORTABLE_ZIP = $portableZip
+          $env:FIRELINK_RELEASE_PORTABLE_VERSION = $version
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --target ${{ matrix.target }} --lib updater::tests::portable -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "Portable archive or swap validation failed." }
 
           $installRoot = "$env:RUNNER_TEMP\FirelinkSmoke"
           Remove-Item -Recurse -Force $installRoot -ErrorAction SilentlyContinue

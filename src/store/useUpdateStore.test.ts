@@ -82,6 +82,8 @@ describe('useUpdateStore', () => {
     useUpdateStore.setState({
       status: { type: 'idle' },
       isChecking: false,
+      isOpeningPackage: false,
+      packageActionError: null,
       isModalOpen: false,
       lastUpdate: null,
     });
@@ -251,6 +253,42 @@ describe('useUpdateStore', () => {
     expect(useUpdateStore.getState().lastUpdate).toBeNull();
     await useUpdateStore.getState().installUpdate(messages);
     expect(mockInvoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('waits for every pause and leaves the RPM ready when a pause fails', async () => {
+    const ready = {
+      type: 'package-ready', version: '1.6.0', fileName: 'Firelink.rpm', packageKind: 'LinuxRpm',
+    } as const;
+    useUpdateStore.setState({ status: ready, isModalOpen: true });
+    mockDownloads.push({ id: 'torrent', status: 'seeding' }, { id: 'media', status: 'processing' });
+    let finishPause!: () => void;
+    mockPauseDownload.mockRejectedValueOnce(new Error('Aria2 pause failed'));
+    mockPauseDownload.mockImplementationOnce(() => new Promise<void>(resolve => { finishPause = resolve; }));
+
+    const preparing = useUpdateStore.getState().openDownloadedPackage(false, { installFailed: String });
+    useUpdateStore.getState().closeModal();
+    expect(useUpdateStore.getState().isModalOpen).toBe(true);
+    expect(useUpdateStore.getState().isOpeningPackage).toBe(true);
+    finishPause();
+    await preparing;
+
+    expect(mockInvoke).not.toHaveBeenCalled();
+    expect(mockFlushSettingsPersistence).not.toHaveBeenCalled();
+    expect(mockFlushDownloadPersistence).not.toHaveBeenCalled();
+    expect(useUpdateStore.getState()).toMatchObject({
+      status: ready, packageActionError: 'Error: Aria2 pause failed', isOpeningPackage: false,
+    });
+
+    mockInvoke.mockRejectedValueOnce(new Error('SQLite backup failed'));
+    await useUpdateStore.getState().openDownloadedPackage(false, { installFailed: String });
+    expect(useUpdateStore.getState()).toMatchObject({
+      status: ready, packageActionError: 'Error: SQLite backup failed',
+    });
+
+    callOrder.length = 0;
+    await useUpdateStore.getState().openDownloadedPackage(true, { installFailed: String });
+    expect(callOrder).toEqual(['invoke:open_downloaded_update_package']);
+    expect(useUpdateStore.getState()).toMatchObject({ status: ready, packageActionError: null });
   });
 
 });

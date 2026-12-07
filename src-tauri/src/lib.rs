@@ -5494,9 +5494,11 @@ fn shutdown_finalization_allowed(
     shutdown_journal_failed: bool,
     final_frontend_flush_succeeded: bool,
     failed_rows_are_durably_completed: bool,
+    is_update: bool,
 ) -> bool {
-    !shutdown_journal_failed
-        || (final_frontend_flush_succeeded && failed_rows_are_durably_completed)
+    (!is_update || final_frontend_flush_succeeded)
+        && (!shutdown_journal_failed
+            || (final_frontend_flush_succeeded && failed_rows_are_durably_completed))
 }
 
 fn shutdown_failed_rows_are_durably_completed(
@@ -19745,10 +19747,12 @@ mod tests {
 
     #[test]
     fn shutdown_completion_journal_failure_needs_a_successful_final_frontend_flush() {
-        assert!(super::shutdown_finalization_allowed(false, false, false));
-        assert!(!super::shutdown_finalization_allowed(true, false, true));
-        assert!(!super::shutdown_finalization_allowed(true, true, false));
-        assert!(super::shutdown_finalization_allowed(true, true, true));
+        assert!(super::shutdown_finalization_allowed(false, false, false, false));
+        assert!(!super::shutdown_finalization_allowed(true, false, true, false));
+        assert!(!super::shutdown_finalization_allowed(true, true, false, false));
+        assert!(super::shutdown_finalization_allowed(true, true, true, false));
+        assert!(!super::shutdown_finalization_allowed(false, false, true, true));
+        assert!(super::shutdown_finalization_allowed(false, true, false, true));
 
         let guard = Aria2DaemonGuard::new();
         assert!(guard.begin_shutdown().is_some());
@@ -24584,6 +24588,7 @@ pub(crate) fn request_app_shutdown(
         .close_aria2_handoffs_for_shutdown();
     let app = app_handle.clone();
     tauri::async_runtime::spawn(async move {
+        let is_update = update_at_exit.is_some();
         let exit_started = Instant::now();
         app.state::<PendingTrayActionQueue>().close_for_exit();
         let app_state = app.state::<AppState>();
@@ -24840,19 +24845,20 @@ pub(crate) fn request_app_shutdown(
         );
 
         let final_flush_started = Instant::now();
-        let mut final_flush_succeeded = frontend_unresponsive;
+        let mut final_flush_succeeded = frontend_unresponsive && !is_update;
         if !frontend_unresponsive {
             let mut final_completed = frontend_exit_flush.completed.subscribe();
             let final_flush_emitted = app.emit_to(
                 "main",
                 "app-exit-final-flush-requested",
                 serde_json::json!({
-                    "requestId": request.to_string()
+                    "requestId": request.to_string(),
+                    "isUpdate": is_update
                 }),
             );
             if let Err(error) = final_flush_emitted {
                 log::warn!("app_shutdown_phase=final_flush signal failed: {error}");
-                if window_hidden {
+                if window_hidden && !is_update {
                     final_flush_succeeded = true;
                 }
             } else {
@@ -24888,7 +24894,7 @@ pub(crate) fn request_app_shutdown(
                             "app_shutdown_phase=final_flush outcome=timeout elapsed_ms={}",
                             final_flush_started.elapsed().as_millis()
                         );
-                        if window_hidden {
+                        if window_hidden && !is_update {
                             final_flush_succeeded = true;
                         }
                     }
@@ -24907,6 +24913,7 @@ pub(crate) fn request_app_shutdown(
                 shutdown_guard.shutdown_journal_failed(),
                 final_flush_succeeded,
                 failed_rows_are_durably_completed,
+                is_update,
             );
         let finalization_allowed = finalization_checks_passed && terminal_barrier.try_finalize();
         if !finalization_allowed {
@@ -24926,6 +24933,14 @@ pub(crate) fn request_app_shutdown(
             )
             .await;
             schedule_aria2_recovery_after_rejected_shutdown(app.clone(), shutdown_generation);
+            if let Some(update) = update_at_exit.take() {
+                let error = if !final_flush_succeeded {
+                    "Could not save current settings and downloads before updating."
+                } else {
+                    "Could not safely finish shutdown for the update."
+                };
+                update.complete(Err(error.to_string()));
+            }
             return;
         }
         if final_flush_succeeded {

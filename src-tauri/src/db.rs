@@ -1372,6 +1372,10 @@ fn backup_database(connection: &Connection, path: &Path, reason: &str) -> Result
         .and_then(|file| file.sync_all())
         .and_then(|()| fs::rename(&staged_path, &backup_path))
         .map_err(|error| format!("failed to finalize database backup: {error}"))?;
+    #[cfg(unix)]
+    fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("failed to sync database backup directory: {error}"))?;
     Ok(backup_path)
 }
 

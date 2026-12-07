@@ -46,7 +46,9 @@ async function pauseActiveTransfersAndFlushDb(): Promise<void> {
     .filter(item => PAUSABLE_STATUSES.has(item.status))
     .map(item => item.id);
   if (activeIds.length > 0) {
-    await Promise.allSettled(activeIds.map(id => pauseDownload(id)));
+    const pauses = await Promise.allSettled(activeIds.map(id => pauseDownload(id)));
+    const failure = pauses.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
   }
   await flushSettingsPersistence();
   await flushDownloadPersistence();
@@ -62,6 +64,7 @@ interface UpdateStoreState {
   setAvailableUpdate: (update: AvailableReleaseUpdate) => void;
   checkForUpdates: (messages: UpdateErrorMessages, automatic?: boolean) => Promise<AvailableReleaseUpdate | undefined>;
   isOpeningPackage: boolean;
+  packageActionError: string | null;
   installUpdate: (messages: Pick<UpdateErrorMessages, 'installFailed'>) => Promise<void>;
   openDownloadedPackage: (
     revealOnly: boolean,
@@ -73,20 +76,21 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
   status: { type: 'idle' },
   isChecking: false,
   isOpeningPackage: false,
+  packageActionError: null,
   isModalOpen: false,
   lastUpdate: null,
 
   openModal: () => set({ isModalOpen: true }),
 
   closeModal: () => {
-    if (isUpdateInstallBusy(get().status)) {
+    if (get().isOpeningPackage || isUpdateInstallBusy(get().status)) {
       return;
     }
     set({ isModalOpen: false });
   },
 
   setAvailableUpdate: (update) => {
-    if (isUpdateInstallBusy(get().status)) {
+    if (get().isOpeningPackage || isUpdateInstallBusy(get().status)) {
       return;
     }
     set({
@@ -238,6 +242,7 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
           proxy,
         });
         set({
+          packageActionError: null,
           status: {
             type: 'package-ready',
             version: downloaded.version,
@@ -265,19 +270,14 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
       return;
     }
 
-    set({ isOpeningPackage: true });
+    set({ isOpeningPackage: true, packageActionError: null });
     try {
       if (!revealOnly && (status.packageKind === 'LinuxDeb' || status.packageKind === 'LinuxRpm')) {
         await pauseActiveTransfersAndFlushDb();
       }
       await invoke('open_downloaded_update_package', { version: status.version, revealOnly });
     } catch (error) {
-      set({
-        status: {
-          type: 'error',
-          message: messages.installFailed(String(error)),
-        },
-      });
+      set({ packageActionError: messages.installFailed(String(error)) });
     } finally {
       set({ isOpeningPackage: false });
     }

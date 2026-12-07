@@ -77,9 +77,10 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
   const installUpdate = useUpdateStore(state => state.installUpdate);
   const openDownloadedPackage = useUpdateStore(state => state.openDownloadedPackage);
   const isOpeningPackage = useUpdateStore(state => state.isOpeningPackage);
+  const packageActionError = useUpdateStore(state => state.packageActionError);
   const downloads = useDownloadStore(state => state.downloads);
 
-  const isBusy = isUpdateInstallBusy(status) || status.type === 'checking';
+  const isBusy = isOpeningPackage || isUpdateInstallBusy(status) || status.type === 'checking';
   const isVerified = status.type === 'package-ready' ||
     (status.type === 'installing' && status.stage !== 'verifying');
   const activeTransfers = countActiveTransfersForUpdate(downloads);
@@ -384,6 +385,11 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
               <AlertCircle size={16} className="shrink-0 mt-0.5" aria-hidden="true" />
               <span className="leading-snug">{status.message}</span>
             </div>
+          )}
+          {status.type === 'package-ready' && packageActionError && (
+            <p role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-red-400">
+              {packageActionError}
+            </p>
           )}
 
           {/* Manual-only explanation */}

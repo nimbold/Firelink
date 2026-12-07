@@ -319,7 +319,7 @@ type EventMap = {
     interruptedMediaIds: string[];
   };
   'app-exit-media-recovery-complete': { requestId: string; interruptedMediaIds: string[] };
-  'app-exit-final-flush-requested': { requestId: string };
+  'app-exit-final-flush-requested': { requestId: string; isUpdate: boolean };
 };
 
 export function listenEvent<K extends keyof EventMap>(

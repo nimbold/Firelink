@@ -1,9 +1,11 @@
-#[cfg(any(target_os = "windows", test))]
-use std::collections::BTreeSet;
 use std::collections::HashMap;
+#[cfg(any(target_os = "windows", test))]
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+#[cfg(any(target_os = "windows", test))]
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -119,8 +121,8 @@ enum UpdateAtExitPayload {
         install_dir: PathBuf,
         stage_dir: PortableStageDir,
         payload_dir: PathBuf,
-        entries_to_replace: Vec<String>,
-        entries_to_install: Vec<String>,
+        original_exe: PathBuf,
+        swap: PortableSwap,
     },
 }
 
@@ -177,15 +179,15 @@ impl UpdateAtExit {
                     install_dir,
                     mut stage_dir,
                     payload_dir,
-                    entries_to_replace,
-                    entries_to_install,
+                    original_exe,
+                    swap,
                 } => {
                     spawn_portable_swap_helper(
                         &install_dir,
                         stage_dir.path(),
                         &payload_dir,
-                        &entries_to_replace,
-                        &entries_to_install,
+                        &original_exe,
+                        swap,
                     )?;
                     stage_dir.disarm();
                     Ok(())
@@ -742,7 +744,7 @@ async fn download_verified_release_asset(
     name: &str,
     destination: &Path,
     proxy: Option<&str>,
-) -> Result<String, String> {
+) -> Result<(String, File), String> {
     let pubkey = read_updater_pubkey(app)
         .ok_or_else(|| "Updater public key is not configured.".to_string())?;
     let metadata = update_http_client(proxy, Duration::from_secs(15))?;
@@ -768,9 +770,22 @@ async fn download_verified_release_asset(
     let expected = verify_signed_sha256sums(&sums, signature, &pubkey, version)?
         .remove(name)
         .ok_or_else(|| format!("Release checksums do not contain an entry for '{name}'."))?;
+    let directory = destination.parent().expect("package directory");
+    #[cfg(target_os = "windows")]
+    let tempfile = tempfile::Builder::new().make_in(directory, |path| {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(path)
+    });
+    #[cfg(not(target_os = "windows"))]
+    let tempfile = tempfile::NamedTempFile::new_in(directory);
     let mut file =
-        tempfile::NamedTempFile::new_in(destination.parent().expect("package directory"))
-            .map_err(|error| format!("Failed to create temporary update file: {error}"))?;
+        tempfile.map_err(|error| format!("Failed to create temporary update file: {error}"))?;
     let mut hash = Sha256::new();
     let mut progress = update_progress(app);
     let client = update_http_client(proxy, Duration::from_secs(30 * 60))?;
@@ -795,9 +810,10 @@ async fn download_verified_release_asset(
     file.as_file()
         .sync_all()
         .map_err(|error| format!("Failed flushing update file: {error}"))?;
-    file.persist_noclobber(destination)
+    let file = file
+        .persist_noclobber(destination)
         .map_err(|error| format!("Failed to finalize verified update file: {error}"))?;
-    Ok(expected)
+    Ok((expected, file))
 }
 
 #[cfg(target_os = "linux")]
@@ -819,8 +835,8 @@ fn replace_appimage_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             "Invalid AppImage header",
         ));
     }
-    let mut staged =
-        tempfile::NamedTempFile::new_in(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     staged.write_all(bytes)?;
     staged
         .as_file()
@@ -828,6 +844,8 @@ fn replace_appimage_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     staged.as_file().sync_all()?;
     // The running image remains available until the fully written replacement is renamed over it.
     staged.persist(path).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -854,81 +872,173 @@ fn running_appimage() -> Option<PathBuf> {
 #[cfg(any(target_os = "windows", test))]
 const PORTABLE_MANIFEST_FILENAME: &str = ".firelink-portable-manifest.json";
 #[cfg(any(target_os = "windows", test))]
+const MAX_PORTABLE_MANIFEST_BYTES: u64 = 512 * 1024;
+#[cfg(any(target_os = "windows", test))]
 const MAX_PORTABLE_ZIP_ENTRIES: usize = 2_000;
 #[cfg(any(target_os = "windows", test))]
 const MAX_PORTABLE_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[cfg(any(target_os = "windows", test))]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PortableFile {
+    path: String,
+    sha256: String,
+}
+
+#[cfg(any(target_os = "windows", test))]
 #[derive(Serialize, Deserialize)]
 struct PortableManifest {
     version: String,
-    entries: Vec<String>,
+    files: Vec<PortableFile>,
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn is_safe_portable_entry_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\\')
-        && name != "."
-        && name != ".."
-        && !name.eq_ignore_ascii_case("data")
-        && !name.to_ascii_lowercase().starts_with(".firelink-update-")
+#[derive(Serialize)]
+struct PortableSwap {
+    replace: Vec<PortableFile>,
+    install: Vec<PortableFile>,
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn extract_portable_zip_safely(zip_path: &Path, extract_dir: &Path) -> Result<Vec<String>, String> {
-    let file = File::open(zip_path)
-        .map_err(|error| format!("Failed to open downloaded portable update ZIP: {error}"))?;
+fn portable_path_key(path: &str) -> Option<String> {
+    let key = path.to_ascii_lowercase();
+    let top = key.split('/').next()?;
+    if top == "data" || top.starts_with(".firelink-update-") || top == PORTABLE_MANIFEST_FILENAME {
+        return None;
+    }
+    for part in path.split('/') {
+        let stem = part.split('.').next()?.trim_end().to_ascii_uppercase();
+        let dos_device = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'0'..=b'9'));
+        // The release payload uses ASCII names. Exclude short-name aliases and
+        // any component that Win32 may normalize or resolve as a device.
+        if part.is_empty()
+            || part.len() > 255
+            || part.ends_with(['.', ' '])
+            || dos_device
+            || !part.bytes().all(|byte| {
+                (b' '..=b'~').contains(&byte)
+                    && !matches!(
+                        byte,
+                        b'<' | b'>' | b':' | b'"' | b'\\' | b'|' | b'?' | b'*' | b'~'
+                    )
+            })
+        {
+            return None;
+        }
+    }
+    Some(key)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn extract_portable_zip_safely(
+    file: File,
+    extract_dir: &Path,
+    version: &str,
+) -> Result<Vec<PortableFile>, String> {
+    if file.metadata().map_err(|error| error.to_string())?.len() > MAX_UPDATE_BYTES {
+        return Err("Portable update ZIP exceeds its size limit.".to_string());
+    }
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|error| format!("Invalid portable update ZIP archive: {error}"))?;
     if archive.is_empty() || archive.len() > MAX_PORTABLE_ZIP_ENTRIES {
         return Err("Portable update archive entry count is invalid.".to_string());
     }
 
-    fs::create_dir_all(extract_dir)
+    fs::create_dir(extract_dir)
         .map_err(|error| format!("Failed to create portable staging directory: {error}"))?;
-
-    let mut total_uncompressed: u64 = 0;
-    let mut top_level_entries = BTreeSet::new();
+    let mut total_uncompressed = 0;
+    let mut entries = BTreeSet::new();
+    let mut directories = BTreeMap::new();
+    let mut files = BTreeMap::new();
+    let mut supplied_manifest = None;
 
     for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
             .map_err(|error| format!("Failed reading portable update entry: {error}"))?;
-        if entry.is_symlink() {
-            return Err("Portable update archive contains an unsupported symbolic link.".to_string());
+        if entry.is_symlink() || entry.enclosed_name().is_none() {
+            return Err("Portable update archive contains an unsafe entry.".to_string());
         }
-        let Some(rel_path) = entry.enclosed_name().map(PathBuf::from) else {
-            return Err("Portable update archive contains an unsafe entry path.".to_string());
+        let is_dir = entry.is_dir();
+        let raw_name = entry
+            .name()
+            .map_err(|error| format!("Invalid portable archive entry name: {error}"))?
+            .into_owned();
+        let name = raw_name
+            .strip_suffix('/')
+            .filter(|_| is_dir)
+            .unwrap_or(&raw_name);
+        let key = if name == PORTABLE_MANIFEST_FILENAME && !is_dir {
+            name.to_string()
+        } else {
+            portable_path_key(name)
+                .ok_or_else(|| format!("Unsafe or reserved portable archive path: {name}"))?
         };
-        let Some(first_component) = rel_path.components().next().and_then(|component| match component {
-            std::path::Component::Normal(part) => part.to_str(),
-            _ => None,
-        }) else {
+        if !entries.insert(key.clone()) {
+            return Err(format!("Duplicate portable archive entry: {name}"));
+        }
+        if key == PORTABLE_MANIFEST_FILENAME {
+            let mut bytes = Vec::new();
+            (&mut entry)
+                .take(MAX_PORTABLE_MANIFEST_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|error| format!("Failed to read portable archive manifest: {error}"))?;
+            if bytes.len() as u64 > MAX_PORTABLE_MANIFEST_BYTES {
+                return Err("Portable archive manifest exceeds its size limit.".to_string());
+            }
+            total_uncompressed += bytes.len() as u64;
+            if total_uncompressed > MAX_PORTABLE_UNCOMPRESSED_BYTES {
+                return Err(
+                    "Portable update archive exceeds the maximum extracted size.".to_string(),
+                );
+            }
+            supplied_manifest = Some(
+                serde_json::from_slice::<PortableManifest>(&bytes)
+                    .map_err(|error| format!("Invalid portable archive manifest: {error}"))?,
+            );
             continue;
-        };
-        if !is_safe_portable_entry_name(first_component)
-            || first_component.eq_ignore_ascii_case(PORTABLE_MANIFEST_FILENAME)
-        {
+        }
+
+        // Use a single spelling for directories, including parents implicit in
+        // a file entry, so validation has the same semantics on each host.
+        let path = Path::new(name);
+        for parent in path.ancestors().skip(if is_dir { 0 } else { 1 }) {
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            let name = parent.to_str().expect("validated ASCII path");
+            let key = name.to_ascii_lowercase();
+            if files.contains_key(&key)
+                || directories
+                    .insert(key, name.to_string())
+                    .is_some_and(|existing| existing != name)
+            {
+                return Err(format!(
+                    "Inconsistent portable archive directory spelling: {name}"
+                ));
+            }
+            fs::create_dir_all(extract_dir.join(parent))
+                .map_err(|error| format!("Failed creating portable update directory: {error}"))?;
+        }
+        if is_dir {
+            continue;
+        }
+        if directories.contains_key(&key) {
             return Err(format!(
-                "Portable update archive contains a reserved entry '{first_component}'."
+                "Portable archive path is both a file and a directory: {name}"
             ));
         }
-        top_level_entries.insert(first_component.to_string());
-
-        let dest_path = extract_dir.join(&rel_path);
-        if entry.is_dir() {
-            fs::create_dir_all(&dest_path)
-                .map_err(|error| format!("Failed creating portable update directory: {error}"))?;
-            continue;
-        }
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("Failed creating portable update directory: {error}"))?;
-        }
-        let mut out = File::create(&dest_path)
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(extract_dir.join(path))
             .map_err(|error| format!("Failed creating portable update file: {error}"))?;
+        let mut hash = Sha256::new();
         let mut buffer = [0u8; 64 * 1024];
         loop {
             let count = entry
@@ -937,208 +1047,233 @@ fn extract_portable_zip_safely(zip_path: &Path, extract_dir: &Path) -> Result<Ve
             if count == 0 {
                 break;
             }
-            total_uncompressed = total_uncompressed.saturating_add(count as u64);
+            total_uncompressed += count as u64;
             if total_uncompressed > MAX_PORTABLE_UNCOMPRESSED_BYTES {
-                return Err("Portable update archive exceeds the maximum extracted size.".to_string());
+                return Err(
+                    "Portable update archive exceeds the maximum extracted size.".to_string(),
+                );
             }
+            hash.update(&buffer[..count]);
             out.write_all(&buffer[..count])
                 .map_err(|error| format!("Failed writing portable update file: {error}"))?;
         }
         out.sync_all()
             .map_err(|error| format!("Failed flushing portable update file: {error}"))?;
+        let sha256 = sha256_hex(hash);
+        files.insert(
+            key,
+            PortableFile {
+                path: name.to_string(),
+                sha256,
+            },
+        );
     }
 
-    if !extract_dir.join("firelink.exe").is_file()
-        || !extract_dir.join(crate::storage::PORTABLE_MARKER).is_file()
-    {
+    if !files.contains_key("firelink.exe") || !files.contains_key(crate::storage::PORTABLE_MARKER) {
         return Err(
             "Portable update archive is missing required Firelink executable or portable marker."
                 .to_string(),
         );
     }
-
-    Ok(top_level_entries.into_iter().collect())
+    let files: Vec<_> = files.into_values().collect();
+    if let Some(mut manifest) = supplied_manifest {
+        manifest
+            .files
+            .sort_unstable_by_key(|file| file.path.to_ascii_lowercase());
+        if manifest.version != version || manifest.files != files {
+            return Err(
+                "Portable archive manifest does not match its version or contents.".to_string(),
+            );
+        }
+    }
+    Ok(files)
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn read_existing_portable_manifest(install_dir: &Path) -> Vec<String> {
-    let manifest_path = install_dir.join(PORTABLE_MANIFEST_FILENAME);
-    let Ok(raw) = fs::read_to_string(&manifest_path) else {
-        return Vec::new();
-    };
-    let Ok(parsed) = serde_json::from_str::<PortableManifest>(&raw) else {
-        return Vec::new();
-    };
-    parsed
-        .entries
+fn verify_and_extract_portable_zip(
+    mut zip: File,
+    sha256: &str,
+    payload: &Path,
+    version: &str,
+) -> Result<Vec<PortableFile>, String> {
+    zip.seek(SeekFrom::Start(0))
+        .map_err(|error| error.to_string())?;
+    verify_update_file(&mut zip, sha256)?;
+    zip.seek(SeekFrom::Start(0))
+        .map_err(|error| error.to_string())?;
+    extract_portable_zip_safely(zip, payload, version)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_portable_reparse_point(metadata: &fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    metadata.file_type().is_symlink()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn portable_existing_file(root: &Path, relative: &str) -> Result<Option<File>, String> {
+    let relative = Path::new(relative);
+    for component in relative
+        .ancestors()
+        .filter(|part| !part.as_os_str().is_empty())
+        .collect::<Vec<_>>()
         .into_iter()
-        .filter(|entry| is_safe_portable_entry_name(entry))
-        .collect()
+        .rev()
+    {
+        let path = root.join(component);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if !is_portable_reparse_point(&metadata) => {
+                if component == relative && metadata.is_file() {
+                    return File::open(path)
+                        .map(Some)
+                        .map_err(|error| error.to_string());
+                }
+                if component != relative && metadata.is_dir() {
+                    continue;
+                }
+                return Err(format!(
+                    "Portable update path has an unexpected type: {}",
+                    path.display()
+                ));
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "Portable update path is a link: {}",
+                    path.display()
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn write_portable_manifest(payload_dir: &Path, version: &str, entries: &[String]) -> Result<(), String> {
+fn read_existing_portable_manifest(
+    root: &Path,
+    version: &str,
+) -> Result<Vec<PortableFile>, String> {
+    let Some(file) = portable_existing_file(root, PORTABLE_MANIFEST_FILENAME)? else {
+        return Ok(Vec::new());
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_PORTABLE_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read the installed portable manifest: {error}"))?;
+    let manifest = (bytes.len() as u64 <= MAX_PORTABLE_MANIFEST_BYTES)
+        .then(|| serde_json::from_slice::<PortableManifest>(&bytes).ok())
+        .flatten();
+    Ok(manifest
+        .filter(|manifest| manifest.version == version)
+        .map_or_else(Vec::new, |manifest| manifest.files))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn prepare_portable_swap(
+    root: &Path,
+    payload: &Path,
+    original_exe: &Path,
+    old_version: &str,
+    version: &str,
+    files: Vec<PortableFile>,
+) -> Result<PortableSwap, String> {
+    let original_exe = original_exe
+        .strip_prefix(root)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or_else(|| "The running executable is outside the portable directory.".to_string())?;
+    let exe_key = portable_path_key(original_exe)
+        .ok_or_else(|| "The running executable has an unsupported name.".to_string())?;
+    let mut owned = BTreeMap::new();
+    for file in read_existing_portable_manifest(root, old_version)? {
+        if let Some(key) = portable_path_key(&file.path) {
+            owned.insert(key, file);
+        }
+    }
+
+    let mut replace = Vec::new();
+    let incoming: BTreeMap<_, _> = files
+        .iter()
+        .map(|file| (file.path.to_ascii_lowercase(), file))
+        .collect();
+    for path in incoming
+        .keys()
+        .map(String::as_str)
+        .chain(owned.keys().map(String::as_str))
+        .chain([exe_key.as_str(), PORTABLE_MANIFEST_FILENAME])
+        .collect::<BTreeSet<_>>()
+    {
+        let old_file = owned.get(path);
+        let new_file = incoming.get(path);
+        let relative = if path == exe_key {
+            original_exe
+        } else {
+            old_file
+                .or(new_file.copied())
+                .map_or(path, |file| &file.path)
+        };
+        let retired = new_file.is_none() && path != exe_key && path != PORTABLE_MANIFEST_FILENAME;
+        let existing = match portable_existing_file(root, relative) {
+            Err(_) if retired => continue,
+            result => result?,
+        };
+        let Some(file) = existing else {
+            continue;
+        };
+        if retired
+            && file
+                .metadata()
+                .is_ok_and(|metadata| metadata.len() > MAX_PORTABLE_UNCOMPRESSED_BYTES)
+        {
+            continue;
+        }
+        let sha256 = hash_update_file(file, MAX_PORTABLE_UNCOMPRESSED_BYTES)?;
+        let known = old_file.is_some_and(|file| file.sha256 == sha256)
+            || path == exe_key
+            || path == PORTABLE_MANIFEST_FILENAME
+            || path == crate::storage::PORTABLE_MARKER;
+        match new_file {
+            Some(file) if file.sha256 == sha256 => {}
+            Some(_) if !known => {
+                return Err(format!(
+                    "Portable update would overwrite an unrecognized file: {relative}"
+                ))
+            }
+            _ if !known => continue,
+            _ => {}
+        }
+        replace.push(PortableFile {
+            path: relative.to_string(),
+            sha256,
+        });
+    }
+
     let manifest = PortableManifest {
         version: version.to_string(),
-        entries: entries
-            .iter()
-            .filter(|entry| is_safe_portable_entry_name(entry))
-            .cloned()
-            .collect(),
+        files,
     };
-    let serialized = serde_json::to_vec_pretty(&manifest)
+    let encoded = serde_json::to_vec_pretty(&manifest)
         .map_err(|error| format!("Failed to serialize portable manifest: {error}"))?;
-    let mut file = File::create(payload_dir.join(PORTABLE_MANIFEST_FILENAME))
-        .map_err(|error| format!("Failed to write portable manifest: {error}"))?;
-    file.write_all(&serialized)
-        .map_err(|error| format!("Failed to write portable manifest: {error}"))?;
-    file.sync_all()
-        .map_err(|error| format!("Failed to flush portable manifest: {error}"))
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn compute_portable_swap_plan(
-    existing_manifest: &[String],
-    new_entries: &[String],
-) -> (Vec<String>, Vec<String>) {
-    let mut replace_set = BTreeSet::new();
-    let mut install_set = BTreeSet::new();
-
-    for entry in existing_manifest {
-        if is_safe_portable_entry_name(entry) {
-            replace_set.insert(entry.clone());
-        }
+    if encoded.len() as u64 > MAX_PORTABLE_MANIFEST_BYTES {
+        return Err("Portable update manifest exceeds its size limit.".to_string());
     }
-    for entry in new_entries {
-        if is_safe_portable_entry_name(entry) {
-            replace_set.insert(entry.clone());
-            install_set.insert(entry.clone());
-        }
-    }
-    replace_set.insert(PORTABLE_MANIFEST_FILENAME.to_string());
-    install_set.insert(PORTABLE_MANIFEST_FILENAME.to_string());
-
-    (
-        replace_set.into_iter().collect(),
-        install_set.into_iter().collect(),
-    )
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn escape_powershell_single_quoted(value: &str) -> String {
-    value.replace('\'', "''")
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn build_portable_swap_script(
-    pid: u32,
-    install_dir: &Path,
-    stage_dir: &Path,
-    payload_dir: &Path,
-    backup_dir: &Path,
-    entries_to_replace: &[String],
-    entries_to_install: &[String],
-) -> String {
-    let format_ps_array = |items: &[String]| -> String {
-        if items.is_empty() {
-            return "@()".to_string();
-        }
-        let joined = items
-            .iter()
-            .map(|item| format!("'{}'", escape_powershell_single_quoted(item)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("@({joined})")
-    };
-
-    let install_dir_ps = escape_powershell_single_quoted(&install_dir.to_string_lossy());
-    let stage_dir_ps = escape_powershell_single_quoted(&stage_dir.to_string_lossy());
-    let payload_dir_ps = escape_powershell_single_quoted(&payload_dir.to_string_lossy());
-    let backup_dir_ps = escape_powershell_single_quoted(&backup_dir.to_string_lossy());
-    let replace_arr = format_ps_array(entries_to_replace);
-    let install_arr = format_ps_array(entries_to_install);
-
-    format!(
-        r#"$ErrorActionPreference = 'Stop'
-$targetPid = {pid}
-$installDir = '{install_dir_ps}'
-$stageDir = '{stage_dir_ps}'
-$payloadDir = '{payload_dir_ps}'
-$backupDir = '{backup_dir_ps}'
-$entriesToReplace = {replace_arr}
-$entriesToInstall = {install_arr}
-
-$exited = $false
-for ($i = 0; $i -lt 240; $i++) {{
-    $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
-    if (-not $proc -or $proc.ProcessName -ne 'firelink') {{
-        $exited = $true
-        break
-    }}
-    Start-Sleep -Milliseconds 250
-}}
-if (-not $exited) {{
-    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-    exit 1
-}}
-
-function Move-WithRetry([string]$src, [string]$dst) {{
-    for ($attempt = 0; $attempt -lt 20; $attempt++) {{
-        try {{
-            Move-Item -LiteralPath $src -Destination $dst -Force
-            return
-        }} catch {{
-            if ($attempt -eq 19) {{ throw }}
-            Start-Sleep -Milliseconds 250
-        }}
-    }}
-}}
-
-New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
-$backedUp = @()
-$installed = @()
-
-try {{
-    foreach ($name in $entriesToReplace) {{
-        $existingPath = Join-Path $installDir $name
-        if (Test-Path -LiteralPath $existingPath) {{
-            Move-WithRetry $existingPath (Join-Path $backupDir $name)
-            $backedUp += $name
-        }}
-    }}
-    foreach ($name in $entriesToInstall) {{
-        $stagedPath = Join-Path $payloadDir $name
-        Move-WithRetry $stagedPath (Join-Path $installDir $name)
-        $installed += $name
-    }}
-}} catch {{
-    foreach ($name in $installed) {{
-        $installedPath = Join-Path $installDir $name
-        if (Test-Path -LiteralPath $installedPath) {{
-            Remove-Item -LiteralPath $installedPath -Recurse -Force -ErrorAction SilentlyContinue
-        }}
-    }}
-    foreach ($name in $backedUp) {{
-        $backupPath = Join-Path $backupDir $name
-        if (Test-Path -LiteralPath $backupPath) {{
-            Move-Item -LiteralPath $backupPath -Destination (Join-Path $installDir $name) -Force -ErrorAction SilentlyContinue
-        }}
-    }}
-    Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-    $exePath = Join-Path $installDir 'firelink.exe'
-    if (Test-Path -LiteralPath $exePath) {{
-        Start-Process -FilePath $exePath -WorkingDirectory $installDir -ErrorAction SilentlyContinue
-    }}
-    exit 1
-}}
-
-Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
-$newExe = Join-Path $installDir 'firelink.exe'
-Start-Process -FilePath $newExe -WorkingDirectory $installDir
-Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-"#
-    )
+    let mut file = File::create(payload.join(PORTABLE_MANIFEST_FILENAME))
+        .map_err(|error| format!("Failed to write portable manifest: {error}"))?;
+    file.write_all(&encoded)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("Failed to flush portable manifest: {error}"))?;
+    let mut install = manifest.files;
+    install.push(PortableFile {
+        path: PORTABLE_MANIFEST_FILENAME.to_string(),
+        sha256: sha256_hex(Sha256::new_with_prefix(encoded)),
+    });
+    Ok(PortableSwap { replace, install })
 }
 
 #[cfg(target_os = "windows")]
@@ -1146,43 +1281,92 @@ fn spawn_portable_swap_helper(
     install_dir: &Path,
     stage_dir: &Path,
     payload_dir: &Path,
-    entries_to_replace: &[String],
-    entries_to_install: &[String],
+    original_exe: &Path,
+    swap: PortableSwap,
 ) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-
-    let backup_dir = install_dir.join(format!(".firelink-update-backup-{}", uuid::Uuid::new_v4()));
-    let script_path = stage_dir.join("apply-portable-update.ps1");
-    let script = build_portable_swap_script(
-        std::process::id(),
+    launch_portable_swap_helper(
         install_dir,
         stage_dir,
         payload_dir,
-        &backup_dir,
-        entries_to_replace,
-        entries_to_install,
-    );
-    fs::write(&script_path, script.as_bytes())
+        original_exe,
+        swap,
+        std::process::id(),
+    )
+    .map(drop)
+}
+
+#[cfg(target_os = "windows")]
+fn launch_portable_swap_helper(
+    install_dir: &Path,
+    stage_dir: &Path,
+    payload_dir: &Path,
+    original_exe: &Path,
+    swap: PortableSwap,
+    parent_pid: u32,
+) -> Result<std::process::Child, String> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| "Could not locate Windows PowerShell.".to_string())?;
+    let powershell = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let plan_path = stage_dir.join("plan.json");
+    let ready = stage_dir.join("ready");
+    let script_path = stage_dir.join("apply-portable-update.ps1");
+    let plan = serde_json::json!({
+        "parentPid": parent_pid,
+        "installDir": install_dir,
+        "stageDir": stage_dir,
+        "payloadDir": payload_dir,
+        "originalExe": original_exe,
+        "swap": swap,
+    });
+    fs::write(
+        &plan_path,
+        serde_json::to_vec(&plan).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| format!("Failed to write portable update plan: {error}"))?;
+    let mut script = b"\xef\xbb\xbf".to_vec();
+    script.extend_from_slice(include_bytes!("portable_swap.ps1"));
+    fs::write(&script_path, script)
         .map_err(|error| format!("Failed to write portable update script: {error}"))?;
 
-    std::process::Command::new("powershell.exe")
+    let mut child = std::process::Command::new(powershell)
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
-            "-WindowStyle",
-            "Hidden",
             "-File",
         ])
         .arg(&script_path)
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .arg(&plan_path)
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|error| format!("Failed to launch portable update helper: {error}"))?;
-    Ok(())
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if child
+            .try_wait()
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err(
+                "Portable update helper exited before acknowledging the update.".to_string(),
+            );
+        }
+        if ready.is_file() {
+            return Ok(child);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Portable update helper did not acknowledge the update.".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[tauri::command]
@@ -1248,9 +1432,9 @@ pub async fn install_app_update(
                     _operation: operation,
                 }),
             );
-            completion
-                .await
-                .map_err(|_| "Firelink could not safely finish shutdown for the update.".to_string())?
+            completion.await.map_err(|_| {
+                "Firelink could not safely finish shutdown for the update.".to_string()
+            })?
         }
         #[cfg(target_os = "windows")]
         UpdateInstallCapability::PortableAutoUpdate => {
@@ -1273,7 +1457,7 @@ pub async fn install_app_update(
                 .tempdir_in(&install_dir)
                 .map_err(|error| format!("Failed to create portable staging folder: {error}"))?;
             let zip_path = stage_temp.path().join(&file_name);
-            download_verified_release_asset(
+            let (sha256, zip) = download_verified_release_asset(
                 &app_handle,
                 &clean_version,
                 &file_name,
@@ -1287,16 +1471,28 @@ pub async fn install_app_update(
             let install_dir_for_extract = install_dir.clone();
             let payload_dir_for_extract = payload_dir.clone();
             let version_for_manifest = clean_version.clone();
-            let (entries_to_replace, entries_to_install) = tokio::task::spawn_blocking(move || {
-                let new_entries = extract_portable_zip_safely(&zip_path, &payload_dir_for_extract)?;
-                write_portable_manifest(&payload_dir_for_extract, &version_for_manifest, &new_entries)?;
-                let existing_manifest = read_existing_portable_manifest(&install_dir_for_extract);
-                let _ = fs::remove_file(&zip_path);
-                Ok::<_, String>(compute_portable_swap_plan(&existing_manifest, &new_entries))
+            let old_version = app_handle.package_info().version.to_string();
+            let original_exe = exe_path.clone();
+            let swap = tokio::task::spawn_blocking(move || {
+                let files = verify_and_extract_portable_zip(
+                    zip,
+                    &sha256,
+                    &payload_dir_for_extract,
+                    &version_for_manifest,
+                )?;
+                prepare_portable_swap(
+                    &install_dir_for_extract,
+                    &payload_dir_for_extract,
+                    &original_exe,
+                    &old_version,
+                    &version_for_manifest,
+                    files,
+                )
             })
             .await
             .map_err(|error| format!("Portable update extraction failed: {error}"))??;
 
+            let _ = fs::remove_file(zip_path);
             let stage_dir = PortableStageDir::new(stage_temp.keep());
             let (result, completion) = tokio::sync::oneshot::channel();
             crate::request_app_shutdown(
@@ -1307,17 +1503,17 @@ pub async fn install_app_update(
                         install_dir,
                         stage_dir,
                         payload_dir,
-                        entries_to_replace,
-                        entries_to_install,
+                        original_exe: exe_path,
+                        swap,
                     }),
                     restart_after_apply: false,
                     result,
                     _operation: operation,
                 }),
             );
-            completion
-                .await
-                .map_err(|_| "Firelink could not safely finish shutdown for the update.".to_string())?
+            completion.await.map_err(|_| {
+                "Firelink could not safely finish shutdown for the update.".to_string()
+            })?
         }
         _ => Err("In-app update installation is not supported for this installation.".to_string()),
     }
@@ -1364,7 +1560,7 @@ pub async fn download_package_update(
         .tempdir_in(dest_dir)
         .map_err(|error| format!("Failed to create an update download folder: {error}"))?;
     let path = download.path().join(&file_name);
-    let sha256 = download_verified_release_asset(
+    let (sha256, _) = download_verified_release_asset(
         &app_handle,
         &clean_version,
         &file_name,
@@ -1457,11 +1653,23 @@ fn verify_saved_package(path: &Path, expected: &str) -> Result<(), String> {
     if !metadata.is_file() || metadata.len() > MAX_UPDATE_BYTES {
         return Err("Downloaded update package has been replaced.".to_string());
     }
-    let mut file = File::open(path)
+    let file = File::open(path)
         .map_err(|error| format!("Failed to open the downloaded update package: {error}"))?;
+    verify_update_file(file, expected)
+}
+
+fn verify_update_file(file: impl Read, expected: &str) -> Result<(), String> {
+    if hash_update_file(file, MAX_UPDATE_BYTES)? != expected {
+        return Err("Downloaded update package has changed. Download it again.".to_string());
+    }
+    Ok(())
+}
+
+fn hash_update_file(file: impl Read, limit: u64) -> Result<String, String> {
     let mut hash = Sha256::new();
-    let mut reader = (&mut file).take(MAX_UPDATE_BYTES + 1);
+    let mut reader = file.take(limit + 1);
     let mut buffer = [0; 64 * 1024];
+    let mut total = 0;
     loop {
         let count = reader
             .read(&mut buffer)
@@ -1469,12 +1677,13 @@ fn verify_saved_package(path: &Path, expected: &str) -> Result<(), String> {
         if count == 0 {
             break;
         }
+        total += count as u64;
         hash.update(&buffer[..count]);
     }
-    if sha256_hex(hash) != expected {
-        return Err("Downloaded update package has changed. Download it again.".to_string());
+    if total > limit {
+        return Err("Update file exceeds its size limit.".to_string());
     }
-    Ok(())
+    Ok(sha256_hex(hash))
 }
 
 fn sha256_hex(hash: Sha256) -> String {
@@ -1689,108 +1898,359 @@ mod tests {
         writer.finish().expect("finish zip");
     }
 
-    #[test]
-    fn portable_zip_extraction_validates_entries_and_rejects_reserved_or_traversal_paths() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let valid_zip = dir.path().join("valid.zip");
-        write_test_zip(
-            &valid_zip,
-            &[
-                ("firelink.exe", b"exe-bytes"),
-                ("portable.flag", b"portable"),
-                ("binaries/aria2c.exe", b"aria2"),
-            ],
-        );
-        let extract_valid = dir.path().join("valid_out");
-        let top_level = extract_portable_zip_safely(&valid_zip, &extract_valid).expect("valid zip");
-        assert_eq!(
-            top_level,
-            vec!["binaries".to_string(), "firelink.exe".to_string(), "portable.flag".to_string()]
-        );
-
-        let traversal_zip = dir.path().join("traversal.zip");
-        write_test_zip(
-            &traversal_zip,
-            &[
-                ("../evil.txt", b"bad"),
-                ("firelink.exe", b"exe"),
-                ("portable.flag", b"portable"),
-            ],
-        );
-        assert!(extract_portable_zip_safely(&traversal_zip, &dir.path().join("t_out")).is_err());
-
-        let data_zip = dir.path().join("data.zip");
-        write_test_zip(
-            &data_zip,
-            &[
-                ("data/firelink.db", b"overwrite"),
-                ("firelink.exe", b"exe"),
-                ("portable.flag", b"portable"),
-            ],
-        );
-        assert!(extract_portable_zip_safely(&data_zip, &dir.path().join("d_out")).is_err());
-
-        let missing_marker_zip = dir.path().join("missing_marker.zip");
-        write_test_zip(&missing_marker_zip, &[("firelink.exe", b"exe")]);
-        assert!(extract_portable_zip_safely(&missing_marker_zip, &dir.path().join("m_out")).is_err());
+    fn portable_fixture_file(path: &str, data: &[u8]) -> PortableFile {
+        PortableFile {
+            path: path.to_string(),
+            sha256: sha256_hex(Sha256::new_with_prefix(data)),
+        }
     }
 
     #[test]
-    fn portable_swap_plan_is_manifest_scoped_and_excludes_data_and_unrelated_files() {
-        let existing = vec![
-            "old-dll.dll".to_string(),
-            "data".to_string(),
-            "../escape".to_string(),
-            "firelink.exe".to_string(),
-        ];
-        let new_entries = vec![
-            "binaries".to_string(),
-            "firelink.exe".to_string(),
-            "portable.flag".to_string(),
-        ];
-        let (to_replace, to_install) = compute_portable_swap_plan(&existing, &new_entries);
+    fn portable_zip_validates_windows_paths_and_file_level_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("portable.zip");
+        let extract = |dest: &str| {
+            extract_portable_zip_safely(
+                File::open(&archive).unwrap(),
+                &dir.path().join(dest),
+                "1.6.0",
+            )
+        };
+        let required: [(&str, &[u8]); 2] =
+            [("firelink.exe", b"exe"), ("portable.flag", b"portable")];
+        let mut entries = required.to_vec();
+        entries.push(("Binaries/Aria2c.exe", b"aria2"));
+        write_test_zip(&archive, &entries);
         assert_eq!(
-            to_replace,
+            extract("valid").unwrap(),
             vec![
-                ".firelink-portable-manifest.json".to_string(),
-                "binaries".to_string(),
-                "firelink.exe".to_string(),
-                "old-dll.dll".to_string(),
-                "portable.flag".to_string(),
+                portable_fixture_file("Binaries/Aria2c.exe", b"aria2"),
+                portable_fixture_file("firelink.exe", b"exe"),
+                portable_fixture_file("portable.flag", b"portable"),
+            ]
+        );
+        for (i, path) in [
+            "../escape",
+            "tools/../data/save.db",
+            "data./save.db",
+            "data/save.db",
+            "tools/COM1.log",
+            "tools/file:alternate",
+            "tools/FILE~1.DLL",
+            ".firelink-update-stage-copy/payload",
+            "Firelink.EXE",
+            "tools/file ",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut entries = required.to_vec();
+            entries.push((path, b"unexpected"));
+            write_test_zip(&archive, &entries);
+            assert!(extract(&format!("invalid-{i}")).is_err(), "{path}");
+        }
+        write_test_zip(&archive, &[("firelink.exe", b"exe")]);
+        assert!(extract("missing-marker").is_err());
+
+        let manifest = PortableManifest {
+            version: "1.6.0".into(),
+            files: required
+                .iter()
+                .map(|(path, data)| portable_fixture_file(path, data))
+                .collect(),
+        };
+        let encoded = serde_json::to_vec(&manifest).unwrap();
+        let mut entries = required.to_vec();
+        entries.push((PORTABLE_MANIFEST_FILENAME, &encoded));
+        write_test_zip(&archive, &entries);
+        assert!(extract("matching-manifest").is_ok());
+        assert!(extract_portable_zip_safely(
+            File::open(&archive).unwrap(),
+            &dir.path().join("wrong-version"),
+            "1.6.1"
+        )
+        .is_err());
+        entries[0] = ("firelink.exe", b"changed");
+        write_test_zip(&archive, &entries);
+        assert!(extract("mismatched-manifest").is_err());
+    }
+
+    #[test]
+    fn portable_swap_plans_only_proven_files_and_migrates_a_legacy_install() {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("install");
+        let payload = root.path().join("payload");
+        fs::create_dir_all(install.join("binaries")).unwrap();
+        fs::create_dir_all(install.join("data")).unwrap();
+        fs::create_dir(&payload).unwrap();
+        let exe = install.join("custom Firelink.exe");
+        fs::write(&exe, b"old").unwrap();
+        fs::write(install.join("portable.flag"), b"portable").unwrap();
+        fs::write(install.join("binaries/engine.exe"), b"engine").unwrap();
+        fs::write(install.join("binaries/user-file"), b"keep").unwrap();
+        fs::write(install.join("data/firelink.db"), b"keep").unwrap();
+        let files = || {
+            vec![
+                portable_fixture_file("binaries/engine.exe", b"engine"),
+                portable_fixture_file("firelink.exe", b"new"),
+                portable_fixture_file("portable.flag", b"portable"),
+            ]
+        };
+        let swap =
+            prepare_portable_swap(&install, &payload, &exe, "1.5.3", "1.6.0", files()).unwrap();
+        let replace: Vec<_> = swap.replace.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(
+            replace,
+            [
+                "binaries/engine.exe",
+                "custom Firelink.exe",
+                "portable.flag"
             ]
         );
         assert_eq!(
-            to_install,
+            read_existing_portable_manifest(&payload, "1.6.0").unwrap(),
+            files()
+        );
+
+        fs::write(install.join("binaries/engine.exe"), b"unrecognized").unwrap();
+        assert!(
+            prepare_portable_swap(&install, &payload, &exe, "1.5.3", "1.6.0", files())
+                .err()
+                .unwrap()
+                .contains("unrecognized file")
+        );
+        assert_eq!(
+            fs::read(install.join("binaries/user-file")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(fs::read(install.join("data/firelink.db")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn portable_swap_uses_installed_hashes_for_changed_and_retired_files() {
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("install");
+        let payload = root.path().join("payload");
+        fs::create_dir_all(install.join("binaries")).unwrap();
+        fs::create_dir(&payload).unwrap();
+        for (path, bytes) in [
+            ("firelink.exe", b"old".as_slice()),
+            ("binaries/engine.exe", b"old engine"),
+            ("binaries/retired.dll", b"old library"),
+            ("binaries/custom.dll", b"modified"),
+        ] {
+            fs::write(install.join(path), bytes).unwrap();
+        }
+        let manifest = PortableManifest {
+            version: "1.5.3".into(),
+            files: vec![
+                portable_fixture_file("binaries/engine.exe", b"old engine"),
+                portable_fixture_file("binaries/retired.dll", b"old library"),
+                portable_fixture_file("binaries/custom.dll", b"original"),
+            ],
+        };
+        fs::write(
+            install.join(PORTABLE_MANIFEST_FILENAME),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let swap = prepare_portable_swap(
+            &install,
+            &payload,
+            &install.join("firelink.exe"),
+            "1.5.3",
+            "1.6.0",
             vec![
-                ".firelink-portable-manifest.json".to_string(),
-                "binaries".to_string(),
-                "firelink.exe".to_string(),
-                "portable.flag".to_string(),
+                portable_fixture_file("binaries/engine.exe", b"new engine"),
+                portable_fixture_file("firelink.exe", b"new"),
+            ],
+        )
+        .unwrap();
+        let replace: Vec<_> = swap.replace.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(
+            replace,
+            [
+                PORTABLE_MANIFEST_FILENAME,
+                "binaries/engine.exe",
+                "binaries/retired.dll",
+                "firelink.exe"
             ]
         );
-        assert!(!to_replace.iter().any(|item| item.eq_ignore_ascii_case("data")));
-        assert!(!to_replace.iter().any(|item| item.contains("..")));
+    }
 
-        let manifest_dir = tempfile::tempdir().expect("tempdir");
-        write_portable_manifest(manifest_dir.path(), "1.6.0", &new_entries).expect("write manifest");
-        assert_eq!(read_existing_portable_manifest(manifest_dir.path()), new_entries);
-
-        let script = build_portable_swap_script(
-            4242,
-            Path::new(r"C:\Users\O'Connor\Firelink"),
-            Path::new(r"C:\Users\O'Connor\Firelink\.firelink-update-stage-1"),
-            Path::new(r"C:\Users\O'Connor\Firelink\.firelink-update-stage-1\payload"),
-            Path::new(r"C:\Users\O'Connor\Firelink\.firelink-update-backup-4242"),
-            &to_replace,
-            &to_install,
+    #[test]
+    fn portable_release_archive_uses_the_client_validator() {
+        let Some(path) = std::env::var_os("FIRELINK_RELEASE_PORTABLE_ZIP") else {
+            return;
+        };
+        let version = std::env::var("FIRELINK_RELEASE_PORTABLE_VERSION").expect("release version");
+        let directory = tempfile::tempdir().unwrap();
+        let mut archive = zip::ZipArchive::new(File::open(&path).expect("open final portable ZIP"))
+            .expect("read final portable ZIP");
+        assert!(
+            archive.by_name(PORTABLE_MANIFEST_FILENAME).is_ok(),
+            "release ZIP must seed the installed file manifest"
         );
-        assert!(script.contains("C:\\Users\\O''Connor\\Firelink"));
-        assert!(script.contains("$targetPid = 4242"));
-        assert!(script.contains("$proc.ProcessName -ne 'firelink'"));
-        assert!(script.contains("old-dll.dll"));
-        assert!(script.contains("catch {"));
-        assert!(script.contains("Start-Process -FilePath $newExe"));
-        assert!(!script.contains("Get-ChildItem $installDir"));
+        let files = extract_portable_zip_safely(
+            File::open(path).expect("open final portable ZIP"),
+            &directory.path().join("payload"),
+            &version,
+        )
+        .expect("validate final portable ZIP with the client extractor");
+        assert!(!files.is_empty());
+    }
+
+    #[test]
+    fn portable_zip_extracts_the_verified_handle_after_its_path_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path().join("portable.zip");
+        write_test_zip(
+            &archive,
+            &[("firelink.exe", b"exe"), ("portable.flag", b"portable")],
+        );
+        let file = File::open(&archive).unwrap();
+        let sha256 = hash_update_file(File::open(&archive).unwrap(), MAX_UPDATE_BYTES).unwrap();
+        fs::rename(&archive, directory.path().join("original.zip")).unwrap();
+        fs::write(&archive, b"replacement").unwrap();
+        let payload = directory.path().join("payload");
+        verify_and_extract_portable_zip(file, &sha256, &payload, "1.6.0").unwrap();
+        assert_eq!(fs::read(payload.join("firelink.exe")).unwrap(), b"exe");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn portable_powershell_commits_and_rolls_back_with_literal_unicode_paths() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let runtime = system32.join("where.exe");
+        for install_succeeds in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("Firelink [test] ‘中文’ O'Connor");
+            let stage = root.join(".firelink-update-stage-test");
+            let payload = stage.join("payload");
+            let exe = root.join("firelink.exe");
+            fs::create_dir_all(payload.join("binaries")).unwrap();
+            fs::create_dir_all(root.join("binaries")).unwrap();
+            fs::create_dir(root.join("data")).unwrap();
+            fs::copy(&runtime, &exe).unwrap();
+            fs::write(root.join("binaries/engine.dll"), b"old engine").unwrap();
+            fs::write(root.join("binaries/unrelated.txt"), b"keep").unwrap();
+            fs::write(root.join("data/firelink.db"), b"database").unwrap();
+            fs::write(payload.join("binaries/engine.dll"), b"new engine").unwrap();
+            let mut install = vec![portable_fixture_file("binaries/engine.dll", b"new engine")];
+            if install_succeeds {
+                fs::copy(&runtime, payload.join("firelink.exe")).unwrap();
+                install.push(portable_fixture_file(
+                    "firelink.exe",
+                    &fs::read(&runtime).unwrap(),
+                ));
+            }
+            let swap = PortableSwap {
+                replace: vec![
+                    portable_fixture_file("firelink.exe", &fs::read(&exe).unwrap()),
+                    portable_fixture_file("binaries/engine.dll", b"old engine"),
+                ],
+                install,
+            };
+            let mut parent = Command::new(system32.join("ping.exe"))
+                .args(["-n", "25", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .unwrap();
+            let helper =
+                launch_portable_swap_helper(&root, &stage, &payload, &exe, swap, parent.id());
+            assert!(root.join("firelink.exe").is_file());
+            parent.kill().unwrap();
+            parent.wait().unwrap();
+            let status = helper.unwrap().wait().unwrap();
+            assert_eq!(status.success(), install_succeeds);
+            assert!(exe.is_file());
+            assert!(!stage.exists());
+            let expected: &[u8] = if install_succeeds {
+                b"new engine"
+            } else {
+                b"old engine"
+            };
+            assert_eq!(
+                fs::read(root.join("binaries/engine.dll")).unwrap(),
+                expected
+            );
+            assert_eq!(
+                fs::read(root.join("binaries/unrelated.txt")).unwrap(),
+                b"keep"
+            );
+            assert_eq!(
+                fs::read(root.join("data/firelink.db")).unwrap(),
+                b"database"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn portable_powershell_preserves_backup_if_a_locked_file_blocks_restore() {
+        use std::os::windows::{fs::OpenOptionsExt, process::CommandExt};
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let stage = root.join(".firelink-update-stage-test");
+        let payload = stage.join("payload");
+        fs::create_dir_all(&payload).unwrap();
+        let exe = root.join("firelink.exe");
+        let engine = root.join("engine.dll");
+        fs::write(&engine, b"old engine").unwrap();
+        fs::write(payload.join("engine.dll"), b"new engine").unwrap();
+        fs::write(payload.join("locked.dll"), b"locked staging file").unwrap();
+        let hold_staged_file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(payload.join("locked.dll"))
+            .unwrap();
+        let swap = PortableSwap {
+            replace: vec![portable_fixture_file("engine.dll", b"old engine")],
+            install: vec![
+                portable_fixture_file("engine.dll", b"new engine"),
+                portable_fixture_file("locked.dll", b"locked staging file"),
+            ],
+        };
+        let mut parent = Command::new(system32.join("ping.exe"))
+            .args(["-n", "25", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let helper = launch_portable_swap_helper(root, &stage, &payload, &exe, swap, parent.id());
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        let mut helper = helper.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let hold_installed_file = loop {
+            if fs::read(&engine).is_ok_and(|bytes| bytes == b"new engine") {
+                break fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(&engine)
+                    .unwrap();
+            }
+            assert!(
+                Instant::now() < deadline && helper.try_wait().unwrap().is_none(),
+                "the helper exited or timed out before installing the engine"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!helper.wait().unwrap().success());
+        assert_eq!(
+            fs::read(stage.join("backup/engine.dll")).unwrap(),
+            b"old engine"
+        );
+        assert!(stage.join("failure.txt").is_file());
+        drop((hold_staged_file, hold_installed_file));
     }
 
     #[test]

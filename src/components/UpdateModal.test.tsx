@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
     status: { type: 'idle' } as ManualUpdateStatus,
     isChecking: false,
     isModalOpen: false,
+    isOpeningPackage: false,
+    packageActionError: null as string | null,
     lastUpdate: null as AvailableReleaseUpdate | null,
     openModal: vi.fn(),
     closeModal: vi.fn(),
@@ -116,6 +118,8 @@ describe('UpdateModal', () => {
     mocks.updateState.status = { type: 'idle' };
     mocks.updateState.isChecking = false;
     mocks.updateState.isModalOpen = false;
+    mocks.updateState.isOpeningPackage = false;
+    mocks.updateState.packageActionError = null;
     mocks.updateState.lastUpdate = null;
   });
 
@@ -194,5 +198,14 @@ describe('UpdateModal', () => {
     expect(markup).toContain('Firelink_1.6.0_Linux-x64.deb');
     expect(markup).toContain(enCatalog.settings.about.installPackage);
     expect(markup).toContain(enCatalog.settings.about.showInFolder);
+
+    mocks.updateState.isOpeningPackage = true;
+    mocks.updateState.packageActionError = 'SQLite backup failed';
+    const retryMarkup = renderToStaticMarkup(<UpdateModal appVersion="1.5.3" />);
+    expect(retryMarkup).toContain('role="alert"');
+    expect(retryMarkup).toContain('SQLite backup failed');
+    expect(retryMarkup).toContain(enCatalog.settings.about.installPackage);
+    expect(retryMarkup).toContain(enCatalog.settings.about.showInFolder);
+    expect(retryMarkup.match(/<button[^>]+disabled=""/g)).toHaveLength(4);
   });
 });

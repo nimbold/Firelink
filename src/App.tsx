@@ -797,13 +797,22 @@ function App() {
         return;
       }
       let succeeded = false;
+      const isCurrentExit = () => active && activeExitRequestId === event.payload.requestId;
       try {
-        await Promise.race([
-          waitForDownloadLifecycleWork(),
-          new Promise<void>(resolve => setTimeout(resolve, 1500))
-        ]);
+        const lifecycleWork = waitForDownloadLifecycleWork();
+        if (event.payload.isUpdate) {
+          await lifecycleWork;
+        } else {
+          await Promise.race([
+            lifecycleWork,
+            new Promise<void>(resolve => setTimeout(resolve, 1500))
+          ]);
+        }
+        if (!isCurrentExit()) return;
         await flushSettingsPersistence();
+        if (!isCurrentExit()) return;
         await flushDownloadPersistence();
+        if (!isCurrentExit()) return;
         disposePersistence?.();
         disposePersistence = null;
         exitPersistenceDisposed = true;
@@ -813,6 +822,7 @@ function App() {
         // active until process exit and retain that recovery snapshot.
         console.error('Failed to persist final downloader state before exit:', error);
       }
+      if (!isCurrentExit()) return;
       try {
         await invoke('ack_frontend_exit_finalization', {
           requestId: event.payload.requestId,
