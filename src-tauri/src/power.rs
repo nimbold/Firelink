@@ -85,7 +85,21 @@ impl PowerManager {
     /// assertions in the test process or during partial initialization.
     pub fn activate(&self) -> Result<(), String> {
         self.state.runtime_enabled.store(true, Ordering::Release);
+        if self.state.active_transfers.load(Ordering::Acquire) == 0 {
+            return self.enqueue_reconcile();
+        }
         self.reconcile()
+    }
+
+    pub fn shutdown(&self) {
+        self.state.runtime_enabled.store(false, Ordering::Release);
+        self.state.active_transfers.store(0, Ordering::Release);
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        drop(worker);
     }
 
     pub fn set_preferences(
@@ -129,6 +143,10 @@ impl PowerManager {
 
     pub fn active_transfer_count(&self) -> usize {
         self.state.active_transfers.load(Ordering::Acquire)
+    }
+
+    pub fn sync_reconcile(&self) -> Result<(), String> {
+        self.reconcile()
     }
 
     fn reconcile(&self) -> Result<(), String> {

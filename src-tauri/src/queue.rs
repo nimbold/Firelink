@@ -160,8 +160,10 @@ pub fn normalize_torrent_file_allocation(value: Option<&str>) -> Result<String, 
     match value.map(str::trim).filter(|value| !value.is_empty()) {
         None => Ok("prealloc".to_string()),
         Some("prealloc") => Ok("prealloc".to_string()),
+        Some("falloc") => Ok("falloc".to_string()),
+        Some("trunc") => Ok("trunc".to_string()),
         Some("none") => Ok("none".to_string()),
-        Some(_) => Err("Torrent file allocation must be prealloc or none".to_string()),
+        Some(_) => Err("Torrent file allocation must be prealloc, falloc, trunc, or none".to_string()),
     }
 }
 
@@ -1878,7 +1880,14 @@ impl<R: tauri::Runtime> QueueManager<R> {
             {
                 return None;
             }
-            notified.await;
+            if let Some(delay) = self.next_queue_dispatch_hold_delay().await {
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            } else {
+                notified.await;
+            }
         }
     }
 
@@ -2941,7 +2950,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
         drop(holds);
         drop(_admission_gate);
         if removed {
-            self.notify.notify_one();
+            self.notify.notify_waiters();
         }
         removed
     }
@@ -4338,7 +4347,14 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 drop(permit);
                 return None;
             }
-            notified.await;
+            if let Some(delay) = self.next_queue_dispatch_hold_delay().await {
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            } else {
+                notified.await;
+            }
         }
     }
 
@@ -4368,6 +4384,9 @@ impl<R: tauri::Runtime> QueueManager<R> {
         if self.aria2_shutdown_requested()
             || self.system_action_pending.load(Ordering::Acquire)
         {
+            return None;
+        }
+        if self.active_queue_dispatch_holds().await.contains(queue_id) {
             return None;
         }
         let mut ownership = self.queue_permit_ownership.lock().await;
@@ -4876,7 +4895,14 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 }
                 return false;
             }
-            notified.await;
+            if let Some(delay) = self.next_queue_dispatch_hold_delay().await {
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            } else {
+                notified.await;
+            }
         }
     }
 
@@ -5377,7 +5403,14 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 return true;
             }
             drop(admission_gate);
-            notified.await;
+            if let Some(delay) = self.next_queue_dispatch_hold_delay().await {
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            } else {
+                notified.await;
+            }
         }
     }
 
@@ -6997,7 +7030,14 @@ impl<R: tauri::Runtime> QueueManager<R> {
             {
                 return;
             }
-            notified.await;
+            if let Some(delay) = self.next_queue_dispatch_hold_delay().await {
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            } else {
+                notified.await;
+            }
         }
     }
 
@@ -7201,12 +7241,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
 
         let payload = self.aria2_payloads.lock().await.get(id).cloned();
         let recreation = if let Some(payload) = payload.as_ref() {
-            let lifecycle_generation = self
-                .registered_lifecycle_generation(id)
-                .await
-                .unwrap_or_default();
-            self.begin_aria2_allocation(id, observed_epoch, lifecycle_generation, payload)
-                .await;
             match self.spawner.recreate_uri(id, gid, payload).await {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -7255,19 +7289,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
             // remains scoped to this control epoch.
             self.clear_aria2_allocation_for_epoch(id, observed_epoch)
                 .await;
-            if let Some(payload) = payload.as_ref() {
-                let lifecycle_generation = self
-                    .registered_lifecycle_generation(id)
-                    .await
-                    .unwrap_or_default();
-                self.begin_aria2_allocation(
-                    id,
-                    observed_epoch,
-                    lifecycle_generation,
-                    payload,
-                )
-                .await;
-            }
             let buffered_outcome = self.remember_gid(id.to_string(), new_gid.clone()).await;
             if buffered_outcome.is_none() {
                 let lifecycle_generation = self
@@ -8251,7 +8272,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             self.forget_pending_order_ordinal(&id, generation).await;
         }
         if removed {
-            self.notify.notify_one();
+            self.notify.notify_waiters();
         }
         removed
     }
@@ -10644,6 +10665,11 @@ impl SidecarSpawner for ProductionSpawner {
             };
         if should_apply_aria2_connection_options(payload) {
             apply_aria2_connection_options(&mut options, transfer_connections);
+            if crate::aria2_dynamic_split_supported(&self.app_handle) {
+                options.insert("piece-length".to_string(), serde_json::json!("256K"));
+                options.insert("min-split-size".to_string(), serde_json::json!("256K"));
+                options.insert("allow-piece-length-change".to_string(), serde_json::json!("true"));
+            }
         }
         apply_aria2_normal_reliability_options(&mut options, payload, transfer_uris.len())?;
         apply_aria2_follow_options(&mut options, payload);

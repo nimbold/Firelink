@@ -204,7 +204,7 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
 
   const progressFraction = download.status === 'moving'
     ? moveProgress ?? download.fraction
-    : download.status === 'downloading' || download.status === 'verifying' || download.status === 'seeding'
+    : download.status === 'downloading' || download.status === 'processing' || download.status === 'verifying' || download.status === 'seeding'
     ? liveProgress?.fraction ?? download.fraction
     : download.fraction;
   const displayFraction = download.status === 'moving' && moveProgress !== undefined
@@ -220,7 +220,12 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
       size: download.size,
       status: download.status,
     });
-  const displayPercent = `${(displayFraction * 100).toFixed(0)}%`;
+  const effectiveTotalBytes = liveProgress?.total_bytes ?? download.totalBytes;
+  const isIndeterminateDownloading = download.status === 'downloading'
+    && !waitingForPeers
+    && displayFraction <= 0
+    && (effectiveTotalBytes === undefined || effectiveTotalBytes === null || effectiveTotalBytes <= 0);
+  const displayPercent = isIndeterminateDownloading ? '—' : `${Math.round(displayFraction * 100)}%`;
   const displaySpeed = removal || allocationVisible
     ? '-'
     : download.status === 'seeding'
@@ -250,6 +255,9 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
   const hasDownloadedAmount = download.status !== 'completed' &&
     Boolean(sizeDisplay.downloaded && sizeDisplay.total);
   const completedSizeLabel = (() => {
+    if (download.status !== 'completed' && sizeDisplay.downloaded && sizeDisplay.unit && !sizeDisplay.total) {
+      return `${sizeDisplay.downloaded} ${sizeDisplay.unit}`;
+    }
     const value = download.status === 'completed' ? formatDownloadTotal(sizeDisplay) : sizeDisplay.fallback;
     return value === 'Unknown' ? t($ => $.addDownloads.unknown) : value;
   })();
@@ -359,15 +367,15 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
               className="download-progress-track"
               role="progressbar"
               aria-label={downloadStatusLabel}
-              aria-busy={allocationVisible || removing ? true : undefined}
-              aria-valuetext={allocationVisible || waitingForPeers || removing ? downloadStatusLabel : undefined}
-              aria-valuemin={allocationVisible || waitingForPeers || removing ? undefined : 0}
-              aria-valuemax={allocationVisible || waitingForPeers || removing ? undefined : 100}
-              aria-valuenow={allocationVisible || waitingForPeers || removing ? undefined : Math.round(displayFraction * 100)}
+              aria-busy={allocationVisible || removing || isIndeterminateDownloading ? true : undefined}
+              aria-valuetext={allocationVisible || waitingForPeers || removing || isIndeterminateDownloading ? downloadStatusLabel : undefined}
+              aria-valuemin={allocationVisible || waitingForPeers || removing || isIndeterminateDownloading ? undefined : 0}
+              aria-valuemax={allocationVisible || waitingForPeers || removing || isIndeterminateDownloading ? undefined : 100}
+              aria-valuenow={allocationVisible || waitingForPeers || removing || isIndeterminateDownloading ? undefined : Math.round(displayFraction * 100)}
             >
               <div
                 className={`download-progress-fill ${
-                  allocationVisible || removing ? 'allocating' :
+                  allocationVisible || removing || isIndeterminateDownloading ? 'allocating' :
                   download.status === 'paused' ? 'paused' :
                   download.status === 'seeding' ? 'seeding' :
                   download.status === 'processing' ? 'processing' :
@@ -376,7 +384,7 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
                   download.status === 'queued' || download.status === 'staged' ? 'queued' :
                   download.status === 'retrying' ? 'retrying' : ''
                 }`}
-                style={{ width: allocationVisible || removing ? undefined : `${displayFraction * 100}%` }}
+                style={{ width: allocationVisible || removing || isIndeterminateDownloading ? undefined : `${displayFraction * 100}%` }}
               />
             </div>
             <span

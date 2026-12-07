@@ -135,7 +135,7 @@ const isLocalTorrentPath = (value: string): boolean => {
     // its drive letter as a scheme.
   }
   return value.toLowerCase().endsWith('.torrent')
-    && (value.startsWith('/') || /^[a-z]:[\\/]/i.test(value));
+    && (value.startsWith('/') || /^[a-z]:[\\/]/i.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value));
 };
 
 export const isRemoteTorrentUrl = (value: string): boolean => {

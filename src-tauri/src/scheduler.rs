@@ -268,6 +268,7 @@ pub fn spawn_scheduler(
 ) {
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_emit: HashMap<&'static str, std::time::Instant> = HashMap::new();
         // Renderer acknowledgement remains the durable completion record, but
         // a native dispatch marker also survives a closed/unmounted webview so
@@ -276,6 +277,7 @@ pub fn spawn_scheduler(
         let mut triggered_start_key = String::new();
         let mut was_enabled: Option<bool> = None;
         let mut last_start_time = String::new();
+        let mut last_allowed_today: Option<bool> = None;
         let mut suppressed_start_key: Option<String> = None;
         loop {
             interval.tick().await;
@@ -304,6 +306,7 @@ pub fn spawn_scheduler(
             {
                 if !scheduler.enabled {
                     was_enabled = Some(false);
+                    last_allowed_today = None;
                     suppressed_start_key = None;
                     continue;
                 }
@@ -322,7 +325,8 @@ pub fn spawn_scheduler(
                 let just_enabled = was_enabled == Some(false);
                 let start_time_changed =
                     !last_start_time.is_empty() && last_start_time != scheduler.start_time;
-                if (just_enabled || start_time_changed)
+                let became_allowed_today = last_allowed_today == Some(false) && allowed_today;
+                if (just_enabled || start_time_changed || became_allowed_today)
                     && allowed_today
                     && start_minute.is_some_and(|start| current_minute > start)
                     && scheduler_last_start_key != start_key
@@ -330,6 +334,7 @@ pub fn spawn_scheduler(
                     suppressed_start_key = Some(start_key.clone());
                 }
                 was_enabled = Some(true);
+                last_allowed_today = Some(allowed_today);
                 last_start_time = scheduler.start_time.clone();
                 if scheduler_last_start_key == start_key {
                     suppressed_start_key = None;

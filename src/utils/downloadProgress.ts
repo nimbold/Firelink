@@ -125,15 +125,19 @@ export const resolveDownloadSizeDisplay = ({
   totalIsEstimate?: boolean;
   fallbackSize?: string | null;
 }): DownloadSizeDisplay => ({
-  downloaded: isUsableByteCount(downloadedBytes) && isUsableByteCount(totalBytes) && totalBytes > 0
-    ? formatDownloadBytesInUnit(downloadedBytes, byteUnitIndex(totalBytes))
+  downloaded: isUsableByteCount(downloadedBytes)
+    ? isUsableByteCount(totalBytes) && totalBytes > 0
+      ? formatDownloadBytesInUnit(downloadedBytes, byteUnitIndex(totalBytes))
+      : formatDownloadBytesInUnit(downloadedBytes, byteUnitIndex(downloadedBytes))
     : null,
   total: isUsableByteCount(totalBytes) && totalBytes > 0
     ? formatDownloadBytesInUnit(totalBytes, byteUnitIndex(totalBytes))
     : null,
   unit: isUsableByteCount(totalBytes) && totalBytes > 0
     ? BYTE_UNITS[byteUnitIndex(totalBytes)]
-    : null,
+    : isUsableByteCount(downloadedBytes) && downloadedBytes > 0
+      ? BYTE_UNITS[byteUnitIndex(downloadedBytes)]
+      : null,
   totalIsEstimate: Boolean(totalIsEstimate && isUsableByteCount(totalBytes) && totalBytes > 0),
   fallback: fallbackSize && fallbackSize !== '-' ? fallbackSize : 'Unknown'
 });

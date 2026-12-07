@@ -445,7 +445,15 @@ const mergeTerminalProgress = (
   const fractions = all
     .map(snapshot => snapshot.fraction)
     .filter((value): value is number => finiteNonNegative(value));
-  if (downloadedBytes !== undefined && totalBytes !== undefined && totalBytes > 0) {
+  const resolvedIsEstimate = exactTotals.length > 0
+    ? false
+    : ordered.find(snapshot => snapshot.totalIsEstimate !== undefined)?.totalIsEstimate;
+  if (
+    resolvedIsEstimate !== true
+    && downloadedBytes !== undefined
+    && totalBytes !== undefined
+    && totalBytes > 0
+  ) {
     fractions.push(Math.min(downloadedBytes, totalBytes) / totalBytes);
   }
   if (status === 'completed') fractions.push(1);
@@ -538,7 +546,10 @@ const startDownloadListeners = async () => {
       }
       const sanitizedPayload = payload;
       const isInitialEmptyPoll =
-        (sanitizedPayload.total_bytes === null || sanitizedPayload.total_bytes === undefined)
+        (
+          (sanitizedPayload.total_bytes === null || sanitizedPayload.total_bytes === undefined)
+          || (current.isTorrent === true && sanitizedPayload.speed === '0 B/s')
+        )
         && (sanitizedPayload.downloaded_bytes ?? 0) === 0
         && sanitizedPayload.fraction === 0
         && ((current.fraction ?? 0) > 0 || (current.downloadedBytes ?? 0) > 0);
@@ -548,7 +559,7 @@ const startDownloadListeners = async () => {
       const shouldUpdateSize = Boolean(sanitizedPayload.size && (!current.isMedia || sanitizedPayload.size_is_final));
       const updates: Partial<DownloadItem> = {};
       if (current.status === 'downloading' || current.status === 'processing' || current.status === 'verifying' || current.status === 'seeding') {
-        if (!isInitialEmptyPoll) {
+        if (!isInitialEmptyPoll && current.status !== 'verifying') {
           updates.fraction = sanitizedPayload.fraction;
         }
         updates.speed = current.status === 'seeding'

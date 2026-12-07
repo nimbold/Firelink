@@ -2,13 +2,22 @@ diff --git a/configure.ac b/configure.ac
 index 14b340f4..ffc8ecfe 100644
 --- a/configure.ac
 +++ b/configure.ac
-@@ -111,0 +112,5 @@ AM_PROG_AS
+@@ -109,6 +109,11 @@ AC_PROG_MKDIR_P
+ AC_PROG_YACC
+ AM_PROG_AS
+ 
 +# Native asynchronous DNS uses std::thread even when c-ares is not available.
 +# Reuse gettext's portable thread detection so the resolver is linked with
 +# the platform's required thread library on systems where it is separate.
 +gl_THREADLIB
 +
-@@ -638,7 +643,3 @@ AM_CONDITIONAL([HAVE_LIBEXPAT], [test "x$have_libexpat" = "xyes"])
+ # Speed GCC compilation up.
+ if test "$GCC" = yes; then
+   EXTRACFLAGS="$EXTRACFLAGS -pipe"
+@@ -635,13 +640,9 @@ AM_CONDITIONAL([ENABLE_XML_RPC], [test "x$enable_xml_rpc" = "xyes"])
+ AM_CONDITIONAL([HAVE_LIBXML2], [test "x$have_libxml2" = "xyes"])
+ AM_CONDITIONAL([HAVE_LIBEXPAT], [test "x$have_libexpat" = "xyes"])
+ 
 -if test "x$have_libcares" = "xyes"; then
 -  AC_DEFINE([ENABLE_ASYNC_DNS], [1],
 -            [Define to 1 if asynchronous DNS support is enabled.])
@@ -19,16 +28,61 @@ index 14b340f4..ffc8ecfe 100644
 +AC_DEFINE([ENABLE_ASYNC_DNS], [1],
 +          [Define to 1 if asynchronous DNS support is enabled.])
 +AM_CONDITIONAL([ENABLE_ASYNC_DNS], true)
-@@ -1034,0 +1036,2 @@ fi
+ 
+ # Set conditional for libz
+ AM_CONDITIONAL([HAVE_ZLIB], [test "x$have_zlib" = "xyes"])
+@@ -1032,6 +1033,8 @@ if test "x$ARIA2_STATIC" = "xyes"; then
+   esac
+ fi
+ 
 +EXTRALIBS="$EXTRALIBS $LIBMULTITHREAD"
 +
+ if test "x$win_build" = "xyes" && test "x$enable_libaria2" = "xyes"; then
+   # Creating dll needs this
+   EXTRALDFLAGS="$EXTRALDFLAGS -no-undefined"
 diff --git a/src/AbstractCommand.cc b/src/AbstractCommand.cc
-index 1502d570..d3448c4f 100644
+index 1502d570..5c668bcd 100644
 --- a/src/AbstractCommand.cc
 +++ b/src/AbstractCommand.cc
-@@ -69,0 +70 @@
+@@ -67,6 +67,7 @@
+ #include "error_code.h"
+ #include "SocketRecvBuffer.h"
+ #include "ChecksumCheckIntegrityEntry.h"
 +#include "NetworkTargetPolicy.h"
-@@ -325,5 +326,15 @@ bool AbstractCommand::execute()
+ #ifdef ENABLE_ASYNC_DNS
+ #  include "AsyncNameResolver.h"
+ #  include "AsyncNameResolverMan.h"
+@@ -209,12 +210,8 @@ bool AbstractCommand::execute()
+                          " - It seems previously assigned segments"
+                          " are canceled. Restart.",
+                          getCuid()));
+-        // Request::isPipeliningEnabled() == true means aria2
+-        // accessed the remote server and discovered that the server
+-        // supports pipelining.
+-        if (req_ && req_->isPipeliningEnabled()) {
+-          e_->poolSocket(req_, createProxyRequest(), socket_);
+-        }
++        // Do not pool the socket when an active segment was cancelled mid-stream,
++        // as unread response body bytes may still be buffered on the socket.
+         return prepareForRetry(0);
+       }
+ 
+@@ -269,6 +266,11 @@ bool AbstractCommand::execute()
+           }
+           segments_.push_back(segment);
+         }
++        if (segments_.empty()) {
++          if (auto stolen = sm->stealSlowSegment(getCuid())) {
++            segments_.push_back(stolen);
++          }
++        }
+         if (segments_.empty()) {
+           // TODO socket could be pooled here if pipelining is
+           // enabled...  Hmm, I don't think if pipelining is enabled
+@@ -322,15 +324,28 @@ bool AbstractCommand::execute()
+       // empty.
+       if (!req_->getConnectedAddr().empty()) {
+         // Purging IP address cache to renew IP address.
 -        A2_LOG_DEBUG(fmt("CUID#%" PRId64 " - Marking IP address %s as bad",
 -                         getCuid(), req_->getConnectedAddr().c_str()));
 -        e_->markBadIPAddress(req_->getConnectedHostname(),
@@ -49,22 +103,48 @@ index 1502d570..d3448c4f 100644
 +                               req_->getConnectedAddr(),
 +                               req_->getConnectedPort());
 +        }
-@@ -331,3 +342,6 @@ bool AbstractCommand::execute()
++      }
++      if (isRouteAwareNetworkPolicy()) {
++        req_->clearRouteResolvedAddresses();
+       }
 -      if (e_->findCachedIPAddress(req_->getConnectedHostname(),
 -                                  req_->getConnectedPort())
 -              .empty()) {
-+      if (isRouteAwareNetworkPolicy()) {
-+        req_->clearRouteResolvedAddresses();
-+      }
 +      else if (e_->findCachedIPAddress(req_->getConnectedHostname(),
 +                                       req_->getConnectedPort())
 +                   .empty()) {
-@@ -443,0 +458 @@ bool AbstractCommand::prepareForRetry(time_t wait)
+         A2_LOG_DEBUG(fmt("CUID#%" PRId64 " - All IP addresses were marked bad."
+                          " Removing Entry.",
+                          getCuid()));
+@@ -386,7 +401,8 @@ bool AbstractCommand::execute()
+       return true;
+     }
+ 
+-    if (err.getErrorCode() == error_code::HTTP_SERVICE_UNAVAILABLE) {
++    if (err.getErrorCode() == error_code::HTTP_SERVICE_UNAVAILABLE ||
++        err.getErrorCode() == error_code::TOO_SLOW_DOWNLOAD_SPEED) {
+       Timer wakeTime(global::wallclock());
+       wakeTime.advance(
+           std::chrono::seconds(getOption()->getAsInt(PREF_RETRY_WAIT)));
+@@ -441,6 +457,7 @@ bool AbstractCommand::prepareForRetry(time_t wait)
+     getSegmentMan()->cancelSegment(getCuid());
+   }
+   if (req_) {
 +    req_->clearRouteResolvedAddresses();
-@@ -762,0 +778,2 @@ std::string AbstractCommand::resolveHostname(std::vector<std::string>& addrs,
+     // Reset persistentConnection and maxPipelinedRequest to handle
+     // the situation where remote server returns Connection: close
+     // after several pipelined requests.
+@@ -760,17 +777,27 @@ std::string AbstractCommand::resolveHostname(std::vector<std::string>& addrs,
+                                              const std::string& hostname,
+                                              uint16_t port)
+ {
 +  const bool routeAware = isRouteAwareNetworkPolicy();
 +
-@@ -768,6 +785,14 @@ std::string AbstractCommand::resolveHostname(std::vector<std::string>& addrs,
+   if (util::isNumericHost(hostname)) {
+     addrs.push_back(hostname);
+     return hostname;
+   }
+ 
 -  e_->findAllCachedIPAddresses(std::back_inserter(addrs), hostname, port);
 -  if (!addrs.empty()) {
 -    auto ipaddr = addrs.front();
@@ -85,13 +165,25 @@ index 1502d570..d3448c4f 100644
 +              strjoin(std::begin(addrs), std::end(addrs), ", ").c_str()));
 +      return ipaddr;
 +    }
-@@ -817,0 +843,5 @@ std::string AbstractCommand::resolveHostname(std::vector<std::string>& addrs,
+   }
+ 
+   std::string ipaddr;
+@@ -815,6 +842,11 @@ std::string AbstractCommand::resolveHostname(std::vector<std::string>& addrs,
+   }
+   A2_LOG_INFO(fmt(MSG_NAME_RESOLUTION_COMPLETE, getCuid(), hostname.c_str(),
+                   strjoin(std::begin(addrs), std::end(addrs), ", ").c_str()));
 +  if (routeAware) {
 +    req_->setRouteResolvedAddresses(hostname, port, addrs);
 +    return addrs.front();
 +  }
 +
-@@ -824,0 +855,19 @@ std::string AbstractCommand::resolveHostname(std::vector<std::string>& addrs,
+   for (const auto& addr : addrs) {
+     e_->cacheIPAddress(hostname, addr, port);
+   }
+@@ -822,6 +854,26 @@ std::string AbstractCommand::resolveHostname(std::vector<std::string>& addrs,
+   return ipaddr;
+ }
+ 
 +void AbstractCommand::validateNetworkTarget() const
 +{
 +  if (!network::isFirelinkPolicyEnabled(getOption().get())) {
@@ -108,10 +200,17 @@ index 1502d570..d3448c4f 100644
 +
 +bool AbstractCommand::isRouteAwareNetworkPolicy() const
 +{
-+  return network::isFirelinkPolicyEnabled(getOption().get());
++  return (e_ && network::isFirelinkPolicyEnabled(e_->getOption())) ||
++         network::isFirelinkPolicyEnabled(getOption().get());
 +}
 +
-@@ -845 +894,25 @@ bool AbstractCommand::checkIfConnectionEstablished(
+ void AbstractCommand::prepareForNextAction(
+     std::unique_ptr<CheckIntegrityEntry> checkEntry)
+ {
+@@ -842,7 +894,31 @@ bool AbstractCommand::checkIfConnectionEstablished(
+     return true;
+   }
+ 
 -  // See also InitiateConnectionCommand::executeInternal()
 +  // See also InitiateConnectionCommand::executeInternal(). Route-aware DNS
 +  // deliberately has no process-wide cache, so consume the address from the
@@ -138,28 +237,52 @@ index 1502d570..d3448c4f 100644
 +    throw DL_RETRY_EX(fmt(MSG_ESTABLISHING_CONNECTION_FAILED, error.c_str()));
 +  }
 +
+   e_->markBadIPAddress(connectedHostname, connectedAddr, connectedPort);
+   if (e_->findCachedIPAddress(connectedHostname, connectedPort).empty()) {
+     e_->removeCachedIPAddress(connectedHostname, connectedPort);
 diff --git a/src/AbstractCommand.h b/src/AbstractCommand.h
 index 1cb366df..aa182825 100644
 --- a/src/AbstractCommand.h
 +++ b/src/AbstractCommand.h
-@@ -140,0 +141,5 @@ public:
+@@ -138,6 +138,11 @@ public:
+   std::string resolveHostname(std::vector<std::string>& addrs,
+                               const std::string& hostname, uint16_t port);
+ 
 +  // Validate the current request URI before selecting a direct or proxy
 +  // connection. Proxy endpoints are route-owned and are validated by their
 +  // own connection path.
 +  void validateNetworkTarget() const;
 +
-@@ -204,0 +210,2 @@ public:
+   void tryReserved();
+ 
+   void setReadCheckSocket(const std::shared_ptr<SocketCore>& socket);
+@@ -202,6 +207,8 @@ public:
+ 
+   const std::shared_ptr<Option>& getOption() const;
+ 
 +  bool isRouteAwareNetworkPolicy() const;
 +
+   const std::shared_ptr<DownloadContext>& getDownloadContext() const;
+   const std::shared_ptr<SegmentMan>& getSegmentMan() const;
+   const std::shared_ptr<PieceStorage>& getPieceStorage() const;
 diff --git a/src/AsyncNameResolver.cc b/src/AsyncNameResolver.cc
 index b041d6f9..defd0cf1 100644
 --- a/src/AsyncNameResolver.cc
 +++ b/src/AsyncNameResolver.cc
-@@ -18,2 +18 @@
+@@ -15,8 +15,7 @@
+  * GNU General Public License for more details.
+  *
+  * You should have received a copy of the GNU General Public License
 - * along with this program; if not, write to the Free Software
 - * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
 + * along with this program.  If not, see <https://www.gnu.org/licenses/>.
-@@ -28,5 +27,5 @@
+  *
+  * In addition, as a special exception, the copyright holders give
+  * permission to link the code of portions of this program with the
+@@ -25,15 +24,16 @@
+  * including the two.
+  * You must obey the GNU General Public License in all respects
+  * for all of the code used other than OpenSSL.  If you modify
 - * file(s) with this exception, you may extend this exception to your
 - * version of the file(s), but you are not obligated to do so.  If you
 - * do not wish to do so, delete this exception statement from your
@@ -170,21 +293,48 @@ index b041d6f9..defd0cf1 100644
 + * If you do not wish to do so, delete this exception statement from
 + * your version.  If you delete this exception statement from all
 + * source files in the program, then also delete it here.
-@@ -36,0 +36 @@
+  */
+ /* copyright --> */
+ #include "AsyncNameResolver.h"
+ 
 +#include <algorithm>
-@@ -46 +46,2 @@ namespace aria2 {
+ #include <cstring>
+ 
+ #include "A2STR.h"
+@@ -43,7 +43,8 @@
+ 
+ namespace aria2 {
+ 
 -void callback(void* arg, int status, int timeouts, struct hostent* host)
 +#ifdef HAVE_LIBCARES
 +void callback(void* arg, int status, int /*timeouts*/, struct hostent* host)
-@@ -53,0 +55,5 @@ void callback(void* arg, int status, int timeouts, struct hostent* host)
+ {
+   AsyncNameResolver* resolverPtr = reinterpret_cast<AsyncNameResolver*>(arg);
+   if (status != ARES_SUCCESS) {
+@@ -51,6 +52,11 @@ void callback(void* arg, int status, int timeouts, struct hostent* host)
+     resolverPtr->status_ = AsyncNameResolver::STATUS_ERROR;
+     return;
+   }
 +  if (!host) {
 +    resolverPtr->error_ = "c-ares returned no host data";
 +    resolverPtr->status_ = AsyncNameResolver::STATUS_ERROR;
 +    return;
 +  }
-@@ -67,0 +74 @@ void callback(void* arg, int status, int timeouts, struct hostent* host)
+   for (char** ap = host->h_addr_list; *ap; ++ap) {
+     char addrstring[NI_MAXHOST];
+     if (inetNtop(host->h_addrtype, *ap, addrstring, sizeof(addrstring)) == 0) {
+@@ -65,6 +71,7 @@ void callback(void* arg, int status, int timeouts, struct hostent* host)
+     resolverPtr->status_ = AsyncNameResolver::STATUS_SUCCESS;
+   }
+ }
 +#endif // HAVE_LIBCARES
-@@ -75 +82,16 @@ AsyncNameResolver::AsyncNameResolver(int family
+ 
+ AsyncNameResolver::AsyncNameResolver(int family
+ #ifdef HAVE_ARES_ADDR_NODE
+@@ -72,67 +79,274 @@ AsyncNameResolver::AsyncNameResolver(int family
+                                      ares_addr_node* servers
+ #endif // HAVE_ARES_ADDR_NODE
+                                      )
 -    : status_(STATUS_READY), family_(family)
 +    : status_(STATUS_READY),
 +      family_(family),
@@ -202,7 +352,7 @@ index b041d6f9..defd0cf1 100644
 +      ,
 +      servers_(servers)
 +#endif // HAVE_ARES_ADDR_NODE
-@@ -77,2 +99,18 @@ AsyncNameResolver::AsyncNameResolver(int family
+ {
 -  // TODO evaluate return value
 -  ares_init(&channel_);
 +#ifdef HAVE_LIBCARES
@@ -223,7 +373,7 @@ index b041d6f9..defd0cf1 100644
 +    A2_LOG_DEBUG(fmt("ares_init failed: %s", error_.c_str()));
 +    return;
 +  }
-@@ -80,5 +118,2 @@ AsyncNameResolver::AsyncNameResolver(int family
+ #if defined(HAVE_ARES_SET_SERVERS) && defined(HAVE_ARES_ADDR_NODE)
 -  if (servers) {
 -    // ares_set_servers has been added since c-ares 1.7.1
 -    if (ares_set_servers(channel_, servers) != ARES_SUCCESS) {
@@ -231,9 +381,11 @@ index b041d6f9..defd0cf1 100644
 -    }
 +  if (servers_ && ares_set_servers(channel_, servers_) != ARES_SUCCESS) {
 +    A2_LOG_DEBUG("ares_set_servers failed");
-@@ -87,0 +123 @@ AsyncNameResolver::AsyncNameResolver(int family
+   }
+ #endif // HAVE_ARES_SET_SERVERS && HAVE_ARES_ADDR_NODE
+ }
 +#endif // HAVE_LIBCARES
-@@ -89 +125,46 @@ AsyncNameResolver::AsyncNameResolver(int family
+ 
 -AsyncNameResolver::~AsyncNameResolver() { ares_destroy(channel_); }
 +AsyncNameResolver::~AsyncNameResolver()
 +{
@@ -281,17 +433,19 @@ index b041d6f9..defd0cf1 100644
 +  nativeResolver_ = make_unique<NativeAsyncResolver>(family_);
 +#endif // HAVE_LIBCARES
 +}
-@@ -91,0 +173,6 @@ void AsyncNameResolver::resolve(const std::string& name)
+ 
+ void AsyncNameResolver::resolve(const std::string& name)
 +{
 +  resolve(name, std::chrono::steady_clock::now() + std::chrono::seconds(30));
 +}
 +
 +void AsyncNameResolver::resolve(
 +    const std::string& name, std::chrono::steady_clock::time_point deadline)
-@@ -93,0 +181,2 @@ void AsyncNameResolver::resolve(const std::string& name)
+ {
+   hostname_ = name;
 +  resolvedAddresses_.clear();
 +  error_.clear();
-@@ -94,0 +184,11 @@ void AsyncNameResolver::resolve(const std::string& name)
+   status_ = STATUS_QUERYING;
 +  if (resolverMode_ == RESOLVER_NATIVE_ASYNC) {
 +    nativeResolver_->resolve(name, deadline);
 +    return;
@@ -303,12 +457,15 @@ index b041d6f9..defd0cf1 100644
 +    status_ = STATUS_ERROR;
 +    return;
 +  }
-@@ -95,0 +196,4 @@ void AsyncNameResolver::resolve(const std::string& name)
+   ares_gethostbyname(channel_, name.c_str(), family_, callback, this);
 +#else
 +  error_ = "c-ares resolver is unavailable";
 +  status_ = STATUS_ERROR;
 +#endif // HAVE_LIBCARES
-@@ -99,0 +204,12 @@ int AsyncNameResolver::getFds(fd_set* rfdsPtr, fd_set* wfdsPtr) const
+ }
+ 
+ int AsyncNameResolver::getFds(fd_set* rfdsPtr, fd_set* wfdsPtr) const
+ {
 +  if (resolverMode_ == RESOLVER_NATIVE_ASYNC) {
 +    const sock_t socket = nativeResolver_->getSocket();
 +    if (socket == static_cast<sock_t>(-1)) {
@@ -321,11 +478,14 @@ index b041d6f9..defd0cf1 100644
 +  if (!channel_) {
 +    return 0;
 +  }
-@@ -100,0 +217,3 @@ int AsyncNameResolver::getFds(fd_set* rfdsPtr, fd_set* wfdsPtr) const
+   return ares_fds(channel_, rfdsPtr, wfdsPtr);
 +#else
 +  return 0;
 +#endif // HAVE_LIBCARES
-@@ -105,3 +224,20 @@ void AsyncNameResolver::process(fd_set* rfdsPtr, fd_set* wfdsPtr)
+ }
+ 
+ void AsyncNameResolver::process(fd_set* rfdsPtr, fd_set* wfdsPtr)
+ {
 -  ares_process(channel_, rfdsPtr, wfdsPtr);
 -}
 -
@@ -349,16 +509,16 @@ index b041d6f9..defd0cf1 100644
 +    }
 +    return;
 +  }
-@@ -108,0 +245,5 @@ void AsyncNameResolver::process(fd_set* rfdsPtr, fd_set* wfdsPtr)
+ #ifdef HAVE_LIBCARES
 +  if (channel_) {
 +    ares_process(channel_, rfdsPtr, wfdsPtr);
 +  }
 +#endif // HAVE_LIBCARES
 +}
-@@ -110 +251 @@ void AsyncNameResolver::process(fd_set* rfdsPtr, fd_set* wfdsPtr)
+ 
 -int AsyncNameResolver::getsock(sock_t* sockets) const
 +uint32_t AsyncNameResolver::getsock(sock_t* sockets) const
-@@ -112,2 +253,40 @@ int AsyncNameResolver::getsock(sock_t* sockets) const
+ {
 -  return ares_getsock(channel_, reinterpret_cast<ares_socket_t*>(sockets),
 -                      ARES_GETSOCK_MAXNUM);
 +  if (resolverMode_ == RESOLVER_NATIVE_ASYNC) {
@@ -401,10 +561,11 @@ index b041d6f9..defd0cf1 100644
 +#else
 +  return 0;
 +#endif // HAVE_LIBCARES
-@@ -116 +295 @@ int AsyncNameResolver::getsock(sock_t* sockets) const
+ }
+ 
 -void AsyncNameResolver::process(ares_socket_t readfd, ares_socket_t writefd)
 +void AsyncNameResolver::process(sock_t readfd, sock_t writefd)
-@@ -118,2 +297,13 @@ void AsyncNameResolver::process(ares_socket_t readfd, ares_socket_t writefd)
+ {
 -  ares_process_fd(channel_, readfd, writefd);
 -}
 +  if (resolverMode_ == RESOLVER_NATIVE_ASYNC) {
@@ -420,7 +581,7 @@ index b041d6f9..defd0cf1 100644
 +    }
 +    return;
 +  }
-@@ -120,0 +311,8 @@ void AsyncNameResolver::process(ares_socket_t readfd, ares_socket_t writefd)
+ 
 +#ifdef HAVE_LIBCARES
 +  if (channel_) {
 +    ares_process_fd(channel_, static_cast<ares_socket_t>(readfd),
@@ -429,18 +590,26 @@ index b041d6f9..defd0cf1 100644
 +#else
 +  (void)readfd;
 +  (void)writefd;
-@@ -121,0 +320 @@ void AsyncNameResolver::process(ares_socket_t readfd, ares_socket_t writefd)
+ #endif // HAVE_LIBCARES
 +}
-@@ -127,0 +327,6 @@ bool AsyncNameResolver::operator==(const AsyncNameResolver& resolver) const
+ 
+ bool AsyncNameResolver::operator==(const AsyncNameResolver& resolver) const
+ {
+   return this == &resolver;
+ }
+ 
 +void AsyncNameResolver::setAddr(const std::string& addrString)
 +{
 +  resolvedAddresses_.push_back(addrString);
 +  status_ = STATUS_SUCCESS;
 +}
 +
-@@ -131,0 +337 @@ void AsyncNameResolver::reset()
+ void AsyncNameResolver::reset()
+ {
+   hostname_ = A2STR::NIL;
+   resolvedAddresses_.clear();
 +  error_.clear();
-@@ -133,3 +339,11 @@ void AsyncNameResolver::reset()
+   status_ = STATUS_READY;
 -  ares_destroy(channel_);
 -  // TODO evaluate return value
 -  ares_init(&channel_);
@@ -455,26 +624,45 @@ index b041d6f9..defd0cf1 100644
 +  }
 +  initializeCares();
 +#endif // HAVE_LIBCARES
+ }
+ 
+ #ifdef HAVE_ARES_ADDR_NODE
 diff --git a/src/AsyncNameResolver.h b/src/AsyncNameResolver.h
 index 31a6ebe9..a7513762 100644
 --- a/src/AsyncNameResolver.h
 +++ b/src/AsyncNameResolver.h
-@@ -39,0 +40,3 @@
+@@ -37,18 +37,26 @@
+ 
+ #include "common.h"
+ 
 +#include <chrono>
 +#include <cstdint>
 +#include <memory>
-@@ -43 +46,3 @@
+ #include <string>
+ #include <vector>
+ 
 -#include <ares.h>
 +#ifdef HAVE_LIBCARES
 +#  include <ares.h>
 +#endif // HAVE_LIBCARES
-@@ -45,0 +51 @@
+ 
+ #include "a2netcompat.h"
 +#include "NativeAsyncResolver.h"
-@@ -49,0 +56 @@ class AsyncNameResolver {
+ 
+ namespace aria2 {
+ 
+ class AsyncNameResolver {
 +#ifdef HAVE_LIBCARES
-@@ -51,0 +59 @@ class AsyncNameResolver {
+   friend void callback(void* arg, int status, int timeouts,
+                        struct hostent* host);
 +#endif // HAVE_LIBCARES
-@@ -60,0 +69,7 @@ public:
+ 
+ public:
+   enum STATUS {
+@@ -58,11 +66,28 @@ public:
+     STATUS_ERROR,
+   };
+ 
 +  enum ResolverMode {
 +    RESOLVER_NATIVE_ASYNC,
 +    RESOLVER_CARES,
@@ -482,9 +670,12 @@ index 31a6ebe9..a7513762 100644
 +
 +  static const size_t MAX_SOCKETS = 16;
 +
-@@ -63,0 +79 @@ private:
+ private:
+   STATUS status_;
+   int family_;
 +#ifdef HAVE_LIBCARES
-@@ -65,0 +82,9 @@ private:
+   ares_channel channel_;
+ 
 +  void initializeCares();
 +#endif // HAVE_LIBCARES
 +
@@ -494,39 +685,64 @@ index 31a6ebe9..a7513762 100644
 +  ares_addr_node* servers_;
 +#endif // HAVE_ARES_ADDR_NODE
 +
-@@ -79,0 +105,2 @@ public:
+   std::vector<std::string> resolvedAddresses_;
+   std::string error_;
+   std::string hostname_;
+@@ -77,8 +102,13 @@ public:
+ 
+   ~AsyncNameResolver();
+ 
 +  void setResolverMode(ResolverMode mode);
 +
-@@ -81,0 +109,3 @@ public:
+   void resolve(const std::string& name);
+ 
 +  void resolve(const std::string& name,
 +               std::chrono::steady_clock::time_point deadline);
 +
-@@ -96 +125,0 @@ public:
+   const std::vector<std::string>& getResolvedAddresses() const
+   {
+     return resolvedAddresses_;
+@@ -93,13 +123,14 @@ public:
+   void process(fd_set* rfdsPtr, fd_set* wfdsPtr);
+ 
+   int getFamily() const { return family_; }
 -#ifdef HAVE_LIBCARES
-@@ -98 +127,5 @@ public:
+ 
 -  int getsock(sock_t* sockets) const;
 +  /**
 +   * Return a normalized socket mask. Bit 2*i means readable socket i and
 +   * bit 2*i+1 means writable socket i.
 +   */
 +  uint32_t getsock(sock_t* sockets) const;
-@@ -100,3 +133 @@ public:
+ 
 -  void process(ares_socket_t readfd, ares_socket_t writefd);
 -
 -#endif // HAVE_LIBCARES
 +  void process(sock_t readfd, sock_t writefd);
+ 
+   bool operator==(const AsyncNameResolver& resolver) const;
+ 
 diff --git a/src/AsyncNameResolverMan.cc b/src/AsyncNameResolverMan.cc
-index be073561..bb0464fa 100644
+index be073561..7e95d368 100644
 --- a/src/AsyncNameResolverMan.cc
 +++ b/src/AsyncNameResolverMan.cc
-@@ -52 +52,5 @@ AsyncNameResolverMan::AsyncNameResolverMan()
+@@ -49,7 +49,11 @@
+ namespace aria2 {
+ 
+ AsyncNameResolverMan::AsyncNameResolverMan()
 -    : numResolver_(0), resolverCheck_(0), ipv4_(true), ipv6_(true)
 +    : numResolver_(0),
 +      resolverCheck_(0),
 +      ipv4_(true),
 +      ipv6_(true),
 +      nativeResolver_(true)
-@@ -97 +101,7 @@ void AsyncNameResolverMan::startAsyncFamily(const std::string& hostname,
+ {
+ }
+ 
+@@ -94,7 +98,13 @@ void AsyncNameResolverMan::startAsyncFamily(const std::string& hostname,
+                                           e->getAsyncDNSServers()
+ #endif // HAVE_ARES_ADDR_NODE
+       );
 -  asyncNameResolver_[numResolver_]->resolve(hostname);
 +  asyncNameResolver_[numResolver_]->setResolverMode(
 +      nativeResolver_ ? AsyncNameResolver::RESOLVER_NATIVE_ASYNC
@@ -535,29 +751,69 @@ index be073561..bb0464fa 100644
 +      hostname,
 +      std::chrono::steady_clock::now() +
 +          std::chrono::seconds(e->getOption()->getAsInt(PREF_DNS_TIMEOUT)));
-@@ -224,0 +235,2 @@ void configureAsyncNameResolverMan(AsyncNameResolverMan* asyncNameResolverMan,
+   setNameResolverCheck(numResolver_, e, command);
+ }
+ 
+@@ -172,7 +182,8 @@ int AsyncNameResolverMan::getStatus() const
+   // have to wait for a long time before timeout. We don't do the
+   // inverse, because, based on today's deployment of DNS servers,
+   // almost all of them can respond to A queries just fine.
+-  if ((success && ipv4Success) || success == numResolver_) {
++  if ((success && ipv4Success) ||
++      (success > 0 && success + error == numResolver_)) {
+     return 1;
+   }
+   else if (error == numResolver_) {
+@@ -222,6 +233,8 @@ void configureAsyncNameResolverMan(AsyncNameResolverMan* asyncNameResolverMan,
+   if (!net::getIPv6AddrConfigured() || option->getAsBool(PREF_DISABLE_IPV6)) {
+     asyncNameResolverMan->setIPv6(false);
+   }
 +  asyncNameResolverMan->setNativeResolver(
 +      option->get(PREF_DNS_RESOLVER) != V_CARES);
+ }
+ 
+ } // namespace aria2
 diff --git a/src/AsyncNameResolverMan.h b/src/AsyncNameResolverMan.h
 index 617474ec..2d2edb5e 100644
 --- a/src/AsyncNameResolverMan.h
 +++ b/src/AsyncNameResolverMan.h
-@@ -39,0 +40 @@
+@@ -37,6 +37,7 @@
+ 
+ #include "common.h"
+ 
 +#include <chrono>
-@@ -81,0 +83,6 @@ public:
+ #include <vector>
+ #include <string>
+ #include <memory>
+@@ -79,6 +80,12 @@ public:
+   // Resets state. Also removes resolvers from DownloadEngine.
+   void reset(DownloadEngine* e, Command* command);
+ 
 +  // Selects the resolver implementation used by newly started lookups.
 +  void setNativeResolver(bool nativeResolver)
 +  {
 +    nativeResolver_ = nativeResolver;
 +  }
 +
-@@ -94,0 +102 @@ private:
+ private:
+   void startAsyncFamily(const std::string& hostname, int family,
+                         DownloadEngine* e, Command* command);
+@@ -92,6 +99,7 @@ private:
+   int resolverCheck_;
+   bool ipv4_;
+   bool ipv6_;
 +  bool nativeResolver_;
+ };
+ 
+ void configureAsyncNameResolverMan(AsyncNameResolverMan* asyncNameResolverMan,
 diff --git a/src/ConnectCommand.cc b/src/ConnectCommand.cc
 index 5d1566be..909a4e73 100644
 --- a/src/ConnectCommand.cc
 +++ b/src/ConnectCommand.cc
-@@ -92,3 +92,10 @@ bool ConnectCommand::executeInternal()
+@@ -89,9 +89,16 @@ bool ConnectCommand::executeInternal()
+   if (backupConnectionInfo_ && !backupConnectionInfo_->ipaddr.empty()) {
+     A2_LOG_INFO(fmt("CUID#%" PRId64 " - Use backup connection address %s",
+                     getCuid(), backupConnectionInfo_->ipaddr.c_str()));
 -    getDownloadEngine()->markBadIPAddress(getRequest()->getConnectedHostname(),
 -                                          getRequest()->getConnectedAddr(),
 -                                          getRequest()->getConnectedPort());
@@ -571,19 +827,49 @@ index 5d1566be..909a4e73 100644
 +          getRequest()->getConnectedHostname(),
 +          getRequest()->getConnectedAddr(), getRequest()->getConnectedPort());
 +    }
-@@ -110,0 +118 @@ bool ConnectCommand::executeInternal()
+ 
+     getRequest()->setConnectedAddrInfo(getRequest()->getConnectedHostname(),
+                                        backupConnectionInfo_->ipaddr,
+@@ -108,6 +115,7 @@ bool ConnectCommand::executeInternal()
+     backupConnectionInfo_->cancel = true;
+     backupConnectionInfo_.reset();
+   }
 +  getRequest()->clearRouteResolvedAddresses();
+   chain_->run(this, getDownloadEngine());
+   return true;
+ }
 diff --git a/src/DHTEntryPointNameResolveCommand.cc b/src/DHTEntryPointNameResolveCommand.cc
 index 35ceee0c..93b08df6 100644
 --- a/src/DHTEntryPointNameResolveCommand.cc
 +++ b/src/DHTEntryPointNameResolveCommand.cc
-@@ -43,0 +44 @@
+@@ -41,6 +41,7 @@
+ #include "util.h"
+ #include "Option.h"
+ #include "DHTNode.h"
 +#include "DHTMessageDispatcher.h"
-@@ -52,0 +54 @@
+ #include "DHTTaskQueue.h"
+ #include "DHTTaskFactory.h"
+ #include "DHTRoutingTable.h"
+@@ -50,6 +51,7 @@
+ #include "LogFactory.h"
+ #include "fmt.h"
+ #include "SocketCore.h"
 +#include "NetworkTargetPolicy.h"
-@@ -69,0 +72 @@ DHTEntryPointNameResolveCommand::DHTEntryPointNameResolveCommand(
+ #ifdef ENABLE_ASYNC_DNS
+ #  include "AsyncNameResolverMan.h"
+ #endif // ENABLE_ASYNC_DNS
+@@ -67,6 +69,7 @@ DHTEntryPointNameResolveCommand::DHTEntryPointNameResolveCommand(
+       taskQueue_{nullptr},
+       taskFactory_{nullptr},
+       routingTable_{nullptr},
 +      messageDispatcher_{nullptr},
-@@ -98,0 +102,9 @@ bool DHTEntryPointNameResolveCommand::execute()
+       entryPoints_(std::begin(entryPoints), std::end(entryPoints)),
+       family_{family},
+       numSuccess_{0},
+@@ -96,6 +99,15 @@ bool DHTEntryPointNameResolveCommand::execute()
+     if (e_->getOption()->getAsBool(PREF_ASYNC_DNS)) {
+       while (!entryPoints_.empty()) {
+         std::string hostname = entryPoints_.front().first;
 +        if (network::isFirelinkPolicyEnabled(e_->getOption())) {
 +          std::string reason;
 +          if (!network::validateHost(hostname, &reason)) {
@@ -593,7 +879,13 @@ index 35ceee0c..93b08df6 100644
 +            continue;
 +          }
 +        }
-@@ -124,0 +137,9 @@ bool DHTEntryPointNameResolveCommand::execute()
+         std::vector<std::string> res;
+         int rv = resolveHostname(res, hostname);
+         if (rv == 0) {
+@@ -122,6 +134,15 @@ bool DHTEntryPointNameResolveCommand::execute()
+       res.setFamily(family_);
+       while (!entryPoints_.empty()) {
+         std::string hostname = entryPoints_.front().first;
 +        if (network::isFirelinkPolicyEnabled(e_->getOption())) {
 +          std::string reason;
 +          if (!network::validateHost(hostname, &reason)) {
@@ -603,65 +895,131 @@ index 35ceee0c..93b08df6 100644
 +            continue;
 +          }
 +        }
-@@ -154,0 +176,3 @@ void DHTEntryPointNameResolveCommand::addPingTask(
+         try {
+           std::vector<std::string> addrs;
+           res.resolve(addrs, hostname);
+@@ -152,6 +173,9 @@ bool DHTEntryPointNameResolveCommand::execute()
+ void DHTEntryPointNameResolveCommand::addPingTask(
+     const std::pair<std::string, uint16_t>& addr)
+ {
 +  if (messageDispatcher_) {
 +    messageDispatcher_->allowRouteOwnedAddress(addr.first);
 +  }
-@@ -225,0 +250,6 @@ void DHTEntryPointNameResolveCommand::setLocalNode(
+   auto entryNode = std::make_shared<DHTNode>();
+   entryNode->setIPAddress(addr.first);
+   entryNode->setPort(addr.second);
+@@ -223,4 +247,10 @@ void DHTEntryPointNameResolveCommand::setLocalNode(
+   localNode_ = localNode;
+ }
+ 
 +void DHTEntryPointNameResolveCommand::setMessageDispatcher(
 +    DHTMessageDispatcher* messageDispatcher)
 +{
 +  messageDispatcher_ = messageDispatcher;
 +}
 +
+ } // namespace aria2
 diff --git a/src/DHTEntryPointNameResolveCommand.h b/src/DHTEntryPointNameResolveCommand.h
 index 3e131833..ad8b6251 100644
 --- a/src/DHTEntryPointNameResolveCommand.h
 +++ b/src/DHTEntryPointNameResolveCommand.h
-@@ -51,0 +52 @@ class DHTNode;
+@@ -49,6 +49,7 @@ class DHTTaskQueue;
+ class DHTTaskFactory;
+ class DHTRoutingTable;
+ class DHTNode;
 +class DHTMessageDispatcher;
-@@ -72,0 +74,2 @@ private:
+ class DownloadEngine;
+ #ifdef ENABLE_ASYNC_DNS
+ class AsyncNameResolverMan;
+@@ -70,6 +71,8 @@ private:
+ 
+   std::shared_ptr<DHTNode> localNode_;
+ 
 +  DHTMessageDispatcher* messageDispatcher_;
 +
-@@ -105,0 +109,2 @@ public:
+   std::deque<std::pair<std::string, uint16_t>> entryPoints_;
+ 
+   int family_;
+@@ -103,6 +106,8 @@ public:
+   void setRoutingTable(DHTRoutingTable* routingTable);
+ 
+   void setLocalNode(const std::shared_ptr<DHTNode>& localNode);
 +
 +  void setMessageDispatcher(DHTMessageDispatcher* messageDispatcher);
+ };
+ 
+ } // namespace aria2
 diff --git a/src/DHTMessageDispatcher.h b/src/DHTMessageDispatcher.h
 index 72617876..eb7ff362 100644
 --- a/src/DHTMessageDispatcher.h
 +++ b/src/DHTMessageDispatcher.h
-@@ -40,0 +41 @@
+@@ -38,8 +38,10 @@
+ #include "common.h"
+ 
+ #include <memory>
 +#include <string>
-@@ -42,0 +44 @@
+ 
+ #include "a2time.h"
 +#include "DHTMessageCallback.h"
-@@ -64,0 +67,5 @@ public:
+ 
+ namespace aria2 {
+ 
+@@ -62,6 +64,11 @@ public:
+   virtual void sendMessages() = 0;
+ 
+   virtual size_t countMessageInQueue() const = 0;
 +
 +  // A hostname-resolved bootstrap address belongs to the active OS/TUN route,
 +  // even when it is represented by a synthetic private IP. Implementations
 +  // that enforce literal-target policy may retain a bounded, expiring grant.
 +  virtual void allowRouteOwnedAddress(const std::string&) {}
+ };
+ 
+ } // namespace aria2
 diff --git a/src/DHTMessageDispatcherImpl.cc b/src/DHTMessageDispatcherImpl.cc
-index 97327d63..1082ecb0 100644
+index 97327d63..a9a269d6 100644
 --- a/src/DHTMessageDispatcherImpl.cc
 +++ b/src/DHTMessageDispatcherImpl.cc
-@@ -46,0 +47 @@
+@@ -44,13 +44,32 @@
+ #include "fmt.h"
+ #include "DHTNode.h"
+ #include "a2functional.h"
 +#include "NetworkTargetPolicy.h"
-@@ -49,0 +51,5 @@ namespace aria2 {
++#include "Option.h"
++
++#include <algorithm>
+ 
+ namespace aria2 {
+ 
 +namespace {
 +const size_t MAX_ROUTE_OWNED_DHT_ADDRESSES = 256;
 +const auto ROUTE_OWNED_DHT_ADDRESS_TTL = std::chrono::minutes(5);
 +} // namespace
 +
-@@ -51,2 +57,5 @@ DHTMessageDispatcherImpl::DHTMessageDispatcherImpl(
+ DHTMessageDispatcherImpl::DHTMessageDispatcherImpl(
 -    const std::shared_ptr<DHTMessageTracker>& tracker)
 -    : tracker_{tracker}, timeout_{DHT_MESSAGE_TIMEOUT}
 +    const std::shared_ptr<DHTMessageTracker>& tracker,
-+    bool networkTargetPolicyEnabled)
++    bool networkTargetPolicyEnabled, const Option* option)
 +    : tracker_{tracker},
 +      timeout_{DHT_MESSAGE_TIMEOUT},
-+      networkTargetPolicyEnabled_{networkTargetPolicyEnabled}
-@@ -73,0 +83,27 @@ bool DHTMessageDispatcherImpl::sendMessage(DHTMessageEntry* entry)
-+    if (networkTargetPolicyEnabled_) {
++      networkTargetPolicyEnabled_{networkTargetPolicyEnabled},
++      option_{option}
++{
++}
++
++bool DHTMessageDispatcherImpl::isPolicyEnabled() const
+ {
++  return option_ ? network::isFirelinkPolicyEnabled(option_)
++                 : networkTargetPolicyEnabled_;
+ }
+ 
+ void DHTMessageDispatcherImpl::addMessageToQueue(
+@@ -71,6 +90,37 @@ void DHTMessageDispatcherImpl::addMessageToQueue(
+ bool DHTMessageDispatcherImpl::sendMessage(DHTMessageEntry* entry)
+ {
+   try {
++    if (isPolicyEnabled()) {
 +      const auto& remoteNode = entry->message->getRemoteNode();
 +      std::string reason;
 +      const auto now = std::chrono::steady_clock::now();
@@ -674,9 +1032,13 @@ index 97327d63..1082ecb0 100644
 +          ++itr;
 +        }
 +      }
-+      const bool routeOwned =
-+          remoteNode && routeOwnedAddresses_.find(remoteNode->getIPAddress()) !=
-+                            routeOwnedAddresses_.end();
++      auto routeOwnedItr =
++          remoteNode ? routeOwnedAddresses_.find(remoteNode->getIPAddress())
++                     : routeOwnedAddresses_.end();
++      const bool routeOwned = routeOwnedItr != routeOwnedAddresses_.end();
++      if (routeOwned) {
++        routeOwnedItr->second = now + ROUTE_OWNED_DHT_ADDRESS_TTL;
++      }
 +      if (!remoteNode ||
 +          (!routeOwned &&
 +           !network::validateHost(remoteNode->getIPAddress(), &reason))) {
@@ -688,11 +1050,17 @@ index 97327d63..1082ecb0 100644
 +        return true;
 +      }
 +    }
-@@ -100,0 +137,23 @@ bool DHTMessageDispatcherImpl::sendMessage(DHTMessageEntry* entry)
+     if (entry->message->send()) {
+       if (!entry->message->isReply()) {
+         tracker_->addMessage(entry->message.get(), entry->timeout,
+@@ -98,6 +148,34 @@ bool DHTMessageDispatcherImpl::sendMessage(DHTMessageEntry* entry)
+   return true;
+ }
+ 
 +void DHTMessageDispatcherImpl::allowRouteOwnedAddress(
 +    const std::string& address)
 +{
-+  if (!networkTargetPolicyEnabled_ || address.empty()) {
++  if (!isPolicyEnabled() || address.empty()) {
 +    return;
 +  }
 +  const auto now = std::chrono::steady_clock::now();
@@ -707,76 +1075,149 @@ index 97327d63..1082ecb0 100644
 +  }
 +  if (routeOwnedAddresses_.size() >= MAX_ROUTE_OWNED_DHT_ADDRESSES &&
 +      routeOwnedAddresses_.find(address) == routeOwnedAddresses_.end()) {
-+    return;
++    auto oldest = std::min_element(
++        routeOwnedAddresses_.begin(), routeOwnedAddresses_.end(),
++        [](const auto& a, const auto& b) { return a.second < b.second; });
++    if (oldest != routeOwnedAddresses_.end()) {
++      routeOwnedAddresses_.erase(oldest);
++    }
 +  }
 +  routeOwnedAddresses_[address] = now + ROUTE_OWNED_DHT_ADDRESS_TTL;
 +}
 +
+ void DHTMessageDispatcherImpl::sendMessages()
+ {
+   auto itr = std::begin(messageQueue_);
 diff --git a/src/DHTMessageDispatcherImpl.h b/src/DHTMessageDispatcherImpl.h
-index c65076c0..e64aa8e6 100644
+index c65076c0..b9deaa82 100644
 --- a/src/DHTMessageDispatcherImpl.h
 +++ b/src/DHTMessageDispatcherImpl.h
-@@ -38,0 +39 @@
+@@ -36,11 +36,14 @@
+ #define D_DHT_MESSAGE_DISPATCHER_IMPL_H
+ 
+ #include "DHTMessageDispatcher.h"
 +#include <chrono>
-@@ -39,0 +41 @@
+ #include <deque>
 +#include <map>
-@@ -53,0 +56,5 @@ private:
+ 
+ namespace aria2 {
+ 
+ class DHTMessageTracker;
++class Option;
+ struct DHTMessageEntry;
+ 
+ class DHTMessageDispatcherImpl : public DHTMessageDispatcher {
+@@ -51,10 +54,22 @@ private:
+ 
+   std::chrono::seconds timeout_;
+ 
 +  bool networkTargetPolicyEnabled_;
++
++  const Option* option_ = nullptr;
 +
 +  std::map<std::string, std::chrono::steady_clock::time_point>
 +      routeOwnedAddresses_;
 +
-@@ -57 +64,3 @@ public:
++  bool isPolicyEnabled() const;
++
+   bool sendMessage(DHTMessageEntry* msg);
+ 
+ public:
 -  DHTMessageDispatcherImpl(const std::shared_ptr<DHTMessageTracker>& tracker);
 +  DHTMessageDispatcherImpl(
 +      const std::shared_ptr<DHTMessageTracker>& tracker,
-+      bool networkTargetPolicyEnabled = false);
-@@ -73,0 +83,2 @@ public:
++      bool networkTargetPolicyEnabled = false,
++      const Option* option = nullptr);
+ 
+   virtual void
+   addMessageToQueue(std::unique_ptr<DHTMessage> message,
+@@ -71,6 +86,8 @@ public:
+ 
+   virtual size_t countMessageInQueue() const CXX11_OVERRIDE;
+ 
 +  void allowRouteOwnedAddress(const std::string& address) CXX11_OVERRIDE;
 +
+   void setTimeout(std::chrono::seconds timeout)
+   {
+     timeout_ = std::move(timeout);
 diff --git a/src/DHTMessageTrackerEntry.cc b/src/DHTMessageTrackerEntry.cc
-index 9a4f4ad8..b0a21916 100644
+index 9a4f4ad8..85de9e95 100644
 --- a/src/DHTMessageTrackerEntry.cc
 +++ b/src/DHTMessageTrackerEntry.cc
-@@ -41,0 +42,3 @@
+@@ -39,6 +39,10 @@
+ #include "DHTConstants.h"
+ #include "util.h"
+ #include "wallclock.h"
 +#include "Logger.h"
 +#include "LogFactory.h"
 +#include "fmt.h"
-@@ -76 +79,3 @@ bool DHTMessageTrackerEntry::match(const std::string& transactionID,
++#include "NetworkTargetPolicy.h"
+ 
+ namespace aria2 {
+ 
+@@ -73,12 +77,30 @@ bool DHTMessageTrackerEntry::match(const std::string& transactionID,
+     return true;
+   }
+   if (util::endsWith(targetNode_->getIPAddress(), ipaddr)) {
 -    return targetNode_->getIPAddress() == "::ffff:" + ipaddr;
 +    if (targetNode_->getIPAddress() == "::ffff:" + ipaddr) {
 +      return true;
 +    }
-@@ -79 +84,3 @@ bool DHTMessageTrackerEntry::match(const std::string& transactionID,
+   }
+   else if (util::endsWith(ipaddr, targetNode_->getIPAddress())) {
 -    return ipaddr == "::ffff:" + targetNode_->getIPAddress();
 +    if (ipaddr == "::ffff:" + targetNode_->getIPAddress()) {
 +      return true;
 +    }
-@@ -81 +88,10 @@ bool DHTMessageTrackerEntry::match(const std::string& transactionID,
+   }
 -  return false;
 +  // Under TUN / Fake-IP / NAT rewrites, the remote IP may be translated.
 +  // Transaction ID is a unique random 4-byte string per inflight query.
 +  // If transaction ID matches and port matches, accept and update targetNode_
-+  // IP address to the translated IP.
++  // IP address to the translated IP, unless doing so would downgrade a public
++  // target IP to a non-public/special IP.
++  if (network::validateHost(targetNode_->getIPAddress(), nullptr) &&
++      !network::validateHost(ipaddr, nullptr)) {
++    return false;
++  }
 +  A2_LOG_INFO(fmt("DHT matched inflight tracker entry by transactionID across "
 +                  "address translation (expected %s:%u, got %s:%u)",
 +                  targetNode_->getIPAddress().c_str(), targetNode_->getPort(),
 +                  ipaddr.c_str(), port));
 +  targetNode_->setIPAddress(ipaddr);
 +  return true;
+ }
+ 
+ Timer::Clock::duration DHTMessageTrackerEntry::getElapsed() const
 diff --git a/src/DHTSetup.cc b/src/DHTSetup.cc
-index d107a53e..a43e851b 100644
+index d107a53e..497c684f 100644
 --- a/src/DHTSetup.cc
 +++ b/src/DHTSetup.cc
-@@ -75,0 +76 @@
+@@ -73,6 +73,7 @@
+ #include "a2functional.h"
+ #include "DownloadEngine.h"
+ #include "fmt.h"
 +#include "NetworkTargetPolicy.h"
-@@ -145 +146,2 @@ DHTSetup::setup(DownloadEngine* e, int family)
+ 
+ namespace aria2 {
+ 
+@@ -142,7 +143,9 @@ DHTSetup::setup(DownloadEngine* e, int family)
+     auto tracker = std::make_shared<DHTMessageTracker>();
+     auto routingTable = make_unique<DHTRoutingTable>(localNode);
+     auto factory = make_unique<DHTMessageFactoryImpl>(family);
 -    auto dispatcher = make_unique<DHTMessageDispatcherImpl>(tracker);
 +    auto dispatcher = make_unique<DHTMessageDispatcherImpl>(
-+        tracker, network::isFirelinkPolicyEnabled(e->getOption()));
-@@ -186,0 +189 @@ DHTSetup::setup(DownloadEngine* e, int family)
++        tracker, network::isFirelinkPolicyEnabled(e->getOption()),
++        e->getOption());
+     auto receiver = make_unique<DHTMessageReceiver>(tracker);
+     auto taskQueue = make_unique<DHTTaskQueueImpl>();
+     auto taskFactory = make_unique<DHTTaskFactoryImpl>();
+@@ -184,28 +187,37 @@ DHTSetup::setup(DownloadEngine* e, int family)
+ 
+     PrefPtr prefEntryPointHost = family == AF_INET ? PREF_DHT_ENTRY_POINT_HOST
+                                                    : PREF_DHT_ENTRY_POINT_HOST6;
 +    std::vector<std::pair<std::string, uint16_t>> entryPoints;
-@@ -188,18 +191,5 @@ DHTSetup::setup(DownloadEngine* e, int family)
+     if (!e->getOption()->get(prefEntryPointHost).empty()) {
 -      {
 -        PrefPtr prefEntryPointPort = family == AF_INET
 -                                         ? PREF_DHT_ENTRY_POINT_PORT
@@ -800,7 +1241,8 @@ index d107a53e..a43e851b 100644
 +                                       : PREF_DHT_ENTRY_POINT_PORT6;
 +      entryPoints.emplace_back(e->getOption()->get(prefEntryPointHost),
 +                               e->getOption()->getAsInt(prefEntryPointPort));
-@@ -208 +198,22 @@ DHTSetup::setup(DownloadEngine* e, int family)
+     }
+     else {
 -      A2_LOG_INFO("No DHT entry point specified.");
 +      A2_LOG_INFO("No DHT entry point specified; using default bootstrap nodes.");
 +      if (family == AF_INET) {
@@ -824,13 +1266,50 @@ index d107a53e..a43e851b 100644
 +      command->setLocalNode(localNode);
 +      command->setMessageDispatcher(dispatcher.get());
 +      tempCommands.push_back(std::move(command));
+     }
+     {
+       auto command = make_unique<DHTInteractionCommand>(e->newCUID(), e);
+diff --git a/src/DownloadCommand.cc b/src/DownloadCommand.cc
+index 2db41e46..f3a6fb4c 100644
+--- a/src/DownloadCommand.cc
++++ b/src/DownloadCommand.cc
+@@ -95,6 +95,7 @@ DownloadCommand::DownloadCommand(
+   }
+ 
+   peerStat_ = req->initPeerStat();
++  peerStat_->setCuid(getCuid());
+   peerStat_->downloadStart();
+   getSegmentMan()->registerPeerStat(peerStat_);
+ 
+@@ -306,6 +307,12 @@ void DownloadCommand::checkLowestDownloadSpeed() const
+           startupIdleTime_) {
+     int nowSpeed = peerStat_->calculateDownloadSpeed();
+     if (nowSpeed <= lowestDownloadSpeedLimit_) {
++      if (getOption()->getAsInt(PREF_MAX_TRIES) > 0) {
++        throw DL_RETRY_EX2(fmt(EX_TOO_SLOW_DOWNLOAD_SPEED, nowSpeed,
++                               lowestDownloadSpeedLimit_,
++                               getRequest()->getHost().c_str()),
++                           error_code::TOO_SLOW_DOWNLOAD_SPEED);
++      }
+       throw DL_ABORT_EX2(fmt(EX_TOO_SLOW_DOWNLOAD_SPEED, nowSpeed,
+                              lowestDownloadSpeedLimit_,
+                              getRequest()->getHost().c_str()),
 diff --git a/src/DownloadEngine.cc b/src/DownloadEngine.cc
 index 2037f66f..a692d366 100644
 --- a/src/DownloadEngine.cc
 +++ b/src/DownloadEngine.cc
-@@ -77,0 +78 @@
+@@ -75,6 +75,7 @@
+ #endif // ENABLE_WEBSOCKET
+ #include "Option.h"
+ #include "util_security.h"
 +#include "NetworkTargetPolicy.h"
-@@ -314,0 +316,7 @@ void DownloadEngine::poolSocket(const std::string& key,
+ 
+ namespace aria2 {
+ 
+@@ -312,6 +313,13 @@ void DownloadEngine::addRoutineCommand(std::unique_ptr<Command> command)
+ void DownloadEngine::poolSocket(const std::string& key,
+                                 const SocketPoolEntry& entry)
+ {
 +  if (isRouteAwareNetworkPolicy()) {
 +    // A pooled socket is already bound to the route that existed when it was
 +    // opened. Without a route generation from the OS/TUN layer, reusing it
@@ -838,65 +1317,133 @@ index 2037f66f..a692d366 100644
 +    // establish a fresh connection.
 +    return;
 +  }
-@@ -460,0 +469,3 @@ DownloadEngine::popPooledSocket(const std::string& ipaddr, uint16_t port,
+   A2_LOG_INFO(fmt("Pool socket for %s", key.c_str()));
+   std::multimap<std::string, SocketPoolEntry>::value_type p(key, entry);
+   socketPool_.insert(p);
+@@ -458,6 +466,9 @@ DownloadEngine::popPooledSocket(const std::string& ipaddr, uint16_t port,
+                                 const std::string& proxyhost,
+                                 uint16_t proxyport)
+ {
 +  if (isRouteAwareNetworkPolicy()) {
 +    return nullptr;
 +  }
-@@ -476,0 +488,3 @@ DownloadEngine::popPooledSocket(std::string& options, const std::string& ipaddr,
+   std::shared_ptr<SocketCore> s;
+   auto i = findSocketPoolEntry(
+       createSockPoolKey(ipaddr, port, A2STR::NIL, proxyhost, proxyport));
+@@ -474,6 +485,9 @@ DownloadEngine::popPooledSocket(std::string& options, const std::string& ipaddr,
+                                 const std::string& proxyhost,
+                                 uint16_t proxyport)
+ {
 +  if (isRouteAwareNetworkPolicy()) {
 +    return nullptr;
 +  }
-@@ -538,0 +553,5 @@ cuid_t DownloadEngine::newCUID() { return cuidCounter_.newID(); }
+   std::shared_ptr<SocketCore> s;
+   auto i = findSocketPoolEntry(
+       createSockPoolKey(ipaddr, port, username, proxyhost, proxyport));
+@@ -536,6 +550,11 @@ bool DownloadEngine::SocketPoolEntry::isTimeout() const
+ 
+ cuid_t DownloadEngine::newCUID() { return cuidCounter_.newID(); }
+ 
 +bool DownloadEngine::isRouteAwareNetworkPolicy() const
 +{
 +  return option_ && network::isFirelinkPolicyEnabled(option_);
 +}
 +
+ const std::string&
+ DownloadEngine::findCachedIPAddress(const std::string& hostname,
+                                     uint16_t port) const
 diff --git a/src/DownloadEngine.h b/src/DownloadEngine.h
 index b544cfc6..7d9dfd25 100644
 --- a/src/DownloadEngine.h
 +++ b/src/DownloadEngine.h
-@@ -235,0 +236,2 @@ public:
+@@ -233,6 +233,8 @@ public:
+ 
+   void setOption(Option* op) { option_ = op; }
+ 
 +  bool isRouteAwareNetworkPolicy() const;
 +
+   void setStatCalc(std::unique_ptr<StatCalc> statCalc);
+ 
+   bool isHaltRequested() const { return haltRequested_; }
 diff --git a/src/Event.h b/src/Event.h
 index df8c4387..b34f892b 100644
 --- a/src/Event.h
 +++ b/src/Event.h
-@@ -41,0 +42 @@
+@@ -39,6 +39,7 @@
+ 
+ #include <deque>
+ #include <algorithm>
 +#include <cstdint>
-@@ -150,2 +151,2 @@ public:
+ #include <functional>
+ #include <memory>
+ 
+@@ -147,21 +148,21 @@ public:
+ 
+   virtual void processEvents(int events)
+   {
 -    ares_socket_t readfd;
 -    ares_socket_t writefd;
 +    sock_t readfd;
 +    sock_t writefd;
-@@ -157 +158 @@ public:
+     if (events &
+         (EventPoll::IEV_READ | EventPoll::IEV_ERROR | EventPoll::IEV_HUP)) {
+       readfd = socket_;
+     }
+     else {
 -      readfd = ARES_SOCKET_BAD;
 +      readfd = static_cast<sock_t>(-1);
-@@ -164 +165 @@ public:
+     }
+     if (events &
+         (EventPoll::IEV_WRITE | EventPoll::IEV_ERROR | EventPoll::IEV_HUP)) {
+       writefd = socket_;
+     }
+     else {
 -      writefd = ARES_SOCKET_BAD;
 +      writefd = static_cast<sock_t>(-1);
-@@ -298 +299 @@ private:
+     }
+     resolver_->process(readfd, writefd);
+     command_->setStatusActive();
+@@ -295,7 +296,7 @@ private:
+ 
+   size_t socketsSize_;
+ 
 -  sock_t sockets_[ARES_GETSOCK_MAXNUM];
 +  sock_t sockets_[AsyncNameResolver::MAX_SOCKETS];
-@@ -327 +328 @@ public:
+ 
+ public:
+   AsyncNameResolverEntry(std::shared_ptr<AsyncNameResolver> nameResolver,
+@@ -324,17 +325,17 @@ public:
+   void addSocketEvents(EventPoll* e)
+   {
+     socketsSize_ = 0;
 -    int mask = nameResolver_->getsock(sockets_);
 +    uint32_t mask = nameResolver_->getsock(sockets_);
-@@ -332 +333 @@ public:
+     if (mask == 0) {
+       return;
+     }
+     size_t i;
 -    for (i = 0; i < ARES_GETSOCK_MAXNUM; ++i) {
 +    for (i = 0; i < AsyncNameResolver::MAX_SOCKETS; ++i) {
-@@ -334 +335 @@ public:
+       int events = 0;
 -      if (ARES_GETSOCK_READABLE(mask, i)) {
 +      if (mask & (1u << (2 * i))) {
-@@ -337 +338 @@ public:
+         events |= EventPoll::IEV_READ;
+       }
 -      if (ARES_GETSOCK_WRITABLE(mask, i)) {
 +      if (mask & (1u << (2 * i + 1))) {
-@@ -356,2 +357,2 @@ public:
+         events |= EventPoll::IEV_WRITE;
+       }
+       if (events == 0) {
+@@ -353,11 +354,16 @@ public:
+     }
+   }
+ 
 -  // Calls AsyncNameResolver::process(ARES_SOCKET_BAD,
 -  // ARES_SOCKET_BAD).
 +  // Calls AsyncNameResolver::process() without a socket event.  This gives
 +  // resolver implementations a chance to process timer-driven completions.
-@@ -360 +361,6 @@ public:
+   void processTimeout()
+   {
 -    nameResolver_->process(ARES_SOCKET_BAD, ARES_SOCKET_BAD);
 +    const auto previousStatus = nameResolver_->getStatus();
 +    nameResolver_->process(static_cast<sock_t>(-1),
@@ -904,6 +1451,9 @@ index df8c4387..b34f892b 100644
 +    if (nameResolver_->getStatus() != previousStatus) {
 +      command_->setStatusActive();
 +    }
+   }
+ };
+ #else  // !ENABLE_ASYNC_DNS
 diff --git a/src/FirelinkCapabilities.cc b/src/FirelinkCapabilities.cc
 new file mode 100644
 index 00000000..202b8660
@@ -975,24 +1525,46 @@ diff --git a/src/FtpInitiateConnectionCommand.cc b/src/FtpInitiateConnectionComm
 index b41655f8..00ad8d77 100644
 --- a/src/FtpInitiateConnectionCommand.cc
 +++ b/src/FtpInitiateConnectionCommand.cc
-@@ -128 +128 @@ std::unique_ptr<Command> FtpInitiateConnectionCommand::createNextCommandProxied(
+@@ -125,11 +125,12 @@ std::unique_ptr<Command> FtpInitiateConnectionCommand::createNextCommandProxied(
+       assert(0);
+       return nullptr;
+     }
 -    setupBackupConnection(hostname, addr, port, c.get());
 +    setupBackupConnection(resolvedAddresses, addr, port, c.get());
-@@ -132,0 +133 @@ std::unique_ptr<Command> FtpInitiateConnectionCommand::createNextCommandProxied(
+     return std::move(c);
+   }
+ 
+   setConnectedAddrInfo(getRequest(), hostname, pooledSocket);
 +  getRequest()->clearRouteResolvedAddresses();
-@@ -202 +203 @@ std::unique_ptr<Command> FtpInitiateConnectionCommand::createNextCommandPlain(
+   if (proxyMethod == V_TUNNEL) {
+ #ifdef HAVE_LIBSSH2
+     if (getRequest()->getProtocol() == "sftp") {
+@@ -199,11 +200,12 @@ std::unique_ptr<Command> FtpInitiateConnectionCommand::createNextCommandPlain(
+     else {
+       c->setControlChain(std::make_shared<FtpNegotiationConnectChain>());
+     }
 -    setupBackupConnection(hostname, addr, port, c.get());
 +    setupBackupConnection(resolvedAddresses, addr, port, c.get());
-@@ -206,0 +208 @@ std::unique_ptr<Command> FtpInitiateConnectionCommand::createNextCommandPlain(
+     return std::move(c);
+   }
+ 
+   setConnectedAddrInfo(getRequest(), hostname, pooledSocket);
 +  getRequest()->clearRouteResolvedAddresses();
+ 
+ #ifdef HAVE_LIBSSH2
+   if (getRequest()->getProtocol() == "sftp") {
 diff --git a/src/FtpNegotiationCommand.cc b/src/FtpNegotiationCommand.cc
 index d9100b42..c071531b 100644
 --- a/src/FtpNegotiationCommand.cc
 +++ b/src/FtpNegotiationCommand.cc
-@@ -750 +750 @@ bool FtpNegotiationCommand::sendTunnelRequest()
+@@ -747,16 +747,34 @@ bool FtpNegotiationCommand::sendTunnelRequest()
+ {
+   if (http_->sendBufferIsEmpty()) {
+     if (dataSocket_->isReadable(0)) {
 -      std::string error = getSocket()->getSocketError();
 +      std::string error = dataSocket_->getSocketError();
-@@ -753,4 +753,17 @@ bool FtpNegotiationCommand::sendTunnelRequest()
+       if (!error.empty()) {
+         std::shared_ptr<Request> proxyReq = createProxyRequest();
 -        getDownloadEngine()->markBadIPAddress(proxyReq->getHost(), proxyAddr_,
 -                                              proxyReq->getPort());
 -        std::string nextProxyAddr = getDownloadEngine()->findCachedIPAddress(
@@ -1014,7 +1586,7 @@ index d9100b42..c071531b 100644
 +          nextProxyAddr = getDownloadEngine()->findCachedIPAddress(
 +              proxyReq->getHost(), proxyReq->getPort());
 +        }
-@@ -758,2 +771,7 @@ bool FtpNegotiationCommand::sendTunnelRequest()
+         if (nextProxyAddr.empty()) {
 -          getDownloadEngine()->removeCachedIPAddress(proxyReq->getHost(),
 -                                                     proxyReq->getPort());
 +          if (isRouteAwareNetworkPolicy()) {
@@ -1024,36 +1596,79 @@ index d9100b42..c071531b 100644
 +            getDownloadEngine()->removeCachedIPAddress(proxyReq->getHost(),
 +                                                       proxyReq->getPort());
 +          }
-@@ -796,0 +815 @@ bool FtpNegotiationCommand::sendTunnelRequest()
+           throw DL_RETRY_EX(
+               fmt(MSG_ESTABLISHING_CONNECTION_FAILED, error.c_str()));
+         }
+@@ -794,6 +812,7 @@ bool FtpNegotiationCommand::sendTunnelRequest()
+   if (http_->sendBufferIsEmpty()) {
+     disableWriteCheckSocket();
+     setReadCheckSocket(dataSocket_);
 +    getRequest()->clearRouteResolvedAddresses();
+     sequence_ = SEQ_RECV_TUNNEL_RESPONSE;
+     return false;
+   }
 diff --git a/src/HttpInitiateConnectionCommand.cc b/src/HttpInitiateConnectionCommand.cc
 index 74c74b7a..0e62c0a2 100644
 --- a/src/HttpInitiateConnectionCommand.cc
 +++ b/src/HttpInitiateConnectionCommand.cc
-@@ -101 +101 @@ std::unique_ptr<Command> HttpInitiateConnectionCommand::createNextCommand(
+@@ -98,11 +98,12 @@ std::unique_ptr<Command> HttpInitiateConnectionCommand::createNextCommand(
+         // Unreachable
+         assert(0);
+       }
 -      setupBackupConnection(hostname, addr, port, c.get());
 +      setupBackupConnection(resolvedAddresses, addr, port, c.get());
-@@ -105,0 +106 @@ std::unique_ptr<Command> HttpInitiateConnectionCommand::createNextCommand(
+       return std::move(c);
+     }
+     else {
+       setConnectedAddrInfo(getRequest(), hostname, pooledSocket);
 +      getRequest()->clearRouteResolvedAddresses();
-@@ -133 +134 @@ std::unique_ptr<Command> HttpInitiateConnectionCommand::createNextCommand(
+       auto c = make_unique<HttpRequestCommand>(
+           getCuid(), getRequest(), getFileEntry(), getRequestGroup(),
+           std::make_shared<HttpConnection>(
+@@ -130,12 +131,13 @@ std::unique_ptr<Command> HttpInitiateConnectionCommand::createNextCommand(
+                                            getFileEntry(), getRequestGroup(),
+                                            getDownloadEngine(), getSocket());
+       c->setControlChain(std::make_shared<HttpRequestConnectChain>());
 -      setupBackupConnection(hostname, addr, port, c.get());
 +      setupBackupConnection(resolvedAddresses, addr, port, c.get());
-@@ -138,0 +140 @@ std::unique_ptr<Command> HttpInitiateConnectionCommand::createNextCommand(
+       return std::move(c);
+     }
+     else {
+       setSocket(pooledSocket);
+       setConnectedAddrInfo(getRequest(), hostname, pooledSocket);
 +      getRequest()->clearRouteResolvedAddresses();
+ 
+       return make_unique<HttpRequestCommand>(
+           getCuid(), getRequest(), getFileEntry(), getRequestGroup(),
 diff --git a/src/HttpSkipResponseCommand.cc b/src/HttpSkipResponseCommand.cc
 index a722d774..faa7550a 100644
 --- a/src/HttpSkipResponseCommand.cc
 +++ b/src/HttpSkipResponseCommand.cc
-@@ -200,0 +201 @@ bool HttpSkipResponseCommand::processResponse()
+@@ -198,6 +198,7 @@ bool HttpSkipResponseCommand::processResponse()
+                          error_code::HTTP_TOO_MANY_REDIRECTS);
+     }
+     httpResponse_->processRedirect();
 +    validateNetworkTarget();
+     return prepareForRetry(0);
+   }
+ 
 diff --git a/src/InitiateConnectionCommand.cc b/src/InitiateConnectionCommand.cc
 index b23413e8..279cfe8b 100644
 --- a/src/InitiateConnectionCommand.cc
 +++ b/src/InitiateConnectionCommand.cc
-@@ -75,0 +76,2 @@ bool InitiateConnectionCommand::executeInternal()
+@@ -73,6 +73,8 @@ InitiateConnectionCommand::~InitiateConnectionCommand() = default;
+ 
+ bool InitiateConnectionCommand::executeInternal()
+ {
 +  validateNetworkTarget();
 +
-@@ -104,0 +107,17 @@ bool InitiateConnectionCommand::executeInternal()
+   std::string hostname;
+   uint16_t port;
+   std::shared_ptr<Request> proxyRequest = createProxyRequest();
+@@ -102,6 +104,23 @@ bool InitiateConnectionCommand::executeInternal()
+     // See also AbstractCommand::checkIfConnectionEstablished
+ 
+     // TODO ipaddr might not be used if pooled socket was found.
 +    if (isRouteAwareNetworkPolicy()) {
 +      if (getRequest()->markRouteResolvedAddressBad(hostname, ipaddr, port)) {
 +        A2_LOG_INFO_EX(EX_EXCEPTION_CAUGHT, ex);
@@ -1071,12 +1686,24 @@ index b23413e8..279cfe8b 100644
 +      throw;
 +    }
 +
-@@ -133,2 +152,2 @@ InitiateConnectionCommand::createBackupIPv4ConnectCommand(
+     getDownloadEngine()->markBadIPAddress(hostname, ipaddr, port);
+     if (!getDownloadEngine()->findCachedIPAddress(hostname, port).empty()) {
+       A2_LOG_INFO_EX(EX_EXCEPTION_CAUGHT, ex);
+@@ -130,8 +149,8 @@ void InitiateConnectionCommand::setConnectedAddrInfo(
+ 
+ std::shared_ptr<BackupConnectInfo>
+ InitiateConnectionCommand::createBackupIPv4ConnectCommand(
 -    const std::string& hostname, const std::string& ipaddr, uint16_t port,
 -    Command* mainCommand)
 +    const std::vector<std::string>& resolvedAddresses,
 +    const std::string& ipaddr, uint16_t port, Command* mainCommand)
-@@ -144,5 +163,2 @@ InitiateConnectionCommand::createBackupIPv4ConnectCommand(
+ {
+   // Prepare IPv4 backup connection attempt in "Happy Eyeballs"
+   // fashion.
+@@ -141,11 +160,8 @@ InitiateConnectionCommand::createBackupIPv4ConnectCommand(
+     return info;
+   }
+   A2_LOG_INFO("Searching IPv4 address for backup connection attempt");
 -  std::vector<std::string> addrs;
 -  getDownloadEngine()->findAllCachedIPAddresses(std::back_inserter(addrs),
 -                                                hostname, port);
@@ -1084,54 +1711,89 @@ index b23413e8..279cfe8b 100644
 -                                                eoi = addrs.end();
 +  for (std::vector<std::string>::const_iterator i = resolvedAddresses.begin(),
 +                                                eoi = resolvedAddresses.end();
-@@ -166,2 +182,2 @@ void InitiateConnectionCommand::setupBackupConnection(
+        i != eoi; ++i) {
+     if (inetPton(AF_INET, (*i).c_str(), &buf) == 0) {
+       info = std::make_shared<BackupConnectInfo>();
+@@ -163,11 +179,11 @@ InitiateConnectionCommand::createBackupIPv4ConnectCommand(
+ }
+ 
+ void InitiateConnectionCommand::setupBackupConnection(
 -    const std::string& hostname, const std::string& addr, uint16_t port,
 -    ConnectCommand* c)
 +    const std::vector<std::string>& resolvedAddresses,
 +    const std::string& addr, uint16_t port, ConnectCommand* c)
-@@ -170 +186 @@ void InitiateConnectionCommand::setupBackupConnection(
+ {
+   std::shared_ptr<BackupConnectInfo> backupConnectInfo =
 -      createBackupIPv4ConnectCommand(hostname, addr, port, c);
 +      createBackupIPv4ConnectCommand(resolvedAddresses, addr, port, c);
+   if (backupConnectInfo) {
+     c->setBackupConnectInfo(backupConnectInfo);
+   }
 diff --git a/src/InitiateConnectionCommand.h b/src/InitiateConnectionCommand.h
 index 12bf5d12..271b11a9 100644
 --- a/src/InitiateConnectionCommand.h
 +++ b/src/InitiateConnectionCommand.h
-@@ -72,3 +72,3 @@ protected:
+@@ -69,13 +69,13 @@ protected:
+                             const std::shared_ptr<SocketCore>& socket);
+ 
+   std::shared_ptr<BackupConnectInfo>
 -  createBackupIPv4ConnectCommand(const std::string& hostname,
 -                                 const std::string& ipaddr, uint16_t port,
 -                                 Command* mainCommand);
 +  createBackupIPv4ConnectCommand(
 +      const std::vector<std::string>& resolvedAddresses,
 +      const std::string& ipaddr, uint16_t port, Command* mainCommand);
-@@ -76,3 +76,3 @@ protected:
+ 
 -  void setupBackupConnection(const std::string& hostname,
 -                             const std::string& addr, uint16_t port,
 -                             ConnectCommand* c);
 +  void setupBackupConnection(
 +      const std::vector<std::string>& resolvedAddresses,
 +      const std::string& addr, uint16_t port, ConnectCommand* c);
+ 
+ public:
+   InitiateConnectionCommand(cuid_t cuid, const std::shared_ptr<Request>& req,
 diff --git a/src/Makefile.am b/src/Makefile.am
 index cb6e3b7c..498890ca 100644
 --- a/src/Makefile.am
 +++ b/src/Makefile.am
-@@ -423,0 +424,4 @@ endif # HAVE_LIBSSH2
+@@ -421,9 +421,14 @@ SRCS += SSHSession.cc SSHSession.h \
+ 	SftpFinishDownloadCommand.cc SftpFinishDownloadCommand.h
+ endif # HAVE_LIBSSH2
+ 
 +SRCS += \
 +	FirelinkCapabilities.cc FirelinkCapabilities.h \
 +	NetworkTargetPolicy.cc NetworkTargetPolicy.h
 +
-@@ -426 +430,2 @@ SRCS += \
+ if ENABLE_ASYNC_DNS
+ SRCS += \
 -	AsyncNameResolver.cc AsyncNameResolver.h\
 +	AsyncNameResolver.cc AsyncNameResolver.h \
 +	NativeAsyncResolver.cc NativeAsyncResolver.h \
-@@ -755 +759,0 @@ AM_CXXFLAGS = @WARNCXXFLAGS@ @CXX1XCXXFLAGS@ @EXTRACXXFLAGS@
+ 	AsyncNameResolverMan.cc AsyncNameResolverMan.h
+ endif # ENABLE_ASYNC_DNS
+ 
+@@ -752,4 +757,3 @@ endif # !ENABLE_LIBARIA2
+ AM_CFLAGS = @EXTRACFLAGS@
+ 
+ AM_CXXFLAGS = @WARNCXXFLAGS@ @CXX1XCXXFLAGS@ @EXTRACXXFLAGS@
 -
 diff --git a/src/NameResolveCommand.cc b/src/NameResolveCommand.cc
 index f2c5d01c..8b82bc65 100644
 --- a/src/NameResolveCommand.cc
 +++ b/src/NameResolveCommand.cc
-@@ -48,0 +49 @@
+@@ -46,6 +46,7 @@
+ #include "UDPTrackerRequest.h"
+ #include "UDPTrackerClient.h"
+ #include "BtRegistry.h"
 +#include "NetworkTargetPolicy.h"
-@@ -90,0 +92,9 @@ bool NameResolveCommand::execute()
+ #ifdef ENABLE_ASYNC_DNS
+ #  include "AsyncNameResolverMan.h"
+ #endif // ENABLE_ASYNC_DNS
+@@ -88,6 +89,15 @@ bool NameResolveCommand::execute()
+     return true;
+   }
+   const std::string& hostname = req_->remoteAddr;
 +  if (network::isFirelinkPolicyEnabled(e_->getOption())) {
 +    std::string reason;
 +    if (!network::validateHost(hostname, &reason)) {
@@ -1141,12 +1803,15 @@ index f2c5d01c..8b82bc65 100644
 +      return true;
 +    }
 +  }
+   std::vector<std::string> res;
+   if (util::isNumericHost(hostname)) {
+     res.push_back(hostname);
 diff --git a/src/NativeAsyncResolver.cc b/src/NativeAsyncResolver.cc
 new file mode 100644
-index 00000000..afd4c945
+index 00000000..1c42fd70
 --- /dev/null
 +++ b/src/NativeAsyncResolver.cc
-@@ -0,0 +1,801 @@
+@@ -0,0 +1,803 @@
 +/* <!-- copyright */
 +/*
 + * aria2 - The high speed download utility
@@ -1900,10 +2565,12 @@ index 00000000..afd4c945
 +
 +void NativeAsyncResolver::process(sock_t readfd, sock_t /*writefd*/)
 +{
-+  if (readfd != INVALID_SOCKET_FD && readfd != getSocket()) {
-+    return;
++  if (readfd != INVALID_SOCKET_FD) {
++    if (readfd != getSocket()) {
++      return;
++    }
++    drainSocket(getSocket());
 +  }
-+  drainSocket(getSocket());
 +
 +  uint64_t expiredGeneration = 0;
 +  bool expired = false;
@@ -2519,12 +3186,13 @@ index 00000000..bbabe9e6
 +
 +#endif // D_NETWORK_TARGET_POLICY_H
 diff --git a/src/OptionHandlerFactory.cc b/src/OptionHandlerFactory.cc
-index 2cd2c43e..ef146ff6 100644
+index 2cd2c43e..4c8712fa 100644
 --- a/src/OptionHandlerFactory.cc
 +++ b/src/OptionHandlerFactory.cc
-@@ -99,0 +100,25 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
-+    handlers.push_back(op);
-+  }
+@@ -99,6 +99,29 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
+     op->setChangeOptionForReserved(true);
+     handlers.push_back(op);
+   }
 +  {
 +    OptionHandler* op(new ParameterOptionHandler(
 +        PREF_DNS_RESOLVER, TEXT_DNS_RESOLVER, V_NATIVE_ASYNC,
@@ -2545,18 +3213,54 @@ index 2cd2c43e..ef146ff6 100644
 +        PREF_NETWORK_TARGET_POLICY, TEXT_NETWORK_TARGET_POLICY, V_FIRELINK_V1,
 +        {V_NONE, V_FIRELINK_V1}));
 +    op->addTag(TAG_ADVANCED);
-+    op->setInitialOption(true);
 +    op->setChangeGlobalOption(true);
-+    op->setChangeOptionForReserved(true);
++    handlers.push_back(op);
++  }
+ #  if defined(HAVE_ARES_SET_SERVERS) && defined(HAVE_ARES_ADDR_NODE)
+   {
+     OptionHandler* op(new DefaultOptionHandler(
+@@ -501,7 +524,7 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
+   }
+   {
+     OptionHandler* op(new UnitNumberOptionHandler(
+-        PREF_MIN_SPLIT_SIZE, TEXT_MIN_SPLIT_SIZE, "20M", 1_m, 1_g, 'k'));
++        PREF_MIN_SPLIT_SIZE, TEXT_MIN_SPLIT_SIZE, "20M", 64_k, 1_g, 'k'));
+     op->addTag(TAG_BASIC);
+     op->addTag(TAG_FTP);
+     op->addTag(TAG_HTTP);
+@@ -905,7 +928,7 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
+   }
+   {
+     OptionHandler* op(new UnitNumberOptionHandler(
+-        PREF_PIECE_LENGTH, TEXT_PIECE_LENGTH, "1M", 1_m, 1_g));
++        PREF_PIECE_LENGTH, TEXT_PIECE_LENGTH, "1M", 64_k, 1_g));
+     op->addTag(TAG_ADVANCED);
+     op->addTag(TAG_FTP);
+     op->addTag(TAG_HTTP);
 diff --git a/src/PeerInitiateConnectionCommand.cc b/src/PeerInitiateConnectionCommand.cc
 index af8206a4..f0f9d19e 100644
 --- a/src/PeerInitiateConnectionCommand.cc
 +++ b/src/PeerInitiateConnectionCommand.cc
-@@ -39,0 +40 @@
+@@ -37,6 +37,7 @@
+ #include "PeerInteractionCommand.h"
+ #include "DownloadEngine.h"
+ #include "DlAbortEx.h"
 +#include "DlRetryEx.h"
-@@ -52,0 +54 @@
+ #include "message.h"
+ #include "prefs.h"
+ #include "SocketCore.h"
+@@ -50,6 +51,7 @@
+ #include "RequestGroup.h"
+ #include "util.h"
+ #include "fmt.h"
 +#include "NetworkTargetPolicy.h"
-@@ -76,0 +79,7 @@ bool PeerInitiateConnectionCommand::executeInternal()
+ 
+ namespace aria2 {
+ 
+@@ -74,6 +76,13 @@ PeerInitiateConnectionCommand::~PeerInitiateConnectionCommand()
+ 
+ bool PeerInitiateConnectionCommand::executeInternal()
+ {
 +  if (network::isFirelinkPolicyEnabled(getDownloadEngine()->getOption())) {
 +    std::string reason;
 +    if (!network::validateHost(getPeer()->getIPAddress(), &reason)) {
@@ -2564,31 +3268,86 @@ index af8206a4..f0f9d19e 100644
 +                            reason.c_str()));
 +    }
 +  }
+   A2_LOG_INFO(fmt(MSG_CONNECTING_TO_SERVER, getCuid(),
+                   getPeer()->getIPAddress().c_str(), getPeer()->getPort()));
+   createSocket();
+diff --git a/src/PeerStat.h b/src/PeerStat.h
+index 2def238b..48e313be 100644
+--- a/src/PeerStat.h
++++ b/src/PeerStat.h
+@@ -100,6 +100,8 @@ public:
+ 
+   cuid_t getCuid() const { return cuid_; }
+ 
++  void setCuid(cuid_t cuid) { cuid_ = cuid; }
++
+   const std::string& getHostname() const { return hostname_; }
+ 
+   const std::string& getProtocol() const { return protocol_; }
 diff --git a/src/Platform.cc b/src/Platform.cc
 index 9f3ddb25..76943701 100644
 --- a/src/Platform.cc
 +++ b/src/Platform.cc
-@@ -56 +56 @@
+@@ -53,9 +53,9 @@
+ #  include <gnutls/gnutls.h>
+ #endif // HAVE_LIBGNUTLS
+ 
 -#ifdef ENABLE_ASYNC_DNS
 +#ifdef HAVE_LIBCARES
-@@ -58 +58 @@
+ #  include <ares.h>
 -#endif // ENABLE_ASYNC_DNS
 +#endif // HAVE_LIBCARES
+ 
+ #ifdef HAVE_LIBSSH2
+ #  include <libssh2.h>
 diff --git a/src/Request.cc b/src/Request.cc
 index 9fea2224..16e4cec8 100644
 --- a/src/Request.cc
 +++ b/src/Request.cc
-@@ -36,0 +37 @@
+@@ -34,6 +34,7 @@
+ /* copyright --> */
+ #include "Request.h"
+ 
 +#include <algorithm>
-@@ -64,0 +66 @@ Request::Request()
+ #include <cassert>
+ #include <utility>
+ 
+@@ -62,6 +63,7 @@ Request::Request()
+       maxPipelinedRequest_(1),
+       removalRequested_(false),
+       connectedPort_(0),
 +      routeResolvedPort_(0),
-@@ -86,0 +89 @@ bool Request::setUri(const std::string& uri)
+       wakeTime_(global::wallclock())
+ {
+ }
+@@ -84,6 +86,7 @@ std::string removeFragment(const std::string& uri)
+ bool Request::setUri(const std::string& uri)
+ {
+   supportsPersistentConnection_ = true;
 +  clearRouteResolvedAddresses();
-@@ -93,0 +97 @@ bool Request::resetUri()
+   uri_ = uri;
+   return parseUri(uri_);
+ }
+@@ -91,6 +94,7 @@ bool Request::setUri(const std::string& uri)
+ bool Request::resetUri()
+ {
+   supportsPersistentConnection_ = true;
 +  clearRouteResolvedAddresses();
-@@ -105,0 +110 @@ bool Request::redirectUri(const std::string& uri)
+   setConnectedAddrInfo(A2STR::NIL, A2STR::NIL, 0);
+   return parseUri(uri_);
+ }
+@@ -103,6 +107,7 @@ void Request::setReferer(const std::string& uri)
+ bool Request::redirectUri(const std::string& uri)
+ {
+   supportsPersistentConnection_ = true;
 +  clearRouteResolvedAddresses();
-@@ -201,0 +207,57 @@ void Request::setConnectedAddrInfo(const std::string& hostname,
+   ++redirectCount_;
+   if (uri.empty()) {
+     return false;
+@@ -199,4 +204,61 @@ void Request::setConnectedAddrInfo(const std::string& hostname,
+   connectedPort_ = port;
+ }
+ 
 +void Request::setRouteResolvedAddresses(
 +    const std::string& hostname, uint16_t port,
 +    const std::vector<std::string>& addresses)
@@ -2646,13 +3405,23 @@ index 9fea2224..16e4cec8 100644
 +  routeResolvedAddresses_.clear();
 +}
 +
+ } // namespace aria2
 diff --git a/src/Request.h b/src/Request.h
 index cd28efb4..43388d12 100644
 --- a/src/Request.h
 +++ b/src/Request.h
-@@ -40,0 +41 @@
+@@ -38,6 +38,7 @@
+ 
+ #include <string>
+ #include <memory>
 +#include <vector>
-@@ -61,0 +63,8 @@ private:
+ 
+ #include "TimerA2.h"
+ #include "uri.h"
+@@ -59,6 +60,14 @@ private:
+   std::string connectedHostname_;
+   std::string connectedAddr_;
+ 
 +  // Addresses resolved for the current route-aware connection attempt.
 +  // Unlike DNSCache, this state belongs to one Request and is discarded
 +  // when the attempt succeeds, is retried, or changes URI. This preserves
@@ -2661,7 +3430,13 @@ index cd28efb4..43388d12 100644
 +  uint16_t routeResolvedPort_;
 +  std::vector<std::string> routeResolvedAddresses_;
 +
-@@ -161,0 +171,14 @@ public:
+   int tryCount_;
+   int redirectCount_;
+   // whether or not the server supports persistent connection
+@@ -159,6 +168,20 @@ public:
+   void setConnectedAddrInfo(const std::string& hostname,
+                             const std::string& addr, uint16_t port);
+ 
 +  void setRouteResolvedAddresses(
 +      const std::string& hostname, uint16_t port,
 +      const std::vector<std::string>& addresses);
@@ -2676,24 +3451,48 @@ index cd28efb4..43388d12 100644
 +
 +  void clearRouteResolvedAddresses();
 +
+   const std::string& getConnectedHostname() const { return connectedHostname_; }
+ 
+   const std::string& getConnectedAddr() const { return connectedAddr_; }
 diff --git a/src/RequestGroup.cc b/src/RequestGroup.cc
 index fd6801fc..44826793 100644
 --- a/src/RequestGroup.cc
 +++ b/src/RequestGroup.cc
-@@ -383,0 +384 @@ void RequestGroup::createInitialCommand(
+@@ -381,6 +381,7 @@ void RequestGroup::createInitialCommand(
+           command->setTaskFactory(data.taskFactory.get());
+           command->setRoutingTable(data.routingTable.get());
+           command->setLocalNode(data.localNode);
 +          command->setMessageDispatcher(data.messageDispatcher.get());
-@@ -394,0 +396 @@ void RequestGroup::createInitialCommand(
+           e->addCommand(std::move(command));
+         }
+ 
+@@ -392,6 +393,7 @@ void RequestGroup::createInitialCommand(
+           command->setTaskFactory(data.taskFactory.get());
+           command->setRoutingTable(data.routingTable.get());
+           command->setLocalNode(data.localNode);
 +          command->setMessageDispatcher(data.messageDispatcher.get());
+           e->addCommand(std::move(command));
+         }
+       }
 diff --git a/src/RpcMethodImpl.cc b/src/RpcMethodImpl.cc
-index c2249202..e9983c9c 100644
+index c2249202..8f622adb 100644
 --- a/src/RpcMethodImpl.cc
 +++ b/src/RpcMethodImpl.cc
-@@ -80,0 +81,4 @@
+@@ -78,6 +78,10 @@
+ #  include "BtAnnounce.h"
+ #endif // ENABLE_BITTORRENT
+ #include "CheckIntegrityEntry.h"
 +#include "FileAllocationMan.h"
 +#include "FileAllocationEntry.h"
 +#include "FirelinkCapabilities.h"
 +#include "NetworkTargetPolicy.h"
-@@ -129,0 +134,11 @@ const char KEY_ENABLED_FEATURES[] = "enabledFeatures";
+ 
+ namespace aria2 {
+ 
+@@ -127,6 +131,17 @@ const char KEY_URI[] = "uri";
+ const char KEY_CURRENT_URI[] = "currentUri";
+ const char KEY_VERSION[] = "version";
+ const char KEY_ENABLED_FEATURES[] = "enabledFeatures";
 +const char KEY_FIRELINK_REVISION[] = "firelinkRevision";
 +const char KEY_FIRELINK_DNS_RESOLVER[] = "firelinkDnsResolver";
 +const char KEY_FIRELINK_DNS_RESOLVERS[] = "firelinkDnsResolvers";
@@ -2705,7 +3504,13 @@ index c2249202..e9983c9c 100644
 +    "firelinkNetworkTargetPolicyDigest";
 +const char KEY_FIRELINK_NETWORK_TARGET_POLICY_ENFORCED[] =
 +    "firelinkNetworkTargetPolicyEnforced";
-@@ -791,0 +807,9 @@ void gatherProgress(Dict* entryDict, const std::shared_ptr<RequestGroup>& group,
+ const char KEY_METHOD_NAME[] = "methodName";
+ const char KEY_PARAMS[] = "params";
+ const char KEY_SESSION_ID[] = "sessionId";
+@@ -789,6 +804,15 @@ void gatherProgress(Dict* entryDict, const std::shared_ptr<RequestGroup>& group,
+                     DownloadEngine* e, const std::vector<std::string>& keys)
+ {
+   gatherProgressCommon(entryDict, group, keys);
 +  if (requested_key(keys, "fileAllocationPending")) {
 +    const auto matches = [&group](const FileAllocationEntry& entry) {
 +      return entry.getRequestGroup() == group.get();
@@ -2715,11 +3520,23 @@ index c2249202..e9983c9c 100644
 +        (manager->isPicked(matches) || manager->isQueued(matches));
 +    entryDict->put("fileAllocationPending", pending ? Bool::gTrue() : Bool::gFalse());
 +  }
-@@ -823,0 +848,3 @@ void gatherStoppedDownload(Dict* entryDict,
+ #ifdef ENABLE_BITTORRENT
+   if (group->getDownloadContext()->hasAttribute(CTX_ATTR_BT)) {
+     gatherProgressBitTorrent(
+@@ -821,6 +845,9 @@ void gatherStoppedDownload(Dict* entryDict,
+                            const std::shared_ptr<DownloadResult>& ds,
+                            const std::vector<std::string>& keys)
+ {
 +  if (requested_key(keys, "fileAllocationPending")) {
 +    entryDict->put("fileAllocationPending", Bool::gFalse());
 +  }
-@@ -1169,0 +1197,57 @@ std::unique_ptr<ValueBase> GetVersionRpcMethod::process(const RpcRequest& req,
+   if (requested_key(keys, KEY_GID)) {
+     entryDict->put(KEY_GID, ds->gid->toHex());
+   }
+@@ -1167,6 +1194,64 @@ std::unique_ptr<ValueBase> GetVersionRpcMethod::process(const RpcRequest& req,
+     }
+   }
+   result->put(KEY_ENABLED_FEATURES, std::move(featureList));
 +
 +  const auto& option = e->getOption();
 +  std::string selectedResolver = "disabled";
@@ -2766,6 +3583,7 @@ index c2249202..e9983c9c 100644
 +  policyCapabilities->append(V_FIRELINK_V1);
 +
 +  result->put("firelinkAllocationTelemetry", Bool::gTrue());
++  result->put("firelinkDynamicSplit", Bool::gTrue());
 +  result->put(KEY_FIRELINK_REVISION, firelink::REVISION);
 +  result->put(KEY_FIRELINK_DNS_RESOLVER, selectedResolver);
 +  result->put(KEY_FIRELINK_DNS_RESOLVERS, std::move(resolverCapabilities));
@@ -2777,19 +3595,217 @@ index c2249202..e9983c9c 100644
 +  result->put(KEY_FIRELINK_NETWORK_TARGET_POLICY_ENFORCED,
 +              network::isFirelinkPolicy(selectedPolicy) ? Bool::gTrue()
 +                                                         : Bool::gFalse());
+   return std::move(result);
+ }
+ 
+@@ -1357,11 +1442,11 @@ namespace {
+ std::unique_ptr<ValueBase> goingShutdown(const RpcRequest& req,
+                                          DownloadEngine* e, bool forceHalt)
+ {
+-  // Schedule shutdown after 3seconds to give time to client to
+-  // receive RPC response.
++  auto delay = forceHalt ? 0_s : 3_s;
+   e->addRoutineCommand(
+-      make_unique<TimedHaltCommand>(e->newCUID(), e, 3_s, forceHalt));
+-  A2_LOG_INFO("Scheduled shutdown in 3 seconds.");
++      make_unique<TimedHaltCommand>(e->newCUID(), e, delay, forceHalt));
++  A2_LOG_INFO(forceHalt ? "Scheduled immediate force shutdown."
++                        : "Scheduled shutdown in 3 seconds.");
+   return createOKResponse();
+ }
+ } // namespace
+diff --git a/src/SegmentMan.cc b/src/SegmentMan.cc
+index 1e7acf93..43b6df98 100644
+--- a/src/SegmentMan.cc
++++ b/src/SegmentMan.cc
+@@ -59,7 +59,7 @@
+ namespace aria2 {
+ 
+ SegmentEntry::SegmentEntry(cuid_t cuid, const std::shared_ptr<Segment>& segment)
+-    : cuid(cuid), segment(segment)
++    : cuid(cuid), segment(segment), checkoutTime(global::wallclock())
+ {
+ }
+ 
+@@ -282,6 +282,107 @@ std::shared_ptr<Segment> SegmentMan::getCleanSegmentIfOwnerIsIdle(cuid_t cuid,
+   return nullptr;
+ }
+ 
++std::shared_ptr<Segment> SegmentMan::stealSlowSegment(cuid_t cuid)
++{
++  if (!downloadContext_ || usedSegmentEntries_.empty()) {
++    return nullptr;
++  }
++  int fastestActiveSpeed = 0;
++  for (const auto& entry : usedSegmentEntries_) {
++    std::shared_ptr<PeerStat> ps = getPeerStat(entry->cuid);
++    if (ps && ps->getStatus() == NetStat::ACTIVE) {
++      int speed = ps->calculateDownloadSpeed();
++      if (speed > fastestActiveSpeed) {
++        fastestActiveSpeed = speed;
++      }
++    }
++  }
++  if (auto callerPs = getPeerStat(cuid)) {
++    int callerSpeed = std::max(callerPs->calculateDownloadSpeed(),
++                               callerPs->getAvgDownloadSpeed());
++    if (callerSpeed > fastestActiveSpeed) {
++      fastestActiveSpeed = callerSpeed;
++    }
++  }
++  for (const auto& fps : fastestPeerStats_) {
++    if (fps) {
++      int speed = std::max(fps->getMaxDownloadSpeed(), fps->getAvgDownloadSpeed());
++      if (speed > fastestActiveSpeed) {
++        fastestActiveSpeed = speed;
++      }
++    }
++  }
++  if (fastestActiveSpeed < 32 * 1024) {
++    return nullptr;
++  }
++
++  cuid_t slowCuid = 0;
++  std::shared_ptr<Segment> targetSegment;
++  size_t targetIndex = 0;
++  int64_t worstEtaSeconds = -1;
++  constexpr int64_t kMinStealRemainingBytes = 64 * 1024;
++  const Timer& now = global::wallclock();
++
++  for (const auto& entry : usedSegmentEntries_) {
++    if (entry->cuid == cuid) {
++      continue;
++    }
++    int64_t segLen = entry->segment->getLength();
++    if (segLen <= 0) {
++      continue;
++    }
++    int64_t remaining = segLen - entry->segment->getWrittenLength();
++    if (remaining < kMinStealRemainingBytes) {
++      continue;
++    }
++    size_t idx = entry->segment->getIndex();
++    auto stealItr = lastStealTime_.find(idx);
++    if (stealItr != lastStealTime_.end() &&
++        stealItr->second.difference(now) < std::chrono::seconds(5)) {
++      continue;
++    }
++    std::shared_ptr<PeerStat> ps = getPeerStat(entry->cuid);
++    if (!ps) {
++      continue;
++    }
++    if (ps->getStatus() == NetStat::IDLE) {
++      if (entry->checkoutTime.difference(now) < std::chrono::seconds(5)) {
++        continue;
++      }
++      slowCuid = entry->cuid;
++      targetSegment = entry->segment;
++      targetIndex = idx;
++      break;
++    }
++    if (ps->getDownloadStartTime().difference(now) < std::chrono::seconds(3)) {
++      continue;
++    }
++    int ownerSpeed = ps->calculateDownloadSpeed();
++    if (ownerSpeed > fastestActiveSpeed / 4) {
++      continue;
++    }
++    int64_t eta = remaining / std::max(ownerSpeed, 1);
++    if (eta > worstEtaSeconds) {
++      worstEtaSeconds = eta;
++      slowCuid = entry->cuid;
++      targetSegment = entry->segment;
++      targetIndex = idx;
++    }
++  }
++
++  if (slowCuid == 0 || !targetSegment) {
++    return nullptr;
++  }
++
++  A2_LOG_INFO(fmt("Stealing slow segment#%lu from CUID#%" PRId64
++                  " for CUID#%" PRId64 " (fastest=%d B/s).",
++                  static_cast<unsigned long>(targetIndex), slowCuid, cuid,
++                  fastestActiveSpeed));
++  lastStealTime_[targetIndex] = now;
++  cancelSegment(slowCuid, targetSegment);
++  return getSegmentWithIndex(cuid, targetIndex);
++}
++
+ void SegmentMan::cancelSegmentInternal(cuid_t cuid,
+                                        const std::shared_ptr<Segment>& segment)
+ {
+@@ -404,6 +505,14 @@ int64_t SegmentMan::getDownloadLength() const
+ 
+ void SegmentMan::registerPeerStat(const std::shared_ptr<PeerStat>& peerStat)
+ {
++  if (peerStat && peerStat->getCuid() != 0) {
++    peerStats_.erase(
++        std::remove_if(peerStats_.begin(), peerStats_.end(),
++                       [&](const std::shared_ptr<PeerStat>& existing) {
++                         return existing && existing->getCuid() == peerStat->getCuid();
++                       }),
++        peerStats_.end());
++  }
+   peerStats_.push_back(peerStat);
+ }
+ 
+diff --git a/src/SegmentMan.h b/src/SegmentMan.h
+index dfb586ea..49d27fc3 100644
+--- a/src/SegmentMan.h
++++ b/src/SegmentMan.h
+@@ -59,6 +59,7 @@ class FileEntry;
+ struct SegmentEntry {
+   cuid_t cuid;
+   std::shared_ptr<Segment> segment;
++  Timer checkoutTime;
+ 
+   SegmentEntry(cuid_t cuid, const std::shared_ptr<Segment>& segment);
+   ~SegmentEntry();
+@@ -85,6 +86,9 @@ private:
+   // segment. The value is writtenLength for that segment.
+   std::map<size_t, int64_t> segmentWrittenLengthMemo_;
+ 
++  // Per-piece timestamp of last straggler steal to prevent ping-ponging.
++  std::map<size_t, Timer> lastStealTime_;
++
+   // Used for calculating download speed.
+   std::vector<std::shared_ptr<PeerStat>> peerStats_;
+ 
+@@ -154,6 +158,11 @@ public:
+   std::shared_ptr<Segment> getCleanSegmentIfOwnerIsIdle(cuid_t cuid,
+                                                         size_t index);
+ 
++  // If all remaining pieces are in-flight and another connection is stalled
++  // or significantly slower than active peers, cancel the slowest straggler
++  // (preserving written blocks) and hand its piece to cuid.
++  std::shared_ptr<Segment> stealSlowSegment(cuid_t cuid);
++
+   /**
+    * Updates download status.
+    */
 diff --git a/src/UDPTrackerClient.cc b/src/UDPTrackerClient.cc
-index 2adae9e1..25b5d522 100644
+index 2adae9e1..27f7c5d1 100644
 --- a/src/UDPTrackerClient.cc
 +++ b/src/UDPTrackerClient.cc
-@@ -116 +116,3 @@ struct CollectAddrPortMatch {
+@@ -113,7 +113,9 @@ namespace {
+ struct CollectAddrPortMatch {
+   bool operator()(const std::shared_ptr<UDPTrackerRequest>& req) const
+   {
 -    if (req->remoteAddr == remoteAddr && req->remotePort == remotePort) {
 +    if ((req->remoteAddr == remoteAddr && req->remotePort == remotePort) ||
 +        (!altRemoteAddr.empty() && req->remoteAddr == altRemoteAddr &&
 +         req->remotePort == altRemotePort)) {
-@@ -126,0 +129,2 @@ struct CollectAddrPortMatch {
+       dest.push_back(req);
+       return true;
+     }
+@@ -124,9 +126,17 @@ struct CollectAddrPortMatch {
+   std::vector<std::shared_ptr<UDPTrackerRequest>>& dest;
+   std::string remoteAddr;
+   uint16_t remotePort;
 +  std::string altRemoteAddr;
 +  uint16_t altRemotePort;
-@@ -128,2 +132,8 @@ struct CollectAddrPortMatch {
+   CollectAddrPortMatch(std::vector<std::shared_ptr<UDPTrackerRequest>>& dest,
 -                       std::string remoteAddr, uint16_t remotePort)
 -      : dest(dest), remoteAddr(std::move(remoteAddr)), remotePort(remotePort)
 +                       std::string remoteAddr, uint16_t remotePort,
@@ -2800,36 +3816,123 @@ index 2adae9e1..25b5d522 100644
 +        remotePort(remotePort),
 +        altRemoteAddr(std::move(altRemoteAddr)),
 +        altRemotePort(altRemotePort)
-@@ -161,0 +172,5 @@ int UDPTrackerClient::receiveReply(std::shared_ptr<UDPTrackerRequest>& recvReq,
+   {
+   }
+ };
+@@ -145,8 +155,8 @@ int UDPTrackerClient::receiveReply(std::shared_ptr<UDPTrackerRequest>& recvReq,
+       return -1;
+     }
+     auto transactionId = bittorrent::getIntParam(data, 4);
+-    std::shared_ptr<UDPTrackerRequest> req =
+-        findInflightRequest(remoteAddr, remotePort, transactionId, true);
++    std::shared_ptr<UDPTrackerRequest> req = findInflightRequest(
++        remoteAddr, remotePort, transactionId, true, action);
+     if (!req) {
+       logInvalidTransaction(remoteAddr, remotePort, action, transactionId);
+       return -1;
+@@ -157,14 +167,27 @@ int UDPTrackerClient::receiveReply(std::shared_ptr<UDPTrackerRequest>& recvReq,
+         fmt("UDPT received CONNECT reply from %s:%u transaction_id=%08x,"
+             "connection_id=%016" PRIx64,
+             remoteAddr.c_str(), remotePort, transactionId, connectionId));
++    for (auto itr = connectionIdCache_.begin();
++         itr != connectionIdCache_.end();) {
++      if (itr->second.state == UDPT_CST_CONNECTED &&
++          itr->second.lastUpdated.difference(now) > 1_min) {
++        itr = connectionIdCache_.erase(itr);
++      }
++      else {
++        ++itr;
++      }
++    }
+     UDPTrackerConnection c(UDPT_CST_CONNECTED, connectionId, now);
+-    connectionIdCache_[std::make_pair(remoteAddr, remotePort)] = c;
 +    const std::string originalAddr = req->remoteAddr;
 +    const uint16_t originalPort = req->remotePort;
-+    if (originalAddr != remoteAddr || originalPort != remotePort) {
-+      connectionIdCache_[std::make_pair(originalAddr, originalPort)] = c;
-+    }
-@@ -166,2 +181,4 @@ int UDPTrackerClient::receiveReply(std::shared_ptr<UDPTrackerRequest>& recvReq,
++    connectionIdCache_[std::make_pair(originalAddr, originalPort)] = c;
+     // Now we have connection ID, push requests which are waiting for
+     // it.
+     std::vector<std::shared_ptr<UDPTrackerRequest>> reqs;
+     connectRequests_.erase(
 -        std::remove_if(connectRequests_.begin(), connectRequests_.end(),
 -                       CollectAddrPortMatch(reqs, remoteAddr, remotePort)),
 +        std::remove_if(
 +            connectRequests_.begin(), connectRequests_.end(),
-+            CollectAddrPortMatch(reqs, remoteAddr, remotePort, originalAddr,
-+                                 originalPort)),
-@@ -384 +401 @@ struct TimeoutCheck {
++            CollectAddrPortMatch(reqs, originalAddr, originalPort)),
+         connectRequests_.end());
+     pendingRequests_.insert(pendingRequests_.begin(), reqs.begin(), reqs.end());
+ 
+@@ -178,8 +201,8 @@ int UDPTrackerClient::receiveReply(std::shared_ptr<UDPTrackerRequest>& recvReq,
+       return -1;
+     }
+     auto transactionId = bittorrent::getIntParam(data, 4);
+-    std::shared_ptr<UDPTrackerRequest> req =
+-        findInflightRequest(remoteAddr, remotePort, transactionId, true);
++    std::shared_ptr<UDPTrackerRequest> req = findInflightRequest(
++        remoteAddr, remotePort, transactionId, true, action);
+     if (!req) {
+       logInvalidTransaction(remoteAddr, remotePort, action, transactionId);
+       return -1;
+@@ -223,8 +246,8 @@ int UDPTrackerClient::receiveReply(std::shared_ptr<UDPTrackerRequest>& recvReq,
+       return -1;
+     }
+     auto transactionId = bittorrent::getIntParam(data, 4);
+-    std::shared_ptr<UDPTrackerRequest> req =
+-        findInflightRequest(remoteAddr, remotePort, transactionId, true);
++    std::shared_ptr<UDPTrackerRequest> req = findInflightRequest(
++        remoteAddr, remotePort, transactionId, true, action);
+     if (!req) {
+       logInvalidTransaction(remoteAddr, remotePort, action, transactionId);
+       return -1;
+@@ -381,7 +404,7 @@ struct TimeoutCheck {
+   {
+     auto t = req->dispatched.difference(now);
+     if (req->failCount == 0) {
 -      if (t >= 5_s) {
 +      if (t >= 3_s) {
-@@ -412 +429 @@ struct TimeoutCheck {
+         switch (req->action) {
+         case UDPT_ACT_CONNECT:
+           A2_LOG_INFO(fmt("UDPT resend CONNECT to %s:%u transaction_id=%08x",
+@@ -409,7 +432,7 @@ struct TimeoutCheck {
+       }
+     }
+     else {
 -      if (t >= 10_s) {
 +      if (t >= 5_s) {
-@@ -478 +495 @@ UDPTrackerClient::findInflightRequest(const std::string& remoteAddr,
+         switch (req->action) {
+         case UDPT_ACT_CONNECT:
+           A2_LOG_INFO(fmt("UDPT timeout CONNECT to %s:%u transaction_id=%08x",
+@@ -464,20 +487,59 @@ void UDPTrackerClient::handleTimeout(const Timer& now)
+ std::shared_ptr<UDPTrackerRequest>
+ UDPTrackerClient::findInflightRequest(const std::string& remoteAddr,
+                                       uint16_t remotePort,
+-                                      uint32_t transactionId, bool remove)
++                                      uint32_t transactionId, bool remove,
++                                      int32_t action)
+ {
++  auto actionMatches = [action](const std::shared_ptr<UDPTrackerRequest>& req) {
++    return action == -1 || action == UDPT_ACT_ERROR || req->action == action;
++  };
+   std::shared_ptr<UDPTrackerRequest> res;
+   for (auto i = inflightRequests_.begin(), eoi = inflightRequests_.end();
+        i != eoi; ++i) {
+     if ((*i)->remoteAddr == remoteAddr && (*i)->remotePort == remotePort &&
+-        (*i)->transactionId == transactionId) {
++        (*i)->transactionId == transactionId && actionMatches(*i)) {
+       res = *i;
+       if (remove) {
+         inflightRequests_.erase(i);
+       }
 -      break;
 +      return res;
-@@ -480,0 +498,35 @@ UDPTrackerClient::findInflightRequest(const std::string& remoteAddr,
+     }
+   }
 +
 +  // Fallback for TUN / Fake-IP / NAT translated replies: match by unique transactionId
 +  // Prefer matching port + transactionId first
 +  for (auto i = inflightRequests_.begin(), eoi = inflightRequests_.end();
 +       i != eoi; ++i) {
 +    if ((*i)->remotePort == remotePort &&
-+        (*i)->transactionId == transactionId) {
++        (*i)->transactionId == transactionId && actionMatches(*i)) {
 +      A2_LOG_INFO(fmt("UDPT matched inflight request by transactionId=%08x and port=%u "
 +                      "across address translation (expected %s:%u, got %s:%u)",
 +                      transactionId, remotePort, (*i)->remoteAddr.c_str(),
@@ -2845,7 +3948,7 @@ index 2adae9e1..25b5d522 100644
 +  // Fallback to matching transactionId alone if port was also rewritten
 +  for (auto i = inflightRequests_.begin(), eoi = inflightRequests_.end();
 +       i != eoi; ++i) {
-+    if ((*i)->transactionId == transactionId) {
++    if ((*i)->transactionId == transactionId && actionMatches(*i)) {
 +      A2_LOG_INFO(fmt("UDPT matched inflight request by transactionId=%08x "
 +                      "across address translation (expected %s:%u, got %s:%u)",
 +                      transactionId, (*i)->remoteAddr.c_str(),
@@ -2858,17 +3961,51 @@ index 2adae9e1..25b5d522 100644
 +    }
 +  }
 +
+   return res;
+ }
+ 
+diff --git a/src/UDPTrackerClient.h b/src/UDPTrackerClient.h
+index 2a387bb3..b2eb2b92 100644
+--- a/src/UDPTrackerClient.h
++++ b/src/UDPTrackerClient.h
+@@ -137,7 +137,8 @@ public:
+ private:
+   std::shared_ptr<UDPTrackerRequest>
+   findInflightRequest(const std::string& remoteAddr, uint16_t remotePort,
+-                      uint32_t transactionId, bool remove);
++                      uint32_t transactionId, bool remove,
++                      int32_t action = -1);
+ 
+   UDPTrackerConnection* getConnectionId(const std::string& remoteAddr,
+                                         uint16_t remotePort, const Timer& now);
 diff --git a/src/download_helper.cc b/src/download_helper.cc
 index 6118aa14..58d99e8d 100644
 --- a/src/download_helper.cc
 +++ b/src/download_helper.cc
-@@ -49,0 +50 @@
+@@ -47,6 +47,7 @@
+ #include "DownloadContext.h"
+ #include "RecoverableException.h"
+ #include "DlAbortEx.h"
 +#include "error_code.h"
-@@ -62,0 +64 @@
+ #include "message.h"
+ #include "fmt.h"
+ #include "FileEntry.h"
+@@ -60,9 +61,11 @@
+ #include "ByteArrayDiskWriterFactory.h"
+ #include "MetadataInfo.h"
+ #include "OptionParser.h"
 +#include "NetworkTargetPolicy.h"
-@@ -65,0 +68 @@
+ #include "SegList.h"
+ #include "download_handlers.h"
+ #include "SimpleRandomizer.h"
 +#include "uri.h"
-@@ -461,0 +465,8 @@ namespace {
+ #ifdef ENABLE_BITTORRENT
+ #  include "bittorrent_helper.h"
+ #  include "BtConstants.h"
+@@ -459,6 +462,14 @@ public:
+ } // namespace
+ 
+ namespace {
 +bool hasNetworkSchemePrefix(const std::string& value)
 +{
 +  return util::istartsWith(value, "http:") ||
@@ -2877,7 +4014,13 @@ index 6118aa14..58d99e8d 100644
 +         util::istartsWith(value, "sftp:");
 +}
 +
-@@ -485,0 +497,30 @@ void createRequestGroupForUri(
+ class StreamProtocolFilter {
+ private:
+   ProtocolDetector detector_;
+@@ -483,6 +494,36 @@ void createRequestGroupForUri(
+   else {
+     nargs = uris;
+   }
 +
 +  if (network::isFirelinkPolicyEnabled(option.get())) {
 +    std::vector<std::string> accepted;
@@ -2908,84 +4051,148 @@ index 6118aa14..58d99e8d 100644
 +    }
 +    nargs.swap(accepted);
 +  }
+   if (!ignoreForceSequential &&
+       option->get(PREF_FORCE_SEQUENTIAL) == A2_V_TRUE) {
+     std::for_each(
 diff --git a/src/prefs.cc b/src/prefs.cc
 index 2591b9f0..f113a2eb 100644
 --- a/src/prefs.cc
 +++ b/src/prefs.cc
-@@ -152,0 +153,3 @@ const std::string V_FTP("ftp");
+@@ -150,6 +150,9 @@ const std::string V_ARC4("arc4");
+ const std::string V_HTTP("http");
+ const std::string V_HTTPS("https");
+ const std::string V_FTP("ftp");
 +const std::string V_NATIVE_ASYNC("native-async");
 +const std::string V_CARES("c-ares");
 +const std::string V_FIRELINK_V1("firelink-v1");
-@@ -246,0 +250,4 @@ PrefPtr PREF_ASYNC_DNS = makePref("async-dns");
+ const std::string A2_V_TLS11("TLSv1.1");
+ const std::string A2_V_TLS12("TLSv1.2");
+ const std::string A2_V_TLS13("TLSv1.3");
+@@ -244,6 +247,10 @@ PrefPtr PREF_STOP = makePref("stop");
+ PrefPtr PREF_QUIET = makePref("quiet");
+ // value: true | false
+ PrefPtr PREF_ASYNC_DNS = makePref("async-dns");
 +// value: native-async | c-ares
 +PrefPtr PREF_DNS_RESOLVER = makePref("dns-resolver");
 +// value: none | firelink-v1
 +PrefPtr PREF_NETWORK_TARGET_POLICY = makePref("network-target-policy");
+ // value: 1*digit
+ PrefPtr PREF_SUMMARY_INTERVAL = makePref("summary-interval");
+ // value: debug, info, notice, warn, error
 diff --git a/src/prefs.h b/src/prefs.h
 index 338fd6e6..e2d29193 100644
 --- a/src/prefs.h
 +++ b/src/prefs.h
-@@ -109,0 +110,3 @@ extern const std::string V_FTP;
+@@ -107,6 +107,9 @@ extern const std::string V_ARC4;
+ extern const std::string V_HTTP;
+ extern const std::string V_HTTPS;
+ extern const std::string V_FTP;
 +extern const std::string V_NATIVE_ASYNC;
 +extern const std::string V_CARES;
 +extern const std::string V_FIRELINK_V1;
-@@ -199,0 +203,4 @@ extern PrefPtr PREF_ASYNC_DNS;
+ extern const std::string A2_V_TLS11;
+ extern const std::string A2_V_TLS12;
+ extern const std::string A2_V_TLS13;
+@@ -197,6 +200,10 @@ extern PrefPtr PREF_STOP;
+ extern PrefPtr PREF_QUIET;
+ // value: true | false
+ extern PrefPtr PREF_ASYNC_DNS;
 +// value: native-async | c-ares
 +extern PrefPtr PREF_DNS_RESOLVER;
 +// value: none | firelink-v1
 +extern PrefPtr PREF_NETWORK_TARGET_POLICY;
+ // value: 1*digit
+ extern PrefPtr PREF_SUMMARY_INTERVAL;
+ // value: debug, info, notice, warn, error
 diff --git a/src/usage_text.h b/src/usage_text.h
 index 48684565..f8837ffb 100644
 --- a/src/usage_text.h
 +++ b/src/usage_text.h
-@@ -453,0 +454,6 @@
+@@ -451,6 +451,12 @@
+   _(" -q, --quiet[=true|false]     Make aria2 quiet(no console output).")
+ #define TEXT_ASYNC_DNS                                          \
+   _(" --async-dns[=true|false]     Enable asynchronous DNS.")
 +#define TEXT_DNS_RESOLVER                                      \
 +  _(" --dns-resolver=MODE         Select asynchronous DNS resolver (native-async\n" \
 +    "                              or c-ares).")
 +#define TEXT_NETWORK_TARGET_POLICY                             \
 +  _(" --network-target-policy=POLICY Select network target policy (none or\n" \
 +    "                              firelink-v1).")
+ #define TEXT_FTP_REUSE_CONNECTION                                       \
+   _(" --ftp-reuse-connection[=true|false] Reuse connection in FTP.")
+ #define TEXT_SUMMARY_INTERVAL                                           \
 diff --git a/test/AllTest.cc b/test/AllTest.cc
 index f869e55c..517de998 100644
 --- a/test/AllTest.cc
 +++ b/test/AllTest.cc
-@@ -50 +50,5 @@ int main(int argc, char* argv[])
+@@ -47,7 +47,11 @@ int main(int argc, char* argv[])
+       new CppUnit::CompilerOutputter(&runner.result(), std::cerr));
+ 
+   // Run the tests.
 -  bool successfull = runner.run();
 +  std::string testPath = "";
 +  if (argc > 1) {
 +    testPath = argv[1];
 +  }
 +  bool successfull = runner.run(testPath);
+ 
+   return successfull ? 0 : 1;
+ }
 diff --git a/test/AsyncNameResolverTest.cc b/test/AsyncNameResolverTest.cc
-index 0c793bc8..c7a9cc37 100644
+index 0c793bc8..76fc5060 100644
 --- a/test/AsyncNameResolverTest.cc
 +++ b/test/AsyncNameResolverTest.cc
-@@ -2,0 +3,2 @@
+@@ -1,10 +1,20 @@
+ #include "AsyncNameResolver.h"
+ 
 +#include <chrono>
 +#include <condition_variable>
-@@ -3,0 +6,4 @@
+ #include <cstring>
 +#include <mutex>
 +#include <string>
 +#include <thread>
 +#include <vector>
-@@ -7,0 +14,4 @@
+ 
+ #include <cppunit/extensions/HelperMacros.h>
+ 
+ #include "SocketCore.h"
 +#include "Option.h"
 +#include "OptionHandler.h"
 +#include "OptionParser.h"
 +#include "prefs.h"
-@@ -14,0 +25,5 @@ class AsyncNameResolverTest : public CppUnit::TestFixture {
+ 
+ namespace aria2 {
+ 
+@@ -12,6 +22,12 @@ class AsyncNameResolverTest : public CppUnit::TestFixture {
+ 
+   CPPUNIT_TEST_SUITE(AsyncNameResolverTest);
+   CPPUNIT_TEST(testParseAsyncDNSServers);
 +  CPPUNIT_TEST(testNativeResolver);
 +  CPPUNIT_TEST(testNativeResolverCancellation);
 +  CPPUNIT_TEST(testNativeResolverWorkerBoundAndDeadline);
 +  CPPUNIT_TEST(testNativeResolverCoalescing);
 +  CPPUNIT_TEST(testResolverOption);
-@@ -22,0 +38,5 @@ public:
++  CPPUNIT_TEST(testProcessTimeoutDoesNotDrainWakePair);
+   CPPUNIT_TEST_SUITE_END();
+ 
+ public:
+@@ -20,6 +36,12 @@ public:
+   void tearDown() {}
+ 
+   void testParseAsyncDNSServers();
 +  void testNativeResolver();
 +  void testNativeResolverCancellation();
 +  void testNativeResolverWorkerBoundAndDeadline();
 +  void testNativeResolverCoalescing();
 +  void testResolverOption();
-@@ -52,0 +73,297 @@ void AsyncNameResolverTest::testParseAsyncDNSServers()
++  void testProcessTimeoutDoesNotDrainWakePair();
+ };
+ 
+ CPPUNIT_TEST_SUITE_REGISTRATION(AsyncNameResolverTest);
+@@ -50,4 +72,315 @@ void AsyncNameResolverTest::testParseAsyncDNSServers()
+ #endif // HAVE_ARES_ADDR_NODE
+ }
+ 
 +namespace {
 +bool waitForNativeResolver(NativeAsyncResolver& resolver)
 +{
@@ -3283,6 +4490,21 @@ index 0c793bc8..c7a9cc37 100644
 +  CPPUNIT_ASSERT_EQUAL(V_NONE, option.get(PREF_NETWORK_TARGET_POLICY));
 +}
 +
++void AsyncNameResolverTest::testProcessTimeoutDoesNotDrainWakePair()
++{
++  NativeAsyncResolver resolverA(AF_INET);
++  NativeAsyncResolver resolverB(AF_INET);
++  resolverA.resolve("localhost",
++                    std::chrono::steady_clock::now() + std::chrono::seconds(5));
++  // Simulate timeout polling on a sibling resolver (-1, -1) before A completes;
++  // this must not drain the shared wakePair socket.
++  resolverB.process(static_cast<sock_t>(-1), static_cast<sock_t>(-1));
++  CPPUNIT_ASSERT(waitForNativeResolver(resolverA));
++  CPPUNIT_ASSERT_EQUAL(NativeAsyncResolver::STATUS_SUCCESS,
++                       resolverA.getStatus());
++}
++
+ } // namespace aria2
 diff --git a/test/DHTMessageDispatcherImplTest.cc b/test/DHTMessageDispatcherImplTest.cc
 new file mode 100644
 index 00000000..7b6f9da5
@@ -3362,7 +4584,10 @@ diff --git a/test/DHTMessageTrackerEntryTest.cc b/test/DHTMessageTrackerEntryTes
 index 9459f548..5c7760b5 100644
 --- a/test/DHTMessageTrackerEntryTest.cc
 +++ b/test/DHTMessageTrackerEntryTest.cc
-@@ -52,0 +53,13 @@ void DHTMessageTrackerEntryTest::testMatch()
+@@ -50,6 +50,19 @@ void DHTMessageTrackerEntryTest::testMatch()
+     CPPUNIT_ASSERT(!entry.match(msg2->getTransactionID(),
+                                 msg2->getRemoteNode()->getIPAddress(),
+                                 msg2->getRemoteNode()->getPort()));
 +
 +    // Test translated IP match under TUN / Fake-IP / NAT rewrites
 +    auto node3 = std::make_shared<DHTNode>();
@@ -3376,15 +4601,33 @@ index 9459f548..5c7760b5 100644
 +    CPPUNIT_ASSERT(entryTun.match(msg3->getTransactionID(),
 +                                  "185.125.190.1", 6881));
 +    CPPUNIT_ASSERT_EQUAL(std::string("185.125.190.1"), node3->getIPAddress());
+   }
+   catch (Exception& e) {
+     CPPUNIT_FAIL(e.stackTrace());
 diff --git a/test/DownloadHelperTest.cc b/test/DownloadHelperTest.cc
 index 6a8ab8d2..93ea148e 100644
 --- a/test/DownloadHelperTest.cc
 +++ b/test/DownloadHelperTest.cc
-@@ -26,0 +27 @@ class DownloadHelperTest : public CppUnit::TestFixture {
+@@ -24,6 +24,7 @@ class DownloadHelperTest : public CppUnit::TestFixture {
+ 
+   CPPUNIT_TEST_SUITE(DownloadHelperTest);
+   CPPUNIT_TEST(testCreateRequestGroupForUri);
 +  CPPUNIT_TEST(testCreateRequestGroupForUriRejectsMalformedNetworkTarget);
-@@ -50,0 +52 @@ public:
+   CPPUNIT_TEST(testCreateRequestGroupForUri_parameterized);
+   CPPUNIT_TEST(testCreateRequestGroupForUriList);
+ 
+@@ -48,6 +49,7 @@ public:
+   void tearDown() {}
+ 
+   void testCreateRequestGroupForUri();
 +  void testCreateRequestGroupForUriRejectsMalformedNetworkTarget();
-@@ -133,0 +136,11 @@ void DownloadHelperTest::testCreateRequestGroupForUri()
+   void testCreateRequestGroupForUri_parameterized();
+   void testCreateRequestGroupForUriList();
+ 
+@@ -131,6 +133,17 @@ void DownloadHelperTest::testCreateRequestGroupForUri()
+   }
+ }
+ 
 +void DownloadHelperTest::testCreateRequestGroupForUriRejectsMalformedNetworkTarget()
 +{
 +  option_->put(PREF_NETWORK_TARGET_POLICY, V_FIRELINK_V1);
@@ -3396,20 +4639,35 @@ index 6a8ab8d2..93ea148e 100644
 +  CPPUNIT_ASSERT(result.empty());
 +}
 +
+ void DownloadHelperTest::testCreateRequestGroupForUri_parameterized()
+ {
+   std::vector<std::string> uris{"http://{alpha, bravo}/file",
 diff --git a/test/Makefile.am b/test/Makefile.am
 index 49c6211f..664caa1f 100644
 --- a/test/Makefile.am
 +++ b/test/Makefile.am
-@@ -172,0 +173 @@ aria2c_SOURCES += BtAllowedFastMessageTest.cc\
+@@ -170,6 +170,7 @@ aria2c_SOURCES += BtAllowedFastMessageTest.cc\
+ 	DHTRoutingTableTest.cc\
+ 	DHTMessageTrackerEntryTest.cc\
+ 	DHTMessageTrackerTest.cc\
 +	DHTMessageDispatcherImplTest.cc\
-@@ -233,0 +235 @@ aria2c_SOURCES += AsyncNameResolverTest.cc
+ 	DHTConnectionImplTest.cc\
+ 	DHTPingMessageTest.cc\
+ 	DHTPingReplyMessageTest.cc\
+@@ -231,6 +232,7 @@ endif # ENABLE_METALINK
+ 
+ if ENABLE_ASYNC_DNS
+ aria2c_SOURCES += AsyncNameResolverTest.cc
 +aria2c_SOURCES += NetworkTargetPolicyTest.cc
+ endif # ENABLE_ASYNC_DNS
+ 
+ if !HAVE_TIMEGM
 diff --git a/test/NetworkTargetPolicyTest.cc b/test/NetworkTargetPolicyTest.cc
 new file mode 100644
-index 00000000..79939c3c
+index 00000000..d13b5152
 --- /dev/null
 +++ b/test/NetworkTargetPolicyTest.cc
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,200 @@
 +#include "NetworkTargetPolicy.h"
 +
 +#include <cppunit/extensions/HelperMacros.h>
@@ -3428,6 +4686,7 @@ index 00000000..79939c3c
 +  CPPUNIT_TEST(testHostnamesAndGlobalLiterals);
 +  CPPUNIT_TEST(testMalformedBracketedHosts);
 +  CPPUNIT_TEST(testUriAndRedirectVectors);
++  CPPUNIT_TEST(testPropertyIPv4AndIPv6Classification);
 +  CPPUNIT_TEST_SUITE_END();
 +
 +public:
@@ -3438,6 +4697,7 @@ index 00000000..79939c3c
 +  void testHostnamesAndGlobalLiterals();
 +  void testMalformedBracketedHosts();
 +  void testUriAndRedirectVectors();
++  void testPropertyIPv4AndIPv6Classification();
 +};
 +
 +CPPUNIT_TEST_SUITE_REGISTRATION(NetworkTargetPolicyTest);
@@ -3556,17 +4816,82 @@ index 00000000..79939c3c
 +  CPPUNIT_ASSERT(!validateUri(request.getCurrentUri(), &reason));
 +}
 +
++void NetworkTargetPolicyTest::testPropertyIPv4AndIPv6Classification()
++{
++  uint64_t seed = 0x9e3779b97f4a7c15ULL;
++  auto nextRand = [&seed]() -> uint64_t {
++    seed ^= seed << 13;
++    seed ^= seed >> 7;
++    seed ^= seed << 17;
++    return seed;
++  };
++  auto isSpecialIpv4 = [](uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
++    if (a == 0 || a == 10 || a == 127) return true;
++    if (a == 100 && b >= 64 && b <= 127) return true;
++    if (a == 169 && b == 254) return true;
++    if (a == 172 && b >= 16 && b <= 31) return true;
++    if (a == 192 && b == 0 && c == 0) return true;
++    if (a == 192 && b == 0 && c == 2) return true;
++    if (a == 192 && b == 168) return true;
++    if (a == 198 && (b == 18 || b == 19)) return true;
++    if (a == 198 && b == 51 && c == 100) return true;
++    if (a == 203 && b == 0 && c == 113) return true;
++    if (a >= 224) return true;
++    (void)d;
++    return false;
++  };
++
++  for (int i = 0; i < 600; ++i) {
++    uint8_t a, b, c, d;
++    switch (i % 6) {
++    case 0: a = 127; b = nextRand() & 0xff; c = nextRand() & 0xff; d = nextRand() & 0xff; break;
++    case 1: a = 10; b = nextRand() & 0xff; c = nextRand() & 0xff; d = nextRand() & 0xff; break;
++    case 2: a = 100; b = 64 + (nextRand() % 64); c = nextRand() & 0xff; d = nextRand() & 0xff; break;
++    case 3: a = 172; b = 16 + (nextRand() % 16); c = nextRand() & 0xff; d = nextRand() & 0xff; break;
++    case 4: a = 192; b = 168; c = nextRand() & 0xff; d = nextRand() & 0xff; break;
++    default: a = 1 + (nextRand() % 220); b = nextRand() & 0xff; c = nextRand() & 0xff; d = 1 + (nextRand() % 254); break;
++    }
++    char buf[64];
++    snprintf(buf, sizeof(buf), "%u.%u.%u.%u", a, b, c, d);
++    char mapped[80];
++    snprintf(mapped, sizeof(mapped), "::ffff:%s", buf);
++    if (isSpecialIpv4(a, b, c, d)) {
++      assertRejected(buf);
++      assertRejected(mapped);
++    }
++    else {
++      assertAccepted(buf);
++      assertAccepted(mapped);
++    }
++  }
++}
++
 +} // namespace network
 +} // namespace aria2
 diff --git a/test/RequestTest.cc b/test/RequestTest.cc
 index 24abf91f..f62a1557 100644
 --- a/test/RequestTest.cc
 +++ b/test/RequestTest.cc
-@@ -27,0 +28 @@ class RequestTest : public CppUnit::TestFixture {
+@@ -25,6 +25,7 @@ class RequestTest : public CppUnit::TestFixture {
+   CPPUNIT_TEST(testInnerLink);
+   CPPUNIT_TEST(testInnerLinkInReferer);
+   CPPUNIT_TEST(testGetURIHost);
 +  CPPUNIT_TEST(testRouteResolvedAddresses);
-@@ -43,0 +45 @@ public:
+   CPPUNIT_TEST_SUITE_END();
+ 
+ public:
+@@ -41,6 +42,7 @@ public:
+   void testInnerLink();
+   void testInnerLinkInReferer();
+   void testGetURIHost();
 +  void testRouteResolvedAddresses();
-@@ -272,0 +275,39 @@ void RequestTest::testGetURIHost()
+ };
+ 
+ CPPUNIT_TEST_SUITE_REGISTRATION(RequestTest);
+@@ -270,4 +272,43 @@ void RequestTest::testGetURIHost()
+   CPPUNIT_ASSERT_EQUAL(std::string("[::1]"), req.getURIHost());
+ }
+ 
 +void RequestTest::testRouteResolvedAddresses()
 +{
 +  Request req;
@@ -3606,19 +4931,41 @@ index 24abf91f..f62a1557 100644
 +                                                remaining));
 +}
 +
+ } // namespace aria2
 diff --git a/test/RpcMethodTest.cc b/test/RpcMethodTest.cc
 index 44bae5fe..d4dbd499 100644
 --- a/test/RpcMethodTest.cc
 +++ b/test/RpcMethodTest.cc
-@@ -23,0 +24,3 @@
+@@ -21,6 +21,9 @@
+ #include "download_helper.h"
+ #include "FileEntry.h"
+ #include "RpcMethodFactory.h"
 +#include "FirelinkCapabilities.h"
 +#include "FileAllocationMan.h"
 +#include "StreamFileAllocationEntry.h"
-@@ -64,0 +68 @@ class RpcMethodTest : public CppUnit::TestFixture {
+ #ifdef ENABLE_BITTORRENT
+ #  include "BtRegistry.h"
+ #  include "BtRuntime.h"
+@@ -62,6 +65,7 @@ class RpcMethodTest : public CppUnit::TestFixture {
+   CPPUNIT_TEST(testChangeGlobalOption_withBadOption);
+   CPPUNIT_TEST(testChangeGlobalOption_withNotAllowedOption);
+   CPPUNIT_TEST(testTellStatus_withoutGid);
 +  CPPUNIT_TEST(testAllocationTelemetry);
-@@ -134,0 +139 @@ public:
+   CPPUNIT_TEST(testTellWaiting);
+   CPPUNIT_TEST(testTellWaiting_fail);
+   CPPUNIT_TEST(testGetVersion);
+@@ -132,6 +136,7 @@ public:
+   void testChangeGlobalOption_withBadOption();
+   void testChangeGlobalOption_withNotAllowedOption();
+   void testTellStatus_withoutGid();
 +  void testAllocationTelemetry();
-@@ -780,0 +786,35 @@ void addTorrent(const std::string& torrentFile,
+   void testTellWaiting();
+   void testTellWaiting_fail();
+   void testGetVersion();
+@@ -778,6 +783,41 @@ void addTorrent(const std::string& torrentFile,
+ } // namespace
+ #endif // ENABLE_BITTORRENT
+ 
 +void RpcMethodTest::testAllocationTelemetry()
 +{
 +  e_->setFileAllocationMan(make_unique<FileAllocationMan>());
@@ -3654,11 +5001,23 @@ index 44bae5fe..d4dbd499 100644
 +  CPPUNIT_ASSERT(!pending());
 +}
 +
-@@ -905,0 +946,3 @@ void RpcMethodTest::testGetVersion()
+ void RpcMethodTest::testTellWaiting()
+ {
+   addUri("http://1/", e_);
+@@ -903,6 +943,9 @@ void RpcMethodTest::testTellWaiting_fail()
+ 
+ void RpcMethodTest::testGetVersion()
+ {
 +  e_->getOption()->put(PREF_ASYNC_DNS, A2_V_TRUE);
 +  e_->getOption()->put(PREF_DNS_RESOLVER, V_NATIVE_ASYNC);
 +  e_->getOption()->put(PREF_NETWORK_TARGET_POLICY, V_FIRELINK_V1);
-@@ -912,0 +956,26 @@ void RpcMethodTest::testGetVersion()
+   GetVersionRpcMethod m;
+   auto res =
+       m.execute(createReq(GetVersionRpcMethod::getMethodName()), e_.get());
+@@ -910,6 +953,32 @@ void RpcMethodTest::testGetVersion()
+   const Dict* resParams = downcast<Dict>(res.param);
+   CPPUNIT_ASSERT_EQUAL(std::string(PACKAGE_VERSION),
+                        getString(resParams, "version"));
 +  CPPUNIT_ASSERT_EQUAL(std::string(firelink::REVISION),
 +                       getString(resParams, "firelinkRevision"));
 +  CPPUNIT_ASSERT_EQUAL(std::string("native-async"),
@@ -3685,17 +5044,45 @@ index 44bae5fe..d4dbd499 100644
 +      downcast<List>(resParams->get("firelinkNetworkTargetPolicies"));
 +  CPPUNIT_ASSERT(policyCapabilities);
 +  CPPUNIT_ASSERT_EQUAL((size_t)2, policyCapabilities->size());
-@@ -942,0 +1012 @@ void RpcMethodTest::testGatherStoppedDownload()
+   const List* featureList = downcast<List>(resParams->get("enabledFeatures"));
+   std::string features;
+   for (auto i = featureList->begin(); i != featureList->end(); ++i) {
+@@ -940,6 +1009,7 @@ void RpcMethodTest::testGatherStoppedDownload()
+   std::vector<std::string> keys;
+   gatherStoppedDownload(entry.get(), d, keys);
+ 
 +  CPPUNIT_ASSERT(!downcast<Bool>(entry->get("fileAllocationPending"))->val());
+   const List* followedByRes = downcast<List>(entry->get("followedBy"));
+   CPPUNIT_ASSERT_EQUAL(GroupId::toHex(3),
+                        downcast<String>(followedByRes->get(0))->s());
 diff --git a/test/UDPTrackerClientTest.cc b/test/UDPTrackerClientTest.cc
-index fc2f34e6..472defab 100644
+index fc2f34e6..54168246 100644
 --- a/test/UDPTrackerClientTest.cc
 +++ b/test/UDPTrackerClientTest.cc
-@@ -21,0 +22 @@ class UDPTrackerClientTest : public CppUnit::TestFixture {
+@@ -19,6 +19,9 @@ class UDPTrackerClientTest : public CppUnit::TestFixture {
+   CPPUNIT_TEST(testConnectFollowedByAnnounce);
+   CPPUNIT_TEST(testRequestFailure);
+   CPPUNIT_TEST(testTimeout);
 +  CPPUNIT_TEST(testTranslatedAddressResponse);
-@@ -31,0 +33 @@ public:
++  CPPUNIT_TEST(testTranslatedConnectDoesNotAliasOtherTracker);
++  CPPUNIT_TEST(testPropertyTranslatedRepliesNeverAliasOrLeak);
+   CPPUNIT_TEST_SUITE_END();
+ 
+ public:
+@@ -29,6 +32,9 @@ public:
+   void testConnectFollowedByAnnounce();
+   void testRequestFailure();
+   void testTimeout();
 +  void testTranslatedAddressResponse();
-@@ -470,0 +473,51 @@ void UDPTrackerClientTest::testTimeout()
++  void testTranslatedConnectDoesNotAliasOtherTracker();
++  void testPropertyTranslatedRepliesNeverAliasOrLeak();
+ };
+ 
+ CPPUNIT_TEST_SUITE_REGISTRATION(UDPTrackerClientTest);
+@@ -468,4 +474,167 @@ void UDPTrackerClientTest::testTimeout()
+   }
+ }
+ 
 +void UDPTrackerClientTest::testTranslatedAddressResponse()
 +{
 +  ssize_t rv;
@@ -3747,54 +5134,116 @@ index fc2f34e6..472defab 100644
 +  CPPUNIT_ASSERT_EQUAL((size_t)2, recvReq->reply->peers.size());
 +}
 +
-diff --git a/src/bittorrent_helper.cc b/src/bittorrent_helper.cc
---- a/src/bittorrent_helper.cc
-+++ b/src/bittorrent_helper.cc
-@@ -469,0 +470,4 @@
-+  if (pieceLengthData->i() == 0) {
-+    throw DL_ABORT_EX2("Piece length must be greater than zero.",
-+                       error_code::BITTORRENT_PARSE_ERROR);
-+  }
-
-diff --git a/test/BittorrentHelperTest.cc b/test/BittorrentHelperTest.cc
---- a/test/BittorrentHelperTest.cc
-+++ b/test/BittorrentHelperTest.cc
-@@ -49,6 +49,7 @@
-   CPPUNIT_TEST(testGetFileEntries_singleFileUrlListEndsWithSlash);
-   CPPUNIT_TEST(testLoadFromMemory);
-   CPPUNIT_TEST(testLoadFromMemory_somethingMissing);
-+  CPPUNIT_TEST(testLoadFromMemory_zeroPieceLength);
-   CPPUNIT_TEST(testLoadFromMemory_overrideName);
-   CPPUNIT_TEST(testLoadFromMemory_multiFileDirTraversal);
-   CPPUNIT_TEST(testLoadFromMemory_singleFileDirTraversal);
-@@ -108,6 +109,7 @@
-   void testLoadFromMemory_singleFileUrlListEndsWithSlash();
-   void testLoadFromMemory();
-   void testLoadFromMemory_somethingMissing();
-+  void testLoadFromMemory_zeroPieceLength();
-   void testLoadFromMemory_overrideName();
-   void testLoadFromMemory_multiFileDirTraversal();
-   void testLoadFromMemory_singleFileDirTraversal();
-@@ -527,0 +530,22 @@
-+
-+void BittorrentHelperTest::testLoadFromMemory_zeroPieceLength()
++void UDPTrackerClientTest::testTranslatedConnectDoesNotAliasOtherTracker()
 +{
-+  auto info = Dict::g();
-+  info->put("length", Integer::g(100));
-+  info->put("name", "zero-piece");
-+  info->put("piece length", Integer::g(0));
-+  info->put("pieces", "AAAAAAAAAAAAAAAAAAAA");
-+  Dict dict;
-+  dict.put("info", std::move(info));
-+  auto dctx = std::make_shared<DownloadContext>();
-+  try {
-+    loadFromMemory(bencode2::encode(&dict), dctx, option_, "default");
-+    CPPUNIT_FAIL("zero piece length must be rejected.");
-+  }
-+  catch (RecoverableException& e) {
-+    // A zero piece length is invalid metadata, not a valid empty torrent.
-+    CPPUNIT_ASSERT(
-+        std::string(e.what()).find("Piece length must be greater than zero.")
-+        != std::string::npos);
++  ssize_t rv;
++  unsigned char data[100];
++  std::string remoteAddr;
++  uint16_t remotePort;
++  Timer now;
++  UDPTrackerClient tr;
++  std::shared_ptr<UDPTrackerRequest> recvReq;
++
++  // Tracker A uses Fake-IP 198.18.0.5:6969, Tracker B uses 185.125.190.1:6969.
++  // A's translated reply arrives from 185.125.190.1:6969; B must NOT be woken
++  // with A's connectionId.
++  auto reqA = createAnnounce("198.18.0.5", 6969, 0);
++  auto reqB = createAnnounce("185.125.190.1", 6969, 0);
++  tr.addRequest(reqA);
++  tr.addRequest(reqB);
++
++  rv = tr.createRequest(data, sizeof(data), remoteAddr, remotePort, now);
++  CPPUNIT_ASSERT_EQUAL((ssize_t)16, rv);
++  CPPUNIT_ASSERT_EQUAL(std::string("198.18.0.5"), remoteAddr);
++  uint32_t txA = bittorrent::getIntParam(data, 12);
++  tr.requestSent(now);
++
++  // Put reqB into connectRequests_ by creating a connect for B? Wait: B is
++  // currently in pendingRequests_ until createRequest runs for B, or if B was
++  // queued behind a connect. Add another request B2 after B's connect starts.
++  rv = tr.createRequest(data, sizeof(data), remoteAddr, remotePort, now);
++  CPPUNIT_ASSERT_EQUAL((ssize_t)16, rv);
++  CPPUNIT_ASSERT_EQUAL(std::string("185.125.190.1"), remoteAddr);
++  tr.requestSent(now);
++
++  auto reqB2 = createAnnounce("185.125.190.1", 6969, 0);
++  tr.addRequest(reqB2);
++  rv = tr.createRequest(data, sizeof(data), remoteAddr, remotePort, now);
++  // reqB2 should wait in connectRequests_ because B's connect is in flight.
++  CPPUNIT_ASSERT_EQUAL((ssize_t)-1, rv);
++
++  // Now A's CONNECT reply arrives from 185.125.190.1:6969.
++  uint64_t connA = 0xAAAAAAAAAAAAAAAAULL;
++  rv = createConnectReply(data, sizeof(data), connA, txA);
++  rv = tr.receiveReply(recvReq, data, rv, "185.125.190.1", 6969, now);
++  CPPUNIT_ASSERT_EQUAL(0, (int)rv);
++  // Both reqB and reqB2 must still be waiting in connectRequests_ (not moved
++  // to pendingRequests_ with Tracker A's connectionId).
++  CPPUNIT_ASSERT_EQUAL((size_t)2, tr.getConnectRequests().size());
++  CPPUNIT_ASSERT_EQUAL(std::string("185.125.190.1"),
++                       tr.getConnectRequests().front()->remoteAddr);
++}
++
++void UDPTrackerClientTest::testPropertyTranslatedRepliesNeverAliasOrLeak()
++{
++  uint64_t seed = 0xfeedfacecafebeefULL;
++  auto nextRand = [&seed]() -> uint64_t {
++    seed ^= seed << 13;
++    seed ^= seed >> 7;
++    seed ^= seed << 17;
++    return seed;
++  };
++  Timer now;
++  UDPTrackerClient tr;
++  unsigned char data[128];
++  std::string remoteAddr;
++  uint16_t remotePort = 0;
++  std::shared_ptr<UDPTrackerRequest> recvReq;
++
++  for (int i = 0; i < 60; ++i) {
++    uint16_t port = 6969 + (i % 5);
++    std::string fakeIp = "198.18.0." + util::uitos(1 + (i % 200));
++    std::string realIp = "185.125.190." + util::uitos(1 + (i % 200));
++    auto reqA = createAnnounce(fakeIp, port, 0);
++    auto reqB = createAnnounce(realIp, port, 0);
++    tr.addRequest(reqA);
++    tr.addRequest(reqB);
++
++    ssize_t rv = tr.createRequest(data, sizeof(data), remoteAddr, remotePort, now);
++    CPPUNIT_ASSERT_EQUAL((ssize_t)16, rv);
++    uint32_t txA = bittorrent::getIntParam(data, 12);
++    tr.requestSent(now);
++
++    rv = tr.createRequest(data, sizeof(data), remoteAddr, remotePort, now);
++    CPPUNIT_ASSERT_EQUAL((ssize_t)16, rv);
++    uint32_t txB = bittorrent::getIntParam(data, 12);
++    tr.requestSent(now);
++
++    // Mismatched action (ANNOUNCE reply for a CONNECT txId) must be rejected.
++    ssize_t badLen = createAnnounceReply(data, sizeof(data), txA, 1);
++    CPPUNIT_ASSERT_EQUAL(-1, tr.receiveReply(recvReq, data, badLen, realIp, port, now));
++
++    // Valid CONNECT reply for A from realIp must only resolve A, leaving B's
++    // connect untouched.
++    uint64_t connA = nextRand();
++    ssize_t connLen = createConnectReply(data, sizeof(data), connA, txA);
++    CPPUNIT_ASSERT_EQUAL(0, tr.receiveReply(recvReq, data, connLen, realIp, port, now));
++    CPPUNIT_ASSERT(recvReq != nullptr);
++    CPPUNIT_ASSERT_EQUAL(fakeIp, recvReq->remoteAddr);
++
++    // Drain A's announce and B's connect/announce cleanly.
++    uint64_t connB = nextRand();
++    connLen = createConnectReply(data, sizeof(data), connB, txB);
++    CPPUNIT_ASSERT_EQUAL(0, tr.receiveReply(recvReq, data, connLen, realIp, port, now));
++
++    while ((rv = tr.createRequest(data, sizeof(data), remoteAddr, remotePort, now)) > 0) {
++      uint32_t txAnn = bittorrent::getIntParam(data, 12);
++      tr.requestSent(now);
++      ssize_t annLen = createAnnounceReply(data, sizeof(data), txAnn, 1);
++      CPPUNIT_ASSERT_EQUAL(0, tr.receiveReply(recvReq, data, annLen, realIp, port, now));
++    }
++    now.advance(2_min);
 +  }
 +}
++
+ } // namespace aria2

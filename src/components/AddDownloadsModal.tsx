@@ -85,7 +85,7 @@ const formatBytes = (bytes: number) => {
 
 const normalizeComparableUrl = (rawUrl: string) => {
   const trimmed = rawUrl.trim();
-  if (trimmed.startsWith('/') || /^[a-z]:[\\/]/i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('/') || /^[a-z]:[\\/]/i.test(trimmed) || /^\\\\[^\\]+\\[^\\]+/.test(trimmed)) return trimmed;
   try {
     return new URL(trimmed).href;
   } catch {
@@ -382,6 +382,8 @@ export const AddDownloadsModal = () => {
   const [cookies, setCookies] = useState('');
   const headersManuallyEditedRef = useRef(false);
   const cookiesManuallyEditedRef = useRef(false);
+  const headersEditedAtVersionRef = useRef(0);
+  const cookiesEditedAtVersionRef = useRef(0);
   const modalSessionRef = useRef(false);
   const observedRequestVersionRef = useRef(0);
   const [mirrorDraft, setMirrorDraft] = useState<{ sourceUrl: string; text: string }>();
@@ -395,7 +397,6 @@ export const AddDownloadsModal = () => {
     mediaMode?: MediaMode,
     contextUrl = sourceUrl
   ) => {
-    if (headersManuallyEditedRef.current) return headers.trim();
     const context = requestContextForUrl(contextUrl);
     const automaticallyMedia = isMediaUrl(sourceUrl) || isDirectMediaManifestUrl(sourceUrl);
     // A captured media context remains a hard browser-cookie boundary even if
@@ -405,11 +406,17 @@ export const AddDownloadsModal = () => {
       || mediaMode === 'media'
       || (mediaMode !== 'file' && (isMedia || automaticallyMedia));
     if (mediaRequestContext) {
-      const raw = context
-        ? extensionHeaders(context, true)
-        : (hasExtensionRequestContext ? '' : headers.trim());
+      const useManualHeaders = headersManuallyEditedRef.current
+        && (!context || context.version <= headersEditedAtVersionRef.current);
+      const raw = useManualHeaders
+        ? headers.trim()
+        : (context ? extensionHeaders(context, true) : (hasExtensionRequestContext ? '' : headers.trim()));
       return mediaHeadersWithoutCredentialMaterial(raw);
     }
+    if (context && (!headersManuallyEditedRef.current || context.version > headersEditedAtVersionRef.current)) {
+      return extensionHeaders(context).trim();
+    }
+    if (headersManuallyEditedRef.current) return headers.trim();
     if (context) return extensionHeaders(context).trim();
     return hasExtensionRequestContext ? '' : headers.trim();
   };
@@ -420,13 +427,19 @@ export const AddDownloadsModal = () => {
     mediaMode?: MediaMode,
     contextUrl = sourceUrl,
   ) => {
-    if (cookiesManuallyEditedRef.current) return cookies.trim();
     const context = requestContextForUrl(contextUrl);
     const automaticallyMedia = isMediaUrl(sourceUrl) || isDirectMediaManifestUrl(sourceUrl);
     const mediaRequestContext = context?.media === true
       || mediaMode === 'media'
       || (mediaMode !== 'file' && (isMedia || automaticallyMedia));
     if (mediaRequestContext) return '';
+    if (context && (!cookiesManuallyEditedRef.current || context.version > cookiesEditedAtVersionRef.current)) {
+      const scopedCookies = cookieScopeForUrl(context, targetUrl);
+      if (scopedCookies) return scopedCookies;
+      if (urlsHaveDifferentOrigins(sourceUrl, targetUrl)) return '';
+      return context.cookies.trim();
+    }
+    if (cookiesManuallyEditedRef.current) return cookies.trim();
     const scopedCookies = cookieScopeForUrl(context, targetUrl);
     if (scopedCookies) return scopedCookies;
     if (context && urlsHaveDifferentOrigins(sourceUrl, targetUrl)) return '';
@@ -587,8 +600,10 @@ export const AddDownloadsModal = () => {
       ? mediaHeadersWithoutCredentialMaterial(initialHeaders)
       : initialHeaders);
     headersManuallyEditedRef.current = false;
+    headersEditedAtVersionRef.current = 0;
     setCookies(isSingleInitialMedia ? '' : (initialContext?.cookies || pendingAddCookies));
     cookiesManuallyEditedRef.current = false;
+    cookiesEditedAtVersionRef.current = 0;
     setMirrorDraft(undefined);
     setIsQueueMenuOpen(false);
     isSubmittingRef.current = false;
@@ -652,8 +667,8 @@ export const AddDownloadsModal = () => {
     if (!headersManuallyEditedRef.current && updatedSourceUrls.size === 1) {
       const [updatedUrl] = [...updatedSourceUrls];
       const updatedContext = pendingAddRequestContexts[updatedUrl];
-      if (updatedContext && typeof updatedContext.headers === 'string') {
-        setHeaders(updatedContext.headers);
+      if (updatedContext && (typeof updatedContext.headers === 'string' || updatedContext.referer)) {
+        setHeaders(extensionHeaders(updatedContext, updatedContext.media === true));
       }
     }
     setUrls(current => appendRequestUrlsAfterVersion(
@@ -837,8 +852,12 @@ export const AddDownloadsModal = () => {
               id: torrentCacheId,
               cache: true,
               proxy: proxy ?? undefined,
-              headers: headersForRow(row.sourceUrl, false, undefined, contextUrl) || undefined,
-              cookies: cookiesForRow(row.sourceUrl, row.sourceUrl, false, undefined, contextUrl) || undefined,
+              headers: isMagnetUrl(row.sourceUrl)
+                ? undefined
+                : (headersForRow(row.sourceUrl, false, undefined, contextUrl) || undefined),
+              cookies: isMagnetUrl(row.sourceUrl)
+                ? undefined
+                : (cookiesForRow(row.sourceUrl, row.sourceUrl, false, undefined, contextUrl) || undefined),
               cookieScopes: requestContext?.cookieScopes || undefined,
               torrent: true
             });
@@ -2091,7 +2110,7 @@ export const AddDownloadsModal = () => {
         );
       }
       pendingLastUsedDownloadDirectoryRef.current = null;
-      flushQueuedExtensionHandoffs(true);
+      flushQueuedExtensionHandoffs(addedCount > 0 || updatedCount > 0 || failures.length === 0);
       if (failures.length > 0) {
         addToast({
           message: t($ => $.addDownloads.addedWithFailures, { added: addedCount, failed: failures.length, detail: failures[0] }),
@@ -3625,6 +3644,7 @@ export const AddDownloadsModal = () => {
                         value={headers}
                         onChange={e => {
                           headersManuallyEditedRef.current = true;
+                          headersEditedAtVersionRef.current = pendingAddRequestVersion;
                           setHeaders(e.target.value);
                         }}
                         className="add-download-control w-full h-12 px-3 py-1.5 text-xs font-mono resize-none"
@@ -3638,6 +3658,7 @@ export const AddDownloadsModal = () => {
                         value={cookies}
                         onChange={e => {
                           cookiesManuallyEditedRef.current = true;
+                          cookiesEditedAtVersionRef.current = pendingAddRequestVersion;
                           setCookies(e.target.value);
                         }}
                         placeholder={t($ => $.addDownloads.cookiePlaceholder)}

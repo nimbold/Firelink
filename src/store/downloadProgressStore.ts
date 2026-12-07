@@ -63,7 +63,12 @@ const retainProgressSnapshot = (
     : next.total_is_estimate ?? previous?.total_is_estimate;
   const fractions = [previous?.fraction, next.fraction]
     .filter(finiteNonNegative);
-  if (downloadedBytes !== undefined && totalBytes !== undefined && totalBytes > 0) {
+  if (
+    totalIsEstimate !== true
+    && downloadedBytes !== undefined
+    && totalBytes !== undefined
+    && totalBytes > 0
+  ) {
     fractions.push(Math.min(downloadedBytes, totalBytes) / totalBytes);
   }
 

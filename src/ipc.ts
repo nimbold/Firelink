@@ -203,6 +203,7 @@ type CommandMap = {
   acknowledge_pairing_token_change: { args: undefined; result: void };
   set_extension_frontend_ready: { args: { ready: boolean }; result: void };
   ack_frontend_exit: { args: { requestId: string }; result: void };
+  mark_frontend_exit_ready: { args: Record<string, never>; result: void };
   reject_frontend_exit: { args: { requestId: string }; result: void };
   ack_frontend_exit_finalization: { args: { requestId: string; succeeded: boolean }; result: void };
   ack_extension_download: { args: { requestId: string }; result: void };

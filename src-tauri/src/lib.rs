@@ -2733,6 +2733,24 @@ async fn fetch_metadata(
             }
         }
 
+        if matches!(parsed_current_url.scheme(), "ftp" | "sftp") {
+            let filename = parsed_current_url
+                .path_segments()
+                .and_then(|mut segments| segments.rfind(|seg| !seg.is_empty()))
+                .and_then(|seg| {
+                    percent_decode_metadata_value(seg)
+                        .and_then(|decoded| crate::extension_server::sanitize_filename(&decoded))
+                })
+                .unwrap_or_else(|| "download".to_string());
+            return Ok(MetadataResponse {
+                url: url.clone(),
+                filename,
+                size: "Unknown".to_string(),
+                size_bytes: 0,
+                resumable: true,
+            });
+        }
+
         let current_origin = reqwest::Url::parse(&current_url).ok();
         let same_origin_credentials = should_send_metadata_credentials(
             original_origin.as_ref(),
@@ -4630,6 +4648,7 @@ struct Aria2DaemonGuard {
     launch_spec: Mutex<Option<Aria2LaunchSpec>>,
     route_contract_available: AtomicBool,
     allocation_telemetry_available: AtomicBool,
+    dynamic_split_supported: AtomicBool,
     shutdown_state: AtomicU8,
     shutdown_generation: AtomicU64,
     enqueue_admission_lock: Mutex<()>,
@@ -4656,6 +4675,7 @@ impl Aria2DaemonGuard {
             launch_spec: Mutex::new(None),
             route_contract_available: AtomicBool::new(false),
             allocation_telemetry_available: AtomicBool::new(false),
+            dynamic_split_supported: AtomicBool::new(false),
             shutdown_state: AtomicU8::new(0),
             shutdown_generation: AtomicU64::new(0),
             enqueue_admission_lock: Mutex::new(()),
@@ -4681,6 +4701,14 @@ impl Aria2DaemonGuard {
             version.get("firelinkAllocationTelemetry").and_then(serde_json::Value::as_bool) == Some(true),
             Ordering::Release,
         );
+        self.dynamic_split_supported.store(
+            version.get("firelinkDynamicSplit").and_then(serde_json::Value::as_bool) == Some(true),
+            Ordering::Release,
+        );
+    }
+
+    fn dynamic_split_supported(&self) -> bool {
+        self.dynamic_split_supported.load(Ordering::Acquire)
     }
 
     fn startup_error_message(&self) -> Option<String> {
@@ -4873,8 +4901,11 @@ async fn shutdown_aria2_daemon(
         if port != 0 && !interrupted {
             used_rpc_shutdown = true;
             let rpc_started = Instant::now();
+            #[cfg(target_os = "windows")]
+            let method = "aria2.forceShutdown";
+            #[cfg(not(target_os = "windows"))]
             let method = if aria2_idle { "aria2.forceShutdown" } else { "aria2.shutdown" };
-            let rpc_deadline = (tokio::time::Instant::now() + Duration::from_millis(1200)).min(deadline);
+            let rpc_deadline = (tokio::time::Instant::now() + Duration::from_millis(800)).min(deadline);
             let shutdown = tokio::time::timeout_at(
                 rpc_deadline,
                 rpc_call(port, &state.aria2_secret, method, serde_json::json!([])),
@@ -4924,7 +4955,7 @@ async fn shutdown_aria2_daemon(
         let graceful_window = if used_rpc_shutdown && !aria2_idle {
             Duration::from_millis(3500)
         } else if used_rpc_shutdown {
-            Duration::from_millis(500)
+            Duration::from_millis(400)
         } else if aria2_idle {
             Duration::from_millis(250)
         } else {
@@ -4984,7 +5015,7 @@ async fn shutdown_aria2_daemon(
                 }
                 return Err("aria2 process did not confirm exit before the shutdown deadline".to_string());
             }
-            tokio::time::sleep(Duration::from_millis(50).min(deadline - now)).await;
+            tokio::time::sleep(Duration::from_millis(15).min(deadline - now)).await;
         }
     };
     if let Some(state) = app_handle.try_state::<AppState>() {
@@ -5554,6 +5585,7 @@ pub struct AppState {
     pub extension_server_port: extension_server::SharedServerPort,
     pub extension_server_shutdown: tokio::sync::watch::Sender<bool>,
     frontend_exit_flush: Arc<FrontendExitFlush>,
+    frontend_exit_listener_ready: Arc<AtomicBool>,
     pub aria2_port: std::sync::Arc<std::sync::atomic::AtomicU16>,
     pub aria2_secret: String,
     pub(crate) shutdown_terminal_barrier: Arc<ShutdownTerminalBarrier>,
@@ -6048,6 +6080,16 @@ pub(crate) fn restore_main_window(app_handle: &tauri::AppHandle) {
     }
     let _ = window.show();
     let _ = window.set_focus();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app_handle.run_on_main_thread(|| {
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                let ns_app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+                #[allow(deprecated)]
+                ns_app.activateIgnoringOtherApps(true);
+            }
+        });
+    }
 }
 
 fn mark_main_window_startup_complete(app_handle: &tauri::AppHandle) {
@@ -6144,6 +6186,12 @@ fn dispatch_opened_torrent_paths(app_handle: tauri::AppHandle, paths: Vec<String
             eprintln!("Failed to dispatch opened torrent files: {error}");
         }
     });
+}
+
+pub(crate) fn aria2_dynamic_split_supported(app_handle: &tauri::AppHandle) -> bool {
+    app_handle
+        .try_state::<Aria2DaemonGuard>()
+        .is_some_and(|guard| guard.dynamic_split_supported())
 }
 
 #[doc(hidden)]
@@ -7261,7 +7309,7 @@ pub(crate) async fn start_media_download_internal(
                         &mut final_output_path,
                         &mut stderr_tail,
                         STDERR_TAIL,
-                        Duration::from_secs(1),
+                        Duration::from_millis(250),
                         || async {
                             if let Some(child) = child.take() {
                                 tokio::task::spawn_blocking(move || {
@@ -7307,19 +7355,60 @@ pub(crate) async fn start_media_download_internal(
                         Some(tauri_plugin_shell::process::CommandEvent::Stdout(line_bytes)) => {
                             let chunk = String::from_utf8_lossy(&line_bytes);
                             for line in drain_media_output_lines(&mut stdout_buffer, &chunk) {
-                                if let Some(progress) = parse_media_progress_line(&line) {
-                                    emit_media_progress(
-                                        &app_handle,
-                                        id,
-                                        lifecycle_generation,
-                                        &progress_checkpoint_epoch,
-                                        progress,
-                                        total_tracks,
-                                        &mut progress_state,
-                                    );
-                                } else if !credit_already_downloaded_media_track(&line, &mut progress_state) {
-                                    capture_media_output_path(&mut final_output_path, &line);
-                                }
+                                    if let Some(progress) = parse_media_progress_line(&line) {
+                                        emit_media_progress(
+                                            &app_handle,
+                                            id,
+                                            lifecycle_generation,
+                                            &progress_checkpoint_epoch,
+                                            progress,
+                                            total_tracks,
+                                            &mut progress_state,
+                                        );
+                                    } else if !credit_already_downloaded_media_track(&line, &mut progress_state) {
+                                        let trimmed = line.trim();
+                                        let is_abs_path = std::path::Path::new(trimmed).is_absolute();
+                                        if is_abs_path {
+                                            capture_media_output_path(&mut final_output_path, &line);
+                                        } else if !processing_started
+                                            && total_tracks <= 1.0
+                                            && trimmed.starts_with('[')
+                                            && is_media_processing_line(&line)
+                                        {
+                                            processing_started = true;
+                                            let _ = app_handle.emit(
+                                                "download-state",
+                                                DownloadStateEvent::new(
+                                                    id,
+                                                    crate::ipc::DownloadStatus::Processing,
+                                                )
+                                                .with_lifecycle_generation(lifecycle_generation),
+                                            );
+                                            let _ = app_handle.emit("download-progress", DownloadProgressEvent {
+                                                id: id.to_string(),
+                                                fraction: 1.0,
+                                                speed: "Processing".to_string(),
+                                                eta: "-".to_string(),
+                                                size: None,
+                                                size_is_final: false,
+                                                downloaded_bytes: None,
+                                                total_bytes: None,
+                                                total_is_estimate: Some(false),
+                                                active_connections: None,
+                                                requested_connections: None,
+                                                effective_connections: None,
+                                                uploaded_bytes: None,
+                                                upload_speed: None,
+                                                num_seeders: None,
+                                                torrent_seeded_seconds: None,
+                                                progress_checkpoint_epoch: Some(progress_checkpoint_epoch.clone()),
+                                                lifecycle_generation: Some(lifecycle_generation.to_string()),
+                                                control_epoch: None,
+                                                owner_revision: None,
+                                                gid: None,
+                                            });
+                                        }
+                                    }
                             }
                         }
                         Some(tauri_plugin_shell::process::CommandEvent::Stderr(line_bytes)) => {
@@ -7388,19 +7477,60 @@ pub(crate) async fn start_media_download_internal(
                         }
                         Some(tauri_plugin_shell::process::CommandEvent::Terminated(payload)) => {
                             if let Some(line) = flush_media_output_line(&mut stdout_buffer) {
-                                if let Some(progress) = parse_media_progress_line(&line) {
-                                    emit_media_progress(
-                                        &app_handle,
-                                        id,
-                                        lifecycle_generation,
-                                        &progress_checkpoint_epoch,
-                                        progress,
-                                        total_tracks,
-                                        &mut progress_state,
-                                    );
-                                } else if !credit_already_downloaded_media_track(&line, &mut progress_state) {
-                                    capture_media_output_path(&mut final_output_path, &line);
-                                }
+                                    if let Some(progress) = parse_media_progress_line(&line) {
+                                        emit_media_progress(
+                                            &app_handle,
+                                            id,
+                                            lifecycle_generation,
+                                            &progress_checkpoint_epoch,
+                                            progress,
+                                            total_tracks,
+                                            &mut progress_state,
+                                        );
+                                    } else if !credit_already_downloaded_media_track(&line, &mut progress_state) {
+                                        let trimmed = line.trim();
+                                        let is_abs_path = std::path::Path::new(trimmed).is_absolute();
+                                        if is_abs_path {
+                                            capture_media_output_path(&mut final_output_path, &line);
+                                        } else if !processing_started
+                                            && total_tracks <= 1.0
+                                            && trimmed.starts_with('[')
+                                            && is_media_processing_line(&line)
+                                        {
+                                            processing_started = true;
+                                            let _ = app_handle.emit(
+                                                "download-state",
+                                                DownloadStateEvent::new(
+                                                    id,
+                                                    crate::ipc::DownloadStatus::Processing,
+                                                )
+                                                .with_lifecycle_generation(lifecycle_generation),
+                                            );
+                                            let _ = app_handle.emit("download-progress", DownloadProgressEvent {
+                                                id: id.to_string(),
+                                                fraction: 1.0,
+                                                speed: "Processing".to_string(),
+                                                eta: "-".to_string(),
+                                                size: None,
+                                                size_is_final: false,
+                                                downloaded_bytes: None,
+                                                total_bytes: None,
+                                                total_is_estimate: Some(false),
+                                                active_connections: None,
+                                                requested_connections: None,
+                                                effective_connections: None,
+                                                uploaded_bytes: None,
+                                                upload_speed: None,
+                                                num_seeders: None,
+                                                torrent_seeded_seconds: None,
+                                                progress_checkpoint_epoch: Some(progress_checkpoint_epoch.clone()),
+                                                lifecycle_generation: Some(lifecycle_generation.to_string()),
+                                                control_epoch: None,
+                                                owner_revision: None,
+                                                gid: None,
+                                            });
+                                        }
+                                    }
                             }
                             if let Some(line) = flush_media_output_line(&mut stderr_buffer) {
                                 if let Some(progress) = parse_media_progress_line(&line) {
@@ -11259,7 +11389,38 @@ where
 }
 
 fn run_system_power_command(program: &str, args: &[&str]) -> Result<(), String> {
-    let output = std::process::Command::new(program)
+    #[cfg(target_os = "windows")]
+    let resolved_program = {
+        let system_root = std::env::var_os("SystemRoot")
+            .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+        let candidate = std::path::PathBuf::from(system_root)
+            .join("System32")
+            .join(program);
+        if candidate.exists() {
+            candidate
+        } else if program.eq_ignore_ascii_case("powershell.exe") {
+            let ps_candidate = std::path::PathBuf::from(
+                std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows")),
+            )
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+            if ps_candidate.exists() {
+                ps_candidate
+            } else {
+                std::path::PathBuf::from(program)
+            }
+        } else {
+            std::path::PathBuf::from(program)
+        }
+    };
+    #[cfg(not(target_os = "windows"))]
+    let resolved_program = std::path::PathBuf::from(program);
+
+    let mut cmd = std::process::Command::new(&resolved_program);
+    crate::platform::hide_child_console(&mut cmd);
+    let output = cmd
         .args(args)
         .output()
         .map_err(|error| format!("{program} failed to start: {error}"))?;
@@ -11307,10 +11468,13 @@ fn dispatch_platform_system_action(operation: SystemActionOperation) -> Result<(
             "org.freedesktop.login1.Manager",
             dbus_method,
             "b",
-            "false",
+            "true",
         ],
     );
     if dbus_result.is_ok() {
+        return Ok(());
+    }
+    if run_system_power_command("systemctl", &["-i", systemctl_arg]).is_ok() {
         return Ok(());
     }
     run_system_power_command("systemctl", &[systemctl_arg])
@@ -11319,8 +11483,8 @@ fn dispatch_platform_system_action(operation: SystemActionOperation) -> Result<(
 #[cfg(target_os = "windows")]
 fn dispatch_platform_system_action(operation: SystemActionOperation) -> Result<(), String> {
     match operation {
-        SystemActionOperation::Shutdown => run_system_power_command("shutdown.exe", &["/s", "/t", "0"]),
-        SystemActionOperation::Restart => run_system_power_command("shutdown.exe", &["/r", "/t", "0"]),
+        SystemActionOperation::Shutdown => run_system_power_command("shutdown.exe", &["/s", "/t", "5"]),
+        SystemActionOperation::Restart => run_system_power_command("shutdown.exe", &["/r", "/t", "5"]),
         SystemActionOperation::Sleep => run_system_power_command(
             "powershell.exe",
             &[
@@ -11342,6 +11506,16 @@ pub(crate) fn execute_system_action(action: crate::ipc::PostQueueAction) -> Resu
     execute_system_action_with(action, dispatch_platform_system_action)
 }
 
+struct SystemActionGuard {
+    queue_manager: Arc<queue::QueueManager>,
+}
+
+impl Drop for SystemActionGuard {
+    fn drop(&mut self) {
+        self.queue_manager.end_system_action();
+    }
+}
+
 #[tauri::command]
 async fn perform_system_action(
     caller: tauri::WebviewWindow,
@@ -11352,6 +11526,9 @@ async fn perform_system_action(
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
     state.queue_manager.begin_system_action(force).await?;
+    let _system_action_guard = SystemActionGuard {
+        queue_manager: Arc::clone(&state.queue_manager),
+    };
     let shutdown_for_power = matches!(
         action,
         crate::ipc::PostQueueAction::Shutdown | crate::ipc::PostQueueAction::Restart
@@ -11369,25 +11546,63 @@ async fn perform_system_action(
             ),
         )
         .await;
-        if let Some(db_state) = app_handle.try_state::<crate::db::DbState>() {
-            db_state.checkpoint_wal();
+        if app_handle.try_state::<crate::db::DbState>().is_some() {
+            let app_for_wal = app_handle.clone();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(800),
+                tokio::task::spawn_blocking(move || {
+                    if let Some(db_state) = app_for_wal.try_state::<crate::db::DbState>() {
+                        db_state.checkpoint_wal();
+                    }
+                }),
+            )
+            .await;
         }
     }
     let saved_transfer_count = state.queue_manager.power_manager().active_transfer_count();
-    if matches!(action, crate::ipc::PostQueueAction::Sleep) {
+    let is_sleep = matches!(action, crate::ipc::PostQueueAction::Sleep);
+    if is_sleep {
         state.queue_manager.power_manager().set_active_transfer_count(0);
+        let pm = Arc::clone(&state.queue_manager.power_manager());
+        let _ = tokio::time::timeout(
+            Duration::from_millis(800),
+            tokio::task::spawn_blocking(move || pm.sync_reconcile()),
+        )
+        .await;
     }
     let result = tokio::task::spawn_blocking(move || execute_system_action(action))
         .await
         .map_err(|error| format!("system action worker failed: {error}"))?;
-    state.queue_manager.end_system_action();
-    if result.is_err() && shutdown_for_power {
-        let _ = restart_aria2_daemon(&app_handle, None).await;
-    } else if result.is_err() && matches!(action, crate::ipc::PostQueueAction::Sleep) {
+    if is_sleep {
         state
             .queue_manager
             .power_manager()
             .set_active_transfer_count(saved_transfer_count);
+    }
+    if result.is_err() && shutdown_for_power {
+        let _ = state.download_coordinator.reopen_media_registration().await;
+        let _ = restart_aria2_daemon(&app_handle, None).await;
+    } else if result.is_ok() && shutdown_for_power {
+        // On macOS and Windows, the OS shutdown/restart call may return Ok
+        // while the user or another app can still cancel/abort it. If the
+        // process is still alive after 6s, reopen media and restart aria2.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let recovery_app = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                if !recovery_app.state::<Aria2DaemonGuard>().is_shutting_down() {
+                    let _ = recovery_app
+                        .state::<AppState>()
+                        .download_coordinator
+                        .reopen_media_registration()
+                        .await;
+                    if recovery_app.state::<AppState>().aria2_port.load(Ordering::Acquire) == 0 {
+                        let _ = restart_aria2_daemon(&recovery_app, None).await;
+                    }
+                }
+            });
+        }
     }
     result
 }
@@ -16043,12 +16258,16 @@ async fn check_automation_permission(
 }
 
 #[tauri::command]
-fn request_automation_permission(caller: tauri::WebviewWindow) -> Result<(), String> {
+async fn request_automation_permission(caller: tauri::WebviewWindow) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
     #[cfg(target_os = "macos")]
     {
-        system_shutdown::request_permission_dialog()
-            .map_err(|error| format!("Automation permission was not granted: {error}"))
+        tokio::task::spawn_blocking(|| {
+            system_shutdown::request_permission_dialog()
+                .map_err(|error| format!("Automation permission was not granted: {error}"))
+        })
+        .await
+        .map_err(|error| format!("Automation permission request failed: {error}"))?
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -17656,13 +17875,16 @@ fn set_tray_menu_labels(
         quit,
     };
 
+    let label_state = app_handle.state::<TrayMenuLabelState>();
+    if label_state.current() == labels {
+        return Ok(());
+    }
+
     if let Some(tray) = app_handle.tray_by_id("main") {
         let menu = build_tray_menu(&app_handle, &labels)?;
         tray.set_menu(Some(menu)).map_err(|error| error.to_string())?;
     }
-    app_handle
-        .state::<TrayMenuLabelState>()
-        .replace(labels);
+    label_state.replace(labels);
     Ok(())
 }
 
@@ -17766,16 +17988,29 @@ fn build_main_tray(app_handle: &tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let tray_icon_bytes = include_bytes!("../icons/trayTemplate.png").as_slice();
     #[cfg(not(target_os = "macos"))]
-    let tray_icon_bytes = include_bytes!("../icons/128x128.png").as_slice();
-    let tray_icon = tauri::image::Image::from_bytes(tray_icon_bytes).map_err(|e| e.to_string())?;
-    let builder = TrayIconBuilder::with_id("main");
+    let tray_icon_bytes = include_bytes!("../icons/32x32.png").as_slice();
+    static TRAY_ICON_IMAGE: std::sync::OnceLock<tauri::image::Image<'static>> =
+        std::sync::OnceLock::new();
+    let tray_icon = if let Some(cached) = TRAY_ICON_IMAGE.get() {
+        cached.clone()
+    } else {
+        let decoded = tauri::image::Image::from_bytes(tray_icon_bytes)
+            .map_err(|e| e.to_string())?
+            .to_owned();
+        let _ = TRAY_ICON_IMAGE.set(decoded.clone());
+        decoded
+    };
+    let builder = TrayIconBuilder::with_id("main").tooltip("Firelink");
     #[cfg(target_os = "macos")]
-    let builder = builder.icon_templated(tray_icon);
+    let builder = builder
+        .icon_templated(tray_icon)
+        .show_menu_on_left_click(true);
     #[cfg(not(target_os = "macos"))]
-    let builder = builder.icon(tray_icon);
+    let builder = builder
+        .icon(tray_icon)
+        .show_menu_on_left_click(false);
     let tray = builder
         .menu(&menu)
-        .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => restore_main_window(app),
             "pause_all" => {
@@ -17855,6 +18090,18 @@ fn set_extension_frontend_ready(
             .send(download::DownloadCmd::FrontendReady(ready))
             .await;
     });
+    Ok(())
+}
+
+#[tauri::command]
+fn mark_frontend_exit_ready(
+    caller: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    properties_window::ensure_main_window(&caller)?;
+    state
+        .frontend_exit_listener_ready
+        .store(true, Ordering::Release);
     Ok(())
 }
 
@@ -24339,79 +24586,108 @@ pub(crate) fn request_app_shutdown(
     tauri::async_runtime::spawn(async move {
         let exit_started = Instant::now();
         app.state::<PendingTrayActionQueue>().close_for_exit();
-        let frontend_exit_flush = app.state::<AppState>().frontend_exit_flush.clone();
-        let extension_server_shutdown = app.state::<AppState>().extension_server_shutdown.clone();
+        let app_state = app.state::<AppState>();
+        let frontend_exit_flush = app_state.frontend_exit_flush.clone();
+        let frontend_listener_ready = app_state
+            .frontend_exit_listener_ready
+            .load(Ordering::Acquire);
+        let window_hidden = app
+            .get_webview_window("main")
+            .is_some_and(|window| !window.is_visible().unwrap_or(true));
+        let extension_server_shutdown = app_state.extension_server_shutdown.clone();
         let request = frontend_exit_flush.request();
-        let mut completed = frontend_exit_flush.completed.subscribe();
-        if let Err(error) = app.emit_to(
-            "main",
-            "app-exit-requested",
-            serde_json::json!({
-                "requestId": request.to_string()
-            }),
-        ) {
-            log::warn!("app_shutdown_phase=frontend_flush signal failed: {error}");
-            frontend_exit_flush.finish(request, false);
-            reject_app_exit_request(&app, request, shutdown_generation, "signal-failed", &[]).await;
-            log::info!(
-                "app_shutdown_phase=total outcome=cancelled elapsed_ms={}",
-                exit_started.elapsed().as_millis()
-            );
-            return;
-        }
-        let flush_wait = async move {
-            loop {
-                let status = *completed.borrow_and_update();
-                if status.request == request {
-                    if let Some(succeeded) = status.succeeded {
-                        break succeeded;
+        let mut frontend_unresponsive = !frontend_listener_ready;
+        if !frontend_listener_ready {
+            // The renderer never mounted or registered exit listeners (for
+            // example, hidden login launch before WebView hydration). There
+            // is no unsaved frontend state to flush, so skip Phase 1 & 2.
+            frontend_exit_flush.finish(request, true);
+            log::info!("app_shutdown_phase=frontend_flush outcome=skipped_unmounted");
+        } else {
+            let mut completed = frontend_exit_flush.completed.subscribe();
+            if let Err(error) = app.emit_to(
+                "main",
+                "app-exit-requested",
+                serde_json::json!({
+                    "requestId": request.to_string()
+                }),
+            ) {
+                log::warn!("app_shutdown_phase=frontend_flush signal failed: {error}");
+                frontend_exit_flush.finish(request, false);
+                if window_hidden {
+                    frontend_unresponsive = true;
+                } else {
+                    reject_app_exit_request(&app, request, shutdown_generation, "signal-failed", &[]).await;
+                    log::info!(
+                        "app_shutdown_phase=total outcome=cancelled elapsed_ms={}",
+                        exit_started.elapsed().as_millis()
+                    );
+                    return;
+                }
+            } else {
+                let flush_wait = async move {
+                    loop {
+                        let status = *completed.borrow_and_update();
+                        if status.request == request {
+                            if let Some(succeeded) = status.succeeded {
+                                break succeeded;
+                            }
+                        }
+                        if completed.changed().await.is_err() {
+                            break false;
+                        }
+                    }
+                };
+                let flush_started = Instant::now();
+                let phase1_deadline =
+                    (tokio::time::Instant::now() + Duration::from_millis(2500)).min(shutdown_deadline);
+                let flush_result = tokio::time::timeout_at(phase1_deadline, flush_wait).await;
+                let timed_out = flush_result.is_err();
+                let mut flush_succeeded = matches!(&flush_result, Ok(true));
+                if timed_out && !flush_succeeded {
+                    let timeout_won = frontend_exit_flush.finish(request, false);
+                    if !timeout_won {
+                        let current = frontend_exit_flush.current();
+                        flush_succeeded = current.request == request && current.succeeded == Some(true);
                     }
                 }
-                if completed.changed().await.is_err() {
-                    break false;
+                if flush_succeeded {
+                    log::info!(
+                        "app_shutdown_phase=frontend_flush outcome=complete elapsed_ms={}",
+                        flush_started.elapsed().as_millis()
+                    );
+                } else if timed_out && window_hidden {
+                    // Hidden WebViews (macOS App Nap / Windows WebView2 occlusion)
+                    // can throttle JS timers; since Firelink persists mutations
+                    // directly to SQLite, proceed with native teardown rather than
+                    // stalling quit or popping open a hidden window.
+                    log::warn!(
+                        "app_shutdown_phase=frontend_flush outcome=timeout_hidden_proceeding elapsed_ms={}",
+                        flush_started.elapsed().as_millis()
+                    );
+                    frontend_unresponsive = true;
+                    flush_succeeded = true;
+                } else if timed_out {
+                    log::warn!(
+                        "app_shutdown_phase=frontend_flush outcome=timeout elapsed_ms={}",
+                        flush_started.elapsed().as_millis()
+                    );
+                } else {
+                    log::warn!(
+                        "app_shutdown_phase=frontend_flush outcome=rejected elapsed_ms={}",
+                        flush_started.elapsed().as_millis()
+                    );
+                }
+                if !flush_succeeded {
+                    let cancel_reason = if timed_out { "timeout" } else { "rejected" };
+                    reject_app_exit_request(&app, request, shutdown_generation, cancel_reason, &[]).await;
+                    log::info!(
+                        "app_shutdown_phase=total outcome=cancelled elapsed_ms={}",
+                        exit_started.elapsed().as_millis()
+                    );
+                    return;
                 }
             }
-        };
-        let flush_started = Instant::now();
-        let flush_result = tokio::time::timeout_at(shutdown_deadline, flush_wait).await;
-        let timed_out = flush_result.is_err();
-        let mut flush_succeeded = matches!(&flush_result, Ok(true));
-        if timed_out && !flush_succeeded {
-            // Linearize timeout against a just-arriving
-            // frontend ACK. If the ACK won the status lock,
-            // preserve the accepted shutdown instead of
-            // restoring a live window with its persistence
-            // already sealed.
-            let timeout_won = frontend_exit_flush.finish(request, false);
-            if !timeout_won {
-                let current = frontend_exit_flush.current();
-                flush_succeeded = current.request == request && current.succeeded == Some(true);
-            }
-        }
-        if flush_succeeded {
-            log::info!(
-                "app_shutdown_phase=frontend_flush outcome=complete elapsed_ms={}",
-                flush_started.elapsed().as_millis()
-            );
-        } else if timed_out {
-            log::warn!(
-                "app_shutdown_phase=frontend_flush outcome=timeout elapsed_ms={}",
-                flush_started.elapsed().as_millis()
-            );
-        } else {
-            log::warn!(
-                "app_shutdown_phase=frontend_flush outcome=rejected elapsed_ms={}",
-                flush_started.elapsed().as_millis()
-            );
-        }
-        if !flush_succeeded {
-            let cancel_reason = if timed_out { "timeout" } else { "rejected" };
-            reject_app_exit_request(&app, request, shutdown_generation, cancel_reason, &[]).await;
-            log::info!(
-                "app_shutdown_phase=total outcome=cancelled elapsed_ms={}",
-                exit_started.elapsed().as_millis()
-            );
-            return;
         }
         // Drain Aria2 mutations admitted before the
         // shutdown fence. This includes dispatch, resume,
@@ -24564,47 +24840,59 @@ pub(crate) fn request_app_shutdown(
         );
 
         let final_flush_started = Instant::now();
-        let mut final_completed = frontend_exit_flush.completed.subscribe();
-        let final_flush_emitted = app.emit_to(
-            "main",
-            "app-exit-final-flush-requested",
-            serde_json::json!({
-                "requestId": request.to_string()
-            }),
-        );
-        let mut final_flush_succeeded = false;
-        if let Err(error) = final_flush_emitted {
-            log::warn!("app_shutdown_phase=final_flush signal failed: {error}");
-        } else {
-            let final_flush_wait = async move {
-                loop {
-                    let status = *final_completed.borrow_and_update();
-                    if status.request == request && status.succeeded == Some(true) {
-                        if let Some(succeeded) = status.finalized {
-                            break succeeded;
+        let mut final_flush_succeeded = frontend_unresponsive;
+        if !frontend_unresponsive {
+            let mut final_completed = frontend_exit_flush.completed.subscribe();
+            let final_flush_emitted = app.emit_to(
+                "main",
+                "app-exit-final-flush-requested",
+                serde_json::json!({
+                    "requestId": request.to_string()
+                }),
+            );
+            if let Err(error) = final_flush_emitted {
+                log::warn!("app_shutdown_phase=final_flush signal failed: {error}");
+                if window_hidden {
+                    final_flush_succeeded = true;
+                }
+            } else {
+                let final_flush_wait = async move {
+                    loop {
+                        let status = *final_completed.borrow_and_update();
+                        if status.request == request && status.succeeded == Some(true) {
+                            if let Some(succeeded) = status.finalized {
+                                break succeeded;
+                            }
+                        }
+                        if final_completed.changed().await.is_err() {
+                            break false;
                         }
                     }
-                    if final_completed.changed().await.is_err() {
-                        break false;
+                };
+                let phase2_deadline =
+                    (tokio::time::Instant::now() + Duration::from_millis(2500)).min(shutdown_deadline);
+                match tokio::time::timeout_at(phase2_deadline, final_flush_wait).await {
+                    Ok(true) => {
+                        final_flush_succeeded = true;
+                        log::info!(
+                            "app_shutdown_phase=final_flush outcome=complete elapsed_ms={}",
+                            final_flush_started.elapsed().as_millis()
+                        );
+                    }
+                    Ok(false) => log::warn!(
+                        "app_shutdown_phase=final_flush outcome=failed elapsed_ms={}",
+                        final_flush_started.elapsed().as_millis()
+                    ),
+                    Err(_) => {
+                        log::warn!(
+                            "app_shutdown_phase=final_flush outcome=timeout elapsed_ms={}",
+                            final_flush_started.elapsed().as_millis()
+                        );
+                        if window_hidden {
+                            final_flush_succeeded = true;
+                        }
                     }
                 }
-            };
-            match tokio::time::timeout_at(shutdown_deadline, final_flush_wait).await {
-                Ok(true) => {
-                    final_flush_succeeded = true;
-                    log::info!(
-                        "app_shutdown_phase=final_flush outcome=complete elapsed_ms={}",
-                        final_flush_started.elapsed().as_millis()
-                    );
-                }
-                Ok(false) => log::warn!(
-                    "app_shutdown_phase=final_flush outcome=failed elapsed_ms={}",
-                    final_flush_started.elapsed().as_millis()
-                ),
-                Err(_) => log::warn!(
-                    "app_shutdown_phase=final_flush outcome=timeout elapsed_ms={}",
-                    final_flush_started.elapsed().as_millis()
-                ),
             }
         }
         let shutdown_guard = app.state::<Aria2DaemonGuard>();
@@ -24685,6 +24973,24 @@ pub(crate) fn request_app_shutdown(
         app.state::<AppState>()
             .queue_manager
             .notify_aria2_exit_allowed();
+        let pm = Arc::clone(&app.state::<AppState>().power_manager);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(800),
+            tokio::task::spawn_blocking(move || pm.shutdown()),
+        )
+        .await;
+        if app.try_state::<crate::db::DbState>().is_some() {
+            let app_for_wal = app.clone();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(800),
+                tokio::task::spawn_blocking(move || {
+                    if let Some(db_state) = app_for_wal.try_state::<crate::db::DbState>() {
+                        db_state.checkpoint_wal();
+                    }
+                }),
+            )
+            .await;
+        }
         let _ = extension_server_shutdown.send(true);
         log::info!(
             "app_shutdown_phase=finalization outcome=complete elapsed_ms={}",
@@ -24802,53 +25108,6 @@ pub fn run() {
                 main_window_builder =
                     main_window_builder.data_directory(storage_layout.webview_dir().to_path_buf());
             }
-
-            let system_info_started = Instant::now();
-            if LOG_PAUSED.load(std::sync::atomic::Ordering::Relaxed) == false {
-                std::thread::spawn(move || {
-                    let sys = match sysinfo::System::new_with_specifics(
-                        sysinfo::RefreshKind::nothing().with_memory(
-                            sysinfo::MemoryRefreshKind::nothing().with_ram(),
-                        ),
-                    ) {
-                        Ok(mut sys) => {
-                            sys.refresh_cpu_list(sysinfo::CpuRefreshKind::nothing());
-                            Some(sys)
-                        }
-                        Err(error) => {
-                            log::warn!("System information is unavailable on this platform: {error}");
-                            None
-                        }
-                    };
-                    let arch = sysinfo::System::cpu_arch();
-                    let cpu_summary = sys
-                        .as_ref()
-                        .map(|sys| {
-                            format!(
-                                "{} ({} cores)",
-                                sys.cpus().first().map(|cpu| cpu.brand()).unwrap_or("Unknown"),
-                                sys.cpus().len()
-                            )
-                        })
-                        .unwrap_or_else(|| "Unknown".to_string());
-                    let memory_summary = sys
-                        .as_ref()
-                        .map(|sys| format!("{} MB total", sys.total_memory() / 1024 / 1024))
-                        .unwrap_or_else(|| "Unknown".to_string());
-                    log::info!("=== System Information ===");
-                    log::info!(
-                        "OS: {} {}",
-                        sysinfo::System::name().unwrap_or_else(|_| "Unknown".to_string()),
-                        sysinfo::System::os_version().unwrap_or_else(|_| "Unknown".to_string())
-                    );
-                    log::info!("Architecture: {}", if arch.is_empty() { "Unknown" } else { &arch });
-                    log::info!("CPU: {cpu_summary}");
-                    log::info!("Memory: {memory_summary}");
-                    log::info!("App Version: {}", env!("CARGO_PKG_VERSION"));
-                    log::info!("==========================");
-                });
-            }
-            log_startup_phase("system_information", system_info_started, app_startup_started_at);
             #[cfg(target_os = "macos")]
             {
                 use tauri::menu::{MenuItem, WINDOW_SUBMENU_ID};
@@ -25151,6 +25410,7 @@ pub fn run() {
                 extension_server_port,
                 extension_server_shutdown: extension_server_shutdown_tx.clone(),
                 frontend_exit_flush,
+                frontend_exit_listener_ready: Arc::new(AtomicBool::new(false)),
                 aria2_port: aria2_port.clone(),
                 aria2_secret: aria2_secret.clone(),
                 shutdown_terminal_barrier: shutdown_terminal_barrier.clone(),
@@ -25235,8 +25495,13 @@ pub fn run() {
 
             let deep_link_app = app.handle().clone();
             #[cfg(target_os = "linux")]
-            if let Err(error) = app.deep_link().register_all() {
-                log::warn!("Could not register firelink:// handler: {error}");
+            {
+                let reg_app = app.handle().clone();
+                std::thread::spawn(move || {
+                    if let Err(error) = reg_app.deep_link().register_all() {
+                        log::warn!("Could not register firelink:// handler: {error}");
+                    }
+                });
             }
             app.deep_link().on_open_url(move |event| {
                 dispatch_deep_links(deep_link_app.clone(), event.urls());
@@ -25334,6 +25599,7 @@ pub fn run() {
                                 .arg("--continue=true")
                                 .arg("--retry-wait=2")
                                 .arg("--allow-overwrite=false")
+                                .arg("--file-allocation=trunc")
                                 .arg("--summary-interval=1")
                                 .arg("--console-log-level=warn")
                                 .arg("--download-result=hide")
@@ -25495,6 +25761,9 @@ pub fn run() {
                                     let start = std::time::Instant::now();
                                     let mut ready = false;
                                     while start.elapsed() < std::time::Duration::from_secs(5) {
+                                        if guard.is_shutting_down() {
+                                            break;
+                                        }
                                         let result = match early_version.take() {
                                             Some(version) => Ok(version),
                                             None => rpc_call(attempt_port, &aria2_secret_clone, "aria2.getVersion", serde_json::json!([])).await,
@@ -25845,16 +26114,6 @@ pub fn run() {
                         // RPC failures while startup is pending or unavailable.
                         continue;
                     }
-                    let Some(_terminal_work) = Arc::clone(
-                        &app_handle_poll
-                            .state::<AppState>()
-                            .shutdown_terminal_barrier,
-                    )
-                    .enter()
-                    .await
-                    else {
-                        return;
-                    };
                     // Terminal cleanup removes a download's GID mapping. Do
                     // not retain one observation per historical download for
                     // the lifetime of the poller.
@@ -25915,6 +26174,20 @@ pub fn run() {
                             );
                             continue;
                         }
+                    };
+                    let Some(_terminal_work) = Arc::clone(
+                        &app_handle_poll
+                            .state::<AppState>()
+                            .shutdown_terminal_barrier,
+                    )
+                    .enter()
+                    .await
+                    else {
+                        if app_handle_poll.state::<Aria2DaemonGuard>().exit_allowed() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
                     };
                     if let Some(active_arr) = active_list.as_array() {
                             let mut seen_ids = HashSet::new();
@@ -26318,7 +26591,9 @@ pub fn run() {
                                             && !verify_pending
                                             && verified_length.is_none();
                                         poll_mgr.observe_aria2_allocation(gid, &mapping, stock_torrent_allocating).await;
-                                    } else if completed == 0 && total <= 5 * 1024 * 1024 {
+                                    } else if completed == 0 && total > 0 && total <= 5 * 1024 * 1024 {
+                                        poll_mgr.observe_aria2_allocation(gid, &mapping, false).await;
+                                    } else if completed > 0 || speed_bytes > 0.0 {
                                         poll_mgr.observe_aria2_allocation(gid, &mapping, false).await;
                                     } else {
                                         poll_mgr.complete_aria2_allocation_for_gid(gid, completed).await;
@@ -26836,6 +27111,7 @@ pub fn run() {
         set_extension_pairing_token,
         get_extension_server_port,
         set_extension_frontend_ready,
+        mark_frontend_exit_ready,
         ack_frontend_exit,
         reject_frontend_exit,
         ack_frontend_exit_finalization,
@@ -26995,6 +27271,7 @@ pub fn run() {
                 | "set_extension_pairing_token"
                 | "get_extension_server_port"
                 | "set_extension_frontend_ready"
+                | "mark_frontend_exit_ready"
                 | "ack_frontend_exit"
                 | "reject_frontend_exit"
                 | "ack_frontend_exit_finalization"

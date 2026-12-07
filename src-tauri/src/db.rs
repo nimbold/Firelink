@@ -489,6 +489,27 @@ fn import_legacy_data(
             sanitize_download_strings(&mut legacy.downloads)?;
         }
         merge_legacy_data(connection, legacy)?;
+        if let Some(legacy_root) = candidate.parent() {
+            let legacy_torrents_dir = legacy_root.join("torrents");
+            if legacy_torrents_dir.is_dir() {
+                let target_torrents_dir = app_data_dir.join("torrents");
+                if let Err(error) = std::fs::create_dir_all(&target_torrents_dir) {
+                    log::warn!("could not create migrated torrents directory: {error}");
+                } else if let Ok(entries) = std::fs::read_dir(&legacy_torrents_dir) {
+                    for entry in entries.flatten() {
+                        let src = entry.path();
+                        if src.is_file() && src.extension().and_then(|e| e.to_str()) == Some("torrent") {
+                            if let Some(name) = src.file_name() {
+                                let dst = target_torrents_dir.join(name);
+                                if !dst.exists() {
+                                    let _ = std::fs::copy(&src, &dst);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(token) = pending_pairing_token {
             if load_pairing_token_from_settings(connection)?.is_none() {
                 save_pairing_token_to_settings(connection, &token, true)?;

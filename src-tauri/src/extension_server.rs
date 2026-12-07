@@ -1243,7 +1243,14 @@ fn normalize_download(mut payload: ExtensionRequest) -> Option<ExtensionDownload
         return None;
     }
 
-    let referer = normalize_referer(payload.referer);
+    let is_magnet_only = urls
+        .iter()
+        .all(|url| Url::parse(url).ok().is_some_and(|parsed| parsed.scheme() == "magnet"));
+    let referer = if is_magnet_only {
+        None
+    } else {
+        normalize_referer(payload.referer)
+    };
     let filename = payload.filename.and_then(|value| sanitize_filename(&value));
     let batch = payload.batch && urls.len() >= 2;
     let batch_name = batch
@@ -1258,14 +1265,16 @@ fn normalize_download(mut payload: ExtensionRequest) -> Option<ExtensionDownload
     // field so a legacy or untrusted caller cannot reuse one session across
     // hosts. Explicit media handoffs have a narrower, browser-context header
     // contract and are normalized separately below.
-    let headers = if payload.media {
+    let headers = if is_magnet_only {
+        None
+    } else if payload.media {
         normalize_headers(payload.headers, true)
     } else if urls.len() > 1 {
         normalize_shared_capture_headers(payload.headers)
     } else {
         normalize_headers(payload.headers, false)
     };
-    let cookie_scopes = if !payload.media && urls.len() == 1 {
+    let cookie_scopes = if !is_magnet_only && !payload.media && urls.len() == 1 {
         let mut scopes = payload.cookie_scopes.take().unwrap_or_default();
         if let Some(cookies) = payload.cookies.take() {
             if !cookies.trim().is_empty() {
@@ -1537,7 +1546,7 @@ fn filename_is_torrent(filename: Option<&str>) -> bool {
         .is_some_and(|value| value.to_ascii_lowercase().ends_with(".torrent"))
 }
 
-fn sanitize_filename(filename: &str) -> Option<String> {
+pub(crate) fn sanitize_filename(filename: &str) -> Option<String> {
     let normalized = filename.trim().replace('\\', "/");
     let basename = Path::new(&normalized).file_name()?.to_str()?.trim();
     if basename.is_empty()

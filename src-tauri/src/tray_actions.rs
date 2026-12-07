@@ -251,11 +251,13 @@ impl PendingTrayActionQueue {
 
     pub(crate) fn close_for_exit(&self) -> bool {
         self.accepting.store(false, Ordering::Release);
-        !self
+        let mut pending = self
             .pending
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_empty()
+            .unwrap_or_else(|error| error.into_inner());
+        // Never start queued downloads via a pending "resume-all" during app quit.
+        pending.retain(|entry| entry.attempted || entry.delivery.action != "resume-all");
+        !pending.is_empty()
     }
 
     pub(crate) fn reopen_after_exit_rejected(&self) -> bool {
@@ -268,7 +270,7 @@ impl PendingTrayActionQueue {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TrayMenuLabels {
     pub(crate) show: String,
     pub(crate) pause_all: String,

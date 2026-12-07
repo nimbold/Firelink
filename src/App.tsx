@@ -798,7 +798,10 @@ function App() {
       }
       let succeeded = false;
       try {
-        await waitForDownloadLifecycleWork();
+        await Promise.race([
+          waitForDownloadLifecycleWork(),
+          new Promise<void>(resolve => setTimeout(resolve, 1500))
+        ]);
         await flushSettingsPersistence();
         await flushDownloadPersistence();
         disposePersistence?.();
@@ -843,6 +846,13 @@ function App() {
     }).catch(error => {
       console.error('Failed to listen for final frontend exit flush:', error);
     });
+    void Promise.all([exitListener, exitFinalFlushListener])
+      .then(() => {
+        if (active) {
+          void invoke('mark_frontend_exit_ready', {}).catch(() => undefined);
+        }
+      })
+      .catch(() => undefined);
     const initialize = async () => {
       let unlistenDownload: (() => void) | null = null;
       let unlistenTerminalState: (() => void) | null = null;
@@ -889,6 +899,11 @@ function App() {
       if (!active) return;
       const currentKeychainConsentVersion = getKeychainConsentVersion(currentAppVersion);
       setKeychainConsentVersion(currentKeychainConsentVersion);
+
+      // Start loading persisted downloads in parallel with Keychain/pairing-token
+      // hydration; extension/deep-link inputs remain gated on showKeychainModal.
+      const downloadStateInitPromise = initializeDownloadState();
+      void downloadStateInitPromise.catch(() => undefined);
 
       try {
         const settings = useSettingsStore.getState();
@@ -1093,7 +1108,7 @@ function App() {
       }
 
       try {
-        await initializeDownloadState();
+        await downloadStateInitPromise;
         if (!active) return;
         const trayStartup = await drainPendingTrayActionsAfterHydration();
         if (
@@ -1205,13 +1220,20 @@ function App() {
     });
   }, [addToast, coreReady, exitPreparing, showKeychainModal]);
 
-  useEffect(() => synchronizeDocumentAppearance(window, {
-    theme,
-    fontFamily,
-    appFontSize,
-    listRowDensity,
-    locale: resolveAppLocale(i18n.language),
-  }), [appFontSize, fontFamily, i18n.language, listRowDensity, theme]);
+  useEffect(() => {
+    if (fontFamily === 'outfit') {
+      void import('@fontsource-variable/outfit/wght.css');
+    } else if (fontFamily === 'roboto') {
+      void import('@fontsource-variable/roboto/wght.css');
+    }
+    return synchronizeDocumentAppearance(window, {
+      theme,
+      fontFamily,
+      appFontSize,
+      listRowDensity,
+      locale: resolveAppLocale(i18n.language),
+    });
+  }, [appFontSize, fontFamily, i18n.language, listRowDensity, theme]);
 
   useEffect(() => {
     const checkForUpdate = () => {
@@ -1509,7 +1531,14 @@ function App() {
             // countdown after it has already cleared the tracked IDs. Always
             // cancel that pending action before applying the stop transition.
             clearPendingPostActionTimer();
-            const trackedIds = state.schedulerActiveDownloadIds;
+            const scheduledQueueIds = new Set(getScheduledQueueIds());
+            const queuedOrActiveInScheduled = useDownloadStore.getState().downloads
+              .filter(download =>
+                scheduledQueueIds.has(download.queueId || MAIN_QUEUE_ID)
+                && (isActiveDownloadStatus(download.status) || download.status === 'queued')
+              )
+              .map(download => download.id);
+            const trackedIds = [...new Set([...state.schedulerActiveDownloadIds, ...queuedOrActiveInScheduled])];
             pendingScheduledStopIds.current = new Set(trackedIds);
             const failedIds = new Set<string>();
             if (trackedIds.length > 0) {
@@ -1596,7 +1625,7 @@ function App() {
         variant: 'warning',
         isActionable: true
       });
-    } else if (settings.scheduler.postQueueAction !== 'none') {
+    } else if (settings.scheduler.enabled && settings.scheduler.postQueueAction !== 'none') {
       schedulePostQueueAction(settings.scheduler.postQueueAction);
     }
   }, [

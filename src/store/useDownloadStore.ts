@@ -645,13 +645,21 @@ async function dispatchItemInternal(
           )
         });
       }
-      const order = await invoke('get_pending_order', { queueId: item.queueId || MAIN_QUEUE_ID });
+      const targetQueueId = item.queueId || MAIN_QUEUE_ID;
+      const order = await invoke('get_pending_order', { queueId: targetQueueId });
       if (!isCurrentDownloadLifecycle(id, lifecycleGeneration)) {
         await removeStaleBackendDispatch(id, lifecycleGeneration);
         return false;
       }
 
-      useDownloadStore.getState().setPendingOrder(order);
+      const storeState = useDownloadStore.getState();
+      const targetQueueIds = new Set(
+        storeState.downloads
+          .filter(download => (download.queueId || MAIN_QUEUE_ID) === targetQueueId)
+          .map(download => download.id)
+      );
+      const otherQueuePending = storeState.pendingOrder.filter(pendingId => !targetQueueIds.has(pendingId));
+      storeState.setPendingOrder([...new Set([...otherQueuePending, ...order])]);
       const postOrderItem = useDownloadStore.getState().downloads.find(download => download.id === id);
       if (!postOrderItem || postOrderItem.status === 'completed' || postOrderItem.status === 'failed') {
         return false;
@@ -2300,7 +2308,9 @@ export const useDownloadStore = create<DownloadState>()(
       const trimmedUrl = rawUrl.trim();
       if (!trimmedUrl) continue;
       let key = trimmedUrl;
-      const isLocalPath = trimmedUrl.startsWith('/') || /^[a-z]:[\\/]/i.test(trimmedUrl);
+      const isLocalPath = trimmedUrl.startsWith('/')
+        || /^[a-z]:[\\/]/i.test(trimmedUrl)
+        || /^\\\\[^\\]+\\[^\\]+/.test(trimmedUrl);
       if (!isLocalPath) {
         try {
           key = new URL(trimmedUrl).href;
@@ -2548,7 +2558,7 @@ export const useDownloadStore = create<DownloadState>()(
         ? undefined
         : resolveDownloadConnections(normalizedItem.connections, settings.perServerConnections),
       destination: destPath,
-      status: action.type === 'add-to-queue' ? 'staged' : 'ready',
+      status: action.type === 'add-to-queue' ? 'staged' : action.type === 'start-now' ? 'queued' : 'ready',
       queueId,
       queuePosition,
       hasBeenDispatched: false
@@ -2580,6 +2590,10 @@ export const useDownloadStore = create<DownloadState>()(
         get().updateDownload(item.id, { hasBeenDispatched: true });
         info(`Download ${item.id} started`);
         return true;
+      }
+      const current = get().downloads.find(download => download.id === item.id);
+      if (current && current.status === 'queued' && !current.hasBeenDispatched) {
+        get().updateDownload(item.id, { status: 'ready' });
       }
       return false;
     }
@@ -3062,6 +3076,12 @@ export const useDownloadStore = create<DownloadState>()(
       const processedIds = new Set<string>();
       const holdToken = await invoke('begin_queue_dispatch_hold', { queueId })
         .catch(() => null);
+      let holdRefreshTimer: ReturnType<typeof setInterval> | undefined;
+      if (holdToken) {
+        holdRefreshTimer = setInterval(() => {
+          void invoke('renew_queue_dispatch_hold', { queueId, token: holdToken }).catch(() => undefined);
+        }, QUEUE_START_BATCH_HOLD_REFRESH_MS);
+      }
       try {
         while (processedIds.size < runnableIds.size) {
           if (!isCurrentQueueControlGeneration(queueId, requestedGeneration)) break;
@@ -3166,6 +3186,9 @@ export const useDownloadStore = create<DownloadState>()(
           }
         }
       } finally {
+        if (holdRefreshTimer !== undefined) {
+          clearInterval(holdRefreshTimer);
+        }
         if (holdToken) {
           await invoke('end_queue_dispatch_hold', { queueId, token: holdToken }).catch(() => undefined);
         }
@@ -3476,6 +3499,11 @@ export const useDownloadStore = create<DownloadState>()(
   removeQueue: async (id) => {
     if (id === MAIN_QUEUE_ID) return;
     await waitForPendingStartupResume();
+    advanceQueueControlGeneration(id);
+    const pendingStart = queueStartPromises.get(id);
+    if (pendingStart) {
+      await pendingStart.catch(() => undefined);
+    }
     const unfinishedIds = get().downloads
       .filter(download => download.queueId === id && download.status !== 'completed')
       .map(download => download.id);
@@ -3498,6 +3526,7 @@ export const useDownloadStore = create<DownloadState>()(
       });
     }
     await commitDownloadState();
+    await synchronizeQueueConcurrencyLimits(get().queues).catch(() => undefined);
   },
   resumePendingDownloads: () => {
     if (pendingStartupResume) return pendingStartupResume;

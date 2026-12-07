@@ -260,7 +260,8 @@ pub(crate) fn observe_aria2_connections_with_epoch(
                     || observation.connection_decline_steps
                         >= ARIA2_MIN_CONNECTION_DECLINE_STEPS_FOR_PARTIAL_RECOVERY);
             let min_pool_collapse_remaining =
-                (effective_connections.max(1) as u64).saturating_mul(2 * 1024 * 1024);
+                ((effective_connections.max(1) as u64).saturating_mul(2 * 1024 * 1024))
+                    .min(8 * 1024 * 1024);
             let connection_pool_collapse = !speed_limited
                 && remaining >= min_pool_collapse_remaining
                 && observation.saw_multiple_connections

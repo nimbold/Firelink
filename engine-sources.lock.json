@@ -23,7 +23,7 @@
         "sha256": "60a420ad7085eb616cb6e2bdf0a7206d68ff3d37fb5a956dc44242eb2f79b66b",
         "buildFromSource": true,
         "patch": "scripts/aria2/firelink.patch",
-        "patchSha256": "6d6dab9e16c571de6bf7e842e3c8abb7a6f01d8e3637a0823f61d1eb7759e51d",
+        "patchSha256": "63d813cfbf341bc88053d7235489f31660caaf6d806e67025e61a6cb092bcf7c",
         "allocationTelemetry": true,
         "firelinkRouteContract": {
           "revision": "firelink-native-dns-v1",
@@ -55,7 +55,7 @@
         "sha256": "60a420ad7085eb616cb6e2bdf0a7206d68ff3d37fb5a956dc44242eb2f79b66b",
         "buildFromSource": true,
         "patch": "scripts/aria2/firelink.patch",
-        "patchSha256": "6d6dab9e16c571de6bf7e842e3c8abb7a6f01d8e3637a0823f61d1eb7759e51d",
+        "patchSha256": "63d813cfbf341bc88053d7235489f31660caaf6d806e67025e61a6cb092bcf7c",
         "allocationTelemetry": true,
         "firelinkRouteContract": {
           "revision": "firelink-native-dns-v1",
