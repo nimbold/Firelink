@@ -245,6 +245,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The bundler reads the key path from a different variable than signer sign.
+          export TAURI_SIGNING_PRIVATE_KEY="$TAURI_SIGNING_PRIVATE_KEY_PATH"
           node scripts/tauri-command.js build -vv --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config "$FIRELINK_UPDATER_CONFIG_PATH"
         env:
           APPIMAGE_EXTRACT_AND_RUN: 1

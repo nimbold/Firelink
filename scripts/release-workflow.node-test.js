@@ -98,6 +98,7 @@ test('Windows release job packages portable ZIP with portable.flag and data clea
 test('release workflow configures Ed25519 updater signing and verifies macOS/Windows/Linux updater artifacts', () => {
   assert.match(releaseWorkflow, /node scripts\/release-updater-manifest\.js --verify-key/);
   assert.match(releaseWorkflow, /TAURI_SIGNING_PRIVATE_KEY_PATH=/);
+  assert.match(releaseWorkflow, /export TAURI_SIGNING_PRIVATE_KEY="\$TAURI_SIGNING_PRIVATE_KEY_PATH"\s*\n\s*node scripts\/tauri-command\.js build .*--config "\$FIRELINK_UPDATER_CONFIG_PATH"/);
   assert.match(releaseWorkflow, /createUpdaterArtifacts:true/);
   assert.match(releaseWorkflow, /--config "\$FIRELINK_UPDATER_CONFIG_PATH"/);
   assert.match(releaseWorkflow, /npm run verify:macos-signing -- --app "\$UPDATER_APP"/);
