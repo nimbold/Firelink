@@ -27,6 +27,29 @@ Firelink handles direct files, BitTorrent, media, and playlists. Organize transf
 
 The app bundles its download and media engines, so you can start downloading after installation.
 
+## Features
+
+### Transfers & media
+
+- **Segmented downloads** — HTTP/HTTPS acceleration with dynamic segment stealing, retries, speed limits, and live connection controls.
+- **Multi-mirror downloads** — Split segments across active sources, probe mirrors before starting, and edit mirrors in Properties.
+- **Media and playlists** — Bundled yt-dlp, FFmpeg, and Deno for direct manifests, browser-discovered streams, and custom browser cookie profiles.
+- **BitTorrent** — `.torrent` files, magnet links, and browser handoffs with file selection, web seeds, and seeding controls.
+
+### Organization & workflow
+
+- **Add window** — Preview metadata, handle duplicates, choose destinations, or drop links, text, and `.torrent` files directly into Firelink.
+- **Persistent queues** — Pause, resume, retry, redownload, and schedule transfers with categories and custom save locations.
+- **Search and bulk actions** — Jump to search in downloads or logs with **Cmd/Ctrl+F**, or multi-select transfers to resume, pause, or remove them together.
+- **Download and Torrent Properties** — Live transfer details, allocation and resume status, Torrent diagnostics, and data relocation.
+
+### Desktop & integration
+
+- **In-app updates** — Ed25519-verified updates with automatic transfer pausing and database backups before installation.
+- **Browser handoff** — Capture downloads, media, and Torrents from Firefox, Edge, and Chromium through local pairing and signed requests.
+- **Customizable display** — Sortable and reorderable columns, window styles, multilingual fonts, localized dates, and RTL support.
+- **Desktop controls** — Launch at login, tray management, notifications, sounds, sleep prevention, and secure credential storage.
+
 ## Status
 
 Firelink `1.6.0` introduces an Ed25519-verified in-app auto-updater, faster HTTP segment stealing, and smoother startup and tray shutdown.
@@ -42,21 +65,6 @@ Current stack and engine baseline:
 See the [changelog](CHANGELOG.md) for release history.
 
 Translations are available for English, Simplified Chinese, Hebrew, Persian, Ukrainian, and Russian. Translation corrections are welcome.
-
-## Features
-
-- ⚡ **Segmented downloads** over HTTP and HTTPS, with dynamic segment stealing, retries, speed limits, and live connection controls.
-- 🔀 **Multi-mirror downloads** split segments across active sources. Probe mirrors before starting and edit them in Properties.
-- 🎬 **Media and playlists** with bundled yt-dlp, FFmpeg, and Deno. Open direct manifests or supported streams found in your browser, and choose a custom browser profile for media cookies.
-- 🧲 **BitTorrent** from `.torrent` files, magnet links, and browser handoffs, with file selection, web seeds, and seeding controls.
-- 📊 **Download and Torrent Properties** show live transfer details, allocation and resume status, and Torrent diagnostics. Torrent data can be relocated from Properties.
-- 📥 **Add window** for previewing metadata, handling duplicates, and choosing where to save. Drop links, text containing URLs, or local `.torrent` files to open it.
-- 📅 **Persistent queues** with pause, resume, retry, redownload, and scheduling. Organize files with categories and custom locations.
-- 🔎 **Search and bulk actions** in the download table. Find entries in downloads or logs with **Cmd/Ctrl+F**, or select multiple downloads to resume, pause, or remove them.
-- 🎨 **Customizable display** with sortable and reorderable columns, window styles, multilingual fonts, localized dates, and RTL support.
-- 🔄 **In-app updates** with Ed25519 verification, safe transfer pausing, and automatic database backups before installation.
-- 🌐 **Browser handoff** for downloads, media, and Torrents through local pairing and signed requests.
-- 🖥️ **Desktop controls** for starting at login, managing downloads from the tray, notifications, sounds, sleep prevention, and secure credential storage.
 
 ## Installation
 
