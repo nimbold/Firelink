@@ -28,7 +28,18 @@ function Resolve-FilePath([string]$root, [string]$relative) {
 }
 
 function Assert-FileHash([string]$path, [string]$expected) {
-    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expected) {
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead($path)
+        try {
+            $actual = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha256.Dispose()
+    }
+    if ($actual -ne $expected) {
         throw "Portable update file changed: $path"
     }
 }
@@ -41,7 +52,7 @@ function Move-WithRetry([string]$source, [string]$destination) {
             return
         } catch [IO.IOException], [UnauthorizedAccessException] {
             if ($attempt -eq 19) { throw }
-            Start-Sleep -Milliseconds 250
+            [Threading.Thread]::Sleep(250)
         }
     }
 }
