@@ -3186,10 +3186,10 @@ index 00000000..bbabe9e6
 +
 +#endif // D_NETWORK_TARGET_POLICY_H
 diff --git a/src/OptionHandlerFactory.cc b/src/OptionHandlerFactory.cc
-index 2cd2c43e..4c8712fa 100644
+index 2cd2c43..cfdd2f5 100644
 --- a/src/OptionHandlerFactory.cc
 +++ b/src/OptionHandlerFactory.cc
-@@ -99,6 +99,29 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
+@@ -99,6 +99,31 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
      op->setChangeOptionForReserved(true);
      handlers.push_back(op);
    }
@@ -3213,13 +3213,15 @@ index 2cd2c43e..4c8712fa 100644
 +        PREF_NETWORK_TARGET_POLICY, TEXT_NETWORK_TARGET_POLICY, V_FIRELINK_V1,
 +        {V_NONE, V_FIRELINK_V1}));
 +    op->addTag(TAG_ADVANCED);
++    op->setInitialOption(true);
 +    op->setChangeGlobalOption(true);
++    op->setChangeOptionForReserved(true);
 +    handlers.push_back(op);
 +  }
  #  if defined(HAVE_ARES_SET_SERVERS) && defined(HAVE_ARES_ADDR_NODE)
    {
      OptionHandler* op(new DefaultOptionHandler(
-@@ -501,7 +524,7 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
+@@ -501,7 +526,7 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
    }
    {
      OptionHandler* op(new UnitNumberOptionHandler(
@@ -3228,7 +3230,7 @@ index 2cd2c43e..4c8712fa 100644
      op->addTag(TAG_BASIC);
      op->addTag(TAG_FTP);
      op->addTag(TAG_HTTP);
-@@ -905,7 +928,7 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
+@@ -905,7 +930,7 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
    }
    {
      OptionHandler* op(new UnitNumberOptionHandler(
@@ -3978,6 +3980,21 @@ index 2a387bb3..b2eb2b92 100644
  
    UDPTrackerConnection* getConnectionId(const std::string& remoteAddr,
                                          uint16_t remotePort, const Timer& now);
+diff --git a/src/bittorrent_helper.cc b/src/bittorrent_helper.cc
+index d3df0b4..218b346 100644
+--- a/src/bittorrent_helper.cc
++++ b/src/bittorrent_helper.cc
+@@ -467,6 +467,10 @@ void processRootDictionary(const std::shared_ptr<DownloadContext>& ctx,
+         fmt(MSG_NEGATIVE_LENGTH_BT_INFO, C_PIECE_LENGTH, pieceLengthData->i()),
+         error_code::BITTORRENT_PARSE_ERROR);
+   }
++  if (pieceLengthData->i() == 0) {
++    throw DL_ABORT_EX2("Piece length must be greater than zero.",
++                       error_code::BITTORRENT_PARSE_ERROR);
++  }
+
+   size_t pieceLength = pieceLengthData->i();
+   ctx->setPieceLength(pieceLength);
 diff --git a/src/download_helper.cc b/src/download_helper.cc
 index 6118aa14..58d99e8d 100644
 --- a/src/download_helper.cc
@@ -4505,6 +4522,55 @@ index 0c793bc8..76fc5060 100644
 +}
 +
  } // namespace aria2
+diff --git a/test/BittorrentHelperTest.cc b/test/BittorrentHelperTest.cc
+index 4b3f064..e5a8e6d 100644
+--- a/test/BittorrentHelperTest.cc
++++ b/test/BittorrentHelperTest.cc
+@@ -49,6 +49,7 @@ class BittorrentHelperTest : public CppUnit::TestFixture {
+   CPPUNIT_TEST(testGetFileEntries_singleFileUrlListEndsWithSlash);
+   CPPUNIT_TEST(testLoadFromMemory);
+   CPPUNIT_TEST(testLoadFromMemory_somethingMissing);
++  CPPUNIT_TEST(testLoadFromMemory_zeroPieceLength);
+   CPPUNIT_TEST(testLoadFromMemory_overrideName);
+   CPPUNIT_TEST(testLoadFromMemory_multiFileDirTraversal);
+   CPPUNIT_TEST(testLoadFromMemory_singleFileDirTraversal);
+@@ -108,6 +109,7 @@ public:
+   void testGetFileEntries_singleFileUrlListEndsWithSlash();
+   void testLoadFromMemory();
+   void testLoadFromMemory_somethingMissing();
++  void testLoadFromMemory_zeroPieceLength();
+   void testLoadFromMemory_overrideName();
+   void testLoadFromMemory_multiFileDirTraversal();
+   void testLoadFromMemory_singleFileDirTraversal();
+@@ -526,6 +528,28 @@ void BittorrentHelperTest::testLoadFromMemory_somethingMissing()
+   }
+ }
+
++void BittorrentHelperTest::testLoadFromMemory_zeroPieceLength()
++{
++  auto info = Dict::g();
++  info->put("length", Integer::g(100));
++  info->put("name", "zero-piece");
++  info->put("piece length", Integer::g(0));
++  info->put("pieces", "AAAAAAAAAAAAAAAAAAAA");
++  Dict dict;
++  dict.put("info", std::move(info));
++  auto dctx = std::make_shared<DownloadContext>();
++  try {
++    loadFromMemory(bencode2::encode(&dict), dctx, option_, "default");
++    CPPUNIT_FAIL("zero piece length must be rejected.");
++  }
++  catch (RecoverableException& e) {
++    // A zero piece length is invalid metadata, not a valid empty torrent.
++    CPPUNIT_ASSERT(
++        std::string(e.what()).find("Piece length must be greater than zero.")
++        != std::string::npos);
++  }
++}
++
+ void BittorrentHelperTest::testLoadFromMemory_overrideName()
+ {
+   std::string memory = "d8:announce36:http://aria.rednoah.com/"
 diff --git a/test/DHTMessageDispatcherImplTest.cc b/test/DHTMessageDispatcherImplTest.cc
 new file mode 100644
 index 00000000..7b6f9da5
