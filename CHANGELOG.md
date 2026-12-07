@@ -5,18 +5,40 @@ All notable changes to Firelink will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.6.0] - 2026-12-07
+
+Update Firelink directly inside the app across macOS, Windows, and Linux, enjoy steadier segmented downloads with dynamic segment stealing, and start or quit from the tray faster.
 
 ### New features
 
-- **In-app updater (`tauri-plugin-updater`)**
-  - Download, Ed25519-verify, and install updates directly from **Settings -> About** on macOS `.app` (writable locations such as `Applications`), Windows NSIS installs, and Linux AppImage builds.
-  - Keep transfers running while the update downloads and verifies. Reuse Firelink’s normal shutdown checks to drain transfers and persist state, then back up the database before applying an in-app update.
-  - Offer verified Windows portable ZIP, Linux `.deb`/`.rpm`, and macOS DMG downloads for installations that require manual application. Builds without an updater public key link to GitHub Releases.
+- **In-app auto-updater** (addressing [#25](https://github.com/nimbold/Firelink/issues/25))
+  - Check for updates automatically or from **Settings -> About** with a guided update modal, progress steps, and release notes preview.
+  - Cryptographically verify every update payload and fallback package with Ed25519 signatures before applying.
+  - Keep active downloads running while updates download and verify, then safely pause/drain transfers, flush settings and queue state, and back up your database before installing.
+  - **Platform notes:**
+    - **macOS (Apple silicon):** Automatic in-app update and restart when installed in a writable folder (such as `Applications`); downloads and opens a verified `.dmg` if launched from a read-only or translocated volume.
+    - **Windows (NSIS installer):** Automatic in-app download, verification, and installer launch.
+    - **Windows (Portable ZIP):** Automatic manifest-scoped in-place update with rollback protection (keeping `data/` and any unrelated files intact); falls back to a verified ZIP download on read-only locations.
+    - **Linux (AppImage):** Automatic atomic in-place AppImage replacement and restart when writable.
+    - **Linux (`.deb` / `.rpm`):** Verified background package download that automatically pauses active transfers, backs up your database, and opens your system package installer.
+    - *Note for existing users:* Because `1.6.0` is the first release with the embedded updater signing key, users upgrading from `1.5.3` or earlier will perform one final manual install; future updates from `1.6.0` onward will be automatic.
 
 ### Improvements
 
-- Sign macOS `.app.tar.gz`, Windows NSIS `-setup.exe`, and post-repack Linux `.AppImage` updater payloads in `.github/workflows/release.yml`, verify key matching and `latest.json` generation via `scripts/release-updater-manifest.js`, and support ephemeral keypairs on non-publishing `workflow_dispatch` dry-runs.
+- Add dynamic segment stealing and finer 256 KiB splitting for steadier, faster HTTP downloads as transfers near completion.
+- Speed up app startup and tray quit with a frontend readiness handshake, bounded shutdown barriers, and non-blocking cleanup.
+- Refresh bundled engines (`yt-dlp 2026.12.06`, `FFmpeg 9.1`) and application dependencies.
+- Surface file allocation state more reliably, prevent progress bar regressions on multi-track media and verifying torrents, and polish cross-platform tray menus.
+
+### Fixes
+
+- Improve magnet link handling, referer and cookie isolation, start-now persistence, and Windows UNC `.torrent` path support in the Add window.
+- Copy legacy `.torrent` files cleanly during session migration and keep queue concurrency limits, dispatch holds, and scheduled start, stop, and post-queue actions reliable.
+- Restore per-transfer network target policy registration and reject malformed zero piece-length torrents in bundled Aria2.
+
+### Compatibility
+
+- Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension). Firelink 1.6.0 pairs with [Companion 2.2.7](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.7), which improves media discovery, context-menu downloads, and browser-local Torrent handoffs.
 
 ## [1.5.3] - 2026-12-05
 

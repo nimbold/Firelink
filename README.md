@@ -29,9 +29,9 @@ The app bundles its download and media engines, so you can start downloading aft
 
 ## Status
 
-Firelink `1.5.3` adds search, drag-and-drop input, and a bulk-action toolbar.
+Firelink `1.6.0` introduces an Ed25519-verified in-app auto-updater, faster HTTP segment stealing, and smoother startup and tray shutdown.
 
-Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.5.3 pairs with [Companion 2.2.6](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.6).
+Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.6.0 pairs with [Companion 2.2.7](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.7).
 
 Current stack and engine baseline:
 
@@ -45,17 +45,18 @@ Translations are available for English, Simplified Chinese, Hebrew, Persian, Ukr
 
 ## Features
 
-- ⚡ **Segmented downloads** over HTTP and HTTPS, with retries, speed limits, and live connection controls.
-- **Multi-mirror downloads** split segments across active sources. Probe mirrors before starting and edit them in Properties.
+- ⚡ **Segmented downloads** over HTTP and HTTPS, with dynamic segment stealing, retries, speed limits, and live connection controls.
+- 🔀 **Multi-mirror downloads** split segments across active sources. Probe mirrors before starting and edit them in Properties.
 - 🎬 **Media and playlists** with bundled yt-dlp, FFmpeg, and Deno. Open direct manifests or supported streams found in your browser, and choose a custom browser profile for media cookies.
 - 🧲 **BitTorrent** from `.torrent` files, magnet links, and browser handoffs, with file selection, web seeds, and seeding controls.
-- **Download and Torrent Properties** show live transfer details, allocation and resume status, and Torrent diagnostics. Torrent data can be relocated from Properties.
+- 📊 **Download and Torrent Properties** show live transfer details, allocation and resume status, and Torrent diagnostics. Torrent data can be relocated from Properties.
 - 📥 **Add window** for previewing metadata, handling duplicates, and choosing where to save. Drop links, text containing URLs, or local `.torrent` files to open it.
 - 📅 **Persistent queues** with pause, resume, retry, redownload, and scheduling. Organize files with categories and custom locations.
 - 🔎 **Search and bulk actions** in the download table. Find entries in downloads or logs with **Cmd/Ctrl+F**, or select multiple downloads to resume, pause, or remove them.
-- **Customizable display** with sortable and reorderable columns, window styles, multilingual fonts, localized dates, and RTL support.
+- 🎨 **Customizable display** with sortable and reorderable columns, window styles, multilingual fonts, localized dates, and RTL support.
+- 🔄 **In-app updates** with Ed25519 verification, safe transfer pausing, and automatic database backups before installation.
 - 🌐 **Browser handoff** for downloads, media, and Torrents through local pairing and signed requests.
-- **Desktop controls** for starting at login, managing downloads from the tray, notifications, sounds, sleep prevention, and secure credential storage.
+- 🖥️ **Desktop controls** for starting at login, managing downloads from the tray, notifications, sounds, sleep prevention, and secure credential storage.
 
 ## Installation
 
@@ -70,7 +71,7 @@ Download the [latest Firelink release](https://github.com/nimbold/Firelink/relea
 
 All packages include aria2, yt-dlp, FFmpeg, Deno, and SQLite support. No separate engine installation is required.
 
-In-app updates are supported for macOS `.app` (installed in a writable location such as `Applications`), Windows NSIS installs, and Linux AppImage builds using Ed25519-verified GitHub Release payloads. Windows portable ZIP and Linux `.deb`/`.rpm` builds use manual/package-manager updates.
+In-app updates are supported for macOS `.app` (in writable locations such as `Applications`), Windows NSIS installs, Windows portable ZIP installs (manifest-scoped in-place swap keeping `data/` intact), and Linux AppImage builds using Ed25519-verified GitHub Release payloads. Linux `.deb`/`.rpm`, read-only portable folders, and read-only/translocated macOS launches download verified packages in the background and open your installer or folder cleanly.
 
 <details>
 <summary><strong>macOS security warning and first launch</strong></summary>
