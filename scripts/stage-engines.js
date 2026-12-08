@@ -47,52 +47,41 @@ if (!source) {
   process.exit(1);
 }
 
-if (targetLock) {
-  if (targetLock.engines?.aria2c?.firelinkRouteContract) {
-    try {
-      assertAria2RouteSource(targetLock.engines.aria2c, target);
-    } catch (error) {
-      console.error(error.message);
-      process.exit(1);
+function verifyStagedPayload(root) {
+  if (!targetLock) {
+    const sourceTargetLock = sourceLock.targets?.[target];
+    if (!sourceTargetLock) {
+      throw new Error(`No source lock exists for the provisioned engine target ${target}.`);
     }
+    const manifest = readAndValidatePayloadManifest(root, sourceTargetLock, target);
+    if (manifest.generatedFrom?.aria2c?.firelinkRouteContract) {
+      assertAria2RouteSource(manifest.generatedFrom.aria2c, target);
+    }
+    return;
+  }
+
+  if (targetLock.engines?.aria2c?.firelinkRouteContract) {
+    assertAria2RouteSource(targetLock.engines.aria2c, target);
   }
 
   for (const engine of engines) {
     const name = `${engine}-${target}${suffix}`;
     const expected = targetLock.engines?.[engine]?.sha256;
-    const actual = sha256(path.join(source, name));
+    const actual = sha256(path.join(root, name));
     if (!expected || actual !== expected) {
-      console.error(`Checksum mismatch for ${name}. Expected ${expected || 'missing lock'}, got ${actual}.`);
-      process.exit(1);
+      throw new Error(`Checksum mismatch for ${name}. Expected ${expected || 'missing lock'}, got ${actual}.`);
     }
   }
 
   for (const [runtimeDir, expected] of Object.entries(targetLock.runtimeTrees || {})) {
-    const sourceDir = path.join(source, runtimeDir);
-    if (!fs.existsSync(sourceDir)) {
-      console.error(`Missing locked runtime directory ${runtimeDir} for ${target}.`);
-      process.exit(1);
+    const runtime = path.join(root, runtimeDir);
+    if (!fs.existsSync(runtime)) {
+      throw new Error(`Missing locked runtime directory ${runtimeDir} for ${target}.`);
     }
-    const actual = treeDigest(sourceDir);
+    const actual = treeDigest(runtime);
     if (actual.files !== expected.files || actual.sha256 !== expected.sha256) {
-      console.error(`Runtime checksum mismatch for ${runtimeDir}.`);
-      process.exit(1);
+      throw new Error(`Runtime checksum mismatch for ${runtimeDir}.`);
     }
-  }
-} else {
-  const sourceTargetLock = sourceLock.targets?.[target];
-  if (!sourceTargetLock) {
-    console.error(`No source lock exists for the provisioned engine target ${target}.`);
-    process.exit(1);
-  }
-  try {
-    const manifest = readAndValidatePayloadManifest(source, sourceTargetLock, target);
-    if (manifest.generatedFrom?.aria2c?.firelinkRouteContract) {
-      assertAria2RouteSource(manifest.generatedFrom.aria2c, target);
-    }
-  } catch (error) {
-    console.error(error.message);
-    process.exit(1);
   }
 }
 
@@ -125,6 +114,8 @@ try {
   if (fs.existsSync(payloadManifest)) {
     fs.copyFileSync(payloadManifest, path.join(temporaryDestination, 'payload-manifest.json'));
   }
+  // The shared source can be replaced while we copy it. Verify the bytes we will publish.
+  verifyStagedPayload(temporaryDestination);
   await promoteDirectory(temporaryDestination, destination);
 } finally {
   await removePathWithRetry(temporaryRoot);

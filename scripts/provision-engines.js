@@ -221,6 +221,7 @@ try {
     restoreAria2Cache({
       aria2CacheRoot,
       payloadDestination,
+      manifest: cacheValidation.manifest,
       target,
       executableSuffix,
       isWindows,

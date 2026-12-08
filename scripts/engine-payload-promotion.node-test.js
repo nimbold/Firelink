@@ -54,7 +54,7 @@ test('recovers one interrupted previous payload before publishing a replacement'
   const root = temporaryDirectory();
   try {
     const destination = path.join(root, 'target');
-    const backup = path.join(root, '.target.previous-123-456');
+    const backup = path.join(root, '.target.previous-999999999-456');
     const staging = path.join(root, 'staging', 'payload');
     fs.mkdirSync(backup, { recursive: true });
     fs.writeFileSync(path.join(backup, 'engine'), 'old');
@@ -65,6 +65,26 @@ test('recovers one interrupted previous payload before publishing a replacement'
 
     assert.equal(fs.readFileSync(path.join(destination, 'engine'), 'utf8'), 'new');
     assert.equal(fs.existsSync(backup), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('leaves a live provisioner in control between its two promotion renames', async () => {
+  const root = temporaryDirectory();
+  try {
+    const destination = path.join(root, 'target');
+    const backup = path.join(root, `.target.previous-${process.pid}-456`);
+    const competingPayload = path.join(root, 'staging');
+    fs.mkdirSync(backup);
+    fs.writeFileSync(path.join(backup, 'engine'), 'old');
+    fs.mkdirSync(competingPayload);
+    fs.writeFileSync(path.join(competingPayload, 'engine'), 'new');
+
+    await assert.rejects(() => promoteDirectory(competingPayload, destination), /backup owner is active/);
+    assert.equal(fs.existsSync(destination), false);
+    assert.equal(fs.readFileSync(path.join(backup, 'engine'), 'utf8'), 'old');
+    assert.equal(fs.readFileSync(path.join(competingPayload, 'engine'), 'utf8'), 'new');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -147,4 +167,31 @@ test('removes only provisioning staging owned by a dead PID', async () => {
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('cleanup preserves the recovery copy of a newer interrupted publisher', async t => {
+  const root = temporaryDirectory();
+  const destination = path.join(root, 'target');
+  const staging = path.join(root, 'staging');
+  const interruptedBackup = path.join(root, '.target.previous-999999999-456');
+  const removePath = fs.rmSync;
+  t.after(() => removePath(root, { recursive: true, force: true }));
+
+  fs.mkdirSync(destination);
+  fs.writeFileSync(path.join(destination, 'engine'), 'old');
+  fs.mkdirSync(staging);
+  fs.writeFileSync(path.join(staging, 'engine'), 'published');
+
+  const mock = t.mock.method(fs, 'rmSync', (value, options) => {
+    if (String(value).startsWith(path.join(root, '.target.previous-'))) {
+      mock.mock.restore();
+      // A second publisher moved the just-published tree, then crashed.
+      fs.renameSync(destination, interruptedBackup);
+    }
+    return removePath(value, options);
+  });
+
+  await promoteDirectory(staging, destination);
+  recoverInterruptedPromotion(destination);
+  assert.equal(fs.readFileSync(path.join(destination, 'engine'), 'utf8'), 'published');
 });

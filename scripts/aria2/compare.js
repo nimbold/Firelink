@@ -103,12 +103,7 @@ async function compare() {
     await saveAria2Cache({ ...cache, payloadDestination: built, aria2Runtime: path.join(root, 'aria2-libs') });
     const validation = validateAria2Cache(cache);
     if (!validation.valid) throw new Error(`Aria2 build cache verification failed: ${validation.reason}`);
-    restoreAria2Cache({ ...cache, payloadDestination: restored });
-    for (const [relative, expected] of Object.entries(validation.manifest.files)) {
-      if (sha256(path.join(restored, relative)) !== expected) {
-        throw new Error(`Aria2 cache restore changed ${relative}`);
-      }
-    }
+    restoreAria2Cache({ ...cache, payloadDestination: restored, manifest: validation.manifest });
 
     const binary = path.join(restored, executable);
     if (process.platform === 'darwin') {

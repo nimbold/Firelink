@@ -77,6 +77,7 @@ export function validateAria2Cache({
 export function restoreAria2Cache({
   aria2CacheRoot,
   payloadDestination,
+  manifest,
   target,
   executableSuffix = '',
   isWindows = false,
@@ -88,11 +89,26 @@ export function restoreAria2Cache({
   if (!isWindows) fs.chmodSync(targetExe, 0o755);
 
   const cachedLibs = path.join(aria2CacheRoot, 'aria2-libs');
+  const targetLibs = path.join(payloadDestination, 'aria2-libs');
+  const copiedFiles = [targetExe];
   if (fs.existsSync(cachedLibs)) {
-    fs.cpSync(cachedLibs, path.join(payloadDestination, 'aria2-libs'), {
+    fs.cpSync(cachedLibs, targetLibs, {
       recursive: true,
       preserveTimestamps: true,
     });
+    if (!fs.lstatSync(targetLibs).isDirectory()) {
+      throw new Error('Aria2 cache restored an invalid runtime directory.');
+    }
+    copiedFiles.push(...collectRegularFiles(targetLibs));
+  }
+
+  // The cache can be replaced after validation. Check the private copy
+  // against the manifest from the generation we validated.
+  if (copiedFiles.length !== Object.keys(manifest.files).length || copiedFiles.some(file => {
+    const relative = path.relative(payloadDestination, file).split(path.sep).join('/');
+    return sha256(file) !== manifest.files[relative];
+  })) {
+    throw new Error('Aria2 cache changed while restoring the verified payload.');
   }
 }
 

@@ -110,13 +110,15 @@ test('saveAria2Cache, validateAria2Cache, and restoreAria2Cache work end-to-end'
 
     const restoreDir = path.join(root, 'restored');
     fs.mkdirSync(restoreDir, { recursive: true });
-    restoreAria2Cache({
+    const restoreOptions = {
       aria2CacheRoot: cacheRoot,
       payloadDestination: restoreDir,
+      manifest: valid.manifest,
       target: TARGET,
       executableSuffix: '.exe',
       isWindows: true,
-    });
+    };
+    restoreAria2Cache(restoreOptions);
 
     assert.equal(
       sha256(path.join(restoreDir, `aria2c-${TARGET}.exe`)),
@@ -126,6 +128,9 @@ test('saveAria2Cache, validateAria2Cache, and restoreAria2Cache work end-to-end'
       sha256(path.join(restoreDir, 'aria2-libs', 'test.dll')),
       sha256(path.join(payloadDir, 'aria2-libs', 'test.dll'))
     );
+
+    fs.writeFileSync(path.join(cacheRoot, `aria2c-${TARGET}.exe`), 'replacement generation');
+    assert.throws(() => restoreAria2Cache(restoreOptions), /cache changed while restoring/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

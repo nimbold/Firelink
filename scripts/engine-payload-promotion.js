@@ -38,7 +38,7 @@ function isProcessAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return error?.code === 'EPERM';
+    return error?.code !== 'ESRCH';
   }
 }
 
@@ -46,6 +46,9 @@ async function removeOrphanedPreviousPayloads(destination) {
   for (const candidate of previousPayloads(destination)) {
     const owner = previousPayloadOwner(destination, candidate);
     if (owner === null || isProcessAlive(owner)) continue;
+    // Check after the owner is known to be gone. A newer publisher may have
+    // moved the current payload here and crashed since our own publish.
+    if (!pathExists(destination)) return;
     await removePathWithRetry(candidate);
   }
 }
@@ -78,9 +81,8 @@ export async function removeOrphanedProvisioningDirectories(destinationParent, t
 }
 
 /**
- * Restores the only previous payload left by a process that died after moving
- * the destination aside but before publishing its replacement. Multiple
- * candidates are ambiguous and remain untouched for manual recovery.
+ * Restores the previous payload after its owner dies between the two renames.
+ * A live provisioner still owns its backup during that same window.
  */
 export function recoverInterruptedPromotion(destination) {
   if (pathExists(destination)) return;
@@ -94,10 +96,21 @@ export function recoverInterruptedPromotion(destination) {
   }
 
   const candidate = candidates[0];
-  if (!fs.lstatSync(candidate).isDirectory()) {
-    throw new Error(`Cannot recover engine payload from non-directory backup: ${candidate}`);
+  const owner = previousPayloadOwner(destination, candidate);
+  if (owner === null || isProcessAlive(owner)) {
+    if (pathExists(destination)) return;
+    throw new Error(`Cannot recover engine payload at ${destination}: backup owner is active or unknown`);
   }
-  fs.renameSync(candidate, destination);
+
+  try {
+    if (!fs.lstatSync(candidate).isDirectory()) {
+      throw new Error(`Cannot recover engine payload from non-directory backup: ${candidate}`);
+    }
+    fs.renameSync(candidate, destination);
+  } catch (error) {
+    // Another caller may have restored the same backup before this rename.
+    if (error?.code !== 'ENOENT' || !pathExists(destination)) throw error;
+  }
 }
 
 function sleep(milliseconds) {
