@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { getAria2BuildScriptSha256 } from './engine-aria2-cache.js';
 
-const WINDOWS_PACKAGES = [
+const ARIA2_WINDOWS_PACKAGES = [
   'autoconf',
   'automake',
   'libtool',
@@ -25,13 +25,16 @@ const WINDOWS_PACKAGES = [
   'mingw-w64-ucrt-x86_64-expat',
   'mingw-w64-ucrt-x86_64-sqlite3',
   'mingw-w64-ucrt-x86_64-zlib',
+];
+
+const FFMPEG_WINDOWS_PACKAGES = [
   'mingw-w64-ucrt-x86_64-lame',
   'mingw-w64-ucrt-x86_64-opus',
   'mingw-w64-ucrt-x86_64-libvorbis',
   'mingw-w64-ucrt-x86_64-libxml2',
 ];
 
-const LINUX_PACKAGES = [
+const ARIA2_LINUX_PACKAGES = [
   'gcc',
   'g++',
   'make',
@@ -50,6 +53,9 @@ const LINUX_PACKAGES = [
   'libexpat1-dev',
   'libsqlite3-dev',
   'zlib1g-dev',
+];
+
+const FFMPEG_LINUX_PACKAGES = [
   'libmp3lame-dev',
   'libopus-dev',
   'libvorbis-dev',
@@ -87,7 +93,9 @@ function main() {
     const msysRoot = process.env.FIRELINK_MSYS2_ROOT;
     if (!msysRoot) throw new Error('FIRELINK_MSYS2_ROOT is required on Windows.');
     const bash = path.join(msysRoot, 'usr', 'bin', 'bash.exe');
-    const packages = WINDOWS_PACKAGES.join(' ');
+    const packages = (emitRecords
+      ? ARIA2_WINDOWS_PACKAGES
+      : [...ARIA2_WINDOWS_PACKAGES, ...FFMPEG_WINDOWS_PACKAGES]).join(' ');
     const msystem = run(bash, ['-lc', 'printf "%s" "${MSYSTEM:-}"']);
     if (msystem !== 'UCRT64') {
       throw new Error(`Expected the MSYS2 UCRT64 environment, got ${msystem || 'unset'}.`);
@@ -101,10 +109,13 @@ function main() {
       records.push(`${command}=${run(bash, ['-lc', `${command} --version`]).split('\n', 1)[0]}`);
     }
   } else if (process.platform === 'linux') {
+    const linuxPackages = emitRecords
+      ? ARIA2_LINUX_PACKAGES
+      : [...ARIA2_LINUX_PACKAGES, ...FFMPEG_LINUX_PACKAGES];
     records.push(`debian-packages=${run('dpkg-query', [
       '-W',
       '-f=${binary:Package}=${Version}\\n',
-      ...LINUX_PACKAGES,
+      ...linuxPackages,
     ])}`);
     if (emitRecords) {
       records.push(`cppunit=${run('dpkg-query', ['-W', 'libcppunit-dev'])}`);

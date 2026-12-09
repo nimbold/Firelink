@@ -77,6 +77,7 @@ else
     --enable-iconv
     --enable-schannel
     --enable-libxml2
+    --extra-libs="-lmpg123 -liconv -lws2_32 -lbcrypt -lsecur32 -lcrypt32 -lncrypt"
   )
 fi
 
@@ -122,7 +123,12 @@ if [[ ${#extra_ldflags[@]} -gt 0 ]]; then
   configure_args+=(--extra-ldflags="${extra_ldflags[*]}")
 fi
 
-"$source_root/configure" "${configure_args[@]}"
+if ! "$source_root/configure" "${configure_args[@]}"; then
+  if [[ -f ffbuild/config.log ]]; then
+    tail -n 60 ffbuild/config.log >&2 || true
+  fi
+  exit 1
+fi
 
 if command -v nproc >/dev/null 2>&1; then
   jobs="$(nproc)"
