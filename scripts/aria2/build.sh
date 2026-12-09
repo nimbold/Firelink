@@ -121,6 +121,11 @@ else
 fi
 if [[ "$run_tests" == "--check" ]]; then
   pkg-config --exists 'cppunit >= 1.10.2'
+elif [[ "$host_os" != Darwin ]]; then
+  # Autoconf defaults to -g -O2. The release payload needs the optimized
+  # executable, while the comparison build keeps symbols for diagnostics.
+  export CFLAGS="${CFLAGS:--O2} -g0"
+  export CXXFLAGS="${CXXFLAGS:--O2} -g0"
 fi
 printf '%s\n' "${configure_args[@]}" > firelink-configure-args.txt
 ../configure "${configure_args[@]}"
