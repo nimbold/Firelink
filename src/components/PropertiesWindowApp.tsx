@@ -1180,6 +1180,30 @@ export const PropertiesWindowApp = () => {
     }
   };
 
+  const selectedFileSet = useMemo(
+    () => (selectedFiles === null ? null : new Set(selectedFiles)),
+    [selectedFiles],
+  );
+  const seedingEtaDisplay = useMemo(() => {
+    if (!snapshot || !isTorrent || snapshot.status !== 'seeding') return undefined;
+    const remainingSeconds = resolveTorrentSeedRemainingSeconds(
+      snapshot.torrentSeedRemaining,
+      snapshot.torrentSeedTime,
+      snapshot.torrentSeededSeconds,
+    );
+    return remainingSeconds !== undefined && remainingSeconds > 0
+      ? formatTorrentDuration(remainingSeconds, snapshot.appearance.locale)
+      : '—';
+  }, [
+    isTorrent,
+    snapshot,
+    snapshot?.appearance.locale,
+    snapshot?.status,
+    snapshot?.torrentSeedRemaining,
+    snapshot?.torrentSeedTime,
+    snapshot?.torrentSeededSeconds,
+  ]);
+
   const windowChrome = snapshot?.windowChrome ?? windowChromeRef.current;
   const windowControlRailWidth = getWindowControlRailWidth(windowChrome.controlStyle);
   const windowShellClassName = `properties-window-shell properties-window-shell--controls-${windowChrome.side} properties-window-shell--style-${windowChrome.controlStyle} flex h-screen min-h-0 flex-col bg-main-bg text-text-primary`;
@@ -1281,10 +1305,6 @@ export const PropertiesWindowApp = () => {
     snapshot.queuePosition,
     position => t($ => $.properties.queuePosition, { position }),
   );
-  const selectedFileSet = useMemo(
-    () => (selectedFiles === null ? null : new Set(selectedFiles)),
-    [selectedFiles],
-  );
   const indeterminate = allocationPending
     || snapshot.removalPhase === 'pending'
     || snapshot.removalPhase === 'running'
@@ -1293,24 +1313,6 @@ export const PropertiesWindowApp = () => {
       && !waitingForPeers
       && progress <= 0
       && !(snapshot.totalBytes !== undefined && snapshot.totalBytes > 0));
-  const seedingEtaDisplay = useMemo(() => {
-    if (!isTorrent || snapshot.status !== 'seeding') return undefined;
-    const remainingSeconds = resolveTorrentSeedRemainingSeconds(
-      snapshot.torrentSeedRemaining,
-      snapshot.torrentSeedTime,
-      snapshot.torrentSeededSeconds,
-    );
-    return remainingSeconds !== undefined && remainingSeconds > 0
-      ? formatTorrentDuration(remainingSeconds, snapshot.appearance.locale)
-      : '—';
-  }, [
-    isTorrent,
-    snapshot.appearance.locale,
-    snapshot.status,
-    snapshot.torrentSeedRemaining,
-    snapshot.torrentSeedTime,
-    snapshot.torrentSeededSeconds,
-  ]);
   const progressPercent = indeterminate ? '—' : `${Math.round(progress * 100)}%`;
   const statusTone = indeterminate ? 'downloading' : propertiesStatusTone(snapshot.status);
   const lifecycleLabel = lifecycleAction === 'pause'
