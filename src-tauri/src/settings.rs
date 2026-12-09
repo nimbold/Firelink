@@ -207,7 +207,7 @@ pub fn canonicalize_torrent_network_settings(stored: &str) -> Result<String, Str
         .get("torrentSeparateSeedSlots")
         .is_some_and(Value::is_boolean)
     {
-        state.insert("torrentSeparateSeedSlots".to_string(), Value::Bool(false));
+        state.insert("torrentSeparateSeedSlots".to_string(), Value::Bool(true));
     }
     if !state
         .get("torrentIpv6Enabled")
@@ -1114,12 +1114,12 @@ fn default_settings() -> PersistedSettings {
         proxy_host: String::new(),
         proxy_port: 8080,
         torrent_enable_dht: true,
-        torrent_enable_dht6: false,
+        torrent_enable_dht6: true,
         torrent_enable_pex: true,
-        torrent_enable_lpd: false,
+        torrent_enable_lpd: true,
         torrent_max_open_files: crate::queue::DEFAULT_TORRENT_MAX_OPEN_FILES,
         torrent_dht_message_timeout: crate::queue::DEFAULT_TORRENT_DHT_MESSAGE_TIMEOUT,
-        torrent_separate_seed_slots: false,
+        torrent_separate_seed_slots: true,
         torrent_max_concurrent_seeds: crate::queue::DEFAULT_TORRENT_MAX_CONCURRENT_SEEDS,
         torrent_ipv6_enabled: true,
         torrent_listen_port: String::new(),
@@ -1545,9 +1545,9 @@ mod tests {
         assert_eq!(settings.per_server_connections, 5);
         assert!(settings.show_notifications);
         assert!(settings.torrent_enable_dht);
-        assert!(!settings.torrent_enable_dht6);
+        assert!(settings.torrent_enable_dht6);
         assert!(settings.torrent_enable_pex);
-        assert!(!settings.torrent_enable_lpd);
+        assert!(settings.torrent_enable_lpd);
         assert_eq!(
             settings.torrent_max_open_files,
             crate::queue::DEFAULT_TORRENT_MAX_OPEN_FILES
@@ -1725,7 +1725,7 @@ mod tests {
             canonical["state"]["torrentMaxConcurrentSeeds"],
             crate::queue::DEFAULT_TORRENT_MAX_CONCURRENT_SEEDS
         );
-        assert_eq!(canonical["state"]["torrentSeparateSeedSlots"], false);
+        assert_eq!(canonical["state"]["torrentSeparateSeedSlots"], true);
         assert!(canonical["state"].get("proxyPort").is_none());
         assert!(canonical["state"].get("proxyHost").is_none());
         assert!(canonical["state"].get("customUserAgent").is_none());
@@ -1792,7 +1792,7 @@ mod tests {
     fn opt_in_defaults_match_the_frontend_defaults() {
         assert!(!default_settings().play_completion_sound);
         assert!(!default_settings().auto_add_clipboard_links);
-        assert!(!default_settings().torrent_separate_seed_slots);
+        assert!(default_settings().torrent_separate_seed_slots);
         assert_eq!(
             default_settings().torrent_max_concurrent_seeds,
             crate::queue::DEFAULT_TORRENT_MAX_CONCURRENT_SEEDS

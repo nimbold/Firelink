@@ -2016,6 +2016,7 @@ fn remove_persisted_transfer_secrets(value: &mut Value) {
 
     sanitize_portable_torrent_trackers(object);
     sanitize_portable_torrent_exclude_trackers(object);
+    sanitize_portable_torrent_web_seeds(object);
 
     if let Some(url) = object.get("url").and_then(Value::as_str) {
         if let Ok(mut parsed) = url::Url::parse(url) {
@@ -2356,6 +2357,51 @@ fn sanitize_portable_torrent_exclude_trackers(object: &mut serde_json::Map<Strin
         "torrentExcludeTrackers",
         crate::queue::normalize_torrent_exclude_trackers,
     );
+}
+
+fn sanitize_portable_torrent_web_seeds(object: &mut serde_json::Map<String, Value>) {
+    let mut removed_context = false;
+    for field in ["torrentWebSeeds", "torrentWebSeedsNative"] {
+        let Some(value) = object.get(field).cloned() else {
+            continue;
+        };
+        let Some(entries) = value.as_array() else {
+            object.remove(field);
+            removed_context = true;
+            continue;
+        };
+        let mut sanitized = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Some(mut entry_obj) = entry.as_object().cloned() else {
+                removed_context = true;
+                continue;
+            };
+            let Some(uri) = entry_obj.get("uri").and_then(Value::as_str) else {
+                removed_context = true;
+                continue;
+            };
+            let Ok(mut parsed) = url::Url::parse(uri.trim()) else {
+                removed_context = true;
+                continue;
+            };
+            let had_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+            let had_query = parsed.query().is_some();
+            let had_fragment = parsed.fragment().is_some();
+            if had_userinfo || had_query || had_fragment {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+                parsed.set_query(None);
+                parsed.set_fragment(None);
+                entry_obj.insert("uri".to_string(), Value::String(parsed.to_string()));
+                removed_context = true;
+            }
+            sanitized.push(Value::Object(entry_obj));
+        }
+        object.insert(field.to_string(), Value::Array(sanitized));
+    }
+    if removed_context {
+        mark_portable_download_unresumable(object);
+    }
 }
 
 fn value_is_empty(value: &Value) -> bool {

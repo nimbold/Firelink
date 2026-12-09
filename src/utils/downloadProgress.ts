@@ -46,6 +46,7 @@ export const resolveDownloadFraction = ({
   if (status === 'completed') return 1;
 
   const storedFraction = isUsableFraction(fraction) ? fraction : undefined;
+  if (status === 'verifying' && storedFraction !== undefined) return storedFraction;
   if (storedFraction !== undefined && storedFraction > 0) return storedFraction;
 
   const hasEstimatedTotal = totalIsEstimate === true ||
@@ -83,6 +84,24 @@ const formatDownloadBytesInUnit = (bytes: number, unitIndex: number): string => 
 export const formatDownloadBytes = (bytes: number): string => {
   const unitIndex = byteUnitIndex(bytes);
   return `${formatDownloadBytesInUnit(bytes, unitIndex)} ${BYTE_UNITS[unitIndex]}`;
+};
+
+export const resolveTorrentSeedRemainingSeconds = (
+  torrentSeedRemaining?: number | null,
+  torrentSeedTime?: number | null,
+  torrentSeededSeconds?: number | null,
+): number | undefined => {
+  if (typeof torrentSeedTime === 'number' && Number.isFinite(torrentSeedTime) && torrentSeedTime > 0) {
+    const elapsedSeconds =
+      typeof torrentSeededSeconds === 'number' && Number.isFinite(torrentSeededSeconds) && torrentSeededSeconds > 0
+        ? torrentSeededSeconds
+        : 0;
+    return Math.max(0, torrentSeedTime * 60 - elapsedSeconds);
+  }
+  if (typeof torrentSeedRemaining === 'number' && Number.isFinite(torrentSeedRemaining) && torrentSeedRemaining > 0) {
+    return torrentSeedRemaining * 60;
+  }
+  return undefined;
 };
 
 export const formatTorrentDuration = (seconds: number, locale: string): string => {

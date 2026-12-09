@@ -900,7 +900,7 @@ const startDownloadListeners = async () => {
       };
       if (payload.torrentSeedRemaining != null) {
         updates.torrentSeedRemaining = payload.torrentSeedRemaining;
-      } else if (status === 'seeding' || status === 'completed' || status === 'failed') {
+      } else if (status === 'completed' || status === 'failed') {
         updates.torrentSeedRemaining = undefined;
       }
       if (!payload.error && status !== 'failed' && status !== 'retrying') {

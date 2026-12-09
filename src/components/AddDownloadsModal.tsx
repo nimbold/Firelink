@@ -71,6 +71,7 @@ import {
 import { isTopmostModal, useModalFocus } from '../hooks/useModalFocus';
 import { TorrentWebSeedEditor } from './TorrentWebSeedEditor';
 import { copyTorrentFilePath as writeTorrentFilePath } from '../utils/torrentFilePath';
+import { extractMagnetInfoHash } from '../utils/url';
 import {
   duplicateDownloadIdentityMatches,
   unmanagedReplacementFingerprintMatches
@@ -330,7 +331,7 @@ export const AddDownloadsModal = () => {
   const [torrentTrackerTimeout, setTorrentTrackerTimeout] = useState('');
   const [torrentTrackerInterval, setTorrentTrackerInterval] = useState('0');
   const [torrentStopTimeout, setTorrentStopTimeout] = useState('0');
-  const [torrentFileAllocation, setTorrentFileAllocation] = useState<TorrentFileAllocation>('prealloc');
+  const [torrentFileAllocation, setTorrentFileAllocation] = useState<TorrentFileAllocation>('none');
   const [torrentPreviewHeadEnabled, setTorrentPreviewHeadEnabled] = useState(false);
   const [torrentPreviewHeadSize, setTorrentPreviewHeadSize] = useState('1M');
   const [torrentPreviewTailEnabled, setTorrentPreviewTailEnabled] = useState(false);
@@ -575,7 +576,9 @@ export const AddDownloadsModal = () => {
     setTorrentTrackerTimeout('');
     setTorrentTrackerInterval('0');
     setTorrentStopTimeout('0');
-    setTorrentFileAllocation('prealloc');
+    setTorrentFileAllocation('none');
+    setTorrentRemoveUnselectedFile(false);
+    setTorrentEncryptionPolicy(TORRENT_ENCRYPTION_POLICY_DISABLED);
     setTorrentPreviewHeadEnabled(false);
     setTorrentPreviewHeadSize('1M');
     setTorrentPreviewTailEnabled(false);
@@ -905,7 +908,11 @@ export const AddDownloadsModal = () => {
                 torrentFiles: torrentData.files,
                 file: canonicalizeDownloadFileName(torrentData.name?.trim() || currentRow.file),
                 selectedTorrentFileIndices: currentRow.selectedTorrentFileIndices
-                  ?.filter(index => torrentData.files.some(file => file.index === index))
+                  ? (() => {
+                      const available = new Set(torrentData.files.map(file => file.index));
+                      return currentRow.selectedTorrentFileIndices.filter(index => available.has(index));
+                    })()
+                  : undefined
               })
             ));
             return;
@@ -1119,7 +1126,9 @@ export const AddDownloadsModal = () => {
                 ? {
                   torrentPath: undefined,
                   torrentCacheId: undefined,
-                  torrentInfoHash: undefined,
+                  torrentInfoHash: isMagnetUrl(currentRow.sourceUrl)
+                    ? (currentRow.torrentInfoHash ?? extractMagnetInfoHash(currentRow.sourceUrl))
+                    : undefined,
                   torrentFiles: undefined,
                   torrentMetadataStatus: isMagnetUrl(currentRow.sourceUrl) ? 'error' : undefined,
                   selectedTorrentFileIndices: undefined
@@ -1504,11 +1513,18 @@ export const AddDownloadsModal = () => {
         item.isTorrent === true
       );
 
-      const urlMatch = store.downloads.find(d =>
-        normalizeComparableUrl(d.url) === normalizeComparableUrl(item.downloadUrl)
-        && d.status !== 'failed'
-        && d.status !== 'completed'
-      );
+      const itemInfoHash = item.isTorrent === true
+        ? (item.torrentInfoHash?.trim().toLowerCase() || extractMagnetInfoHash(item.sourceUrl) || extractMagnetInfoHash(item.downloadUrl))
+        : undefined;
+      const urlMatch = store.downloads.find(d => {
+        if (d.status === 'failed' || d.status === 'completed') return false;
+        if (normalizeComparableUrl(d.url) === normalizeComparableUrl(item.downloadUrl)) return true;
+        if (itemInfoHash && d.isTorrent === true) {
+          const existingHash = d.torrentInfoHash?.trim().toLowerCase() || extractMagnetInfoHash(d.url);
+          if (existingHash && existingHash === itemInfoHash) return true;
+        }
+        return false;
+      });
       const hasBatchConflict = plannedTargets.some(target =>
         downloadLocationEquals(
           target.location,
@@ -2405,7 +2421,7 @@ export const AddDownloadsModal = () => {
     || torrentTrackerTimeout.trim()
     || (torrentTrackerInterval.trim() && normalizeTorrentTrackerInterval(torrentTrackerInterval) !== 0)
     || (torrentStopTimeout.trim() && Number(torrentStopTimeout) !== 0)
-    || torrentFileAllocation !== 'prealloc'
+    || torrentFileAllocation !== 'none'
     || torrentPreviewHeadEnabled
     || torrentPreviewTailEnabled
     || parsedItems.some(item => item.selected !== false && item.isTorrent && (item.torrentWebSeedRows?.length ?? 0) > 0)
@@ -2824,41 +2840,45 @@ export const AddDownloadsModal = () => {
                       role="group"
                       aria-label={t($ => $.addDownloads.torrentFiles)}
                     >
-                      {parsedItems[selectedItemIndex].torrentFiles!.map(file => {
-                        const selectedIndices = parsedItems[selectedItemIndex!].selectedTorrentFileIndices;
-                        const checked = !selectedIndices || selectedIndices.includes(file.index);
-                        return (
-                          <div
-                            key={file.index}
-                            className="flex min-w-0 items-center gap-2 rounded px-2 py-1.5 text-xs text-text-secondary hover:bg-surface-hover"
-                          >
-                            <label className="flex min-w-0 flex-1 items-center gap-2">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() => toggleTorrentFile(file.index)}
-                                aria-label={file.path}
-                                className="accent-blue-500"
-                              />
-                              <span className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap" dir="ltr" title={file.path}>{file.path}</span>
-                              <span className="font-mono text-text-muted shrink-0">{formatBytes(file.length)}</span>
-                            </label>
-                            <button
-                              type="button"
-                              className="app-icon-button shrink-0"
-                              aria-label={t($ => $.downloadTable.copyFilePath)}
-                              title={t($ => $.downloadTable.copyFilePath)}
-                              onClick={event => {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                void copyTorrentFilePath(file.path);
-                              }}
+                      {(() => {
+                        const selectedSet = parsedItems[selectedItemIndex].selectedTorrentFileIndices
+                          ? new Set(parsedItems[selectedItemIndex].selectedTorrentFileIndices)
+                          : null;
+                        return parsedItems[selectedItemIndex].torrentFiles!.map(file => {
+                          const checked = !selectedSet || selectedSet.has(file.index);
+                          return (
+                            <div
+                              key={file.index}
+                              className="flex min-w-0 items-center gap-2 rounded px-2 py-1.5 text-xs text-text-secondary hover:bg-surface-hover"
                             >
-                              <Copy size={13} aria-hidden="true" />
-                            </button>
-                          </div>
-                        );
-                      })}
+                              <label className="flex min-w-0 flex-1 items-center gap-2">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleTorrentFile(file.index)}
+                                  aria-label={file.path}
+                                  className="accent-blue-500"
+                                />
+                                <span className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap" dir="ltr" title={file.path}>{file.path}</span>
+                                <span className="font-mono text-text-muted shrink-0">{formatBytes(file.length)}</span>
+                              </label>
+                              <button
+                                type="button"
+                                className="app-icon-button shrink-0"
+                                aria-label={t($ => $.downloadTable.copyFilePath)}
+                                title={t($ => $.downloadTable.copyFilePath)}
+                                onClick={event => {
+                                  event.preventDefault();
+                                  event.stopPropagation();
+                                  void copyTorrentFilePath(file.path);
+                                }}
+                              >
+                                <Copy size={13} aria-hidden="true" />
+                              </button>
+                            </div>
+                          );
+                        });
+                      })()}
                     </div>
                   ) : isAddDownloadMetadataLoading(parsedItems[selectedItemIndex]) ? (
                     <div className="flex items-center gap-2 text-xs text-orange-400" aria-live="polite">

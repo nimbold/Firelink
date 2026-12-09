@@ -18,7 +18,8 @@ import {
   formatTorrentDuration,
   formatDownloadTotal,
   resolveDownloadSizeDisplay,
-  resolveDownloadFraction
+  resolveDownloadFraction,
+  resolveTorrentSeedRemainingSeconds,
 } from '../utils/downloadProgress';
 import { isTorrentWaitingForPeers } from '../utils/torrentPresentation';
 import { isInvalidMediaCookieBrowserProfileError } from '../utils/downloadErrors';
@@ -238,9 +239,16 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
   const displayEta = removal || allocationVisible
     ? '-'
     : download.status === 'seeding'
-    ? typeof download.torrentSeedRemaining === 'number' && Number.isFinite(download.torrentSeedRemaining) && download.torrentSeedRemaining > 0
-      ? formatTorrentDuration(download.torrentSeedRemaining * 60, i18n.language)
-      : '-'
+    ? (() => {
+        const remainingSeconds = resolveTorrentSeedRemainingSeconds(
+          download.torrentSeedRemaining,
+          download.torrentSeedTime,
+          liveProgress?.torrent_seeded_seconds ?? download.torrentSeededSeconds,
+        );
+        return remainingSeconds !== undefined && remainingSeconds > 0
+          ? formatTorrentDuration(remainingSeconds, i18n.language)
+          : '-';
+      })()
     : download.status === 'downloading' || download.status === 'verifying'
     ? liveProgress?.eta ?? download.eta
     : download.status === 'processing'

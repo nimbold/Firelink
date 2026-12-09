@@ -1,3 +1,43 @@
+const BASE32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
+
+const decodeBase32ToHex = (input: string): string | undefined => {
+  const normalized = input.trim().toLowerCase();
+  if (normalized.length !== 32) return undefined;
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const ch of normalized) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) return undefined;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((value >>> bits) & 0xff);
+    }
+  }
+  if (bytes.length !== 20) return undefined;
+  return bytes.map(b => b.toString(16).padStart(2, '0')).join('');
+};
+
+export function extractMagnetInfoHash(rawUrl: string): string | undefined {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'magnet:') return undefined;
+    for (const xt of parsed.searchParams.getAll('xt')) {
+      const lower = xt.trim().toLowerCase();
+      if (!lower.startsWith('urn:btih:')) continue;
+      const rawHash = lower.slice(9);
+      if (/^[0-9a-f]{40}$/.test(rawHash)) return rawHash;
+      const decoded = decodeBase32ToHex(rawHash);
+      if (decoded) return decoded;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 export function extractValidDownloadUrls(text: string): string[] {
   const lines = text.split('\n');
   const urls: string[] = [];

@@ -531,17 +531,11 @@ export const PropertiesWindowBridgeHost = () => {
                 || selectedIndices.some(index => !Number.isInteger(index) || index < 1))) {
               throw new Error('Torrent file selection must contain at least one valid file');
             }
-            await assertCurrentAction(request);
-            const selection = await invoke('set_torrent_file_selection', {
-              id: request.downloadId,
-              selected_indices: selectedIndices,
-            });
-            const selected = selection.files.filter(file => file.selected).map(file => file.index);
-            const allSelected = selection.files.length > 0 && selected.length === selection.files.length;
-            await assertCurrentAction(request);
-            store.updateDownload(request.downloadId, {
-              torrentFileIndices: allSelected ? undefined : selected,
-            });
+            await store.setTorrentFileSelection(
+              request.downloadId,
+              selectedIndices,
+              () => assertCurrentAction(request),
+            );
             break;
           }
           case 'pause-resume': {
@@ -578,33 +572,10 @@ export const PropertiesWindowBridgeHost = () => {
             break;
           }
           case 'verify-torrent': {
-            if (item.isTorrent !== true
-              || !['paused', 'completed', 'failed'].includes(item.status)) {
-              throw new Error('Pause the Torrent before verifying its data');
-            }
-            const previousVerifyOnly = item.torrentVerifyOnly;
-            const previousRestoreStatus = item.torrentVerifyRestoreStatus;
-            await assertCurrentAction(request);
-            store.updateDownload(request.downloadId, {
-              torrentVerifyOnly: true,
-              torrentVerifyRestoreStatus: item.status,
-            });
-            try {
-              await assertCurrentAction(request);
-              await invoke('verify_torrent_data', { id: request.downloadId });
-            } catch (verifyError) {
-              try {
-                await assertCurrentAction(request);
-                useDownloadStore.getState().updateDownload(request.downloadId, {
-                  torrentVerifyOnly: previousVerifyOnly,
-                  torrentVerifyRestoreStatus: previousRestoreStatus,
-                });
-              } catch {
-                // A newer Properties session owns the row now. Do not let a
-                // late verification failure roll back its marker.
-              }
-              throw verifyError;
-            }
+            await store.verifyTorrentData(
+              request.downloadId,
+              () => assertCurrentAction(request),
+            );
             break;
           }
           case 'set-download-limit':

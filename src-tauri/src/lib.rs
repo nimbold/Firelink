@@ -6196,6 +6196,21 @@ pub(crate) fn aria2_dynamic_split_supported(app_handle: &tauri::AppHandle) -> bo
         .is_some_and(|guard| guard.dynamic_split_supported())
 }
 
+fn aria2_rpc_method_timeout(method: &str) -> std::time::Duration {
+    match method {
+        "aria2.tellActive"
+        | "aria2.tellStatus"
+        | "aria2.tellWaiting"
+        | "aria2.tellStopped"
+        | "aria2.getPeers"
+        | "aria2.getFiles"
+        | "aria2.getVersion"
+        | "aria2.getGlobalOption"
+        | "aria2.getOption" => std::time::Duration::from_secs(5),
+        _ => std::time::Duration::from_secs(20),
+    }
+}
+
 #[doc(hidden)]
 fn aria2_rpc_client() -> Result<&'static reqwest::Client, String> {
     static ARIA2_RPC_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
@@ -6205,8 +6220,9 @@ fn aria2_rpc_client() -> Result<&'static reqwest::Client, String> {
     ensure_reqwest_crypto_provider();
     let built = reqwest::Client::builder()
         .no_proxy()
-        .pool_max_idle_per_host(0)
-        .timeout(std::time::Duration::from_secs(3))
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
     Ok(ARIA2_RPC_CLIENT.get_or_init(|| built))
@@ -6240,6 +6256,7 @@ pub async fn rpc_call(
 
     let res = client
         .post(&url)
+        .timeout(aria2_rpc_method_timeout(method))
         .json(&payload)
         .send()
         .await
@@ -11091,13 +11108,13 @@ async fn reconcile_aria2_downloads(app_handle: &tauri::AppHandle) -> bool {
         {
             Ok(status) => status,
             Err(error) => {
-                reconciled = false;
                 log::debug!(
                     "aria2 reconnect reconciliation [{}]: could not query gid {}: {}",
                     id,
                     gid,
                     error
                 );
+                let mut recovered = false;
                 if aria2_gid_not_found(&error)
                     && state.queue_manager.has_active_permit(&id).await
                     && state
@@ -11111,20 +11128,27 @@ async fn reconcile_aria2_downloads(app_handle: &tauri::AppHandle) -> bool {
                             id,
                             gid
                         );
-                        if let Err(recovery_error) = state
+                        match state
                             .queue_manager
                             .refresh_aria2_connections(&id, &gid, mapping.epoch)
                             .await
                         {
-                            reconciled = false;
-                            log::warn!(
-                                "aria2 reconnect reconciliation [{}]: payload recovery for missing gid {} failed: {}",
-                                id,
-                                gid,
-                                recovery_error
-                            );
+                            Ok(()) => {
+                                recovered = true;
+                            }
+                            Err(recovery_error) => {
+                                log::warn!(
+                                    "aria2 reconnect reconciliation [{}]: payload recovery for missing gid {} failed: {}",
+                                    id,
+                                    gid,
+                                    recovery_error
+                                );
+                            }
                         }
                     }
+                }
+                if !recovered {
+                    reconciled = false;
                 }
                 continue;
             }
@@ -11227,8 +11251,23 @@ pub(crate) fn aria2_gid_not_found(error: &str) -> bool {
     lower.contains("gid") && lower.contains("not found")
 }
 
-async fn force_remove_aria2_gid(port: u16, secret: &str, gid: &str) -> Result<(), String> {
-    match rpc_call(port, secret, "aria2.forceRemove", serde_json::json!([gid])).await {
+async fn remove_aria2_download_result_best_effort(port: u16, secret: &str, gid: &str) {
+    if let Err(error) = rpc_call(
+        port,
+        secret,
+        "aria2.removeDownloadResult",
+        serde_json::json!([gid]),
+    )
+    .await
+    {
+        if !aria2_gid_not_found(&error) {
+            log::debug!("aria2 removeDownloadResult [{}]: {}", gid, error);
+        }
+    }
+}
+
+async fn force_remove_single_aria2_gid(port: u16, secret: &str, gid: &str) -> Result<(), String> {
+    let result = match rpc_call(port, secret, "aria2.forceRemove", serde_json::json!([gid])).await {
         Ok(result) => ensure_aria2_gid_result("forceRemove", gid, &result),
         Err(error) if aria2_gid_not_found(&error) => {
             log::info!("aria2 forceRemove: gid {} was already absent", gid);
@@ -11245,13 +11284,77 @@ async fn force_remove_aria2_gid(port: u16, secret: &str, gid: &str) -> Result<()
             }
             _ => Err(format!("failed to remove aria2 gid {gid}: {error}")),
         },
+    };
+    if result.is_ok() {
+        remove_aria2_download_result_best_effort(port, secret, gid).await;
     }
+    result
+}
+
+async fn query_aria2_followed_by(port: u16, secret: &str, gid: &str) -> Vec<String> {
+    rpc_call(
+        port,
+        secret,
+        "aria2.tellStatus",
+        serde_json::json!([gid, ["followedBy"]]),
+    )
+    .await
+    .ok()
+    .and_then(|status| status.get("followedBy").and_then(|value| value.as_array()).cloned())
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|value| value.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+    .collect()
+}
+
+async fn force_remove_aria2_gid(port: u16, secret: &str, gid: &str) -> Result<(), String> {
+    let mut queue = std::collections::VecDeque::new();
+    let mut visited = std::collections::HashSet::new();
+    queue.push_back(gid.to_string());
+    visited.insert(gid.to_string());
+
+    let mut root_result = Ok(());
+    let mut first_child_error: Option<String> = None;
+
+    while let Some(current_gid) = queue.pop_front() {
+        for child_gid in query_aria2_followed_by(port, secret, &current_gid).await {
+            if visited.insert(child_gid.clone()) {
+                queue.push_back(child_gid);
+            }
+        }
+        let remove_result = force_remove_single_aria2_gid(port, secret, &current_gid).await;
+        // Re-check followedBy in case a magnet transitioned right before forceRemove.
+        for child_gid in query_aria2_followed_by(port, secret, &current_gid).await {
+            if visited.insert(child_gid.clone()) {
+                queue.push_back(child_gid);
+            }
+        }
+        if current_gid == gid {
+            root_result = remove_result;
+        } else if let Err(error) = remove_result {
+            log::warn!(
+                "aria2 forceRemove: failed to clean followedBy child gid {} of {}: {}",
+                current_gid,
+                gid,
+                error
+            );
+            if first_child_error.is_none() {
+                first_child_error = Some(error);
+            }
+        }
+    }
+
+    root_result?;
+    if let Some(child_error) = first_child_error {
+        return Err(child_error);
+    }
+    Ok(())
 }
 
 async fn wait_for_aria2_stopped(port: u16, secret: &str, gid: &str) -> Result<(), String> {
     for _ in 0..30 {
         match aria2_download_status(port, secret, gid).await {
-            Ok(status) if matches!(status.as_str(), "paused" | "complete" | "error" | "removed") => {
+            Ok(status) if matches!(status.as_str(), "complete" | "error" | "removed") => {
                 return Ok(());
             }
             Ok(_) => {}
@@ -11897,9 +12000,9 @@ async fn validate_torrent_enqueue(
             item.torrent_info_hash.as_deref(),
             &metadata.info_hash,
         )?;
-        let selected = crate::torrent::validate_selected_indices(
+        let selected = crate::torrent::validate_selected_indices_for_files(
             item.torrent_file_indices.as_deref(),
-            metadata.files.len(),
+            &metadata.files,
         )?;
         item.torrent_file_indices = selected.clone();
         if item.torrent_remove_unselected_file.unwrap_or(false) {
@@ -12010,9 +12113,9 @@ fn expected_torrent_output_paths<R: tauri::Runtime>(
     let bytes = crate::torrent::read_bounded_torrent_bytes_sync(&torrent_path)
         .map_err(|error| format!("could not read cached torrent metadata: {error}"))?;
     let metadata = crate::torrent::parse_torrent_bytes(&bytes)?;
-    let selected = crate::torrent::validate_selected_indices(
+    let selected = crate::torrent::validate_selected_indices_for_files(
         torrent_file_indices,
-        metadata.files.len(),
+        &metadata.files,
     )?;
     let destination = crate::resolve_path(destination, app_handle);
     if !crate::is_safe_path(&destination, app_handle) {
@@ -12904,6 +13007,7 @@ async fn remove_magnet_metadata_probe_dir(path: &std::path::Path) -> Result<(), 
 
 const MAGNET_METADATA_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAGNET_PRIMARY_RESOLVER_ATTEMPT: Duration = Duration::from_secs(35);
+const MAGNET_TRACKERLESS_PRIMARY_ATTEMPT: Duration = Duration::from_secs(12);
 const MAGNET_FALLBACK_RESOLVER_ATTEMPT: Duration = Duration::from_secs(25);
 const MAGNET_PROBE_CLEANUP_RESERVE: Duration = Duration::from_secs(5);
 
@@ -13019,21 +13123,25 @@ async fn resolve_magnet_metadata(
         &mut primary_options,
         route_contract_available,
     );
+    const PUBLIC_FALLBACK_TRACKERS: &str = "udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce,udp://exodus.desync.com:6969/announce";
+    let allow_public_tracker_fallback = direct_route
+        && cookies.is_none()
+        && headers.is_none()
+        && crate::torrent::magnet_tracker_count(&sanitized_source).unwrap_or(0) == 0;
+    let primary_attempt_timeout = if allow_public_tracker_fallback {
+        MAGNET_TRACKERLESS_PRIMARY_ATTEMPT
+    } else {
+        MAGNET_PRIMARY_RESOLVER_ATTEMPT
+    };
     let first_result = crate::torrent_probe::run_bounded_metadata_probe(
         client,
         &sanitized_source,
         primary_options,
         &metadata_path,
         if route_contract_available { "route" } else { "stock" },
-        magnet_probe_schedule(MAGNET_PRIMARY_RESOLVER_ATTEMPT),
+        magnet_probe_schedule(primary_attempt_timeout),
     )
     .await;
-
-    const PUBLIC_FALLBACK_TRACKERS: &str = "udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce,udp://exodus.desync.com:6969/announce";
-    let allow_public_tracker_fallback = direct_route
-        && cookies.is_none()
-        && headers.is_none()
-        && !sanitized_source.contains("tr=");
     let metadata_result = match first_result {
         Err(crate::torrent_probe::ProbeFailure::Metadata(ref error))
             if (direct_route
@@ -14102,9 +14210,9 @@ async fn get_torrent_file_selection(
         .await
         .map_err(|error| format!("could not read cached torrent metadata: {error}"))?;
     let metadata = crate::torrent::parse_torrent_bytes(&bytes)?;
-    let selected = crate::torrent::validate_selected_indices(
+    let selected = crate::torrent::validate_selected_indices_for_files(
         item.torrent_file_indices.as_deref(),
-        metadata.files.len(),
+        &metadata.files,
     )?;
     Ok(torrent_file_selection_snapshot(&metadata, selected.as_deref()))
 }
@@ -14148,11 +14256,15 @@ async fn set_torrent_file_selection(
         .await
         .map_err(|error| format!("could not read cached torrent metadata: {error}"))?;
     let metadata = crate::torrent::parse_torrent_bytes(&bytes)?;
-    let selected = crate::torrent::validate_selected_indices(
+    let selected = crate::torrent::validate_selected_indices_for_files(
         selected_indices.as_deref(),
-        metadata.files.len(),
+        &metadata.files,
     )?;
-    if item.torrent_remove_unselected_file == Some(true) && selected.is_none() {
+    if item.torrent_remove_unselected_file == Some(true)
+        && selected
+            .as_ref()
+            .is_none_or(|indices| indices.len() >= metadata.files.len())
+    {
         return Err("removing unselected Torrent files requires selecting a subset of files".to_string());
     }
 
@@ -15008,12 +15120,12 @@ async fn move_torrent_data(
     if old_paths.is_empty() {
         return Err("Torrent data has no managed output files".to_string());
     }
-    let old_root = if metadata.files.len() == 1 {
+    let old_root = if !metadata.is_multi_file {
         old_destination.clone()
     } else {
         old_destination.join(&item.file_name)
     };
-    let new_root = if metadata.files.len() == 1 {
+    let new_root = if !metadata.is_multi_file {
         new_destination.clone()
     } else {
         new_destination.join(&item.file_name)
@@ -15058,6 +15170,29 @@ async fn move_torrent_data(
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err("managed Torrent removal path could not be inspected".to_string()),
+        }
+    }
+    let control_base_name = if metadata.is_multi_file {
+        metadata.name.as_str()
+    } else {
+        item.file_name.as_str()
+    };
+    let mut old_aria2_control_os = old_destination.join(control_base_name).into_os_string();
+    old_aria2_control_os.push(".aria2");
+    let old_aria2_control_path = std::path::PathBuf::from(old_aria2_control_os);
+    let mut new_aria2_control_os = new_destination.join(control_base_name).into_os_string();
+    new_aria2_control_os.push(".aria2");
+    let new_aria2_control_path = std::path::PathBuf::from(new_aria2_control_os);
+    if let Ok(control_meta) = std::fs::symlink_metadata(&old_aria2_control_path) {
+        if control_meta.is_file() && !control_meta.file_type().is_symlink() {
+            if std::fs::symlink_metadata(&new_aria2_control_path).is_ok() {
+                return Err(
+                    "the Torrent move destination already contains an Aria2 control file"
+                        .to_string(),
+                );
+            }
+            move_old_paths.push(old_aria2_control_path);
+            move_new_paths.push(new_aria2_control_path);
         }
     }
     if new_paths.iter().any(|path| std::fs::symlink_metadata(path).is_ok())
@@ -20133,7 +20268,7 @@ mod tests {
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>(),
-            vec!["--bt-max-open-files=100", "--disk-cache=16M"]
+            vec!["--bt-max-open-files=512", "--disk-cache=64M"]
         );
         let mut unlimited_command = std::process::Command::new("aria2c");
         apply_aria2_torrent_global_options(&mut unlimited_command, 256, None, "0");
@@ -25619,6 +25754,10 @@ pub fn run() {
                                 .arg("--console-log-level=warn")
                                 .arg("--download-result=hide")
                                 .arg("--max-concurrent-downloads=9999")
+                                .arg("--rpc-max-request-size=32M")
+                                .arg("--bt-max-peers=128")
+                                .arg("--bt-request-peer-speed-limit=10M")
+                                .arg("--bt-detach-seed-only=true")
                                 .arg("--check-certificate=true")
                                 // Resolver choice is explicit per transfer.
                                 // Do not force Firelink-only options at daemon
@@ -25662,13 +25801,20 @@ pub fn run() {
                             } else {
                                 torrent_startup_settings.dht_entry_point.as_str()
                             };
+                            let dht_entry_point6 = if torrent_peer_discovery.1
+                                && torrent_startup_settings.dht_entry_point6.trim().is_empty()
+                            {
+                                "dht.transmissionbt.com:6881"
+                            } else {
+                                torrent_startup_settings.dht_entry_point6.as_str()
+                            };
                             apply_aria2_torrent_network_options(
                                 &mut cmd,
                                 &torrent_startup_settings.listen_port,
                                 &torrent_startup_settings.dht_listen_port,
                                 &torrent_startup_settings.external_ip,
                                 dht_entry_point,
-                                &torrent_startup_settings.dht_entry_point6,
+                                dht_entry_point6,
                                 &torrent_startup_settings.dht_listen_addr6,
                                 &torrent_startup_settings.lpd_interface,
                                 &torrent_startup_settings.bind_address,
@@ -26099,9 +26245,20 @@ pub fn run() {
                     if !app_handle_bg.state::<Aria2DaemonGuard>().is_shutting_down()
                         && port != 0
                         && !aria2_daemon_is_reachable(port, &state.aria2_secret).await
+                        && !app_handle_bg.state::<Aria2DaemonGuard>().is_shutting_down()
                         && aria2_daemon_process_exited(&app_handle_bg)
                     {
+                        log::error!(
+                            "aria2 daemon exited unexpectedly on port {}; scheduling automatic restart",
+                            port
+                        );
                         state.queue_manager.clear_aria2_permits().await;
+                        state.queue_manager.set_aria2_dispatch_hold(true);
+                        state.aria2_port.store(0, std::sync::atomic::Ordering::Release);
+                        let guard = app_handle_bg.state::<Aria2DaemonGuard>();
+                        if let Ok(mut startup_error) = guard.startup_error.lock() {
+                            *startup_error = Some("aria2 daemon exited unexpectedly".to_string());
+                        };
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(4)).await;
                 }
@@ -26120,6 +26277,10 @@ pub fn run() {
                     String,
                     crate::queue::TorrentTelemetrySnapshot,
                 > = HashMap::new();
+                let mut telemetry_persisted_at: HashMap<String, Instant> = HashMap::new();
+                let mut last_inactive_gid_poll: HashMap<String, Instant> = HashMap::new();
+                const TELEMETRY_PERSIST_INTERVAL: Duration = Duration::from_secs(15);
+                const INACTIVE_GID_POLL_INTERVAL: Duration = Duration::from_secs(10);
                 let mut relocation_checks = HashSet::new();
                 loop {
                     interval.tick().await;
@@ -26132,15 +26293,17 @@ pub fn run() {
                     // Terminal cleanup removes a download's GID mapping. Do
                     // not retain one observation per historical download for
                     // the lifetime of the poller.
-                    let mapped_ids: HashSet<String> = poll_mgr
-                        .aria2_gid_mappings()
-                        .into_iter()
-                        .map(|(_, id)| id)
-                        .collect();
+                    let mappings = poll_mgr.aria2_gid_mappings();
+                    let mapped_ids: HashSet<String> =
+                        mappings.iter().map(|(_, id)| id.clone()).collect();
+                    let mapped_gids: HashSet<String> =
+                        mappings.into_iter().map(|(gid, _)| gid).collect();
                     observations.retain(|id, _| mapped_ids.contains(id));
                     missing_gid_recovery_at.retain(|id, _| mapped_ids.contains(id));
                     telemetry_hydrated.retain(|id| mapped_ids.contains(id));
                     telemetry_persisted.retain(|id, _| mapped_ids.contains(id));
+                    telemetry_persisted_at.retain(|id, _| mapped_ids.contains(id));
+                    last_inactive_gid_poll.retain(|gid, _| mapped_gids.contains(gid));
                     relocation_checks.retain(|id| mapped_ids.contains(id));
                     if mapped_ids.is_empty() {
                         continue;
@@ -26468,19 +26631,39 @@ pub fn run() {
                                         continue;
                                     }
                                     if let Some(snapshot) = torrent_telemetry {
-                                        if telemetry_persisted.get(&id) != Some(&snapshot) {
-                                            if let Err(error) = persist_torrent_telemetry(
-                                                &app_handle_poll.state::<crate::db::DbState>(),
-                                                &id,
-                                                snapshot,
-                                            ) {
-                                                log::debug!(
-                                                    "aria2 telemetry [{}]: could not persist durable totals: {}",
-                                                    id,
-                                                    error
-                                                );
-                                            } else {
-                                                telemetry_persisted.insert(id.clone(), snapshot);
+                                        let due = telemetry_persisted_at
+                                            .get(&id)
+                                            .is_none_or(|last| last.elapsed() >= TELEMETRY_PERSIST_INTERVAL);
+                                        if due && telemetry_persisted.get(&id) != Some(&snapshot) {
+                                            let app_for_telemetry = app_handle_poll.clone();
+                                            let id_for_telemetry = id.clone();
+                                            match tokio::task::spawn_blocking(move || {
+                                                persist_torrent_telemetry(
+                                                    &app_for_telemetry.state::<crate::db::DbState>(),
+                                                    &id_for_telemetry,
+                                                    snapshot,
+                                                )
+                                            })
+                                            .await
+                                            {
+                                                Ok(Ok(())) => {
+                                                    telemetry_persisted.insert(id.clone(), snapshot);
+                                                    telemetry_persisted_at.insert(id.clone(), Instant::now());
+                                                }
+                                                Ok(Err(error)) => {
+                                                    log::debug!(
+                                                        "aria2 telemetry [{}]: could not persist durable totals: {}",
+                                                        id,
+                                                        error
+                                                    );
+                                                }
+                                                Err(error) => {
+                                                    log::debug!(
+                                                        "aria2 telemetry [{}]: spawn_blocking failed: {}",
+                                                        id,
+                                                        error
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -26702,8 +26885,16 @@ pub fn run() {
                             // left alone; only terminal statuses are applied.
                             for (gid, id) in poll_mgr.aria2_gid_mappings() {
                                 if seen_gids.contains(&gid) {
+                                    last_inactive_gid_poll.remove(&gid);
                                     continue;
                                 }
+                                if last_inactive_gid_poll
+                                    .get(&gid)
+                                    .is_some_and(|last| last.elapsed() < INACTIVE_GID_POLL_INTERVAL)
+                                {
+                                    continue;
+                                }
+                                last_inactive_gid_poll.insert(gid.clone(), Instant::now());
                                 let status = match rpc_call(
                                     poll_port.load(std::sync::atomic::Ordering::Relaxed),
                                     &poll_secret,
@@ -26813,18 +27004,35 @@ pub fn run() {
                                                 .await
                                             && telemetry_persisted.get(&id) != Some(&snapshot)
                                         {
-                                            if let Err(error) = persist_torrent_telemetry(
-                                                &app_handle_poll.state::<crate::db::DbState>(),
-                                                &id,
-                                                snapshot,
-                                            ) {
-                                                log::debug!(
-                                                    "aria2 terminal telemetry [{}]: could not persist durable totals: {}",
-                                                    id,
-                                                    error
-                                                );
-                                            } else {
-                                                telemetry_persisted.insert(id.clone(), snapshot);
+                                            let app_for_telemetry = app_handle_poll.clone();
+                                            let id_for_telemetry = id.clone();
+                                            match tokio::task::spawn_blocking(move || {
+                                                persist_torrent_telemetry(
+                                                    &app_for_telemetry.state::<crate::db::DbState>(),
+                                                    &id_for_telemetry,
+                                                    snapshot,
+                                                )
+                                            })
+                                            .await
+                                            {
+                                                Ok(Ok(())) => {
+                                                    telemetry_persisted.insert(id.clone(), snapshot);
+                                                    telemetry_persisted_at.insert(id.clone(), Instant::now());
+                                                }
+                                                Ok(Err(error)) => {
+                                                    log::debug!(
+                                                        "aria2 terminal telemetry [{}]: could not persist durable totals: {}",
+                                                        id,
+                                                        error
+                                                    );
+                                                }
+                                                Err(error) => {
+                                                    log::debug!(
+                                                        "aria2 terminal telemetry [{}]: spawn_blocking failed: {}",
+                                                        id,
+                                                        error
+                                                    );
+                                                }
                                             }
                                         }
                                     }

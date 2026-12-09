@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   formatDownloadBytes,
   formatDownloadTotal,
+  formatTorrentDuration,
   formatTorrentRatio,
   resolveDownloadFraction,
   resolveDownloadSizeDisplay,
+  resolveTorrentSeedRemainingSeconds,
 } from './downloadProgress';
 
 describe('download progress size display', () => {
@@ -119,6 +121,21 @@ describe('resolveDownloadFraction', () => {
       totalBytes: 100,
       status: 'paused',
     })).toBe(1);
+  });
+
+  it('uses explicit 0% fraction during verification without flashing 100%', () => {
+    expect(resolveDownloadFraction({
+      fraction: 0,
+      downloadedBytes: 1000,
+      totalBytes: 1000,
+      status: 'verifying',
+    })).toBe(0);
+  });
+
+  it('computes dynamic remaining seed seconds from seedTime and seededSeconds', () => {
+    expect(resolveTorrentSeedRemainingSeconds(60, 60, 1500)).toBe(2100);
+    expect(resolveTorrentSeedRemainingSeconds(12, undefined, 100)).toBe(720);
+    expect(formatTorrentDuration(2100, 'en-US')).toBe('35 min 0 sec');
   });
 });
 

@@ -491,7 +491,7 @@ const engineRunId = useRef(0);
     setTorrentMaxOpenFilesInput(String(next));
     void settings.setTorrentMaxOpenFiles(next).catch(error => {
       if (requestId !== torrentMaxOpenFilesCommitRef.current) return;
-      setTorrentMaxOpenFilesInput(String(settings.torrentMaxOpenFiles));
+      setTorrentMaxOpenFilesInput(String(useSettingsStore.getState().torrentMaxOpenFiles));
       addToast({
         message: t($ => $.settings.network.torrentMaxOpenFilesUpdateFailed, {
           detail: error instanceof Error ? error.message : String(error)
@@ -531,7 +531,7 @@ const engineRunId = useRef(0);
     setTorrentOverallUploadLimitInput(normalized);
     void settings.setTorrentOverallUploadLimit(normalized).catch(error => {
       if (requestId !== torrentOverallUploadLimitCommitRef.current) return;
-      setTorrentOverallUploadLimitInput(settings.torrentOverallUploadLimit);
+      setTorrentOverallUploadLimitInput(useSettingsStore.getState().torrentOverallUploadLimit);
       addToast({
         message: t($ => $.settings.network.torrentOverallUploadLimitUpdateFailed, {
           detail: error instanceof Error ? error.message : String(error)
@@ -1774,6 +1774,7 @@ runEngineChecks(false);
                     min={MIN_TORRENT_MAX_CONCURRENT_SEEDS}
                     max={MAX_TORRENT_MAX_CONCURRENT_SEEDS}
                     step={1}
+                    disabled={!settings.torrentSeparateSeedSlots}
                     value={torrentMaxConcurrentSeedsInput}
                     onChange={(event) => setTorrentMaxConcurrentSeedsInput(event.target.value)}
                     onBlur={(event) => commitTorrentMaxConcurrentSeeds(event.target.value)}

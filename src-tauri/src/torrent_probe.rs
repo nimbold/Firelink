@@ -237,7 +237,15 @@ pub(crate) async fn run_metadata_probe_with_deadlines<C: RpcClient + 'static>(
         }
 
         let remaining = metadata_deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(remaining, tokio::fs::read(metadata_path)).await {
+        let read_budget = remaining
+            .max(Duration::from_millis(500))
+            .min(cleanup_deadline.saturating_duration_since(Instant::now()));
+        match tokio::time::timeout(
+            read_budget,
+            crate::torrent::read_bounded_torrent_bytes(metadata_path),
+        )
+        .await
+        {
             Err(_) => Err(ProbeFailure::Metadata(
                 "Aria2 magnet metadata file read timed out".to_string(),
             )),
@@ -373,6 +381,7 @@ struct ProbeCleanupGuard<C: RpcClient + 'static> {
     pending_add: Option<tokio::task::JoinHandle<Result<Value, String>>>,
     probe_dir: Option<PathBuf>,
     probe_dir_identity: Option<String>,
+    artifact_lease: Option<crate::torrent::TorrentSessionArtifactLease>,
 }
 
 impl<C: RpcClient + 'static> ProbeCleanupGuard<C> {
@@ -392,6 +401,9 @@ impl<C: RpcClient + 'static> ProbeCleanupGuard<C> {
                     )
                 })
             })?;
+        let artifact_lease = probe_dir
+            .as_deref()
+            .map(crate::torrent::protect_torrent_session_artifact);
         Ok(Self {
             client,
             gids: Vec::new(),
@@ -399,6 +411,7 @@ impl<C: RpcClient + 'static> ProbeCleanupGuard<C> {
             pending_add: None,
             probe_dir,
             probe_dir_identity: Some(probe_dir_identity),
+            artifact_lease,
         })
     }
 
@@ -448,6 +461,9 @@ impl<C: RpcClient + 'static> ProbeCleanupGuard<C> {
                     self.take_pending_add();
                 }
                 Err(_) => {
+                    if let Some(pending_add) = self.take_pending_add() {
+                        pending_add.abort();
+                    }
                     return Err(
                         "Aria2 addUri did not settle before the metadata cleanup deadline"
                             .to_string(),
@@ -533,6 +549,7 @@ impl<C: RpcClient + 'static> ProbeCleanupGuard<C> {
         self.pending_add = None;
         self.probe_dir = None;
         self.probe_dir_identity = None;
+        self.artifact_lease = None;
     }
 }
 
@@ -543,6 +560,7 @@ impl<C: RpcClient + 'static> Drop for ProbeCleanupGuard<C> {
         let pending_add = self.pending_add.take();
         let probe_dir = self.probe_dir.take();
         let probe_dir_identity = self.probe_dir_identity.take();
+        let _artifact_lease = self.artifact_lease.take();
         if gids.is_empty()
             && planned_gid.is_none()
             && pending_add.is_none()
@@ -558,6 +576,7 @@ impl<C: RpcClient + 'static> Drop for ProbeCleanupGuard<C> {
         };
         let client = Arc::clone(&self.client);
         runtime.spawn(async move {
+            let _artifact_lease = _artifact_lease;
             if let Some(mut pending_add) = pending_add {
                 match tokio::time::timeout(
                     CANCELLATION_CLEANUP_ATTEMPT_TIMEOUT,
@@ -580,13 +599,12 @@ impl<C: RpcClient + 'static> Drop for ProbeCleanupGuard<C> {
                         "canceled magnet metadata probe addUri task ended before ownership was confirmed: {error}"
                     ),
                     Err(_) => {
+                        pending_add.abort();
                         log::warn!(
                             "canceled magnet metadata probe addUri did not settle before cleanup deadline"
                         );
-                        // The request may still be accepted by Aria2. Keep the
-                        // probe directory because no safe GID cleanup fence is
-                        // available yet.
-                        return;
+                        // Verify planned_gid ownership below instead of bailing out
+                        // blindly, in case Aria2 already accepted the request.
                     }
                 }
             }
@@ -723,7 +741,7 @@ async fn verify_probe_gid_ownership<C: RpcClient>(
 }
 
 async fn cleanup_metadata_probe<C: RpcClient>(client: &C, gid: &str) -> Result<(), String> {
-    match client.call("aria2.forceRemove", json!([gid])).await {
+    let result = match client.call("aria2.forceRemove", json!([gid])).await {
         Ok(result) => {
             crate::ensure_aria2_gid_result("forceRemove", gid, &result)?;
             wait_for_stopped(client, gid).await
@@ -737,7 +755,11 @@ async fn cleanup_metadata_probe<C: RpcClient>(client: &C, gid: &str) -> Result<(
                 crate::redact_sensitive_text(&error)
             )),
         },
+    };
+    if result.is_ok() {
+        let _ = client.call("aria2.removeDownloadResult", json!([gid])).await;
     }
+    result
 }
 
 async fn query_probe_gid_directory<C: RpcClient>(
@@ -800,9 +822,7 @@ async fn wait_for_stopped<C: RpcClient>(client: &C, gid: &str) -> Result<(), Str
     let mut last_transient_error = None;
     for _ in 0..STOP_POLL_ATTEMPTS {
         match aria2_status(client, gid).await {
-            Ok(status)
-                if matches!(status.as_str(), "paused" | "complete" | "error" | "removed") =>
-            {
+            Ok(status) if matches!(status.as_str(), "complete" | "error" | "removed") => {
                 return Ok(())
             }
             Ok(_) => {}
@@ -1327,6 +1347,7 @@ mod tests {
                 "aria2.tellStatus",
                 "aria2.forceRemove",
                 "aria2.tellStatus",
+                "aria2.removeDownloadResult",
             ]
         );
     }
@@ -1966,6 +1987,7 @@ mod tests {
                 "aria2.tellStatus",
                 "aria2.forceRemove",
                 "aria2.tellStatus",
+                "aria2.removeDownloadResult",
             ]
         );
         assert!(calls.iter().all(|(_, params)| {
@@ -2140,7 +2162,12 @@ mod tests {
                 .iter()
                 .map(|(method, _)| method.as_str())
                 .collect::<Vec<_>>(),
-            vec!["aria2.addUri", "aria2.tellStatus", "aria2.forceRemove"]
+            vec![
+                "aria2.addUri",
+                "aria2.tellStatus",
+                "aria2.forceRemove",
+                "aria2.removeDownloadResult",
+            ]
         );
         server.shutdown().await;
     }
@@ -2189,6 +2216,7 @@ mod tests {
                 "aria2.tellStatus",
                 "aria2.forceRemove",
                 "aria2.tellStatus",
+                "aria2.removeDownloadResult",
             ]
         );
         tokio::fs::remove_dir_all(&probe_dir)
@@ -2233,6 +2261,7 @@ mod tests {
                 "aria2.tellStatus",
                 "aria2.forceRemove",
                 "aria2.tellStatus",
+                "aria2.removeDownloadResult",
             ]
         );
         tokio::fs::remove_dir_all(&probe_dir)

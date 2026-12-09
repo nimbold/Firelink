@@ -40,7 +40,7 @@ fn encode_aria2_torrent_payload(bytes: &[u8]) -> String {
 pub const MAX_TORRENT_PIECE_PRIORITY_SIZE_MIB: u64 = 1024;
 pub const MAX_TORRENT_TRACKER_TIMEOUT: u32 = 604_800;
 pub const MAX_TORRENT_TRACKER_INTERVAL: u32 = 604_800;
-pub const DEFAULT_TORRENT_MAX_OPEN_FILES: u32 = 100;
+pub const DEFAULT_TORRENT_MAX_OPEN_FILES: u32 = 512;
 pub const MIN_TORRENT_MAX_OPEN_FILES: u32 = 1;
 pub const MAX_TORRENT_MAX_OPEN_FILES: u32 = 4_096;
 pub const DEFAULT_TORRENT_DHT_MESSAGE_TIMEOUT: u32 = 10;
@@ -49,7 +49,7 @@ pub const MIN_TORRENT_DHT_MESSAGE_TIMEOUT: u32 = 1;
 // boundary aligned with the bundled engine so a saved setting cannot prevent
 // the daemon from starting.
 pub const MAX_TORRENT_DHT_MESSAGE_TIMEOUT: u32 = 60;
-pub const DEFAULT_TORRENT_MAX_CONCURRENT_SEEDS: u32 = 2;
+pub const DEFAULT_TORRENT_MAX_CONCURRENT_SEEDS: u32 = 5;
 pub const MIN_TORRENT_MAX_CONCURRENT_SEEDS: u32 = 1;
 pub const MAX_TORRENT_MAX_CONCURRENT_SEEDS: u32 = 64;
 pub const MAX_TORRENT_NETWORK_VALUE_LENGTH: usize = 256;
@@ -64,7 +64,7 @@ pub const MAX_TORRENT_WEB_SEEDS: usize = 256;
 pub const MAX_TORRENT_WEB_SEED_URI_LENGTH: usize = 2_048;
 pub const MIN_TORRENT_LISTEN_PORT: u16 = 1024;
 pub const DEFAULT_TORRENT_LISTEN_PORT_SPEC: &str = "6881-6999";
-pub const DEFAULT_ARIA2_DISK_CACHE: &str = "16M";
+pub const DEFAULT_ARIA2_DISK_CACHE: &str = "64M";
 pub const MAX_ARIA2_DISK_CACHE_MIB: u64 = 1024;
 pub const MAX_MINIMUM_NORMAL_DOWNLOAD_SPEED_KIB: u32 = 1_048_576;
 const MAX_ARIA2_MAGNET_FOLLOWED_GIDS: usize = 16;
@@ -158,7 +158,7 @@ pub fn normalize_aria2_disk_cache(value: Option<&str>) -> Result<String, String>
 
 pub fn normalize_torrent_file_allocation(value: Option<&str>) -> Result<String, String> {
     match value.map(str::trim).filter(|value| !value.is_empty()) {
-        None => Ok("prealloc".to_string()),
+        None => Ok("trunc".to_string()),
         Some("prealloc") => Ok("prealloc".to_string()),
         Some("falloc") => Ok("falloc".to_string()),
         Some("trunc") => Ok("trunc".to_string()),
@@ -2085,40 +2085,26 @@ impl<R: tauri::Runtime> QueueManager<R> {
             return;
         }
         let control_epoch = self.current_aria2_control_epoch(&id).await;
-        let Some(permit_candidate) = self
-            .acquire_aria2_permit_candidate_for_queue(
-                &id,
-                &waiter.queue_id,
-                waiter.lifecycle_generation,
-                control_epoch,
-            )
-            .await
-        else {
-            if self.aria2_shutdown_requested() {
-                let _control_guard = self.acquire_aria2_control(&id).await;
-                let is_removing = self.removal_requested(&id);
-                let still_waiting = self
-                    .is_registered_generation_or_legacy(&id, waiter.lifecycle_generation)
-                    .await
-                    && self.seed_waiting(&id)
-                    && matches!(self.active_kind(&id).await, Some(TaskKind::Aria2))
-                    && !is_removing;
-                self.abandon_seed_start(&id);
-                if still_waiting {
-                    self.add_seed_waiter(waiter);
-                } else if is_removing {
-                    self.release_seed_tracking(&id);
-                }
-                return;
-            }
+        if self.aria2_shutdown_requested() {
+            let _control_guard = self.acquire_aria2_control(&id).await;
+            let is_removing = self.removal_requested(&id);
+            let still_waiting = self
+                .is_registered_generation_or_legacy(&id, waiter.lifecycle_generation)
+                .await
+                && self.seed_waiting(&id)
+                && matches!(self.active_kind(&id).await, Some(TaskKind::Aria2))
+                && !is_removing;
             self.abandon_seed_start(&id);
+            if still_waiting {
+                self.add_seed_waiter(waiter);
+            } else if is_removing {
+                self.release_seed_tracking(&id);
+            }
             return;
-        };
+        }
         let _terminal_work = match self.enter_shutdown_terminal_work().await {
             Ok(terminal_work) => terminal_work,
             Err(()) => {
-                self.release_aria2_permit_candidate(&id, waiter.lifecycle_generation)
-                    .await;
                 self.abandon_seed_start(&id);
                 return;
             }
@@ -2129,8 +2115,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
             .try_state::<crate::Aria2DaemonGuard>()
             .is_some_and(|guard| guard.is_shutting_down())
         {
-            self.release_aria2_permit_candidate(&id, waiter.lifecycle_generation)
-                .await;
             self.abandon_seed_start(&id);
             self.add_seed_waiter(waiter);
             return;
@@ -2144,8 +2128,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
             || !self.is_aria2_control_epoch_current(&id, control_epoch).await
             || self.removal_requested(&id)
         {
-            self.release_aria2_permit_candidate(&id, waiter.lifecycle_generation)
-                .await;
             self.abandon_seed_start(&id);
             if self.removal_requested(&id) { self.release_seed_tracking(&id); }
             return;
@@ -2156,22 +2138,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
             .rebind_aria2_gid_epoch(&id, &gid, epoch, owner_revision)
             .await
         {
-            self.release_aria2_permit_candidate(&id, waiter.lifecycle_generation)
-                .await;
-            self.abandon_seed_start(&id);
-            return;
-        }
-        if !self
-            .park_aria2_permit_if_missing_for_queue(
-                &id,
-                &waiter.queue_id,
-                waiter.lifecycle_generation,
-                permit_candidate,
-            )
-            .await
-        {
-            self.release_aria2_permit_candidate(&id, waiter.lifecycle_generation)
-                .await;
             self.abandon_seed_start(&id);
             return;
         }
@@ -2188,15 +2154,10 @@ impl<R: tauri::Runtime> QueueManager<R> {
                     )
                 {
                     let _ = self.spawner.pause_for_seed(&gid).await;
-                    self.release_download_permit_for_seed(&id).await;
                     self.abandon_seed_start(&id);
                     return;
                 }
                 self.record_seed_started(&id).await;
-                // Keep the lifecycle visibly in the starting state until its
-                // download permit has been released. Otherwise observers can
-                // see a resumed seeder before the permit transition finishes.
-                self.release_download_permit_for_seed(&id).await;
                 self.finish_seed_start(&id);
                 self.emit_aria2_state_with_owner(
                     &id,
@@ -2306,7 +2267,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 .await
                 && self.seed_starting(&waiter.id)
                 && matches!(self.active_kind(&waiter.id).await, Some(TaskKind::Aria2))
-                && self.has_active_permit(&waiter.id).await
                 && self.aria2_gid_for_download(&waiter.id).as_deref() == Some(gid.as_str())
                 && self.is_aria2_control_epoch_current(&waiter.id, epoch).await
                 && self.is_current_aria2_gid_mapping(
@@ -2334,12 +2294,10 @@ impl<R: tauri::Runtime> QueueManager<R> {
                         )
                     {
                         let _ = self.spawner.pause_for_seed(&gid).await;
-                        self.release_download_permit_for_seed(&waiter.id).await;
                         self.abandon_seed_start(&waiter.id);
                         return;
                     }
                     self.record_seed_started(&waiter.id).await;
-                    self.release_download_permit_for_seed(&waiter.id).await;
                     self.finish_seed_start(&waiter.id);
                     self.emit_aria2_state_with_owner(
                         &waiter.id,
@@ -2364,7 +2322,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 }
                 Ok(Aria2SeedControlOutcome::Paused) => {
                     let remaining = self.capture_seed_remaining(&waiter.id).await;
-                    self.release_download_permit_for_seed(&waiter.id).await;
                     self.finish_seed_start(&waiter.id);
                     self.abandon_seed_start(&waiter.id);
                     self.add_seed_waiter(SeedWaiter {
@@ -9301,8 +9258,8 @@ pub struct ProductionSpawner {
 
 const ARIA2_MIN_SPLIT_SIZE: &str = "1M";
 const ARIA2_STREAM_PIECE_SELECTOR: &str = "default";
-const ARIA2_DEFAULT_TORRENT_MAX_PEERS: u32 = 55;
-const ARIA2_DEFAULT_TORRENT_PEER_SPEED_LIMIT: &str = "50K";
+const ARIA2_DEFAULT_TORRENT_MAX_PEERS: u32 = 128;
+const ARIA2_DEFAULT_TORRENT_PEER_SPEED_LIMIT: &str = "10M";
 const MAX_TORRENT_MAX_PEERS: u32 = 1000;
 pub(crate) const MAX_TORRENT_STOP_TIMEOUT: u32 = 7 * 24 * 60 * 60;
 pub(crate) const MAX_TORRENT_PEER_DIAGNOSTICS: usize = 128;
@@ -10283,6 +10240,11 @@ fn apply_aria2_torrent_options(
 
     if let Some(seed_ratio) = seed_ratio {
         options.insert("seed-ratio".to_string(), serde_json::json!(seed_ratio));
+    } else if payload.torrent_seed_time.is_some_and(|value| value > 0.0) {
+        // Aria2 defaults seed-ratio to 1.0 when omitted, which stops time-based
+        // seeding as soon as ratio reaches 1.0. Explicitly set 0.0 (unlimited)
+        // when only seed-time is configured.
+        options.insert("seed-ratio".to_string(), serde_json::json!("0.0"));
     }
 
     if let Some(upload_limit) = payload.torrent_upload_limit.as_deref() {
@@ -10376,7 +10338,7 @@ fn apply_aria2_torrent_options(
     // longer have an Aria2 control file. Verify existing data so the daemon
     // can reuse it without allowing overwrite or seeding unchecked bytes.
     let seeding_requested = torrent_seeding_requested(payload);
-    if payload.torrent_check_integrity || seeding_requested {
+    if payload.torrent_check_integrity {
         options.insert(
             "check-integrity".to_string(),
             serde_json::json!("true"),
@@ -10385,8 +10347,10 @@ fn apply_aria2_torrent_options(
             "bt-hash-check-seed".to_string(),
             serde_json::json!(seeding_requested.to_string()),
         );
+    }
+    if payload.torrent_check_integrity || seeding_requested {
         // Do not let a daemon-wide bt-seed-unverified setting bypass the
-        // explicit per-download integrity request.
+        // explicit per-download integrity policy.
         options.insert(
             "bt-seed-unverified".to_string(),
             serde_json::json!("false"),
@@ -10753,10 +10717,32 @@ impl SidecarSpawner for ProductionSpawner {
                     "index-out".to_string(),
                     serde_json::json!(crate::torrent::aria2_index_outputs(&metadata, &payload.filename)),
                 );
-                let selected = crate::torrent::validate_selected_indices(
+                let selected = crate::torrent::validate_selected_indices_for_files(
                     payload.torrent_file_indices.as_deref(),
-                    metadata.files.len(),
+                    &metadata.files,
                 )?;
+                if torrent_seeding_requested(payload) && !payload.torrent_check_integrity {
+                    let control_base_name = if metadata.is_multi_file {
+                        metadata.name.as_str()
+                    } else {
+                        payload.filename.as_str()
+                    };
+                    let mut control_os = resolved_dest.join(control_base_name).into_os_string();
+                    control_os.push(".aria2");
+                    let control_path = std::path::PathBuf::from(control_os);
+                    if !control_path.exists()
+                        && crate::torrent::aria2_output_paths(
+                            &metadata,
+                            selected.as_deref(),
+                            &payload.filename,
+                        )
+                        .iter()
+                        .any(|rel| resolved_dest.join(rel).exists())
+                    {
+                        options.insert("check-integrity".to_string(), serde_json::json!("true"));
+                        options.insert("bt-hash-check-seed".to_string(), serde_json::json!("true"));
+                    }
+                }
                 if let Some(indices) = selected {
                     options.insert(
                         "select-file".to_string(),
@@ -13087,14 +13073,14 @@ mod tests {
         assert!(normalize_torrent_bind_address(Some("localhost")).is_err());
         assert!(normalize_torrent_bind_address(Some("127.0.0.1\n--bad")).is_err());
 
-        assert_eq!(normalize_aria2_disk_cache(None).unwrap(), "16M");
+        assert_eq!(normalize_aria2_disk_cache(None).unwrap(), "64M");
         assert_eq!(normalize_aria2_disk_cache(Some(" 256m ")).unwrap(), "256M");
         assert_eq!(normalize_aria2_disk_cache(Some("1024K")).unwrap(), "1024K");
         assert_eq!(normalize_aria2_disk_cache(Some("0")).unwrap(), "0");
         assert!(normalize_aria2_disk_cache(Some("1025M")).is_err());
         assert!(normalize_aria2_disk_cache(Some("16")).is_err());
 
-        assert_eq!(normalize_torrent_file_allocation(None).unwrap(), "prealloc");
+        assert_eq!(normalize_torrent_file_allocation(None).unwrap(), "trunc");
         assert_eq!(normalize_torrent_file_allocation(Some(" none ")).unwrap(), "none");
         assert!(normalize_torrent_file_allocation(Some("truncate")).is_err());
     }
@@ -13470,7 +13456,7 @@ mod tests {
     }
 
     #[test]
-    fn torrent_seeding_verifies_existing_data_on_fresh_admission() {
+    fn torrent_seeding_does_not_force_check_integrity_without_explicit_flag() {
         let mut options = serde_json::Map::new();
         let payload = SpawnPayload {
             is_torrent: true,
@@ -13480,15 +13466,41 @@ mod tests {
 
         apply_aria2_torrent_options(&mut options, &payload).unwrap();
 
-        assert_eq!(options.get("check-integrity"), Some(&serde_json::json!("true")));
-        assert_eq!(
-            options.get("bt-hash-check-seed"),
-            Some(&serde_json::json!("true"))
-        );
+        assert!(!options.contains_key("check-integrity"));
+        assert!(!options.contains_key("bt-hash-check-seed"));
         assert_eq!(
             options.get("bt-seed-unverified"),
             Some(&serde_json::json!("false"))
         );
+
+        let mut checked_options = serde_json::Map::new();
+        let checked_payload = SpawnPayload {
+            is_torrent: true,
+            torrent_seed_ratio: Some(1.0),
+            torrent_check_integrity: true,
+            ..Default::default()
+        };
+        apply_aria2_torrent_options(&mut checked_options, &checked_payload).unwrap();
+        assert_eq!(checked_options.get("check-integrity"), Some(&serde_json::json!("true")));
+        assert_eq!(
+            checked_options.get("bt-hash-check-seed"),
+            Some(&serde_json::json!("true"))
+        );
+    }
+
+    #[test]
+    fn torrent_seed_time_only_sets_unlimited_seed_ratio() {
+        let mut options = serde_json::Map::new();
+        let payload = SpawnPayload {
+            is_torrent: true,
+            torrent_seed_time: Some(60.0),
+            ..Default::default()
+        };
+
+        apply_aria2_torrent_options(&mut options, &payload).unwrap();
+
+        assert_eq!(options.get("seed-time"), Some(&serde_json::json!("60")));
+        assert_eq!(options.get("seed-ratio"), Some(&serde_json::json!("0.0")));
     }
 
     #[test]
@@ -13808,6 +13820,7 @@ mod tests {
                     length: 1,
                 },
             ],
+            is_multi_file: true,
             info_hash: "0123456789abcdef0123456789abcdef01234567".to_string(),
             web_seeds: Vec::new(),
         };
@@ -15113,7 +15126,7 @@ mod tests {
         let first_attempt = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 if spawner.resume_calls.load(Ordering::SeqCst) >= 1
-                    && manager.has_active_permit("second").await
+                    && !manager.has_active_permit("second").await
                     && manager.is_waiting_to_seed("second")
                 {
                     break;

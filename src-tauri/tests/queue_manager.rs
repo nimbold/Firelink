@@ -973,7 +973,7 @@ async fn live_torrent_peer_options_update_current_gid_and_payload() {
     assert_eq!(spawner.torrent_peer_options_calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         spawner.last_torrent_peer_options.lock().unwrap().as_ref(),
-        Some(&(55, "50K".to_string()))
+        Some(&(128, "10M".to_string()))
     );
     manager.clear_aria2_retry_state("torrent-peer-options").await;
     manager.forget_aria2_gid("torrent-peer-options").await;

@@ -37,7 +37,12 @@ import {
   type PropertiesSnapshot,
   type PropertiesSnapshotEvent,
 } from '../propertiesBridge';
-import { formatDownloadBytes, formatTorrentRatio } from '../utils/downloadProgress';
+import {
+  formatDownloadBytes,
+  formatTorrentDuration,
+  formatTorrentRatio,
+  resolveTorrentSeedRemainingSeconds,
+} from '../utils/downloadProgress';
 import { changeAppLocale } from '../i18n';
 import { synchronizeDocumentAppearance } from '../utils/documentAppearance';
 import { getWindowControlRailWidth } from '../utils/windowControlStyle';
@@ -458,7 +463,8 @@ export const PropertiesWindowApp = () => {
   }, []);
 
   const refreshDiagnostics = useCallback(async (tab: PropertiesTab, id: string, manual = false) => {
-    if (!isTorrentDiagnosticsStatus(snapshotRef.current?.status ?? '')) return;
+    const currentStatusSnapshot = snapshotRef.current?.status ?? '';
+    if (!isTorrentDiagnosticsStatus(currentStatusSnapshot) && tab !== 'files') return;
     const diagnosticTabKey = `${id}:${tab}`;
     const requestLifecycleEpoch = diagnosticLifecycleEpochRef.current;
     const requestKey = `${diagnosticTabKey}:${requestLifecycleEpoch}`;
@@ -466,7 +472,7 @@ export const PropertiesWindowApp = () => {
     diagnosticsInFlightRef.current.add(requestKey);
     const isCurrent = () => downloadIdRef.current === id
       && activeTabRef.current === tab
-      && isTorrentDiagnosticsStatus(snapshotRef.current?.status ?? '')
+      && (isTorrentDiagnosticsStatus(snapshotRef.current?.status ?? '') || tab === 'files')
       && diagnosticLifecycleEpochRef.current === requestLifecycleEpoch;
     const hasCachedResult = () => tab === 'files'
       ? fileProgressRef.current !== null
@@ -508,7 +514,38 @@ export const PropertiesWindowApp = () => {
           setDiagnosticPhase(propertiesDiagnosticPhase(false, 'success'));
         }
       } else if (tab === 'files') {
-        const nextProgress = await invoke('get_torrent_file_progress', { id });
+        const currentStatus = snapshotRef.current?.status ?? '';
+        let nextProgress: TorrentFileProgressSnapshot;
+        if (isTorrentDiagnosticsStatus(currentStatus)) {
+          try {
+            nextProgress = await invoke('get_torrent_file_progress', { id });
+          } catch (progressError) {
+            if (!isExpectedPropertiesDiagnosticUnavailable(progressError)) {
+              throw progressError;
+            }
+            const selection = await invoke('get_torrent_file_selection', { id });
+            nextProgress = {
+              files: selection.files.map(file => ({
+                index: file.index,
+                relativePath: file.relativePath,
+                length: file.length,
+                completedLength: currentStatus === 'completed' && file.selected ? file.length : 0,
+                selected: file.selected,
+              })),
+            };
+          }
+        } else {
+          const selection = await invoke('get_torrent_file_selection', { id });
+          nextProgress = {
+            files: selection.files.map(file => ({
+              index: file.index,
+              relativePath: file.relativePath,
+              length: file.length,
+              completedLength: currentStatus === 'completed' && file.selected ? file.length : 0,
+              selected: file.selected,
+            })),
+          };
+        }
         if (isCurrent()) {
           setFileProgress(nextProgress);
           setDiagnosticPhase(propertiesDiagnosticPhase(false, 'success'));
@@ -819,7 +856,13 @@ export const PropertiesWindowApp = () => {
   }, [draftTab, hydrateDraft, snapshot]);
 
   useEffect(() => {
-    if (!downloadId || !snapshot || !isTorrent || !isTorrentDiagnosticsStatus(snapshot.status)) {
+    const canLoadDiagnostics = Boolean(
+      downloadId
+      && snapshot
+      && isTorrent
+      && (isTorrentDiagnosticsStatus(snapshot.status) || activeTab === 'files')
+    );
+    if (!canLoadDiagnostics || !downloadId || !snapshot) {
       setDetails(null);
       setFileProgress(null);
       setPeers(null);
@@ -837,7 +880,9 @@ export const PropertiesWindowApp = () => {
       return;
     }
     if (!isTorrentPollingStatus(snapshot.status)) {
-      setFileProgress(null);
+      if (activeTab !== 'files') {
+        setFileProgress(null);
+      }
       setPeers(null);
       setPeerDetailsUnavailable(false);
       setAvailability(null);
@@ -1001,8 +1046,10 @@ export const PropertiesWindowApp = () => {
         patch.torrentTrackerInterval = encodePropertiesPatchValue(trackerInterval.trim() ? Number(trackerInterval) : undefined);
       }
     } else if (activeTab === 'options' || activeTab === 'transfer') {
-      const canApplyLiveTorrentSpeed = !isTorrent || isLiveNormalSpeedStatus(snapshot.status);
-      if (downloadLimit !== (snapshot.speedLimit ?? '') && canApplyLiveTorrentSpeed) {
+      const canApplyTorrentSpeed = !isTorrent
+        || isEditableStatus(snapshot.status)
+        || isLiveNormalSpeedStatus(snapshot.status);
+      if (downloadLimit !== (snapshot.speedLimit ?? '') && canApplyTorrentSpeed) {
         patch.speedLimit = encodePropertiesPatchValue(downloadLimit.trim() ? downloadLimit : undefined);
       }
       if (isEditableStatus(snapshot.status) && activeTab === 'transfer' && !isTorrent && connections.trim()) {
@@ -1234,7 +1281,36 @@ export const PropertiesWindowApp = () => {
     snapshot.queuePosition,
     position => t($ => $.properties.queuePosition, { position }),
   );
-  const indeterminate = allocationPending || snapshot.removalPhase === "pending" || snapshot.removalPhase === "running";
+  const selectedFileSet = useMemo(
+    () => (selectedFiles === null ? null : new Set(selectedFiles)),
+    [selectedFiles],
+  );
+  const indeterminate = allocationPending
+    || snapshot.removalPhase === 'pending'
+    || snapshot.removalPhase === 'running'
+    || (isTorrent
+      && snapshot.status === 'downloading'
+      && !waitingForPeers
+      && progress <= 0
+      && !(snapshot.totalBytes !== undefined && snapshot.totalBytes > 0));
+  const seedingEtaDisplay = useMemo(() => {
+    if (!isTorrent || snapshot.status !== 'seeding') return undefined;
+    const remainingSeconds = resolveTorrentSeedRemainingSeconds(
+      snapshot.torrentSeedRemaining,
+      snapshot.torrentSeedTime,
+      snapshot.torrentSeededSeconds,
+    );
+    return remainingSeconds !== undefined && remainingSeconds > 0
+      ? formatTorrentDuration(remainingSeconds, snapshot.appearance.locale)
+      : '—';
+  }, [
+    isTorrent,
+    snapshot.appearance.locale,
+    snapshot.status,
+    snapshot.torrentSeedRemaining,
+    snapshot.torrentSeedTime,
+    snapshot.torrentSeededSeconds,
+  ]);
   const progressPercent = indeterminate ? '—' : `${Math.round(progress * 100)}%`;
   const statusTone = indeterminate ? 'downloading' : propertiesStatusTone(snapshot.status);
   const lifecycleLabel = lifecycleAction === 'pause'
@@ -1334,7 +1410,7 @@ export const PropertiesWindowApp = () => {
         <div className="properties-window-metrics" dir="ltr">
           <div className="properties-metric-card"><Download size={14} /><div className="properties-metric-content"><span className="properties-metric-label">{t($ => $.properties.size)}</span><strong className="properties-metric-value">{snapshot.downloadedBytes !== undefined ? `${formatDownloadBytes(snapshot.downloadedBytes)} / ${total}` : total}</strong></div></div>
           <div className="properties-metric-card"><Gauge size={14} /><div className="properties-metric-content"><span className="properties-metric-label">{t($ => $.properties.speed)}</span><strong className="properties-metric-value">{indeterminate ? '—' : snapshot.speed || '—'}</strong></div></div>
-          <div className="properties-metric-card"><Timer size={14} /><div className="properties-metric-content"><span className="properties-metric-label">{t($ => $.properties.eta)}</span><strong className="properties-metric-value">{indeterminate ? '—' : snapshot.eta || '—'}</strong></div></div>
+          <div className="properties-metric-card"><Timer size={14} /><div className="properties-metric-content"><span className="properties-metric-label">{t($ => $.properties.eta)}</span><strong className="properties-metric-value">{indeterminate ? '—' : seedingEtaDisplay ?? (snapshot.eta || '—')}</strong></div></div>
           {connectionPresentation.showHeaderMetric && <div className="properties-metric-card"><Users size={14} /><div className="properties-metric-content"><span className="properties-metric-label">{connectionHeaderLabel}</span>{connectionValue}</div></div>}
           {isTorrent && <>
             <div className="properties-metric-card"><Upload size={14} /><div className="properties-metric-content"><span className="properties-metric-label">{t($ => $.properties.torrentUploaded)}</span><strong className="properties-metric-value">{formatDownloadBytes(snapshot.torrentUploadedBytes ?? 0)}</strong></div></div>
@@ -1463,7 +1539,7 @@ export const PropertiesWindowApp = () => {
 
         {activeTab === 'files' && isTorrent && <div className="space-y-3">
           <div className="flex flex-wrap gap-2"><button type="button" className="app-button px-3 text-xs" disabled={!fileSelectionEditingEnabled} onClick={() => { const all = fileProgress?.files.map(file => file.index) ?? []; setSelectedFiles(all); setDraftTab('files'); }}>{t($ => $.properties.torrentFileSelectionAll)}</button><button type="button" className="app-button px-3 text-xs" disabled={!fileSelectionEditingEnabled} onClick={() => { setSelectedFiles([]); setDraftTab('files'); }}>{t($ => $.properties.torrentFileSelectionClear)}</button><button type="button" className="app-button px-3 text-xs" aria-busy={diagnosticsLoading || diagnosticsRefreshing} onClick={() => downloadId && void refreshDiagnostics('files', downloadId, true)}><RefreshCw size={14} className={diagnosticsLoading || diagnosticsRefreshing ? 'animate-spin motion-reduce:animate-none' : undefined} />{t($ => $.properties.torrentFileProgressRefresh)}</button></div>
-          <div className="overflow-auto rounded-lg border border-border-modal"><table className="w-full min-w-[640px] text-xs" dir="ltr"><thead className="sticky top-0 bg-sidebar-bg text-left text-text-muted"><tr><th className="p-2">{t($ => $.properties.torrentFileProgressSelected)}</th><th className="p-2">#</th><th className="p-2">{t($ => $.properties.torrentFileProgressPath)}</th><th className="p-2">{t($ => $.properties.size)}</th><th className="p-2">{t($ => $.properties.torrentFileProgressCompleted)}</th></tr></thead><tbody>{fileProgress?.files.map(file => { const checked = selectedFiles === null ? file.selected : selectedFiles.includes(file.index); return <tr key={file.index} className="border-t border-border-modal/60"><td className="p-2"><input type="checkbox" checked={checked} disabled={!fileSelectionEditingEnabled} onChange={() => { const current = selectedFiles ?? fileProgress.files.filter(candidate => candidate.selected).map(candidate => candidate.index); const next = checked ? current.filter(index => index !== file.index) : [...current, file.index]; setSelectedFiles(next); setDraftTab('files'); }} aria-label={`${file.index} ${file.relativePath}`} /></td><td className="p-2">{file.index}</td><td className="max-w-[420px] p-2" dir="auto" title={file.relativePath}><div className="flex items-center gap-1.5 min-w-0"><span className="truncate flex-1 min-w-0">{file.relativePath}</span><button type="button" className="app-icon-button shrink-0 opacity-70 hover:opacity-100 focus-visible:opacity-100" aria-label={t($ => $.downloadTable.copyFilePath)} title={t($ => $.downloadTable.copyFilePath)} onClick={event => { event.preventDefault(); event.stopPropagation(); void copyTorrentFilePath(file.relativePath, writeClipboardText).then(() => setNotice(t($ => $.logs.copied))).catch(() => setErrorMessage(t($ => $.downloadTable.copyPathFailed))); }}><Copy size={12} aria-hidden="true" /></button></div></td><td className="p-2">{formatDownloadBytes(file.length)}</td><td className="properties-data-value p-2">{formatDownloadBytes(file.completedLength)} ({file.length ? Math.round(file.completedLength / file.length * 100) : 0}%)</td></tr>; })}</tbody></table></div>
+          <div className="overflow-auto rounded-lg border border-border-modal"><table className="w-full min-w-[640px] text-xs" dir="ltr"><thead className="sticky top-0 bg-sidebar-bg text-left text-text-muted"><tr><th className="p-2">{t($ => $.properties.torrentFileProgressSelected)}</th><th className="p-2">#</th><th className="p-2">{t($ => $.properties.torrentFileProgressPath)}</th><th className="p-2">{t($ => $.properties.size)}</th><th className="p-2">{t($ => $.properties.torrentFileProgressCompleted)}</th></tr></thead><tbody>{fileProgress?.files.map(file => { const checked = selectedFileSet === null ? file.selected : selectedFileSet.has(file.index); return <tr key={file.index} className="border-t border-border-modal/60"><td className="p-2"><input type="checkbox" checked={checked} disabled={!fileSelectionEditingEnabled} onChange={() => { const current = selectedFiles ?? fileProgress.files.filter(candidate => candidate.selected).map(candidate => candidate.index); const next = checked ? current.filter(index => index !== file.index) : [...current, file.index]; setSelectedFiles(next); setDraftTab('files'); }} aria-label={`${file.index} ${file.relativePath}`} /></td><td className="p-2">{file.index}</td><td className="max-w-[420px] p-2" dir="auto" title={file.relativePath}><div className="flex items-center gap-1.5 min-w-0"><span className="truncate flex-1 min-w-0">{file.relativePath}</span><button type="button" className="app-icon-button shrink-0 opacity-70 hover:opacity-100 focus-visible:opacity-100" aria-label={t($ => $.downloadTable.copyFilePath)} title={t($ => $.downloadTable.copyFilePath)} onClick={event => { event.preventDefault(); event.stopPropagation(); void copyTorrentFilePath(file.relativePath, writeClipboardText).then(() => setNotice(t($ => $.logs.copied))).catch(() => setErrorMessage(t($ => $.downloadTable.copyPathFailed))); }}><Copy size={12} aria-hidden="true" /></button></div></td><td className="p-2">{formatDownloadBytes(file.length)}</td><td className="properties-data-value p-2">{formatDownloadBytes(file.completedLength)} ({file.length ? Math.round(file.completedLength / file.length * 100) : 0}%)</td></tr>; })}</tbody></table></div>
           {diagnosticPhase === 'initial' && diagnosticsLoading && !fileProgress && <p className="text-xs text-text-muted">{t($ => $.properties.torrentFileProgressLoading)}</p>}
           {diagnosticPhase === 'unavailable' && !fileProgress && !diagnosticError && <p className="text-xs text-text-muted">{t($ => $.properties.torrentFileProgressUnavailable)}</p>}
           {diagnosticError && <p className="text-xs text-red-400" role="alert">{diagnosticError}</p>}

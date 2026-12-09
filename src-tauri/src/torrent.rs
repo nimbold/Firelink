@@ -10,12 +10,16 @@ use crate::ipc::{TorrentFile, TorrentMetadata};
 
 pub const MAX_TORRENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TORRENT_DHT_NODES: usize = 256;
+const MAX_BENCODE_NODES: usize = 250_000;
+const MAX_TORRENT_FILES: usize = 50_000;
+const MAX_TORRENT_TRACKER_TIERS: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct ParsedTorrent {
     pub name: String,
     pub total_bytes: u64,
     pub files: Vec<TorrentFile>,
+    pub is_multi_file: bool,
     pub info_hash: String,
     /// URL-list entries from the torrent metainfo. These are validated again
     /// at enqueue time because Aria2 consumes the original torrent bytes.
@@ -34,11 +38,12 @@ struct Parser<'a> {
     input: &'a [u8],
     position: usize,
     depth: usize,
+    nodes: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(input: &'a [u8]) -> Self {
-        Self { input, position: 0, depth: 0 }
+        Self { input, position: 0, depth: 0, nodes: 0 }
     }
 
     fn parse(mut self) -> Result<BencodeValue, String> {
@@ -52,6 +57,10 @@ impl<'a> Parser<'a> {
     fn parse_value(&mut self) -> Result<BencodeValue, String> {
         if self.depth >= 128 {
             return Err("torrent metadata nesting is too deep".to_string());
+        }
+        self.nodes += 1;
+        if self.nodes > MAX_BENCODE_NODES {
+            return Err("torrent metadata contains too many bencode elements".to_string());
         }
         let byte = *self
             .input
@@ -105,8 +114,7 @@ impl<'a> Parser<'a> {
             return Err("torrent byte string is truncated".to_string());
         }
         let length = std::str::from_utf8(&self.input[start..self.position])
-            .map_err(|_| "torrent byte string length is invalid".to_string())?
-            .to_owned();
+            .map_err(|_| "torrent byte string length is invalid".to_string())?;
         if (length.starts_with('0') && length.len() > 1) || length.is_empty() {
             return Err("torrent byte string has invalid length encoding".to_string());
         }
@@ -229,14 +237,30 @@ fn parse_info(info: &BencodeValue) -> Result<ParsedTorrent, String> {
         .map(|value| bytes_text(Some(value), "name"))
         .transpose()?
         .ok_or_else(|| "torrent metadata is missing name".to_string())?;
-    let name = crate::download_ownership::canonical_download_filename(&safe_path_component(&name, "name")?);
+    let name = safe_path_component(&name, "name")?;
+
+    if let Some(piece_length) = info_dict.get(b"piece length".as_slice()) {
+        if positive_length(Some(piece_length), "piece length")? == 0 {
+            return Err("torrent piece length is invalid".to_string());
+        }
+    }
+    if let Some(pieces) = info_dict.get(b"pieces".as_slice()) {
+        match pieces {
+            BencodeValue::Bytes(pieces) if pieces.len() % 20 == 0 => {}
+            _ => return Err("torrent pieces field is invalid".to_string()),
+        }
+    }
 
     let mut files = Vec::new();
+    let is_multi_file = info_dict.contains_key(b"files".as_slice());
     let total_bytes = if let Some(files_value) = info_dict.get(b"files".as_slice()) {
         let entries = match files_value {
             BencodeValue::List(entries) => entries,
             _ => return Err("torrent files field is invalid".to_string()),
         };
+        if entries.len() > MAX_TORRENT_FILES {
+            return Err(format!("torrent contains too many files (max {MAX_TORRENT_FILES})"));
+        }
         let mut total = 0u64;
         let mut paths = HashSet::new();
         let mut dir_prefixes = HashSet::new();
@@ -245,6 +269,10 @@ fn parse_info(info: &BencodeValue) -> Result<ParsedTorrent, String> {
                 BencodeValue::Dict(value) => value,
                 _ => return Err(format!("torrent file entry {} is invalid", position + 1)),
             };
+            let is_pad_file = matches!(
+                entry.get(b"attr".as_slice()),
+                Some(BencodeValue::Bytes(attrs)) if attrs.contains(&b'p')
+            );
             let path_value = entry
                 .get(b"path.utf-8".as_slice())
                 .or_else(|| entry.get(b"path".as_slice()))
@@ -259,12 +287,15 @@ fn parse_info(info: &BencodeValue) -> Result<ParsedTorrent, String> {
             if path_parts.is_empty() {
                 return Err(format!("torrent file entry {} path is empty", position + 1));
             }
+            if is_pad_file {
+                continue;
+            }
             let sanitized_parts = path_parts
                 .iter()
                 .map(|part| safe_path_component(part, "file path"))
                 .collect::<Result<Vec<_>, _>>()?;
             let path = sanitized_parts.join("/");
-            let path_lower = path.to_ascii_lowercase();
+            let path_lower = path.to_lowercase();
             if dir_prefixes.contains(&path_lower) {
                 return Err("torrent contains colliding file and directory paths".to_string());
             }
@@ -273,11 +304,13 @@ fn parse_info(info: &BencodeValue) -> Result<ParsedTorrent, String> {
                 if !prefix_lower.is_empty() {
                     prefix_lower.push('/');
                 }
-                prefix_lower.push_str(&component.to_ascii_lowercase());
+                prefix_lower.push_str(&component.to_lowercase());
                 if paths.contains(&prefix_lower) {
                     return Err("torrent contains colliding file and directory paths".to_string());
                 }
-                dir_prefixes.insert(prefix_lower.clone());
+                if !dir_prefixes.contains(&prefix_lower) {
+                    dir_prefixes.insert(prefix_lower.clone());
+                }
             }
             if !paths.insert(path_lower) {
                 return Err("torrent contains duplicate output paths".to_string());
@@ -311,7 +344,14 @@ fn parse_info(info: &BencodeValue) -> Result<ParsedTorrent, String> {
     let digest = Sha1::digest(encoded);
     let info_hash = digest.iter().map(|byte| format!("{byte:02x}")).collect();
 
-    Ok(ParsedTorrent { name, total_bytes, files, info_hash, web_seeds: Vec::new() })
+    Ok(ParsedTorrent {
+        name,
+        total_bytes,
+        files,
+        is_multi_file,
+        info_hash,
+        web_seeds: Vec::new(),
+    })
 }
 
 fn canonical_btih(value: &str) -> Option<String> {
@@ -361,6 +401,8 @@ pub fn validate_info_hash(expected: Option<&str>, actual: &str) -> Result<(), St
     };
     let expected = canonical_btih(expected)
         .ok_or_else(|| "torrent metadata has an invalid expected info hash".to_string())?;
+    let actual = canonical_btih(actual)
+        .ok_or_else(|| "torrent metadata has an invalid actual info hash".to_string())?;
     if expected != actual {
         return Err("torrent metadata changed before it was queued".to_string());
     }
@@ -399,7 +441,12 @@ pub fn sanitize_torrent_bytes_for_aria2(bytes: &[u8]) -> Result<(Vec<u8>, Vec<St
         BencodeValue::Dict(value) => value,
         _ => return Err("torrent root is not a dictionary".to_string()),
     };
-    validate_torrent_tracker_metadata(bytes)?;
+    if !torrent_tracker_metadata_is_safe(&root) {
+        return Err("torrent contains unsupported or invalid tracker metadata".to_string());
+    }
+    if !torrent_nodes_metadata_is_safe(&root) {
+        return Err("torrent contains unsupported or invalid DHT node metadata".to_string());
+    }
     let web_seeds = parse_torrent_web_seeds(root.get(b"url-list".as_slice()))?;
     let mut sanitized = root;
     sanitized.remove(b"url-list".as_slice());
@@ -497,6 +544,9 @@ fn torrent_tracker_metadata_is_safe(root: &BTreeMap<Vec<u8>, BencodeValue>) -> b
     let BencodeValue::List(tiers) = announce_list else {
         return false;
     };
+    if tiers.len() > MAX_TORRENT_TRACKER_TIERS {
+        return false;
+    }
     for tier in tiers {
         let BencodeValue::List(trackers) = tier else {
             return false;
@@ -731,27 +781,58 @@ pub fn torrent_metadata_is_safe_for_magnet_reuse(bytes: &[u8]) -> Result<bool, S
     }))
 }
 
+fn parse_magnet_btih(parsed: &url::Url) -> Result<String, String> {
+    let mut primary_btih: Option<String> = None;
+    for (key, value) in parsed.query_pairs() {
+        if key != "xt" {
+            continue;
+        }
+        if let Some(raw_hash) = value
+            .get(..9)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("urn:btih:"))
+            .map(|_| &value[9..])
+        {
+            let hash = canonical_btih(raw_hash)
+                .ok_or_else(|| "magnet URI has no valid BitTorrent info hash".to_string())?;
+            if let Some(existing) = primary_btih.as_deref() {
+                if existing != hash {
+                    return Err("magnet URI contains conflicting info hashes".to_string());
+                }
+                continue;
+            }
+            primary_btih = Some(hash);
+        } else if value
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("urn:btmh:"))
+        {
+            // Hybrid BEP 52 magnets carry both urn:btih and urn:btmh.
+            continue;
+        } else {
+            return Err("magnet URI has no valid BitTorrent info hash".to_string());
+        }
+    }
+    primary_btih.ok_or_else(|| "magnet URI has no valid BitTorrent info hash".to_string())
+}
+
 fn magnet_metadata(source: &str) -> Result<ParsedTorrent, String> {
     let parsed = url::Url::parse(source).map_err(|_| "invalid magnet URI".to_string())?;
     validate_magnet_authority(&parsed)?;
     let _ = normalized_magnet_trackers(&parsed)?;
-    let info_hash = parsed
-        .query_pairs()
-        .find_map(|(key, value)| {
-            if key != "xt" {
-                return None;
-            }
-            let value = value.strip_prefix("urn:btih:")?;
-            canonical_btih(value)
-        })
-        .ok_or_else(|| "magnet URI has no valid BitTorrent info hash".to_string())?;
+    let info_hash = parse_magnet_btih(&parsed)?;
     let name = parsed
         .query_pairs()
         .find_map(|(key, value)| (key == "dn").then_some(value.into_owned()))
         .filter(|value| !value.trim().is_empty())
         .map(|value| crate::download_ownership::canonical_download_filename(&value))
         .unwrap_or_else(|| format!("torrent-{info_hash}"));
-    Ok(ParsedTorrent { name, total_bytes: 0, files: Vec::new(), info_hash, web_seeds: Vec::new() })
+    Ok(ParsedTorrent {
+        name,
+        total_bytes: 0,
+        files: Vec::new(),
+        is_multi_file: false,
+        info_hash,
+        web_seeds: Vec::new(),
+    })
 }
 
 fn validate_magnet_authority(parsed: &url::Url) -> Result<(), String> {
@@ -763,8 +844,9 @@ fn validate_magnet_authority(parsed: &url::Url) -> Result<(), String> {
         || parsed.fragment().is_some()
         || parsed.host_str().is_some()
         || parsed.port().is_some()
+        || !parsed.path().is_empty()
     {
-        return Err("magnet URI contains an invalid authority or fragment".to_string());
+        return Err("magnet URI contains an invalid authority, path, or fragment".to_string());
     }
     Ok(())
 }
@@ -776,13 +858,16 @@ fn normalized_magnet_trackers(parsed: &url::Url) -> Result<Vec<String>, String> 
         if key != "tr" {
             continue;
         }
+        let normalized = crate::queue::normalize_torrent_tracker_uri(&value)?;
+        if trackers.contains(&normalized) {
+            continue;
+        }
         if trackers.len() >= crate::queue::MAX_TORRENT_TRACKERS {
             return Err(format!(
                 "magnet tracker list must contain at most {} trackers",
                 crate::queue::MAX_TORRENT_TRACKERS
             ));
         }
-        let normalized = crate::queue::normalize_torrent_tracker_uri(&value)?;
         serialized_bytes = serialized_bytes
             .checked_add(normalized.len())
             .ok_or_else(|| "magnet tracker list is too large".to_string())?;
@@ -814,33 +899,32 @@ pub fn sanitize_magnet_uri_for_aria2(source: &str) -> Result<String, String> {
     let mut parsed = url::Url::parse(source.trim()).map_err(|_| "invalid magnet URI".to_string())?;
     validate_magnet_authority(&parsed)?;
     let normalized_trackers = normalized_magnet_trackers(&parsed)?;
-    let mut tracker_index = 0;
+    let primary_btih = parse_magnet_btih(&parsed)?;
 
-    let mut has_info_hash = false;
+    let mut emitted_btih = false;
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     for (key, value) in parsed.query_pairs() {
-        if matches!(key.as_ref(), "ws" | "as" | "xs") {
+        let key_ref = key.as_ref();
+        if matches!(key_ref, "ws" | "as" | "xs")
+            || key_ref.starts_with("ws.")
+            || key_ref.starts_with("as.")
+            || key_ref.starts_with("xs.")
+        {
             continue;
         }
-        if key == "xt" {
-            let hash = value
-                .strip_prefix("urn:btih:")
-                .and_then(canonical_btih)
-                .ok_or_else(|| "magnet URI has no valid BitTorrent info hash".to_string())?;
-            query.append_pair("xt", &format!("urn:btih:{hash}"));
-            has_info_hash = true;
-        } else if key == "tr" {
-            let tracker = normalized_trackers
-                .get(tracker_index)
-                .ok_or_else(|| "magnet tracker normalization lost an entry".to_string())?;
-            tracker_index += 1;
-            query.append_pair("tr", tracker);
+        if key_ref == "xt" {
+            if !emitted_btih {
+                query.append_pair("xt", &format!("urn:btih:{primary_btih}"));
+                emitted_btih = true;
+            }
+        } else if key_ref == "tr" {
+            continue;
         } else {
-            query.append_pair(&key, &value);
+            query.append_pair(key_ref, &value);
         }
     }
-    if !has_info_hash {
-        return Err("magnet URI has no valid BitTorrent info hash".to_string());
+    for tracker in &normalized_trackers {
+        query.append_pair("tr", tracker);
     }
     let query = query.finish();
     parsed.set_query(Some(&query));
@@ -851,27 +935,19 @@ pub fn magnet_allows_cached_metadata(source: &str) -> bool {
     let Ok(parsed) = url::Url::parse(source.trim()) else {
         return false;
     };
-    if validate_magnet_authority(&parsed).is_err() || normalized_magnet_trackers(&parsed).is_err() {
+    if validate_magnet_authority(&parsed).is_err()
+        || normalized_magnet_trackers(&parsed).is_err()
+        || parse_magnet_btih(&parsed).is_err()
+    {
         return false;
     }
 
-    let mut has_info_hash = false;
-    for (key, value) in parsed.query_pairs() {
-        match key.as_ref() {
-            "xt" => {
-                let Some(info_hash) = value.strip_prefix("urn:btih:") else {
-                    return false;
-                };
-                if canonical_btih(info_hash).is_none() {
-                    return false;
-                }
-                has_info_hash = true;
-            }
-            "dn" | "tr" => {}
-            _ => return false,
+    for (key, _) in parsed.query_pairs() {
+        if !matches!(key.as_ref(), "xt" | "dn" | "tr") {
+            return false;
         }
     }
-    has_info_hash
+    true
 }
 
 fn local_torrent_path(source: &str) -> Result<PathBuf, String> {
@@ -952,7 +1028,7 @@ pub fn aria2_index_outputs(parsed: &ParsedTorrent, output_name: &str) -> Vec<Str
         .files
         .iter()
         .map(|file| {
-            let output = if parsed.files.len() == 1 {
+            let output = if !parsed.is_multi_file {
                 output_name.to_string()
             } else {
                 format!("{output_name}/{}", file.path)
@@ -967,12 +1043,14 @@ pub fn aria2_output_paths(
     selected: Option<&[u32]>,
     output_name: &str,
 ) -> Vec<String> {
+    let selected_set: Option<HashSet<u32>> =
+        selected.map(|indices| indices.iter().copied().collect());
     parsed
         .files
         .iter()
-        .filter(|file| selected.is_none_or(|indices| indices.contains(&file.index)))
+        .filter(|file| selected_set.as_ref().is_none_or(|indices| indices.contains(&file.index)))
         .map(|file| {
-            if parsed.files.len() == 1 {
+            if !parsed.is_multi_file {
                 output_name.to_string()
             } else {
                 format!("{output_name}/{}", file.path)
@@ -1226,7 +1304,7 @@ fn remove_cached_torrent_entry(path: &Path, message: &str) -> Result<bool, Strin
                 .map(|metadata| metadata.file_type().is_symlink())
                 .unwrap_or(false);
             if is_link {
-                match std::fs::remove_dir_all(path) {
+                match std::fs::remove_dir(path) {
                     Ok(()) => Ok(true),
                     Err(dir_error) if dir_error.kind() == std::io::ErrorKind::NotFound => {
                         Ok(false)
@@ -1254,6 +1332,32 @@ pub fn validate_selected_indices(
     normalized.sort_unstable();
     normalized.dedup();
     if normalized.len() == file_count {
+        Ok(None)
+    } else {
+        Ok(Some(normalized))
+    }
+}
+
+pub fn validate_selected_indices_for_files(
+    selected: Option<&[u32]>,
+    files: &[TorrentFile],
+) -> Result<Option<Vec<u32>>, String> {
+    let has_pad_files = files.iter().any(|file| file.index as usize > files.len());
+    let Some(selected) = selected else {
+        return if has_pad_files {
+            Ok(Some(files.iter().map(|file| file.index).collect()))
+        } else {
+            Ok(None)
+        };
+    };
+    let valid_indices: HashSet<u32> = files.iter().map(|file| file.index).collect();
+    if selected.is_empty() || selected.iter().any(|index| !valid_indices.contains(index)) {
+        return Err("torrent file selection is invalid".to_string());
+    }
+    let mut normalized = selected.to_vec();
+    normalized.sort_unstable();
+    normalized.dedup();
+    if normalized.len() == files.len() && !has_pad_files {
         Ok(None)
     } else {
         Ok(Some(normalized))
@@ -1512,7 +1616,11 @@ pub async fn remove_managed_torrent<R: tauri::Runtime>(
     app_handle: &tauri::AppHandle<R>,
     id: &str,
 ) {
+    let _guard = canonical_torrent_cache_lock().lock().await;
     if let Ok(path) = managed_torrent_path(app_handle, id) {
+        if let Ok(mut protected) = torrent_session_artifacts().lock() {
+            protected.remove(&path);
+        }
         let _ = tokio::fs::remove_file(path).await;
     }
 }
@@ -2350,5 +2458,116 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn preserves_directory_structure_for_single_file_multi_file_torrent() {
+        let file = BencodeValue::Dict(BTreeMap::from([
+            (b"length".to_vec(), BencodeValue::Integer(42)),
+            (
+                b"path".to_vec(),
+                BencodeValue::List(vec![
+                    BencodeValue::Bytes(b"sub".to_vec()),
+                    BencodeValue::Bytes(b"movie.mkv".to_vec()),
+                ]),
+            ),
+        ]));
+        let info = BencodeValue::Dict(BTreeMap::from([
+            (b"files".to_vec(), BencodeValue::List(vec![file])),
+            (b"name".to_vec(), BencodeValue::Bytes(b"MyRelease".to_vec())),
+        ]));
+        let root = BencodeValue::Dict(BTreeMap::from([(b"info".to_vec(), info)]));
+        let mut bytes = Vec::new();
+        encode(&root, &mut bytes);
+
+        let parsed = parse_torrent_bytes(&bytes).expect("single-file multi-file torrent should parse");
+        assert!(parsed.is_multi_file);
+        assert_eq!(
+            aria2_index_outputs(&parsed, "MyRelease"),
+            vec!["1=MyRelease/sub/movie.mkv"]
+        );
+        assert_eq!(
+            aria2_output_paths(&parsed, None, "MyRelease"),
+            vec!["MyRelease/sub/movie.mkv"]
+        );
+    }
+
+    #[test]
+    fn skips_bep47_pad_files_while_preserving_aria2_indices() {
+        let file1 = BencodeValue::Dict(BTreeMap::from([
+            (b"length".to_vec(), BencodeValue::Integer(100)),
+            (b"path".to_vec(), BencodeValue::List(vec![BencodeValue::Bytes(b"a.bin".to_vec())])),
+        ]));
+        let pad1 = BencodeValue::Dict(BTreeMap::from([
+            (b"attr".to_vec(), BencodeValue::Bytes(b"p".to_vec())),
+            (b"length".to_vec(), BencodeValue::Integer(28)),
+            (
+                b"path".to_vec(),
+                BencodeValue::List(vec![
+                    BencodeValue::Bytes(b".pad".to_vec()),
+                    BencodeValue::Bytes(b"28".to_vec()),
+                ]),
+            ),
+        ]));
+        let pad2 = pad1.clone();
+        let file2 = BencodeValue::Dict(BTreeMap::from([
+            (b"length".to_vec(), BencodeValue::Integer(200)),
+            (b"path".to_vec(), BencodeValue::List(vec![BencodeValue::Bytes(b"b.bin".to_vec())])),
+        ]));
+        let info = BencodeValue::Dict(BTreeMap::from([
+            (b"files".to_vec(), BencodeValue::List(vec![file1, pad1, pad2, file2])),
+            (b"name".to_vec(), BencodeValue::Bytes(b"HybridRelease".to_vec())),
+        ]));
+        let root = BencodeValue::Dict(BTreeMap::from([(b"info".to_vec(), info)]));
+        let mut bytes = Vec::new();
+        encode(&root, &mut bytes);
+
+        let parsed = parse_torrent_bytes(&bytes).expect("hybrid torrent with BEP 47 pad files should parse");
+        assert_eq!(parsed.total_bytes, 300);
+        assert_eq!(parsed.files.len(), 2);
+        assert_eq!(parsed.files[0].index, 1);
+        assert_eq!(parsed.files[0].path, "a.bin");
+        assert_eq!(parsed.files[1].index, 4);
+        assert_eq!(parsed.files[1].path, "b.bin");
+
+        assert_eq!(
+            validate_selected_indices_for_files(None, &parsed.files).unwrap(),
+            Some(vec![1, 4])
+        );
+        assert_eq!(
+            validate_selected_indices_for_files(Some(&[4, 1]), &parsed.files).unwrap(),
+            Some(vec![1, 4])
+        );
+        assert!(validate_selected_indices_for_files(Some(&[2]), &parsed.files).is_err());
+    }
+
+    #[test]
+    fn sanitizes_hybrid_magnet_and_rejects_non_empty_magnet_path() {
+        let hybrid = "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&xt=urn:btmh:1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&ws.1=https://evil.example/a&tr=udp%3A%2F%2Ftracker.example%3A80%2Fannounce";
+        let sanitized = sanitize_magnet_uri_for_aria2(hybrid).expect("hybrid magnet should sanitize");
+        assert!(sanitized.contains("xt=urn%3Abtih%3A0123456789abcdef0123456789abcdef01234567"));
+        assert!(!sanitized.contains("btmh"));
+        assert!(!sanitized.contains("ws.1"));
+
+        assert!(sanitize_magnet_uri_for_aria2(
+            "magnet:foo?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+        )
+        .is_err());
+        assert!(sanitize_magnet_uri_for_aria2(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_bencode_allocation_amplification() {
+        let mut payload = Vec::with_capacity(MAX_BENCODE_NODES * 2 + 2);
+        payload.push(b'l');
+        for _ in 0..MAX_BENCODE_NODES {
+            payload.extend_from_slice(b"le");
+        }
+        payload.push(b'e');
+        let err = parse_torrent_bytes(&payload).expect_err("excessive bencode nodes must be rejected");
+        assert!(err.contains("too many bencode elements"));
     }
 }

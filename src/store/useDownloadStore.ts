@@ -1314,6 +1314,15 @@ interface DownloadState {
   setAllocationPending: (id: string, pending: boolean, lifecycleGeneration: string) => void;
   clearAllocationPending: (id: string) => void;
   applyProperties: (id: string, updates: Partial<DownloadItem>) => Promise<void>;
+  setTorrentFileSelection: (
+    id: string,
+    selectedIndices: number[] | null,
+    assertCurrent?: () => Promise<void>
+  ) => Promise<void>;
+  verifyTorrentData: (
+    id: string,
+    assertCurrent?: () => Promise<void>
+  ) => Promise<void>;
   moveInQueue: (ids: string | string[], direction: 'up' | 'down') => Promise<void>;
   moveManyInQueueToPosition: (
     ids: string | string[],
@@ -1506,7 +1515,15 @@ export const useDownloadStore = create<DownloadState>()(
       throw new Error(i18n.t($ => $.properties.identityReadOnly));
     }
 
-    if (item.status === 'downloading' || item.status === 'processing' || item.status === 'verifying' || item.status === 'seeding' || item.status === 'retrying') {
+    if (
+      item.status === 'downloading'
+      || item.status === 'processing'
+      || item.status === 'verifying'
+      || item.status === 'seeding'
+      || item.status === 'waitingToSeed'
+      || item.status === 'retrying'
+      || item.status === 'moving'
+    ) {
       throw new Error(i18n.t($ => $.downloadTable.transferActive));
     }
 
@@ -1559,6 +1576,8 @@ export const useDownloadStore = create<DownloadState>()(
       }
       state.updateDownload(id, normalizedUpdates);
       await commitProperties();
+    } else {
+      throw new Error(i18n.t($ => $.downloadTable.transferActive));
     }
   };
 
@@ -2620,6 +2639,66 @@ export const useDownloadStore = create<DownloadState>()(
     id,
     'properties',
     () => applyPropertiesInternal(id, updates),
+    false,
+    preemptDispatch
+  ),
+  setTorrentFileSelection: (id, selectedIndices, assertCurrent) => runDownloadLifecycleOperation(
+    id,
+    'properties',
+    async () => {
+      if (assertCurrent) await assertCurrent();
+      const current = get().downloads.find(download => download.id === id);
+      if (!current || current.isTorrent !== true) {
+        throw new Error('Torrent file selection is unavailable for this download');
+      }
+      const selection = await invoke('set_torrent_file_selection', {
+        id,
+        selected_indices: selectedIndices,
+      });
+      const selected = selection.files.filter(file => file.selected).map(file => file.index);
+      const allSelected = selection.files.length > 0 && selected.length === selection.files.length;
+      if (assertCurrent) await assertCurrent();
+      get().updateDownload(id, {
+        torrentFileIndices: allSelected ? undefined : selected,
+      });
+      await commitDownloadState();
+    },
+    false,
+    preemptDispatch
+  ),
+  verifyTorrentData: (id, assertCurrent) => runDownloadLifecycleOperation(
+    id,
+    'resume',
+    async () => {
+      if (assertCurrent) await assertCurrent();
+      const item = get().downloads.find(download => download.id === id);
+      if (!item || item.isTorrent !== true || !['paused', 'completed', 'failed'].includes(item.status)) {
+        throw new Error('Pause the Torrent before verifying its data');
+      }
+      const previousVerifyOnly = item.torrentVerifyOnly;
+      const previousRestoreStatus = item.torrentVerifyRestoreStatus;
+      get().updateDownload(id, {
+        torrentVerifyOnly: true,
+        torrentVerifyRestoreStatus: item.status,
+      });
+      await commitDownloadState();
+      try {
+        if (assertCurrent) await assertCurrent();
+        await invoke('verify_torrent_data', { id });
+      } catch (verifyError) {
+        try {
+          if (assertCurrent) await assertCurrent();
+          get().updateDownload(id, {
+            torrentVerifyOnly: previousVerifyOnly,
+            torrentVerifyRestoreStatus: previousRestoreStatus,
+          });
+          await commitDownloadState();
+        } catch {
+          // A newer lifecycle owns the row now.
+        }
+        throw verifyError;
+      }
+    },
     false,
     preemptDispatch
   ),
