@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { sha256, treeDigest } from './engine-payload-integrity.js';
+import { collectRegularFiles, sha256, treeDigest } from './engine-payload-integrity.js';
 import { readAndValidatePayloadManifest } from './engine-payload-manifest.js';
 import { promoteDirectory, removePathWithRetry } from './engine-payload-promotion.js';
 import {
@@ -93,26 +93,30 @@ const temporaryDestination = path.join(temporaryRoot, target);
 try {
   fs.mkdirSync(temporaryDestination, { recursive: true, mode: 0o700 });
 
-  for (const name of expectedNames) {
-    fs.copyFileSync(path.join(source, name), path.join(temporaryDestination, name));
-    if (!isWindowsTarget) {
-      fs.chmodSync(path.join(temporaryDestination, name), 0o755);
+  if (targetLock) {
+    for (const name of expectedNames) {
+      fs.copyFileSync(path.join(source, name), path.join(temporaryDestination, name));
     }
-  }
-
-  for (const runtimeDir of ['_internal', 'aria2-libs']) {
-    const sourceDir = path.join(source, runtimeDir);
-    if (fs.existsSync(sourceDir)) {
-      fs.cpSync(sourceDir, path.join(temporaryDestination, runtimeDir), {
+    for (const runtimeDir of Object.keys(targetLock.runtimeTrees || {})) {
+      fs.cpSync(path.join(source, runtimeDir), path.join(temporaryDestination, runtimeDir), {
         recursive: true,
         dereference: false,
         preserveTimestamps: true,
       });
     }
+  } else {
+    // Provisioning owns the complete file set, including notices and other
+    // support files. The staged manifest rejects missing or extra bytes.
+    for (const file of collectRegularFiles(source)) {
+      const stagedFile = path.join(temporaryDestination, path.relative(source, file));
+      fs.mkdirSync(path.dirname(stagedFile), { recursive: true });
+      fs.copyFileSync(file, stagedFile);
+    }
   }
-  const payloadManifest = path.join(source, 'payload-manifest.json');
-  if (fs.existsSync(payloadManifest)) {
-    fs.copyFileSync(payloadManifest, path.join(temporaryDestination, 'payload-manifest.json'));
+  if (!isWindowsTarget) {
+    for (const name of expectedNames) {
+      fs.chmodSync(path.join(temporaryDestination, name), 0o755);
+    }
   }
   // The shared source can be replaced while we copy it. Verify the bytes we will publish.
   verifyStagedPayload(temporaryDestination);

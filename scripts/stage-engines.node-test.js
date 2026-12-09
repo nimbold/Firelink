@@ -23,6 +23,9 @@ test('staging rejects a source replaced during copying and preserves the publish
     fs.writeFileSync(file, engine);
     return [name, sha256(file)];
   }));
+  const notice = 'libxml2-COPYRIGHT.txt';
+  fs.writeFileSync(path.join(source, notice), 'libxml2 license');
+  files[notice] = sha256(path.join(source, notice));
   fs.writeFileSync(path.join(source, 'payload-manifest.json'), JSON.stringify({
     schemaVersion: 1,
     target,
@@ -43,6 +46,7 @@ test('staging rejects a source replaced during copying and preserves the publish
   });
   const first = runStage([]);
   assert.equal(first.status, 0, first.stderr);
+  assert.equal(fs.readFileSync(path.join(output, target, notice), 'utf8'), 'libxml2 license');
 
   const sourceFfmpeg = path.join(source, `ffmpeg-${target}`);
   const switchSource = `
