@@ -356,6 +356,26 @@ for (const eng of requiredEngines) {
   }
 }
 
+if (targetTriple.includes('linux') && os.platform() === 'linux') {
+  try {
+    const dynamic = execFileSync('readelf', ['-d', binPath('ffmpeg')], {
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    const libraries = Array.from(dynamic.matchAll(/\(NEEDED\).*?\[([^\]]+)\]/g), match => match[1]);
+    const unexpectedLibraries = libraries.filter(library =>
+      !/^(?:lib(?:c|m|dl|pthread|rt|resolv)\.so\.[0-9]+|ld-linux-x86-64\.so\.2)$/.test(library)
+    );
+    if (unexpectedLibraries.length > 0) {
+      fail(`Linux FFmpeg depends on unbundled libraries: ${unexpectedLibraries.join(', ')}`);
+    } else {
+      ok('Linux FFmpeg shared dependencies are limited to glibc');
+    }
+  } catch (error) {
+    fail(`Could not verify Linux FFmpeg linkage: ${error.message}`);
+  }
+}
+
 // ───── Check 4 & 5: otool -L linkage (macOS only) ─────
 if (isMacOS && os.platform() === 'darwin') {
   console.log('\n─── 4 & 5. macOS deployment target and linkage ───');

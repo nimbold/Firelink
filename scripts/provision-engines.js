@@ -145,6 +145,14 @@ function findFile(root, names) {
   return matches[0];
 }
 
+function findConfigureSourceRoot(directory, name) {
+  const roots = fs.readdirSync(directory, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && fs.existsSync(path.join(directory, entry.name, 'configure')))
+    .map(entry => path.join(directory, entry.name));
+  if (roots.length !== 1) throw new Error(`${name} archive must contain exactly one source root`);
+  return roots[0];
+}
+
 function copyExecutable(source, engine) {
   const output = path.join(payloadDestination, `${engine}-${target}${executableSuffix}`);
   fs.copyFileSync(source, output);
@@ -203,15 +211,21 @@ try {
 
   const ffmpeg = await download('ffmpeg', targetSources.ffmpeg);
   if (targetSources.ffmpeg.buildFromSource === true) {
-    const ffmpegSourceRoots = fs.readdirSync(ffmpeg, { withFileTypes: true })
-      .filter(entry => entry.isDirectory() && fs.existsSync(path.join(ffmpeg, entry.name, 'configure')))
-      .map(entry => path.join(ffmpeg, entry.name));
-    if (ffmpegSourceRoots.length !== 1) {
-      throw new Error('FFmpeg archive must contain exactly one source root');
+    const ffmpegSourceRoot = findConfigureSourceRoot(ffmpeg, 'FFmpeg');
+    const sources = [ffmpegSourceRoot];
+    if (!isWindows) {
+      const xmlSource = targetSources.ffmpeg.libxml2;
+      if (!xmlSource) throw new Error('Linux FFmpeg requires a pinned libxml2 source archive.');
+      const libxml2 = await download('libxml2', xmlSource);
+      const libxml2SourceRoot = findConfigureSourceRoot(libxml2, 'libxml2');
+      sources.push(libxml2SourceRoot);
+      fs.copyFileSync(
+        path.join(libxml2SourceRoot, 'Copyright'),
+        path.join(payloadDestination, 'libxml2-COPYRIGHT.txt'),
+      );
     }
-    const [ffmpegSourceRoot] = ffmpegSourceRoots;
     const bash = isWindows ? path.join(process.env.FIRELINK_MSYS2_ROOT || 'C:/msys64', 'usr/bin/bash.exe') : 'bash';
-    await execFileAsync(bash, [path.join(repoRoot, 'scripts/ffmpeg/build.sh').replaceAll('\\', '/'), ffmpegSourceRoot], {
+    await execFileAsync(bash, [path.join(repoRoot, 'scripts/ffmpeg/build.sh').replaceAll('\\', '/'), ...sources], {
       signal: provisioningAbortController.signal,
       env: { ...process.env, ...(isWindows ? { MSYSTEM: 'UCRT64' } : {}) },
       maxBuffer: 32 * 1024 * 1024,

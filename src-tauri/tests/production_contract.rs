@@ -20,7 +20,7 @@ fn headless_queue_contracts_reject_unsafe_inputs_and_preserve_bounds() {
     assert!(normalize_torrent_bind_address(Some("not-an-ip")).is_err());
     assert_eq!(normalize_torrent_dht_message_timeout(60).unwrap(), 60);
     assert!(normalize_torrent_dht_message_timeout(61).is_err());
-    assert_eq!(normalize_torrent_file_allocation(None).unwrap(), "trunc");
+    assert_eq!(normalize_torrent_file_allocation(None).unwrap(), "none");
     assert!(normalize_torrent_file_allocation(Some("sparse")).is_err());
 }
 

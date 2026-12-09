@@ -44,6 +44,9 @@ The archive, patch checksum, and build provenance are recorded in
 
 Firelink distributes a minimal static FFmpeg build compiled from the checksum-pinned official FFmpeg source archive via `scripts/ffmpeg/build.sh` under GNU LGPL version 2.1 or later on macOS/Windows and GNU LGPL version 3 on Linux (with `libmp3lame`, `libopus`, `libvorbis`, and OpenSSL 3 on Linux). Exact versions and source hashes are recorded in `engines.lock.json` and `engine-sources.lock.json`.
 
+The Linux FFmpeg build statically links [libxml2](https://gitlab.gnome.org/GNOME/libxml2)
+for DASH parsing. Its MIT-licensed source and checksum are pinned alongside FFmpeg.
+
 ## yt-dlp
 
 - Project and source: <https://github.com/yt-dlp/yt-dlp>

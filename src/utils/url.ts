@@ -23,19 +23,23 @@ const decodeBase32ToHex = (input: string): string | undefined => {
 export function extractMagnetInfoHash(rawUrl: string): string | undefined {
   try {
     const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol !== 'magnet:') return undefined;
-    for (const xt of parsed.searchParams.getAll('xt')) {
-      const lower = xt.trim().toLowerCase();
-      if (!lower.startsWith('urn:btih:')) continue;
-      const rawHash = lower.slice(9);
-      if (/^[0-9a-f]{40}$/.test(rawHash)) return rawHash;
-      const decoded = decodeBase32ToHex(rawHash);
-      if (decoded) return decoded;
+    if (parsed.protocol !== 'magnet:' || parsed.host || parsed.pathname || rawUrl.includes('#')) {
+      return undefined;
     }
+    let infoHash: string | undefined;
+    for (const xt of parsed.searchParams.getAll('xt')) {
+      const lower = xt.toLowerCase();
+      if (lower.startsWith('urn:btmh:')) continue;
+      if (!lower.startsWith('urn:btih:')) return undefined;
+      const rawHash = lower.slice(9).trim();
+      const hash = /^[0-9a-f]{40}$/.test(rawHash) ? rawHash : decodeBase32ToHex(rawHash);
+      if (!hash || (infoHash && infoHash !== hash)) return undefined;
+      infoHash = hash;
+    }
+    return infoHash;
   } catch {
     return undefined;
   }
-  return undefined;
 }
 
 export function extractValidDownloadUrls(text: string): string[] {

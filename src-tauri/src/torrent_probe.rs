@@ -461,9 +461,8 @@ impl<C: RpcClient + 'static> ProbeCleanupGuard<C> {
                     self.take_pending_add();
                 }
                 Err(_) => {
-                    if let Some(pending_add) = self.take_pending_add() {
-                        pending_add.abort();
-                    }
+                    // Leave the request armed for background cleanup. Losing
+                    // its reply cannot prove that aria2 rejected the add.
                     return Err(
                         "Aria2 addUri did not settle before the metadata cleanup deadline"
                             .to_string(),
@@ -578,10 +577,11 @@ impl<C: RpcClient + 'static> Drop for ProbeCleanupGuard<C> {
         runtime.spawn(async move {
             let _artifact_lease = _artifact_lease;
             if let Some(mut pending_add) = pending_add {
-                match tokio::time::timeout(
-                    CANCELLATION_CLEANUP_ATTEMPT_TIMEOUT,
-                    &mut pending_add,
-                )
+                // Keep the original add alive through its transport timeout.
+                // The foreground command retains its own, shorter deadline.
+                let settle_budget = crate::aria2_rpc_method_timeout("aria2.addUri")
+                    + CANCELLATION_CLEANUP_ATTEMPT_TIMEOUT;
+                match tokio::time::timeout(settle_budget, &mut pending_add)
                 .await
                 {
                     Ok(Ok(Ok(result))) => {
@@ -603,8 +603,9 @@ impl<C: RpcClient + 'static> Drop for ProbeCleanupGuard<C> {
                         log::warn!(
                             "canceled magnet metadata probe addUri did not settle before cleanup deadline"
                         );
-                        // Verify planned_gid ownership below instead of bailing out
-                        // blindly, in case Aria2 already accepted the request.
+                        // A negative lookup cannot attest that the pending
+                        // request will never be accepted. Keep the directory.
+                        return;
                     }
                 }
             }
@@ -696,7 +697,14 @@ impl<C: RpcClient + 'static> Drop for ProbeCleanupGuard<C> {
                 // next daemon launch.
                 return;
             }
-            if let Some(probe_dir) = probe_dir {
+            if let (Some(probe_dir), Some(expected)) = (probe_dir, probe_dir_identity) {
+                if crate::platform::directory_identity(&probe_dir).ok().as_deref()
+                    != Some(expected.as_str())
+                    || !std::fs::symlink_metadata(&probe_dir)
+                        .is_ok_and(|metadata| metadata.is_dir() && !crate::metadata_is_link_or_reparse(&metadata))
+                {
+                    return;
+                }
                 if let Err(error) = tokio::fs::remove_dir_all(&probe_dir).await {
                     if error.kind() != std::io::ErrorKind::NotFound {
                         log::warn!(
@@ -1654,6 +1662,37 @@ mod tests {
         tokio::fs::remove_dir_all(&probe_dir)
             .await
             .expect("the probe fixture should be removable after the server stops");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn add_reply_after_foreground_deadline_is_cleaned_up() {
+        let server = ScriptedRpcServer::start(scripts([
+            ("aria2.addUri", vec![ScriptedReply::Delay(
+                Duration::from_millis(250),
+                Box::new(ScriptedReply::Result(json!("gid-1"))),
+            )]),
+            ("aria2.forceRemove", vec![ScriptedReply::Result(json!("gid-1"))]),
+            ("aria2.tellStatus", vec![status_reply("removed")]),
+        ])).await;
+        let (_temporary, probe_dir, metadata_path) = probe_fixture().await;
+
+        let result = run_bounded_metadata_probe(
+            server.client(),
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            Map::new(),
+            &metadata_path,
+            "automatic",
+            MetadataProbeSchedule {
+                total_timeout: Duration::from_millis(100),
+                metadata_timeout: Duration::from_millis(50),
+                cleanup_reserve: Duration::from_millis(20),
+                poll_interval: Duration::ZERO,
+            },
+        ).await;
+        assert!(matches!(result, Err(ProbeFailure::Cleanup(_))));
+        server.wait_for_method("aria2.forceRemove", 1).await;
+        wait_for_path(&probe_dir, false).await;
+        server.terminate().await;
     }
 
     #[tokio::test(flavor = "current_thread")]

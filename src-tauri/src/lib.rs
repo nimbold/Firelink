@@ -594,9 +594,10 @@ fn media_output_template(
     format_selector: Option<&str>,
 ) -> std::path::PathBuf {
     if format_selector.is_none() && std::path::Path::new(safe_filename).extension().is_none() {
-        resolved_dest.join("%(title).200B [%(id)s].%(ext)s")
+        PathBuf::from(resolved_dest.to_string_lossy().replace('%', "%%"))
+            .join("%(title).200B [%(id)s].%(ext)s")
     } else {
-        resolved_dest.join(safe_filename)
+        PathBuf::from(resolved_dest.join(safe_filename).to_string_lossy().replace('%', "%%"))
     }
 }
 
@@ -1118,6 +1119,7 @@ fn build_media_format_options(
 }
 
 const MEDIA_PROGRESS_PREFIX: &str = "__FIRELINK_PROGRESS__";
+const MEDIA_OUTPUT_PREFIX: &str = "__FIRELINK_OUTPUT__";
 
 #[derive(Debug, PartialEq)]
 struct MediaProgress {
@@ -1196,10 +1198,36 @@ fn flush_media_output_line(buffer: &mut String) -> Option<String> {
 }
 
 fn capture_media_output_path(output_path: &mut Option<std::path::PathBuf>, line: &str) {
-    let candidate = std::path::PathBuf::from(line.trim());
-    if candidate.is_absolute() {
-        *output_path = Some(candidate);
+    let Some(encoded) = line.trim().strip_prefix(MEDIA_OUTPUT_PREFIX) else {
+        return;
+    };
+    if let Ok(path) = serde_json::from_str::<PathBuf>(encoded) {
+        if path.is_absolute() {
+            *output_path = Some(path);
+        }
     }
+}
+
+async fn completed_media_output(
+    path: &std::path::Path,
+    destination: &std::path::Path,
+) -> Result<u64, String> {
+    let file = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|_| "yt-dlp finished without a readable output file".to_string())?;
+    if !file.is_file() || metadata_is_link_or_reparse(&file) || file.len() == 0 {
+        return Err("yt-dlp did not produce a nonempty regular output file".to_string());
+    }
+    let file_path = tokio::fs::canonicalize(path)
+        .await
+        .map_err(|_| "could not resolve the completed media file".to_string())?;
+    let destination = tokio::fs::canonicalize(destination)
+        .await
+        .map_err(|_| "could not resolve the media destination".to_string())?;
+    if file_path.parent().is_none_or(|parent| !crate::platform::paths_equal(parent, &destination)) {
+        return Err("yt-dlp reported an output outside the media destination".to_string());
+    }
+    Ok(file.len())
 }
 
 fn parse_media_progress_line(line: &str) -> Option<MediaProgress> {
@@ -3129,6 +3157,7 @@ fn ytdlp_shell_command<R: tauri::Runtime>(
     app_handle
         .shell()
         .command(executable)
+        .arg("--ignore-config")
         .set_process_group(true)
         .kill_on_drop(true)
 }
@@ -5105,6 +5134,38 @@ fn set_aria2_rpc_port_argument(args: &[OsString], port: u16) -> Vec<OsString> {
     set_aria2_option_argument(args, "--rpc-listen-port", &port.to_string())
 }
 
+fn aria2_daemon_command(binary_path: &std::path::Path) -> std::process::Command {
+    let mut command = std::process::Command::new(binary_path);
+    crate::platform::hide_child_console(&mut command);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+
+        // GUI launches on macOS can inherit a 256-descriptor soft limit.
+        // Size the child for the configured file cache plus peer and HTTP
+        // sockets. The shipped aria2's own limit setter does not assign
+        // the requested soft limit before calling setrlimit.
+        const ARIA2_DESCRIPTOR_BUDGET: libc::rlim_t = 8_192;
+        // SAFETY: the child callback uses only stack data and async-signal-safe
+        // syscalls. Failure retains the inherited limits.
+        unsafe {
+            command.pre_exec(|| {
+                let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+                    let target = limit.rlim_max.min(ARIA2_DESCRIPTOR_BUDGET);
+                    if limit.rlim_cur < target {
+                        limit.rlim_cur = target;
+                        libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    command
+}
+
 async fn restart_aria2_daemon(
     app_handle: &tauri::AppHandle,
     recovery_generation: Option<u64>,
@@ -5149,8 +5210,7 @@ async fn restart_aria2_daemon(
         if aria2_rpc_port_is_occupied(port) {
             continue;
         }
-        let mut command = std::process::Command::new(&spec.binary_path);
-        crate::platform::hide_child_console(&mut command);
+        let mut command = aria2_daemon_command(&spec.binary_path);
         command.args(set_aria2_rpc_port_argument(&spec.args, port));
         for (key, value) in &spec.environment {
             match value {
@@ -7250,6 +7310,7 @@ pub(crate) async fn start_media_download_internal(
             // row must remain a single-video lifecycle, even when yt-dlp's
             // webpage URL still carries a playlist query parameter.
             .arg("--no-playlist")
+            .arg("--no-simulate")
             .arg("--continue")
             .arg("--compat-options")
             .arg("no-youtube-unavailable-videos")
@@ -7259,7 +7320,7 @@ pub(crate) async fn start_media_download_internal(
                 _ => ytdlp_youtube_extractor_args(),
             })
             .arg("--print")
-            .arg("after_move:%(filepath)s")
+            .arg(format!("after_move:{MEDIA_OUTPUT_PREFIX}%(filepath)j"))
             .arg("-o")
             .arg(output_template.to_string_lossy().to_string())
             .env("PATH", &trusted_path);
@@ -7401,8 +7462,7 @@ pub(crate) async fn start_media_download_internal(
                                         );
                                     } else if !credit_already_downloaded_media_track(&line, &mut progress_state) {
                                         let trimmed = line.trim();
-                                        let is_abs_path = std::path::Path::new(trimmed).is_absolute();
-                                        if is_abs_path {
+                                        if trimmed.starts_with(MEDIA_OUTPUT_PREFIX) {
                                             capture_media_output_path(&mut final_output_path, &line);
                                         } else if !processing_started
                                             && total_tracks <= 1.0
@@ -7523,8 +7583,7 @@ pub(crate) async fn start_media_download_internal(
                                         );
                                     } else if !credit_already_downloaded_media_track(&line, &mut progress_state) {
                                         let trimmed = line.trim();
-                                        let is_abs_path = std::path::Path::new(trimmed).is_absolute();
-                                        if is_abs_path {
+                                        if trimmed.starts_with(MEDIA_OUTPUT_PREFIX) {
                                             capture_media_output_path(&mut final_output_path, &line);
                                         } else if !processing_started
                                             && total_tracks <= 1.0
@@ -7590,39 +7649,47 @@ pub(crate) async fn start_media_download_internal(
                                 }
                             }
                             if payload.code == Some(0) {
-                                log::info!("yt-dlp completed successfully id: {}", id);
-                                let completed_path = final_output_path
-                                    .as_ref()
-                                    .filter(|path| path.is_file())
-                                    .cloned()
-                                    .unwrap_or_else(|| out_path.clone());
-                                if let Ok(metadata) = tokio::fs::metadata(&completed_path).await {
-                                    if metadata.is_file() {
-                                        let _ = app_handle.emit("download-progress", DownloadProgressEvent {
-                                            id: id.to_string(),
-                                            fraction: 1.0,
-                                            speed: "-".to_string(),
-                                            eta: "-".to_string(),
-                                            size: Some(crate::download::format_size(metadata.len() as f64)),
-                                            size_is_final: true,
-                                            downloaded_bytes: Some(metadata.len() as f64),
-                                            total_bytes: Some(metadata.len() as f64),
-                                            total_is_estimate: Some(false),
-                                            active_connections: None,
-                                            requested_connections: None,
-                                            effective_connections: None,
-                                            uploaded_bytes: None,
-                                            upload_speed: None,
-                                            num_seeders: None,
-                                            torrent_seeded_seconds: None,
-                                            progress_checkpoint_epoch: Some(progress_checkpoint_epoch.clone()),
-                                            lifecycle_generation: Some(lifecycle_generation.to_string()),
-                                            control_epoch: None,
-                                            owner_revision: None,
-                                            gid: None,
-                                        });
-                                    }
+                                let Some(mut completed_path) = final_output_path else {
+                                    break "yt-dlp did not report a completed output file".to_string();
+                                };
+                                let size = match completed_media_output(&completed_path, &resolved_dest).await {
+                                    Ok(size) => size,
+                                    Err(error) => break error,
+                                };
+                                // When the request's extension differs from the
+                                // source, yt-dlp can append the output extension
+                                // to the complete requested name. Adopt that
+                                // output without replacing another writer's file.
+                                if completed_path.extension() == out_path.extension()
+                                    && crate::platform::paths_equal(&completed_path.with_extension(""), &out_path)
+                                    && crate::platform::publish_new_file(&completed_path, &out_path).is_ok()
+                                {
+                                    completed_path = out_path.clone();
                                 }
+                                log::info!("yt-dlp completed successfully id: {}", id);
+                                let _ = app_handle.emit("download-progress", DownloadProgressEvent {
+                                    id: id.to_string(),
+                                    fraction: 1.0,
+                                    speed: "-".to_string(),
+                                    eta: "-".to_string(),
+                                    size: Some(crate::download::format_size(size as f64)),
+                                    size_is_final: true,
+                                    downloaded_bytes: Some(size as f64),
+                                    total_bytes: Some(size as f64),
+                                    total_is_estimate: Some(false),
+                                    active_connections: None,
+                                    requested_connections: None,
+                                    effective_connections: None,
+                                    uploaded_bytes: None,
+                                    upload_speed: None,
+                                    num_seeders: None,
+                                    torrent_seeded_seconds: None,
+                                    progress_checkpoint_epoch: Some(progress_checkpoint_epoch.clone()),
+                                    lifecycle_generation: Some(lifecycle_generation.to_string()),
+                                    control_epoch: None,
+                                    owner_revision: None,
+                                    gid: None,
+                                });
                                 return Ok(completed_path);
                             }
                             log::error!("yt-dlp exited with non-zero code {:?} for id: {}", payload.code, id);
@@ -11063,18 +11130,25 @@ async fn reconcile_aria2_downloads(app_handle: &tauri::AppHandle) -> bool {
     let state = app_handle.state::<AppState>();
     let port = state.aria2_port.load(std::sync::atomic::Ordering::Relaxed);
     let secret = state.aria2_secret.clone();
-    let mappings = state.queue_manager.aria2_gid_mappings();
+    let mappings = state.queue_manager.aria2_gid_mapping_snapshot();
     let mut reconciled = true;
 
-    for (gid, id) in mappings {
-        let status = match rpc_call(
+    for (gid, mapping) in mappings {
+        let id = &mapping.id;
+        let response = rpc_call(
             port,
             &secret,
             "aria2.tellStatus",
             aria2_reconciliation_status_params(&gid),
         )
-        .await
-        {
+        .await;
+        if state.aria2_port.load(Ordering::Acquire) != port {
+            return false;
+        }
+        if !state.queue_manager.is_current_aria2_gid_mapping(&gid, &mapping) {
+            continue;
+        }
+        let status = match response {
             Ok(status) => status,
             Err(error) => {
                 log::debug!(
@@ -11087,13 +11161,8 @@ async fn reconcile_aria2_downloads(app_handle: &tauri::AppHandle) -> bool {
                     reconciled = false;
                     continue;
                 }
-                let Some(mapping) = state.queue_manager.aria2_gid_mapping(&gid)
-                    .filter(|mapping| mapping.id == id)
-                else {
-                    continue;
-                };
-                if state.queue_manager.has_active_permit(&id).await {
-                    match state.queue_manager.refresh_aria2_connections(&id, &gid, mapping.epoch).await {
+                if state.queue_manager.has_active_permit(id).await {
+                    match state.queue_manager.refresh_aria2_connections(id, &gid, mapping.epoch).await {
                         Ok(()) if !state.queue_manager.is_current_aria2_gid_mapping(&gid, &mapping) => continue,
                         Ok(()) => {}
                         Err(error) => log::warn!("aria2 recovery [{id}] could not rebuild the missing GID: {error}"),
@@ -11123,7 +11192,7 @@ async fn reconcile_aria2_downloads(app_handle: &tauri::AppHandle) -> bool {
                 })
                     && state
                         .queue_manager
-                        .aria2_torrent_seeding_requested(&id)
+                        .aria2_torrent_seeding_requested(id)
                         .await =>
             {
                 Some(crate::queue::PendingOutcome::Seeding)
@@ -11154,7 +11223,7 @@ async fn reconcile_aria2_downloads(app_handle: &tauri::AppHandle) -> bool {
             let progress = aria2_download_state_progress(Some(&status));
             state
                 .queue_manager
-                .handle_aria2_event_with_progress_under_terminal_lease(&gid, outcome, progress)
+                .handle_observed_aria2_event_under_terminal_lease(&gid, &mapping, outcome, progress)
                 .await;
         }
     }
@@ -13967,7 +14036,7 @@ fn torrent_file_selection_snapshot(
                 index: file.index,
                 relative_path: file.path.clone(),
                 length: file.length,
-                selected: selected.is_none_or(|indices| indices.contains(&file.index)),
+                selected: selected.is_none_or(|indices| indices.binary_search(&file.index).is_ok()),
                 completed_length: None,
             })
             .collect(),
@@ -14251,67 +14320,60 @@ async fn set_torrent_file_selection(
         }
     }
 
-    let (destination, filename) = pending_task
-        .as_ref()
-        .map(|(_, task)| (task.payload.destination.as_str(), task.payload.filename.as_str()))
-        .unwrap_or_else(|| {
-            let destination = item.destination.as_deref().unwrap_or("");
-            (destination, item.file_name.as_str())
-        });
-    let destination = if destination.trim().is_empty() {
-        verification_destination(&app_handle, &item)?
-    } else {
-        destination.to_string()
-    };
-    let previous_ownership = snapshot_download_ownership(&app_handle, &id)?;
-    if let Err(error) = register_torrent_output_ownership(
-        &app_handle,
-        &id,
-        &destination,
-        filename,
-        item.torrent_path.as_deref(),
-        selected.as_deref(),
-        item.torrent_remove_unselected_file.unwrap_or(false),
-    ) {
-        if let Some((index, task)) = pending_task.as_ref() {
-            state
-                .queue_manager
-                .restore_pending_task(*index, task.clone())
-                .await;
-        }
-        return Err(error);
-    }
-
-    if let Err(error) = persist_torrent_file_selection(
-        database.inner(),
-        &id,
-        item.torrent_file_indices.as_deref(),
-        selected.as_deref(),
-    ) {
-        if let Err(restore_error) = restore_download_ownership(
+    let selection_result = (|| {
+        let (destination, filename) = pending_task
+            .as_ref()
+            .map(|(_, task)| (task.payload.destination.as_str(), task.payload.filename.as_str()))
+            .unwrap_or_else(|| {
+                let destination = item.destination.as_deref().unwrap_or("");
+                (destination, item.file_name.as_str())
+            });
+        let destination = if destination.trim().is_empty() {
+            verification_destination(&app_handle, &item)?
+        } else {
+            destination.to_string()
+        };
+        let previous_ownership = snapshot_download_ownership(&app_handle, &id)?;
+        register_torrent_output_ownership(
             &app_handle,
             &id,
-            previous_ownership,
+            &destination,
+            filename,
+            item.torrent_path.as_deref(),
+            selected.as_deref(),
+            item.torrent_remove_unselected_file.unwrap_or(false),
+        )?;
+
+        if let Err(error) = persist_torrent_file_selection(
+            database.inner(),
+            &id,
+            item.torrent_file_indices.as_deref(),
+            selected.as_deref(),
         ) {
-            log::error!(
-                "torrent selection [{}]: failed to restore ownership after persistence failure: {}",
-                id,
-                restore_error
-            );
+            if let Err(restore_error) = restore_download_ownership(
+                &app_handle,
+                &id,
+                previous_ownership,
+            ) {
+                log::error!(
+                    "torrent selection [{}]: failed to restore ownership after persistence failure: {}",
+                    id,
+                    restore_error
+                );
+            }
+            return Err(error);
         }
-        if let Some((index, task)) = pending_task.as_ref() {
-            state
-                .queue_manager
-                .restore_pending_task(*index, task.clone())
-                .await;
-        }
-        return Err(error);
-    }
+
+        Ok(())
+    })();
 
     if let Some((index, mut task)) = pending_task {
-        task.payload.torrent_file_indices = selected.clone();
+        if selection_result.is_ok() {
+            task.payload.torrent_file_indices = selected.clone();
+        }
         state.queue_manager.restore_pending_task(index, task).await;
     }
+    selection_result?;
     Ok(torrent_file_selection_snapshot(&metadata, selected.as_deref()))
 }
 
@@ -14466,6 +14528,14 @@ fn torrent_move_journal_path(state: &AppState, id: &str) -> Result<std::path::Pa
         .join(format!("{id}.json")))
 }
 
+fn ensure_torrent_move_journal_available(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err("A previous Torrent move still needs recovery".to_string()),
+        Err(_) => Err("Could not inspect Torrent move recovery".to_string()),
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TorrentMoveJournal {
@@ -14530,6 +14600,30 @@ impl TorrentMoveFile {
             Some(_) => Err("Torrent move left a file that changed after copying".to_string()),
         }
     }
+}
+
+#[cfg(unix)]
+async fn sync_torrent_move_destinations(
+    paths: &[std::path::PathBuf],
+    destination: &std::path::Path,
+) -> Result<(), String> {
+    let mut directories = HashSet::new();
+    for path in paths {
+        for directory in path.ancestors().skip(1) {
+            if !directories.insert(directory) || crate::platform::paths_equal(directory, destination) {
+                break;
+            }
+        }
+    }
+    let mut directories: Vec<_> = directories.into_iter().collect();
+    directories.sort_unstable_by_key(|directory| std::cmp::Reverse(directory.components().count()));
+    for directory in directories {
+        let result = async {
+            tokio::fs::File::open(directory).await?.sync_all().await
+        }.await;
+        result.map_err(|_| "Torrent move destination could not be synchronized".to_string())?;
+    }
+    Ok(())
 }
 
 async fn write_torrent_move_journal(
@@ -14643,7 +14737,9 @@ fn remove_empty_torrent_move_directories(
 async fn copy_torrent_move_file(
     source: &std::path::Path,
     target: &std::path::Path,
+    check_cancelled: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
+    check_cancelled()?;
     let source_metadata = tokio::fs::symlink_metadata(source)
         .await
         .map_err(|_| "Torrent source changed during relocation".to_string())?;
@@ -14667,6 +14763,7 @@ async fn copy_torrent_move_file(
         })?;
     let mut buffer = vec![0u8; 256 * 1024];
     loop {
+        check_cancelled()?;
         let read = input
             .read(&mut buffer)
             .await
@@ -14702,7 +14799,10 @@ fn cleanup_torrent_move_outputs(journal: &TorrentMoveJournal) -> Result<(), Stri
     Ok(())
 }
 
-async fn digest_torrent_move_file(path: &std::path::Path) -> Result<[u8; 32], String> {
+async fn digest_torrent_move_file(
+    path: &std::path::Path,
+    check_cancelled: impl Fn() -> Result<(), String>,
+) -> Result<[u8; 32], String> {
     let metadata = tokio::fs::symlink_metadata(path)
         .await
         .map_err(|_| "Torrent move file could not be verified".to_string())?;
@@ -14717,6 +14817,7 @@ async fn digest_torrent_move_file(path: &std::path::Path) -> Result<[u8; 32], St
     let mut digest = sha2::Sha256::new();
     let mut buffer = vec![0u8; 256 * 1024];
     loop {
+        check_cancelled()?;
         let read = file
             .read(&mut buffer)
             .await
@@ -15004,6 +15105,8 @@ async fn move_torrent_data(
     };
     let control_guard = state.queue_manager.acquire_aria2_control(&id).await;
     removal_jobs::ensure_not_removing(&app_handle, &id)?;
+    let journal = torrent_move_journal_path(&state, &id)?;
+    ensure_torrent_move_journal_available(&journal)?;
     if let Some(session_id) = properties_session_id.as_deref() {
         if !properties.session_matches(caller.label(), session_id)? {
             return Err("Properties window session is no longer current".to_string());
@@ -15144,17 +15247,6 @@ async fn move_torrent_data(
     let total_bytes = source_files.iter().map(|file| file.bytes)
         .try_fold(0u64, u64::checked_add)
         .ok_or_else(|| "Torrent move size overflowed".to_string())?;
-    let staging_root = new_destination.join(format!(".firelink-torrent-move-{id}"));
-    if crate::path_has_symlink_component(&staging_root)
-        || std::fs::symlink_metadata(&staging_root).is_ok()
-    {
-        return Err("the Torrent move staging location is unavailable".to_string());
-    }
-    let staging_paths = move_new_paths
-        .iter()
-        .enumerate()
-        .map(|(index, _)| staging_root.join(format!("{index:08}.part")))
-        .collect::<Vec<_>>();
     for path in &move_new_paths {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
@@ -15171,7 +15263,6 @@ async fn move_torrent_data(
     let _target_guards = lock_download_targets(&mut move_targets).await;
     ensure_enqueue_output_paths_unclaimed(&app_handle, &id, &move_targets)?;
 
-    let journal = torrent_move_journal_path(&state, &id)?;
     if let Some(parent) = journal.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -15182,6 +15273,18 @@ async fn move_torrent_data(
             Ok(())
         })?;
     }
+    // Create a private, unique staging directory before recording it in the
+    // journal. A crash before the journal write can leave only an empty folder.
+    let staging = tempfile::Builder::new()
+        .prefix(".firelink-torrent-move-")
+        .tempdir_in(&new_destination)
+        .map_err(|error| format!("could not prepare Torrent move staging: {error}"))?;
+    let staging_root = staging.path().to_path_buf();
+    let staging_paths = move_new_paths
+        .iter()
+        .enumerate()
+        .map(|(index, _)| staging_root.join(format!("{index:08}.part")))
+        .collect::<Vec<_>>();
     state.queue_manager.begin_torrent_move(&id).await?;
     if let Some(session_id) = properties_session_id.as_deref() {
         if let Err(error) = properties.with_current_session(caller.label(), session_id, || Ok(())) {
@@ -15210,11 +15313,7 @@ async fn move_torrent_data(
         state.queue_manager.finish_torrent_move(&id);
         return Err(error);
     }
-    if let Err(error) = tokio::fs::create_dir(&staging_root).await {
-        let _ = tokio::fs::remove_file(&journal).await;
-        state.queue_manager.finish_torrent_move(&id);
-        return Err(format!("could not prepare Torrent move staging: {error}"));
-    }
+    let staging_root = staging.keep();
     if let Err(error) = crate::download_ownership::set_owned_paths_with_primary_and_removal(
         &app_handle,
         &id,
@@ -15230,17 +15329,22 @@ async fn move_torrent_data(
 
     use tauri::Emitter;
     let _ = app_handle.emit("download-state", crate::ipc::DownloadStateEvent::new(&id, crate::ipc::DownloadStatus::Moving));
+    let check_cancelled = || {
+        if state.queue_manager.torrent_move_cancelled(&id) {
+            Err("Torrent move canceled".to_string())
+        } else {
+            Ok(())
+        }
+    };
     let copy_result = async {
         let mut copied_bytes = 0u64;
         for ((source, staged), original) in move_old_paths.iter().zip(&staging_paths).zip(&move_journal.source_files) {
-            if state.queue_manager.torrent_move_cancelled(&id) {
-                return Err("Torrent move canceled".to_string());
-            }
-            copy_torrent_move_file(source, staged).await?;
+            copy_torrent_move_file(source, staged, check_cancelled).await?;
             let staged_file = TorrentMoveFile::inspect(staged)?
                 .ok_or_else(|| "Torrent staging file disappeared".to_string())?;
             if staged_file.bytes != original.bytes
-                || digest_torrent_move_file(source).await? != digest_torrent_move_file(staged).await?
+                || digest_torrent_move_file(source, check_cancelled).await?
+                    != digest_torrent_move_file(staged, check_cancelled).await?
                 || TorrentMoveFile::inspect(source)?.as_ref() != Some(original)
             {
                 return Err("Torrent data changed during relocation".to_string());
@@ -15254,9 +15358,7 @@ async fn move_torrent_data(
                 total_bytes,
             });
         }
-        if state.queue_manager.torrent_move_cancelled(&id) {
-            return Err("Torrent move canceled".to_string());
-        }
+        check_cancelled()?;
         move_journal.phase = "publishing".to_string();
         write_torrent_move_journal(&journal, &move_journal).await?;
         for ((staged, target), verified) in staging_paths
@@ -15264,6 +15366,7 @@ async fn move_torrent_data(
             .zip(&move_new_paths)
             .zip(&move_journal.staged_files)
         {
+            check_cancelled()?;
             if TorrentMoveFile::inspect(staged)?.as_ref() != Some(verified)
                 || path_has_symlink_component(target)
             {
@@ -15274,7 +15377,23 @@ async fn move_torrent_data(
         }
         tokio::fs::remove_dir(&staging_root).await
             .map_err(|_| "Torrent move staging could not be finalized".to_string())?;
-        Ok(())
+        // A file verified early in a large move may have changed while later
+        // files were copying. Keep the old destination authoritative on failure.
+        for ((source, original), (target, verified)) in move_old_paths
+            .iter()
+            .zip(&move_journal.source_files)
+            .zip(move_new_paths.iter().zip(&move_journal.staged_files))
+        {
+            check_cancelled()?;
+            if TorrentMoveFile::inspect(source)?.as_ref() != Some(original)
+                || TorrentMoveFile::inspect(target)?.as_ref() != Some(verified)
+            {
+                return Err("Torrent data changed before the move could commit".to_string());
+            }
+        }
+        #[cfg(unix)]
+        sync_torrent_move_destinations(&move_new_paths, &new_destination).await?;
+        check_cancelled()
     }.await;
     let restore_move = |error: String| async {
         let cleanup = cleanup_torrent_move_outputs(&move_journal);
@@ -18240,7 +18359,11 @@ mod tests {
         use std::io::Write;
         let mut stdout = std::io::stdout().lock();
         stdout
-            .write_all(output_path.to_string_lossy().as_bytes())
+            .write_all(format!(
+                "{}{}",
+                super::MEDIA_OUTPUT_PREFIX,
+                serde_json::to_string(&output_path.to_string_lossy()).unwrap(),
+            ).as_bytes())
             .expect("write final output path");
         stdout.flush().expect("flush final output path");
 
@@ -18326,6 +18449,26 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn aria2_daemon_child_has_room_for_configured_open_files() {
+        let mut inherited = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: inherited is a valid writable rlimit structure.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut inherited) }, 0);
+        let result = super::aria2_daemon_command(std::path::Path::new("/bin/sh"))
+            .args(["-c", "ulimit -Sn"])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let output = String::from_utf8(result.stdout).unwrap();
+        let child_limit = match output.trim() {
+            "unlimited" => libc::RLIM_INFINITY,
+            value => value.parse::<libc::rlim_t>().unwrap(),
+        };
+        assert!(child_limit >= inherited.rlim_cur);
+        assert!(child_limit >= inherited.rlim_max.min(8192));
+    }
+
     #[test]
     fn removal_recognizes_completed_seeders_without_confusing_downloaders() {
         for status in [serde_json::json!({"status": "complete"}),
@@ -18335,6 +18478,40 @@ mod tests {
         }
         assert!(!super::removal_status_has_completed_payload(&serde_json::json!({"status": "active", "seeder": "false"})));
         assert!(!super::removal_status_has_completed_payload(&serde_json::json!({})));
+    }
+
+    #[tokio::test]
+    async fn torrent_move_cancellation_interrupts_a_file_copy() {
+        use std::cell::Cell;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let staged = root.path().join("staged");
+        let original = vec![42; 1024 * 1024];
+        std::fs::write(&source, &original).unwrap();
+        let checks = Cell::new(0);
+        let result = super::copy_torrent_move_file(&source, &staged, || {
+            checks.set(checks.get() + 1);
+            if checks.get() > 2 {
+                Err("canceled".to_string())
+            } else {
+                Ok(())
+            }
+        }).await;
+        assert_eq!(result, Err("canceled".to_string()));
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        let staged_size = std::fs::metadata(staged).unwrap().len();
+        assert!(staged_size > 0 && staged_size < original.len() as u64);
+    }
+
+    #[test]
+    fn a_pending_torrent_move_journal_blocks_another_move() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join("move.json");
+        super::ensure_torrent_move_journal_available(&journal).unwrap();
+
+        std::fs::write(&journal, b"unrecovered state").unwrap();
+        assert!(super::ensure_torrent_move_journal_available(&journal).is_err());
+        assert_eq!(std::fs::read(journal).unwrap(), b"unrecovered state");
     }
 
     #[test]
@@ -21656,6 +21833,34 @@ mod tests {
         let destination = std::path::Path::new("/tmp/firelink");
         let template = media_output_template(destination, "clip.mp4", Some("best"));
         assert_eq!(template, destination.join("clip.mp4"));
+    }
+
+    #[test]
+    fn media_output_template_escapes_literal_percent_signs() {
+        let destination = std::path::Path::new("/tmp/100% complete");
+        assert_eq!(
+            media_output_template(destination, "clip %(title)s.mp4", Some("best")),
+            std::path::Path::new("/tmp/100%% complete").join("clip %%(title)s.mp4"),
+        );
+        assert_eq!(
+            media_output_template(destination, "12345", None),
+            std::path::Path::new("/tmp/100%% complete").join("%(title).200B [%(id)s].%(ext)s"),
+        );
+    }
+
+    #[tokio::test]
+    async fn media_completion_requires_a_nonempty_file_in_the_destination() {
+        let destination = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let output = destination.path().join("media.mp4");
+        let unrelated = elsewhere.path().join("media.mp4");
+        assert!(super::completed_media_output(&output, destination.path()).await.is_err());
+        std::fs::write(&output, b"").unwrap();
+        assert!(super::completed_media_output(&output, destination.path()).await.is_err());
+        std::fs::write(&unrelated, b"unrelated").unwrap();
+        assert!(super::completed_media_output(&unrelated, destination.path()).await.is_err());
+        std::fs::write(&output, b"complete").unwrap();
+        assert_eq!(super::completed_media_output(&output, destination.path()).await.unwrap(), 8);
     }
 
     #[test]
@@ -25670,8 +25875,7 @@ pub fn run() {
                                 return;
                             };
                             guard.set_route_contract_available(false);
-                            let mut cmd = std::process::Command::new(&binary_path);
-                            crate::platform::hide_child_console(&mut cmd);
+                            let mut cmd = aria2_daemon_command(&binary_path);
                             crate::engines::apply_aria2_environment(&mut cmd, &binary_path);
 
                             let mut config_file = tempfile::Builder::new().prefix("aria2-").suffix(".conf").tempfile().expect("failed to create aria2 config file");
@@ -26218,10 +26422,13 @@ pub fn run() {
                 let mut last_inactive_gid_poll: HashMap<String, Instant> = HashMap::new();
                 const TELEMETRY_PERSIST_INTERVAL: Duration = Duration::from_secs(15);
                 const INACTIVE_GID_POLL_INTERVAL: Duration = Duration::from_secs(10);
+                const INACTIVE_GID_POLL_BATCH_SIZE: usize = 16;
+                let mut inactive_status_poll = None::<tokio::task::JoinHandle<_>>;
                 let mut relocation_checks = HashSet::new();
                 loop {
                     interval.tick().await;
-                    if poll_port.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                    let port = poll_port.load(Ordering::Acquire);
+                    if port == 0 {
                         // The daemon launcher publishes the port only after
                         // baseline RPC readiness is attested. Avoid generating
                         // RPC failures while startup is pending or unavailable.
@@ -26230,17 +26437,15 @@ pub fn run() {
                     // Terminal cleanup removes a download's GID mapping. Do
                     // not retain one observation per historical download for
                     // the lifetime of the poller.
-                    let mappings = poll_mgr.aria2_gid_mappings();
-                    let mapped_ids: HashSet<String> =
-                        mappings.iter().map(|(_, id)| id.clone()).collect();
-                    let mapped_gids: HashSet<String> =
-                        mappings.into_iter().map(|(gid, _)| gid).collect();
+                    let mappings = poll_mgr.aria2_gid_mapping_snapshot();
+                    let mapped_ids: HashSet<_> =
+                        mappings.values().map(|mapping| &mapping.id).collect();
                     observations.retain(|id, _| mapped_ids.contains(id));
                     missing_gid_recovery_at.retain(|id, _| mapped_ids.contains(id));
                     telemetry_hydrated.retain(|id| mapped_ids.contains(id));
                     telemetry_persisted.retain(|id, _| mapped_ids.contains(id));
                     telemetry_persisted_at.retain(|id, _| mapped_ids.contains(id));
-                    last_inactive_gid_poll.retain(|gid, _| mapped_gids.contains(gid));
+                    last_inactive_gid_poll.retain(|gid, _| mappings.contains_key(gid));
                     relocation_checks.retain(|id| mapped_ids.contains(id));
                     if mapped_ids.is_empty() {
                         continue;
@@ -26264,7 +26469,7 @@ pub fn run() {
                     ]]);
                     let active_poll_started = Instant::now();
                     let active_list = match rpc_call(
-                        poll_port.load(std::sync::atomic::Ordering::Relaxed),
+                        port,
                         &poll_secret,
                         "aria2.tellActive",
                         params,
@@ -26290,6 +26495,9 @@ pub fn run() {
                             continue;
                         }
                     };
+                    if poll_port.load(Ordering::Acquire) != port {
+                        continue;
+                    }
                     let Some(_terminal_work) = Arc::clone(
                         &app_handle_poll
                             .state::<AppState>()
@@ -26309,7 +26517,7 @@ pub fn run() {
                             let mut seen_gids = HashSet::new();
                             for status_info in active_arr {
                                 let gid = status_info.get("gid").and_then(|s| s.as_str()).unwrap_or("");
-                                let Some(mapping) = poll_mgr.aria2_gid_mapping(gid) else {
+                                let Some(mapping) = mappings.get(gid) else {
                                     continue;
                                 };
                                 let id = mapping.id.clone();
@@ -26365,7 +26573,7 @@ pub fn run() {
                                     // mapping while those awaits are in
                                     // flight. Only emit telemetry if this
                                     // snapshot still owns the same GID epoch.
-                                    if !poll_mgr.is_current_aria2_gid_mapping(gid, &mapping)
+                                    if !poll_mgr.is_current_aria2_gid_mapping(gid, mapping)
                                         || !poll_mgr
                                             .is_aria2_control_epoch_current(&id, control_epoch)
                                             .await
@@ -26384,7 +26592,7 @@ pub fn run() {
                                         None
                                     };
                                     if should_load_torrent_tracker_count
-                                        && (!poll_mgr.is_current_aria2_gid_mapping(gid, &mapping)
+                                        && (!poll_mgr.is_current_aria2_gid_mapping(gid, mapping)
                                             || !poll_mgr
                                                 .is_aria2_control_epoch_current(&id, control_epoch)
                                                 .await)
@@ -26432,7 +26640,7 @@ pub fn run() {
                                     let entering_seeding = is_seeder && !observation.seeder;
                                     observation.seeder = is_seeder;
 
-                                    if !poll_mgr.is_current_aria2_gid_mapping(gid, &mapping)
+                                    if !poll_mgr.is_current_aria2_gid_mapping(gid, mapping)
                                         || !poll_mgr
                                             .is_aria2_control_epoch_current(&id, control_epoch)
                                             .await
@@ -26444,7 +26652,7 @@ pub fn run() {
                                     } else {
                                         0
                                     };
-                                    if !poll_mgr.is_current_aria2_gid_mapping(gid, &mapping)
+                                    if !poll_mgr.is_current_aria2_gid_mapping(gid, mapping)
                                         || !poll_mgr
                                             .is_aria2_control_epoch_current(&id, control_epoch)
                                             .await
@@ -26560,7 +26768,7 @@ pub fn run() {
                                     } else {
                                         None
                                     };
-                                    if !poll_mgr.is_current_aria2_gid_mapping(gid, &mapping)
+                                    if !poll_mgr.is_current_aria2_gid_mapping(gid, mapping)
                                         || !poll_mgr
                                             .is_aria2_control_epoch_current(&id, control_epoch)
                                             .await
@@ -26616,7 +26824,7 @@ pub fn run() {
                                     if relocation_checks.contains(&id)
                                         && leaving_verifying
                                         && matches!(status, "active" | "waiting")
-                                        && poll_mgr.is_current_aria2_gid_mapping(gid, &mapping)
+                                        && poll_mgr.is_current_aria2_gid_mapping(gid, mapping)
                                         && poll_mgr
                                             .is_aria2_control_epoch_current(&id, control_epoch)
                                             .await
@@ -26718,18 +26926,18 @@ pub fn run() {
                                     // to end the allocation phase for the same
                                     // mapped lifecycle.
                                     if let Some(pending) = status_info.get("fileAllocationPending").and_then(|value| value.as_bool()) {
-                                        poll_mgr.observe_aria2_allocation(gid, &mapping, pending && !verify_pending && verified_length.is_none()).await;
+                                        poll_mgr.observe_aria2_allocation(gid, mapping, pending && !verify_pending && verified_length.is_none()).await;
                                     } else if is_torrent {
                                         let stock_torrent_allocating = completed == 0
                                             && total > 5 * 1024 * 1024
                                             && active_connections > 0
                                             && !verify_pending
                                             && verified_length.is_none();
-                                        poll_mgr.observe_aria2_allocation(gid, &mapping, stock_torrent_allocating).await;
+                                        poll_mgr.observe_aria2_allocation(gid, mapping, stock_torrent_allocating).await;
                                     } else if completed == 0 && total > 0 && total <= 5 * 1024 * 1024 {
-                                        poll_mgr.observe_aria2_allocation(gid, &mapping, false).await;
+                                        poll_mgr.observe_aria2_allocation(gid, mapping, false).await;
                                     } else if completed > 0 || speed_bytes > 0.0 {
-                                        poll_mgr.observe_aria2_allocation(gid, &mapping, false).await;
+                                        poll_mgr.observe_aria2_allocation(gid, mapping, false).await;
                                     } else {
                                         poll_mgr.complete_aria2_allocation_for_gid(gid, completed).await;
                                     }
@@ -26738,7 +26946,7 @@ pub fn run() {
                                         .await
                                         .unwrap_or_default()
                                         != lifecycle_generation
-                                        || !poll_mgr.is_current_aria2_gid_mapping(gid, &mapping)
+                                        || !poll_mgr.is_current_aria2_gid_mapping(gid, mapping)
                                         || !poll_mgr
                                             .is_aria2_control_epoch_current(&id, control_epoch)
                                             .await
@@ -26779,9 +26987,11 @@ pub fn run() {
                                         && poll_mgr.aria2_torrent_seeding_requested(&id).await
                                     {
                                         poll_mgr
-                                            .handle_aria2_event_under_terminal_lease(
-                                                &gid,
+                                            .handle_observed_aria2_event_under_terminal_lease(
+                                                gid,
+                                                mapping,
                                                 crate::queue::PendingOutcome::Seeding,
+                                                None,
                                             )
                                             .await;
                                     }
@@ -26814,32 +27024,70 @@ pub fn run() {
                                 }
                             }
 
-                            // A completion notification can be lost while the
-                            // WebSocket is reconnecting. Completed GIDs also
-                            // disappear from tellActive, so reconcile mapped
-                            // GIDs that were not present in this active list.
-                            // Paused and waiting downloads are intentionally
-                            // left alone; only terminal statuses are applied.
-                            for (gid, id) in poll_mgr.aria2_gid_mappings() {
-                                if seen_gids.contains(&gid) {
-                                    last_inactive_gid_poll.remove(&gid);
-                                    continue;
+                            // Poll inactive GIDs away from the active progress loop. A
+                            // stalled RPC must not cost one timeout per inactive download.
+                            let inactive_results = if inactive_status_poll.as_ref()
+                                .is_some_and(tokio::task::JoinHandle::is_finished)
+                            {
+                                inactive_status_poll.take().unwrap().await
+                                    .ok()
+                                    .filter(|(observed_port, _)| *observed_port == port)
+                                    .map(|(_, results)| results)
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            for gid in &seen_gids {
+                                last_inactive_gid_poll.remove(gid);
+                            }
+                            if inactive_status_poll.is_none() {
+                                let now = Instant::now();
+                                let mut candidates: Vec<_> = mappings.into_iter()
+                                    .filter(|(gid, _)| {
+                                        !seen_gids.contains(gid)
+                                            && last_inactive_gid_poll.get(gid).is_none_or(|last| {
+                                                now.duration_since(*last) >= INACTIVE_GID_POLL_INTERVAL
+                                            })
+                                    })
+                                    .collect();
+                                candidates.sort_unstable_by_key(|(gid, _)| last_inactive_gid_poll.get(gid).copied());
+                                candidates.truncate(INACTIVE_GID_POLL_BATCH_SIZE);
+                                for (gid, _) in &candidates {
+                                    last_inactive_gid_poll.insert(gid.clone(), now);
                                 }
-                                if last_inactive_gid_poll
-                                    .get(&gid)
-                                    .is_some_and(|last| last.elapsed() < INACTIVE_GID_POLL_INTERVAL)
+                                if !candidates.is_empty() {
+                                    let secret = poll_secret.clone();
+                                    inactive_status_poll = Some(tokio::spawn(async move {
+                                        let results = futures_util::stream::iter(candidates)
+                                            .map(|(gid, mapping)| {
+                                                let secret = &secret;
+                                                async move {
+                                                    let result = rpc_call(
+                                                        port,
+                                                        secret,
+                                                        "aria2.tellStatus",
+                                                        aria2_reconciliation_status_params(&gid),
+                                                    )
+                                                    .await;
+                                                    (gid, mapping, result)
+                                                }
+                                            })
+                                            .buffer_unordered(INACTIVE_GID_POLL_BATCH_SIZE)
+                                            .collect::<Vec<_>>()
+                                            .await;
+                                        (port, results)
+                                    }));
+                                }
+                            }
+                            for (gid, mapping, result) in inactive_results {
+                                if seen_gids.contains(&gid)
+                                    || !poll_mgr.is_current_aria2_gid_mapping(&gid, &mapping)
+                                    || !poll_mgr.is_aria2_control_epoch_current(&mapping.id, mapping.epoch).await
                                 {
                                     continue;
                                 }
-                                last_inactive_gid_poll.insert(gid.clone(), Instant::now());
-                                let status = match rpc_call(
-                                    poll_port.load(std::sync::atomic::Ordering::Relaxed),
-                                    &poll_secret,
-                                    "aria2.tellStatus",
-                                    aria2_reconciliation_status_params(&gid),
-                                )
-                                .await
-                                {
+                                let id = mapping.id.clone();
+                                let status = match result {
                                     Ok(status) => status,
                                     Err(error) => {
                                         log::debug!(
@@ -26860,53 +27108,42 @@ pub fn run() {
                                             && recovery_allowed
                                             && poll_mgr.has_active_permit(&id).await
                                         {
-                                            if let Some(mapping) = poll_mgr
-                                                .aria2_gid_mapping(&gid)
-                                                .filter(|mapping| mapping.id == id)
+                                            missing_gid_recovery_at
+                                                .insert(id.clone(), Instant::now());
+                                            log::warn!(
+                                                "aria2 poller reconciliation [{}]: mapped gid {} is missing; attempting payload recovery",
+                                                id,
+                                                gid
+                                            );
+                                            match poll_mgr
+                                                .refresh_aria2_connections(
+                                                    &id,
+                                                    &gid,
+                                                    mapping.epoch,
+                                                )
+                                                .await
                                             {
-                                                missing_gid_recovery_at
-                                                    .insert(id.clone(), Instant::now());
-                                                log::warn!(
-                                                    "aria2 poller reconciliation [{}]: mapped gid {} is missing; attempting payload recovery",
-                                                    id,
-                                                    gid
-                                                );
-                                                match poll_mgr
-                                                    .refresh_aria2_connections(
-                                                        &id,
-                                                        &gid,
-                                                        mapping.epoch,
-                                                    )
-                                                    .await
-                                                {
-                                                    Ok(()) => {
-                                                        missing_gid_recovery_at.remove(&id);
-                                                    }
-                                                    Err(recovery_error) => {
-                                                        log::warn!(
-                                                            "aria2 poller [stage=recovery operation=missing_gid id={} gid={} result=failed error_class={} error_code={}]",
-                                                            id,
-                                                            gid,
-                                                            crate::retry::network_error_class(
-                                                                &recovery_error,
-                                                            ),
-                                                            crate::retry::aria2_error_code(
-                                                                &recovery_error,
-                                                            )
-                                                            .unwrap_or_else(|| "none".to_string())
-                                                        );
-                                                    }
+                                                Ok(()) => {
+                                                    missing_gid_recovery_at.remove(&id);
+                                                }
+                                                Err(recovery_error) => {
+                                                    log::warn!(
+                                                        "aria2 poller [stage=recovery operation=missing_gid id={} gid={} result=failed error_class={} error_code={}]",
+                                                        id,
+                                                        gid,
+                                                        crate::retry::network_error_class(
+                                                            &recovery_error,
+                                                        ),
+                                                        crate::retry::aria2_error_code(
+                                                            &recovery_error,
+                                                        )
+                                                        .unwrap_or_else(|| "none".to_string())
+                                                    );
                                                 }
                                             }
                                         }
                                         continue;
                                     }
-                                };
-                                let Some(mapping) = poll_mgr
-                                    .aria2_gid_mapping(&gid)
-                                    .filter(|mapping| mapping.id == id)
-                                else {
-                                    continue;
                                 };
                                 let is_torrent = poll_mgr.aria2_is_torrent(&id).await;
                                 if is_torrent
@@ -27063,8 +27300,8 @@ pub fn run() {
                                             .unwrap_or_else(|| "none".to_string())
                                     );
                                     poll_mgr
-                                        .handle_aria2_event_with_progress_under_terminal_lease(
-                                            &gid, outcome, progress,
+                                        .handle_observed_aria2_event_under_terminal_lease(
+                                            &gid, &mapping, outcome, progress,
                                         )
                                         .await;
                                 }

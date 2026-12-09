@@ -158,7 +158,7 @@ pub fn normalize_aria2_disk_cache(value: Option<&str>) -> Result<String, String>
 
 pub fn normalize_torrent_file_allocation(value: Option<&str>) -> Result<String, String> {
     match value.map(str::trim).filter(|value| !value.is_empty()) {
-        None => Ok("trunc".to_string()),
+        None => Ok("none".to_string()),
         Some("prealloc") => Ok("prealloc".to_string()),
         Some("falloc") => Ok("falloc".to_string()),
         Some("trunc") => Ok("trunc".to_string()),
@@ -1629,22 +1629,23 @@ impl<R: tauri::Runtime> QueueManager<R> {
         if self.system_action_pending.load(Ordering::Acquire) {
             return Err("System action is already being performed".to_string());
         }
-        self.torrent_moves
-            .lock()
-            .expect("Torrent move lock poisoned")
-            .insert(id.to_string());
+        let mut moves = self.torrent_moves.lock().expect("Torrent move lock poisoned");
         self.torrent_move_cancellations
             .lock()
             .expect("Torrent move cancellation lock poisoned")
             .remove(id);
+        moves.insert(id.to_string());
         Ok(())
     }
 
     pub fn cancel_torrent_move(&self, id: &str) {
-        self.torrent_move_cancellations
-            .lock()
-            .expect("Torrent move cancellation lock poisoned")
-            .insert(id.to_string());
+        let moves = self.torrent_moves.lock().expect("Torrent move lock poisoned");
+        if moves.contains(id) {
+            self.torrent_move_cancellations
+                .lock()
+                .expect("Torrent move cancellation lock poisoned")
+                .insert(id.to_string());
+        }
     }
 
     pub fn torrent_move_cancelled(&self, id: &str) -> bool {
@@ -7163,6 +7164,10 @@ impl<R: tauri::Runtime> QueueManager<R> {
             .is_some_and(|payload_mapping| payload_mapping == &mapping)
     }
 
+    pub(crate) fn aria2_gid_mapping_snapshot(&self) -> HashMap<String, Aria2GidMapping> {
+        self.aria2_gids.read().unwrap().clone()
+    }
+
     pub fn aria2_gid_mappings(&self) -> Vec<(String, String)> {
         self.aria2_gids
             .read()
@@ -7431,10 +7436,11 @@ impl<R: tauri::Runtime> QueueManager<R> {
         gid: String,
         error: String,
         progress: Option<DownloadStateProgress>,
+        expected: Option<Aria2GidMapping>,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         let this = Arc::clone(self);
         Box::pin(async move {
-            this.handle_aria2_download_error_inner(&gid, error, progress)
+            this.handle_aria2_download_error_inner(&gid, error, progress, expected.as_ref())
                 .await;
         })
     }
@@ -7446,6 +7452,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
         &self,
         gid: &str,
         outcome: PendingAria2Outcome,
+        expected: Option<&Aria2GidMapping>,
     ) -> Option<(Aria2GidMapping, PendingAria2Outcome)> {
         let _gid_state = self.aria2_gid_state.lock().await;
         if self.is_aria2_gid_ignored_locked(gid).await {
@@ -7455,6 +7462,9 @@ impl<R: tauri::Runtime> QueueManager<R> {
             let gids = self.aria2_gids.read().unwrap();
             gids.get(gid).cloned()
         };
+        if let Some(expected) = expected {
+            return (mapping.as_ref() == Some(expected)).then(|| (expected.clone(), outcome));
+        }
         if let Some(mapping) = mapping {
             return Some((mapping, outcome));
         }
@@ -7470,6 +7480,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
         gid: &str,
         error: String,
         progress: Option<DownloadStateProgress>,
+        expected: Option<&Aria2GidMapping>,
     ) {
         let Some((mapping, pending)) = self
             .map_or_buffer_aria2_event(
@@ -7478,6 +7489,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
                     outcome: PendingOutcome::Error(error),
                     progress,
                 },
+                expected,
             )
             .await
         else {
@@ -7889,13 +7901,19 @@ impl<R: tauri::Runtime> QueueManager<R> {
         .await;
     }
 
-    pub(crate) async fn handle_aria2_event_under_terminal_lease(
+    pub(crate) async fn handle_observed_aria2_event_under_terminal_lease(
         self: &Arc<Self>,
         gid: &str,
+        mapping: &Aria2GidMapping,
         outcome: PendingOutcome,
+        progress: Option<DownloadStateProgress>,
     ) {
-        self.handle_aria2_pending_event_unfenced(gid, PendingAria2Outcome::new(outcome))
-            .await;
+        self.apply_observed_aria2_event(
+            gid,
+            PendingAria2Outcome { outcome, progress },
+            Some(mapping),
+        )
+        .await;
     }
 
     async fn handle_aria2_pending_event(
@@ -7922,9 +7940,18 @@ impl<R: tauri::Runtime> QueueManager<R> {
         gid: &str,
         pending: PendingAria2Outcome,
     ) {
+        self.apply_observed_aria2_event(gid, pending, None).await;
+    }
+
+    async fn apply_observed_aria2_event(
+        self: &Arc<Self>,
+        gid: &str,
+        pending: PendingAria2Outcome,
+        expected: Option<&Aria2GidMapping>,
+    ) {
         let PendingAria2Outcome { outcome, progress } = pending;
         if let PendingOutcome::Error(error) = outcome {
-            self.handle_aria2_download_error(gid.to_string(), error, progress)
+            self.handle_aria2_download_error(gid.to_string(), error, progress, expected.cloned())
                 .await;
             return;
         }
@@ -7932,6 +7959,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             .map_or_buffer_aria2_event(
                 gid,
                 PendingAria2Outcome { outcome, progress },
+                expected,
             )
             .await
         else {
@@ -13081,7 +13109,7 @@ mod tests {
         assert!(normalize_aria2_disk_cache(Some("1025M")).is_err());
         assert!(normalize_aria2_disk_cache(Some("16")).is_err());
 
-        assert_eq!(normalize_torrent_file_allocation(None).unwrap(), "trunc");
+        assert_eq!(normalize_torrent_file_allocation(None).unwrap(), "none");
         assert_eq!(normalize_torrent_file_allocation(Some(" none ")).unwrap(), "none");
         assert!(normalize_torrent_file_allocation(Some("truncate")).is_err());
     }
@@ -15041,6 +15069,35 @@ mod tests {
         assert!(new_mapping.owner_revision > old_mapping.owner_revision);
         assert!(!manager.is_current_aria2_gid_mapping("gid-old", &old_mapping));
         assert!(manager.is_current_aria2_gid_mapping("gid-new", &new_mapping));
+    }
+
+    #[tokio::test]
+    async fn a_polled_terminal_event_cannot_cross_gid_ownership() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = QueueManager::test_new(app.handle().clone(), 1, Arc::new(TestSpawner));
+        let id = "same-gid-new-epoch";
+        let gid = "0123456789abcdef";
+        manager.next_aria2_control_epoch(id).await;
+        manager.remember_gid(id.to_string(), gid.to_string()).await;
+        let observed = manager.aria2_gid_mapping(gid).unwrap();
+
+        let epoch = manager.next_aria2_control_epoch(id).await;
+        let revision = manager.current_aria2_owner_revision(id).await;
+        assert!(manager.rebind_aria2_gid_epoch(id, gid, epoch, revision).await);
+        assert!(manager.map_or_buffer_aria2_event(
+            gid,
+            PendingAria2Outcome::new(PendingOutcome::Complete),
+            Some(&observed),
+        ).await.is_none());
+
+        assert!(manager.map_or_buffer_aria2_event(
+            "missing-gid",
+            PendingAria2Outcome::new(PendingOutcome::Complete),
+            Some(&observed),
+        ).await.is_none());
+        assert!(!manager.pending_completion.lock().await.contains_key("missing-gid"));
     }
 
     #[tokio::test]

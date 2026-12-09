@@ -27,6 +27,14 @@ extra_cflags=()
 extra_ldflags=()
 platform_flags=()
 
+if command -v nproc >/dev/null 2>&1; then
+  jobs="$(nproc)"
+elif [[ "$host_os" == Darwin ]]; then
+  jobs="$(sysctl -n hw.ncpu)"
+else
+  jobs=4
+fi
+
 if [[ "$host_os" == Darwin ]]; then
   deps_prefix="${FIRELINK_MACOS_DEPS_PREFIX:-$(brew --prefix)}"
   deployment_target="$(/usr/bin/plutil -extract bundle.macOS.minimumSystemVersion raw \
@@ -56,22 +64,37 @@ if [[ "$host_os" == Darwin ]]; then
     --extra-libs="-lvorbis -lvorbisenc -logg -lopus -lmp3lame -lxml2 -lz -liconv"
   )
 elif [[ "$host_os" == Linux ]]; then
+  # AppImage repacking copies the verified engine bytes after linuxdeploy has
+  # finished. Link a small private XML build for DASH and keep shared FFmpeg
+  # dependencies limited to the baseline system ABI.
+  libxml2_source="${2:?Linux builds require the pinned libxml2 source root}"
+  libxml2_prefix="$source_root/firelink-libxml2"
+  (
+    cd "$libxml2_source"
+    ./configure --prefix="$libxml2_prefix" --enable-static --disable-shared \
+      --without-icu --without-zlib --without-python
+    make -j"$jobs"
+    make install
+  )
+
+  export PKG_CONFIG_PATH="$libxml2_prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
   static_lib_dir="$source_root/firelink-static-libs"
   mkdir -p "$static_lib_dir"
-  for lib_dir in /usr/lib/x86_64-linux-gnu /usr/lib; do
-    for name in libmp3lame.a libopus.a libvorbis.a libvorbisenc.a libogg.a; do
-      if [[ -f "$lib_dir/$name" ]]; then
-        ln -sf "$lib_dir/$name" "$static_lib_dir/"
-      fi
-    done
+  for name in libmp3lame.a libopus.a libvorbis.a libvorbisenc.a libogg.a libssl.a libcrypto.a libz.a; do
+    archive="$(${CC:-cc} -print-file-name="$name")"
+    if [[ ! -f "$archive" ]]; then
+      echo "Required static FFmpeg library not found: $name" >&2
+      exit 1
+    fi
+    ln -sf "$archive" "$static_lib_dir/$name"
   done
-  extra_ldflags+=("-L$static_lib_dir")
+  extra_ldflags+=("-L$libxml2_prefix/lib" "-L$static_lib_dir")
   platform_flags+=(
+    --pkg-config-flags="--static"
     --enable-version3
     --enable-zlib
     --enable-openssl
     --enable-libxml2
-    --extra-libs="-Wl,-Bstatic -lvorbis -lvorbisenc -logg -lopus -lmp3lame -Wl,-Bdynamic -lm"
   )
 else
   extra_ldflags+=("-static")
@@ -135,14 +158,6 @@ if ! "$source_root/configure" "${configure_args[@]}"; then
     tail -n 60 ffbuild/config.log >&2 || true
   fi
   exit 1
-fi
-
-if command -v nproc >/dev/null 2>&1; then
-  jobs="$(nproc)"
-elif [[ "$host_os" == Darwin ]]; then
-  jobs="$(sysctl -n hw.ncpu)"
-else
-  jobs=4
 fi
 
 make -j"$jobs" "ffmpeg${exe_suffix}"

@@ -194,6 +194,11 @@ const propertiesTabIcon = (tab: PropertiesTab) => {
   }
 };
 
+type PropertiesFileProgress = Omit<TorrentFileProgressSnapshot['files'][number], 'completedLength'> & {
+  completedLength: number | null;
+};
+type PropertiesFileSnapshot = { files: PropertiesFileProgress[] };
+
 const propertiesDiagnosticLifecycleKey = (snapshot: PropertiesSnapshot): string => [
   snapshot.id,
   snapshot.status,
@@ -229,7 +234,7 @@ export const PropertiesWindowApp = () => {
   const [notice, setNotice] = useState('');
   const [pendingAction, setPendingAction] = useState<PropertiesAction | null>(null);
   const [pendingTorrentCommand, setPendingTorrentCommand] = useState<'magnet' | 'export' | 'move' | 'cancel' | null>(null);
-  const [fileProgress, setFileProgress] = useState<TorrentFileProgressSnapshot | null>(null);
+  const [fileProgress, setFileProgress] = useState<PropertiesFileSnapshot | null>(null);
   const [peers, setPeers] = useState<TorrentPeerDiagnostics | null>(null);
   const [peerDetailsUnavailable, setPeerDetailsUnavailable] = useState(false);
   const [availability, setAvailability] = useState<TorrentAvailabilitySnapshot | null>(null);
@@ -312,6 +317,7 @@ export const PropertiesWindowApp = () => {
   detailsRef.current = details;
 
   const isTorrent = snapshot?.isTorrent === true;
+  const diagnosticLifecycleKey = snapshot ? propertiesDiagnosticLifecycleKey(snapshot) : '';
   const isSftp = Boolean(snapshot?.url.trim().toLowerCase().startsWith('sftp:'));
   const tabs = useMemo(() => getPropertiesTabs(isTorrent), [isTorrent]);
   const peerDiagnosticState = getPropertiesPeerDiagnosticState(peers, diagnosticsLoading, peerDiagnosticPhase);
@@ -506,14 +512,14 @@ export const PropertiesWindowApp = () => {
           setDiagnosticPhase(propertiesDiagnosticPhase(false, 'success'));
         }
       } else if (tab === 'files') {
-        const loadFileSelection = async (): Promise<TorrentFileProgressSnapshot> => {
+        const loadFileSelection = async (): Promise<PropertiesFileSnapshot> => {
           const selection = await invoke('get_torrent_file_selection', { id });
           return {
             files: selection.files.map(file => ({
               index: file.index,
               relativePath: file.relativePath,
               length: file.length,
-              completedLength: snapshotRef.current?.status === 'completed' && file.selected ? file.length : 0,
+              completedLength: currentStatusSnapshot === 'completed' && file.selected ? file.length : null,
               selected: file.selected,
             })),
           };
@@ -807,14 +813,13 @@ export const PropertiesWindowApp = () => {
         readyHeartbeatTimer = window.setInterval(() => {
           if (cancelled) return;
           void sendPropertiesReady(sessionId).catch(() => undefined);
+          void revealWindow();
         }, 2000);
         void sendPropertiesReady(sessionId).catch(() => undefined);
         // If the main bridge cannot produce a snapshot, expose the styled
         // loading shell so this window can still be moved or closed.
         revealFallbackTimer = window.setTimeout(() => {
-          void sendPropertiesReady(sessionId).catch(() => undefined).then(() => {
-            if (!cancelled) void revealWindow();
-          });
+          if (!cancelled) void revealWindow();
         }, 1500);
       } catch (error) {
         if (!cancelled) {
@@ -896,7 +901,7 @@ export const PropertiesWindowApp = () => {
       if (shouldPollDiagnostics) void refreshDiagnostics(activeTab, downloadId);
     }, 1000);
     return () => window.clearInterval(interval);
-  }, [activeTab, downloadId, isTorrent, refreshDiagnostics, snapshot?.status]);
+  }, [activeTab, diagnosticLifecycleKey, downloadId, isTorrent, refreshDiagnostics, snapshot?.status]);
 
   useEffect(() => {
     let disposed = false;
@@ -1535,7 +1540,9 @@ export const PropertiesWindowApp = () => {
 
         {activeTab === 'files' && isTorrent && <div className="space-y-3">
           <div className="flex flex-wrap gap-2"><button type="button" className="app-button px-3 text-xs" disabled={!fileSelectionEditingEnabled} onClick={() => { const all = fileProgress?.files.map(file => file.index) ?? []; setSelectedFiles(all); setDraftTab('files'); }}>{t($ => $.properties.torrentFileSelectionAll)}</button><button type="button" className="app-button px-3 text-xs" disabled={!fileSelectionEditingEnabled} onClick={() => { setSelectedFiles([]); setDraftTab('files'); }}>{t($ => $.properties.torrentFileSelectionClear)}</button><button type="button" className="app-button px-3 text-xs" aria-busy={diagnosticsLoading || diagnosticsRefreshing} onClick={() => downloadId && void refreshDiagnostics('files', downloadId, true)}><RefreshCw size={14} className={diagnosticsLoading || diagnosticsRefreshing ? 'animate-spin motion-reduce:animate-none' : undefined} />{t($ => $.properties.torrentFileProgressRefresh)}</button></div>
-          <div className="overflow-auto rounded-lg border border-border-modal"><table className="w-full min-w-[640px] text-xs" dir="ltr"><thead className="sticky top-0 bg-sidebar-bg text-left text-text-muted"><tr><th className="p-2">{t($ => $.properties.torrentFileProgressSelected)}</th><th className="p-2">#</th><th className="p-2">{t($ => $.properties.torrentFileProgressPath)}</th><th className="p-2">{t($ => $.properties.size)}</th><th className="p-2">{t($ => $.properties.torrentFileProgressCompleted)}</th></tr></thead><tbody>{fileProgress?.files.map(file => { const checked = selectedFileSet === null ? file.selected : selectedFileSet.has(file.index); return <tr key={file.index} className="border-t border-border-modal/60"><td className="p-2"><input type="checkbox" checked={checked} disabled={!fileSelectionEditingEnabled} onChange={() => { const current = selectedFiles ?? fileProgress.files.filter(candidate => candidate.selected).map(candidate => candidate.index); const next = checked ? current.filter(index => index !== file.index) : [...current, file.index]; setSelectedFiles(next); setDraftTab('files'); }} aria-label={`${file.index} ${file.relativePath}`} /></td><td className="p-2">{file.index}</td><td className="max-w-[420px] p-2" dir="auto" title={file.relativePath}><div className="flex items-center gap-1.5 min-w-0"><span className="truncate flex-1 min-w-0">{file.relativePath}</span><button type="button" className="app-icon-button shrink-0 opacity-70 hover:opacity-100 focus-visible:opacity-100" aria-label={t($ => $.downloadTable.copyFilePath)} title={t($ => $.downloadTable.copyFilePath)} onClick={event => { event.preventDefault(); event.stopPropagation(); void copyTorrentFilePath(file.relativePath, writeClipboardText).then(() => setNotice(t($ => $.logs.copied))).catch(() => setErrorMessage(t($ => $.downloadTable.copyPathFailed))); }}><Copy size={12} aria-hidden="true" /></button></div></td><td className="p-2">{formatDownloadBytes(file.length)}</td><td className="properties-data-value p-2">{formatDownloadBytes(file.completedLength)} ({file.length ? Math.round(file.completedLength / file.length * 100) : 0}%)</td></tr>; })}</tbody></table></div>
+          <div className="overflow-auto rounded-lg border border-border-modal"><table className="w-full min-w-[640px] text-xs" dir="ltr"><thead className="sticky top-0 bg-sidebar-bg text-left text-text-muted"><tr><th className="p-2">{t($ => $.properties.torrentFileProgressSelected)}</th><th className="p-2">#</th><th className="p-2">{t($ => $.properties.torrentFileProgressPath)}</th><th className="p-2">{t($ => $.properties.size)}</th><th className="p-2">{t($ => $.properties.torrentFileProgressCompleted)}</th></tr></thead><tbody>{fileProgress?.files.map(file => { const checked = selectedFileSet === null ? file.selected : selectedFileSet.has(file.index); return <tr key={file.index} className="border-t border-border-modal/60"><td className="p-2"><input type="checkbox" checked={checked} disabled={!fileSelectionEditingEnabled} onChange={() => { const current = selectedFiles ?? fileProgress.files.filter(candidate => candidate.selected).map(candidate => candidate.index); const next = checked ? current.filter(index => index !== file.index) : [...current, file.index]; setSelectedFiles(next); setDraftTab('files'); }} aria-label={`${file.index} ${file.relativePath}`} /></td><td className="p-2">{file.index}</td><td className="max-w-[420px] p-2" dir="auto" title={file.relativePath}><div className="flex items-center gap-1.5 min-w-0"><span className="truncate flex-1 min-w-0">{file.relativePath}</span><button type="button" className="app-icon-button shrink-0 opacity-70 hover:opacity-100 focus-visible:opacity-100" aria-label={t($ => $.downloadTable.copyFilePath)} title={t($ => $.downloadTable.copyFilePath)} onClick={event => { event.preventDefault(); event.stopPropagation(); void copyTorrentFilePath(file.relativePath, writeClipboardText).then(() => setNotice(t($ => $.logs.copied))).catch(() => setErrorMessage(t($ => $.downloadTable.copyPathFailed))); }}><Copy size={12} aria-hidden="true" /></button></div></td><td className="p-2">{formatDownloadBytes(file.length)}</td><td className="properties-data-value p-2">{file.completedLength === null
+            ? '—'
+            : `${formatDownloadBytes(file.completedLength)} (${file.length ? Math.round(file.completedLength / file.length * 100) : 0}%)`}</td></tr>; })}</tbody></table></div>
           {diagnosticPhase === 'initial' && diagnosticsLoading && !fileProgress && <p className="text-xs text-text-muted">{t($ => $.properties.torrentFileProgressLoading)}</p>}
           {diagnosticPhase === 'unavailable' && !fileProgress && !diagnosticError && <p className="text-xs text-text-muted">{t($ => $.properties.torrentFileProgressUnavailable)}</p>}
           {diagnosticError && <p className="text-xs text-red-400" role="alert">{diagnosticError}</p>}

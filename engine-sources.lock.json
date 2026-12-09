@@ -49,7 +49,12 @@
         "version": "9.1",
         "url": "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz",
         "sha256": "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433",
-        "buildFromSource": true
+        "buildFromSource": true,
+        "libxml2": {
+          "version": "2.15.4",
+          "url": "https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz",
+          "sha256": "98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821"
+        }
       },
       "aria2c": {
         "version": "1.37.0-firelink-native-dns-v1",

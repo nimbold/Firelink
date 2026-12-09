@@ -33,7 +33,7 @@ The app bundles its download and media engines, so you can start downloading aft
 
 - **Segmented downloads** — HTTP/HTTPS acceleration with dynamic segment stealing, retries, speed limits, and live connection controls.
 - **Multi-mirror downloads** — Split segments across active sources, probe mirrors before starting, and edit mirrors in Properties.
-- **Media and playlists** — Bundled yt-dlp, FFmpeg, and Deno for direct manifests, browser-discovered streams, and custom browser cookie profiles.
+- **Media and playlists** — Bundled yt-dlp, FFmpeg, and QuickJS-ng for direct manifests, browser-discovered streams, and custom browser cookie profiles.
 - **BitTorrent** — `.torrent` files, magnet links, and browser handoffs with file selection, web seeds, and seeding controls.
 
 ### Organization & workflow
@@ -59,7 +59,7 @@ Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extensio
 Current stack and engine baseline:
 
 - **Desktop**: Tauri 2.13, Rust, React 19, TypeScript, Zustand, and SQLite.
-- **Bundled engines**: `aria2 1.37.0` (Firelink native-async DNS and network target policy patch set), `yt-dlp 2026.12.06`, `Deno 2.9.8`, and `FFmpeg 9.1`.
+- **Bundled engines**: `aria2 1.37.0` (Firelink native-async DNS and network target policy patch set), `yt-dlp 2026.12.06`, `QuickJS-ng 0.18.0`, and `FFmpeg 9.1`.
 - **Platforms & CI**: Maintained for macOS Apple silicon, Windows 10 22H2+ x64, and Linux x64, with frontend checks on Node 22, 24, and 26.
 
 See the [changelog](CHANGELOG.md) for release history.
@@ -77,7 +77,7 @@ Download the [latest Firelink release](https://github.com/nimbold/Firelink/relea
 | Windows x64 portable | `.zip` | Windows 10 22H2 or newer. Extract to a writable folder and launch `firelink.exe`. |
 | Linux x64 | `.deb`, `.rpm`, or `.AppImage` | The current AppImage requires host glibc 2.35 or newer. |
 
-All packages include aria2, yt-dlp, FFmpeg, Deno, and SQLite support. No separate engine installation is required.
+All packages include aria2, yt-dlp, FFmpeg, QuickJS-ng, and SQLite support. No separate engine installation is required.
 
 In-app updates are supported for macOS `.app` (in writable locations such as `Applications`), Windows NSIS installs, Windows portable ZIP installs (manifest-scoped in-place swap keeping `data/` intact), and Linux AppImage builds using Ed25519-verified GitHub Release payloads. Linux `.deb`/`.rpm`, read-only portable folders, and read-only/translocated macOS launches download verified packages in the background and open your installer or folder cleanly.
 
@@ -197,7 +197,7 @@ Bundled engines:
 - [aria2](https://aria2.github.io/)
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp)
 - [FFmpeg](https://ffmpeg.org/)
-- [Deno](https://deno.com/)
+- [QuickJS-ng](https://github.com/quickjs-ng/quickjs)
 
 Font licenses, engine versions, source references, and third-party notices are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 

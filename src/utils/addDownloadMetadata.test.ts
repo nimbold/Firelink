@@ -33,6 +33,7 @@ import {
   type AddDownloadDraftRow
 } from './addDownloadMetadata';
 import i18n, { changeAppLocale } from '../i18n';
+import { extractMagnetInfoHash } from './url';
 
 const row = (
   overrides: Partial<AddDownloadDraftRow> = {}
@@ -48,6 +49,18 @@ const row = (
 });
 
 describe('add download metadata workflow', () => {
+  it('uses one canonical v1 hash for duplicate detection on hybrid magnets', () => {
+    const hex = '00'.repeat(20);
+    const base32 = 'A'.repeat(32);
+    const magnet = `magnet:?xt=urn:btih:${base32}&xt=urn:btmh:1220${'01'.repeat(32)}`;
+    expect(extractMagnetInfoHash(magnet)).toBe(hex);
+    expect(extractMagnetInfoHash(`${magnet}&xt=urn:btih:${hex}`)).toBe(hex);
+    expect(extractMagnetInfoHash(`${magnet}&xt=urn:btih:${'11'.repeat(20)}`)).toBeUndefined();
+    expect(extractMagnetInfoHash(`${magnet}&xt=urn:btih:invalid`)).toBeUndefined();
+    expect(extractMagnetInfoHash(`${magnet}#`)).toBeUndefined();
+    expect(extractMagnetInfoHash(magnet.replace('magnet:', 'magnet:unexpected'))).toBeUndefined();
+  });
+
   it('classifies invalid browser profile folders for translated metadata feedback', () => {
     expect(classifyMediaMetadataError(
       'MEDIA_COOKIE_PROFILE_INVALID: browser profile folder is missing or inaccessible'

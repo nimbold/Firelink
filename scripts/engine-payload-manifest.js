@@ -36,6 +36,9 @@ export function buildPayloadProvenance(targetSources) {
               : {}),
           }
           : {}),
+        ...(name === 'ffmpeg' && source.libxml2
+          ? { libxml2: source.libxml2 }
+          : {}),
         ...(name === 'aria2c' && source.firelinkRouteContract
           ? { firelinkRouteContract: source.firelinkRouteContract }
           : {}),

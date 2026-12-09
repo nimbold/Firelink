@@ -28,6 +28,11 @@ const SOURCES = {
     url: 'https://example.invalid/ffmpeg.tar.xz',
     sha256: 'c'.repeat(64),
     buildFromSource: true,
+    libxml2: {
+      version: '2.15.4',
+      url: 'https://example.invalid/libxml2.tar.xz',
+      sha256: '1'.repeat(64),
+    },
   },
   aria2c: {
     version: '1.37.0-firelink-native-dns-v1',
@@ -64,6 +69,17 @@ test('payload manifest validation binds files and source provenance', () => {
   try {
     assert.deepEqual(readAndValidatePayloadManifest(root, SOURCES, TARGET), manifest);
     assert.doesNotThrow(() => assertPayloadManifestProvenance(manifest, SOURCES, TARGET));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Linux FFmpeg provenance includes the pinned XML parser source', () => {
+  const { root, manifest } = createPayload();
+  try {
+    const updated = structuredClone(SOURCES);
+    updated.ffmpeg.libxml2.sha256 = '2'.repeat(64);
+    assert.throws(() => assertPayloadManifestProvenance(manifest, updated, TARGET), /provenance mismatch/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

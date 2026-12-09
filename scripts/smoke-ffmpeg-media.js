@@ -12,9 +12,15 @@ import { resolveTargetTriple } from './engine-workspace.js';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const target = resolveTargetTriple();
 const suffix = target.includes('windows') ? '.exe' : '';
-const engineRoot = process.env.FIRELINK_ENGINE_OUTPUT_ROOT
-  ? path.join(path.resolve(process.env.FIRELINK_ENGINE_OUTPUT_ROOT), target)
-  : path.join(repoRoot, 'src-tauri', 'binaries');
+const rootArgument = process.argv.indexOf('--root');
+if (rootArgument !== -1 && !process.argv[rootArgument + 1]) {
+  throw new Error('Pass an engine directory after --root.');
+}
+const engineRoot = rootArgument !== -1
+  ? path.resolve(process.argv[rootArgument + 1])
+  : process.env.FIRELINK_ENGINE_OUTPUT_ROOT
+    ? path.join(path.resolve(process.env.FIRELINK_ENGINE_OUTPUT_ROOT), target)
+    : path.join(repoRoot, 'src-tauri', 'binaries');
 const ffmpegPath = path.join(engineRoot, `ffmpeg-${target}${suffix}`);
 const ytdlpPath = path.join(engineRoot, `yt-dlp-${target}${suffix}`);
 const quickjsPath = path.join(engineRoot, `quickjs-${target}${suffix}`);
@@ -23,7 +29,7 @@ if (!fs.existsSync(ffmpegPath)) {
   throw new Error(`The staged FFmpeg binary does not exist for ${target}.`);
 }
 
-const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'firelink-ffmpeg-smoke-'));
+const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'firelink-ffmpeg-100%-smoke-'));
 const run = (label, args) => {
   try {
     execFileSync(ffmpegPath, [
@@ -201,12 +207,18 @@ const assertPackagedAudioConversion = (input, format, output, codec, postprocess
     '--ffmpeg-location', ffmpegPath,
     '--no-js-runtimes', '--js-runtimes', `quickjs:${quickjsPath}`,
     '-x', '--audio-format', format, ...postprocessorArgs,
-    '-o', `${format}.%(ext)s`,
+    '--no-simulate', '--print', 'after_move:__FIRELINK_OUTPUT__%(filepath)j',
+    '-o', path.join(workspace.replaceAll('%', '%%'), `${format} 100%%.%(ext)s`),
     pathToFileURL(path.join(workspace, input)).href,
   ], { cwd: workspace, encoding: 'utf8', timeout: 30_000, windowsHide: true });
   const diagnostic = [result.stdout, result.stderr].filter(Boolean).join('\n');
   if (result.status !== 0 || !/JS runtimes: quickjs-ng-\d/.test(diagnostic)) {
     throw new Error(`Packaged yt-dlp ${format} conversion or QuickJS discovery failed:\n${diagnostic || result.error}`);
+  }
+  const outputMarker = '__FIRELINK_OUTPUT__';
+  const reported = result.stdout.split(/\r?\n/).find(line => line.startsWith(outputMarker));
+  if (!reported || path.resolve(JSON.parse(reported.slice(outputMarker.length))) !== path.join(workspace, output)) {
+    throw new Error(`yt-dlp ${format} did not report the expected output path:\n${diagnostic}`);
   }
   assertNonEmpty(`yt-dlp ${format} conversion`, output);
   assertAudioCodec(output, codec);
@@ -271,8 +283,13 @@ try {
     vorbisAudio,
   ]);
   assertNonEmpty('Vorbis encoding', vorbisAudio);
-  assertPackagedAudioConversion(vorbisAudio, 'mp3', 'mp3.mp3', 'mp3');
-  assertPackagedAudioConversion(audioOnly, 'alac', 'alac.m4a', 'alac', [
+  assertPackagedAudioConversion(vorbisAudio, 'mp3', 'mp3 100%.mp3', 'mp3');
+  assertPackagedAudioConversion(vorbisAudio, 'aac', 'aac 100%.m4a', 'aac');
+  assertPackagedAudioConversion(vorbisAudio, 'flac', 'flac 100%.flac', 'flac');
+  assertPackagedAudioConversion(vorbisAudio, 'opus', 'opus 100%.opus', 'opus');
+  assertPackagedAudioConversion(vorbisAudio, 'wav', 'wav 100%.wav', 'pcm_s16le');
+  assertPackagedAudioConversion(audioOnly, 'vorbis', 'vorbis 100%.ogg', 'vorbis');
+  assertPackagedAudioConversion(audioOnly, 'alac', 'alac 100%.m4a', 'alac', [
     '--postprocessor-args', 'ExtractAudio+ffmpeg_o:-c:a alac',
   ]);
   run('Vorbis remux', [
