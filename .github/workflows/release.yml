@@ -25,7 +25,7 @@ jobs:
           - label: macOS-arm64
             os: xcode-27
             target: aarch64-apple-darwin
-            bundles: app,dmg
+            bundles: app
             artifact: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           - label: Windows-x64
             os: windows-latest
@@ -303,6 +303,14 @@ jobs:
         run: node scripts/repack-linux-appimage-engines.js --target ${{ matrix.target }} --appimagetool "$RUNNER_TEMP/appimagetool" --runtime-file "$RUNNER_TEMP/appimage-runtime"
         env:
           APPIMAGETOOL_RUNTIME_FILE: ${{ runner.temp }}/appimage-runtime
+      - name: Build macOS disk image from signed app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLES="src-tauri/target/${{ matrix.target }}/release/bundle"
+          VERSION="$(node -p "require('./package.json').version")"
+          bash scripts/build-macos-dmg.sh "$BUNDLES/macos/Firelink.app" "$BUNDLES/dmg/Firelink_${VERSION}_aarch64.dmg"
       - name: Verify macOS packaged engines and launch
         if: runner.os == 'macOS'
         run: |
