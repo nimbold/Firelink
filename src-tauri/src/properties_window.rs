@@ -535,9 +535,10 @@ pub fn properties_window_reveal(
             return Err("Properties window session is no longer current".to_string());
         }
     }
-    registry.mark_ready(caller.label())?;
     caller.show().map_err(|error| error.to_string())?;
-    caller.set_focus().map_err(|error| error.to_string())
+    registry.mark_ready(caller.label())?;
+    let _ = caller.set_focus();
+    Ok(())
 }
 
 #[tauri::command]

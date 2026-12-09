@@ -64,8 +64,7 @@ async function compare() {
     const testPatch = path.join(work, 'comparison-tests.patch');
     fs.copyFileSync(path.join(repo, pins.testPatch.path), testPatch);
     if (sha256(testPatch) !== pins.testPatch.sha256) throw new Error('Aria2 comparison test patch checksum mismatch');
-    const buildScript = path.join(work, 'build.sh');
-    fs.copyFileSync(script('aria2/build.sh'), buildScript);
+    const buildScript = script('aria2/build.sh');
     const archive = path.join(work, 'source.tar');
     await downloadEngineArchive({ name: `Aria2 ${base}`, url: source.url, archive, expectedSha256: source.sha256 });
     const extraction = path.join(work, 'source');

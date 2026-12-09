@@ -3,6 +3,7 @@ set -euo pipefail
 
 # Build a minimal static FFmpeg binary for Firelink (remuxing, HLS/DASH, and audio extraction).
 source_root="$1"
+script_dir="$(cd "$(dirname "$0")" && pwd)"
 host_os="$(uname -s)"
 exe_suffix=""
 
@@ -27,29 +28,32 @@ extra_ldflags=()
 platform_flags=()
 
 if [[ "$host_os" == Darwin ]]; then
-  brew_prefix="$(brew --prefix)"
+  deps_prefix="${FIRELINK_MACOS_DEPS_PREFIX:-$(brew --prefix)}"
+  deployment_target="$(/usr/bin/plutil -extract bundle.macOS.minimumSystemVersion raw \
+    "$script_dir/../../src-tauri/tauri.macos.conf.json")"
+  export MACOSX_DEPLOYMENT_TARGET="$deployment_target"
   sdk_path="$(xcrun --show-sdk-path)"
   static_lib_dir="$source_root/firelink-static-libs"
   mkdir -p "$static_lib_dir"
-  for pkg in lame mpg123 opus libvorbis libogg; do
-    if [[ -d "$brew_prefix/opt/$pkg/lib" ]]; then
-      for archive in "$brew_prefix/opt/$pkg/lib/"*.a; do
-        [[ -e "$archive" ]] && ln -sf "$archive" "$static_lib_dir/"
-      done
-    fi
-    if [[ -d "$brew_prefix/opt/$pkg/include" ]]; then
-      extra_cflags+=("-I$brew_prefix/opt/$pkg/include")
-    fi
+  for pkg in lame opus libvorbis libogg; do
+    pkg_prefix="$deps_prefix"
+    [[ -d "$deps_prefix/opt/$pkg" ]] && pkg_prefix="$deps_prefix/opt/$pkg"
+    for archive in "$pkg_prefix/lib/"*.a; do
+      if [[ -f "$archive" ]]; then
+        ln -sf "$archive" "$static_lib_dir/"
+      fi
+    done
+    extra_cflags+=("-I$pkg_prefix/include")
+    export PKG_CONFIG_PATH="$pkg_prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
   done
   extra_cflags+=("-I$sdk_path/usr/include/libxml2")
-  extra_ldflags+=("-L$static_lib_dir" "-Wl,-search_paths_first" "-lxml2")
-  export PKG_CONFIG_PATH="$brew_prefix/opt/opus/lib/pkgconfig:$brew_prefix/opt/libvorbis/lib/pkgconfig:$brew_prefix/opt/libogg/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+  extra_ldflags+=("-L$static_lib_dir" "-Wl,-search_paths_first" "-Wl,-fatal_warnings")
   platform_flags+=(
     --enable-zlib
     --enable-iconv
     --enable-securetransport
     --enable-libxml2
-    --extra-libs="-lvorbis -lvorbisenc -logg -lopus -lmp3lame -lmpg123 -lxml2 -lz -liconv"
+    --extra-libs="-lvorbis -lvorbisenc -logg -lopus -lmp3lame -lxml2 -lz -liconv"
   )
 elif [[ "$host_os" == Linux ]]; then
   static_lib_dir="$source_root/firelink-static-libs"
@@ -71,14 +75,13 @@ elif [[ "$host_os" == Linux ]]; then
   )
 else
   extra_ldflags+=("-static")
-  mpg123_libs="$(pkg-config --static --libs libmpg123 2>/dev/null || printf '%s' '-lmpg123 -lshlwapi')"
   platform_flags+=(
     --pkg-config-flags="--static"
     --enable-zlib
     --enable-iconv
     --enable-schannel
     --enable-libxml2
-    --extra-libs="$mpg123_libs -lshlwapi -liconv -lws2_32 -lbcrypt -lsecur32 -lcrypt32 -lncrypt"
+    --extra-libs="-liconv -lws2_32 -lbcrypt -lsecur32 -lcrypt32 -lncrypt"
   )
 fi
 

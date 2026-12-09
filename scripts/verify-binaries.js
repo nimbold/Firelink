@@ -16,7 +16,7 @@ import {
   assertAria2RouteSource,
 } from './aria2-route-contract.js';
 import { readAndValidatePayloadManifest } from './engine-payload-manifest.js';
-import { sha256, treeDigest } from './engine-payload-integrity.js';
+import { collectRegularFiles, sha256, treeDigest } from './engine-payload-integrity.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -357,8 +357,47 @@ for (const eng of requiredEngines) {
 }
 
 // ───── Check 4 & 5: otool -L linkage (macOS only) ─────
-if (isMacOS) {
-  console.log('\n─── 4 & 5. otool -L linkage check ───');
+if (isMacOS && os.platform() === 'darwin') {
+  console.log('\n─── 4 & 5. macOS deployment target and linkage ───');
+  try {
+    const config = JSON.parse(fs.readFileSync(path.join(repoRoot, 'src-tauri/tauri.macos.conf.json'), 'utf8'));
+    const minimum = config.bundle.macOS.minimumSystemVersion;
+    if (!/^\d+\.\d+(?:\.\d+)?$/.test(minimum)) {
+      throw new Error('Tauri has no explicit macOS deployment target');
+    }
+    const versionParts = version => version.split('.').map(Number);
+    const [major, minor, patch = 0] = versionParts(minimum);
+    const arch = targetTriple.startsWith('aarch64') ? 'arm64' : 'x86_64';
+    const binaries = collectRegularFiles(binariesDir).filter(file => {
+      const header = Buffer.alloc(4);
+      const fd = fs.openSync(file, 'r');
+      try {
+        return fs.readSync(fd, header) === header.length
+          && ['cffaedfe', 'cafebabe', 'cafebabf'].includes(header.toString('hex'))
+          && !file.endsWith('.class');
+      } finally {
+        fs.closeSync(fd);
+      }
+    });
+    for (const binary of binaries) {
+      const output = execFileSync('vtool', ['-arch', arch, '-show-build', binary], {
+        encoding: 'utf8',
+        timeout: 5000,
+      });
+      const minVersion = output.match(/^\s+(?:minos|version) (\d+(?:\.\d+){1,2})$/m)?.[1];
+      const [candidateMajor, candidateMinor, candidatePatch = 0] = minVersion
+        ? versionParts(minVersion)
+        : [Infinity, 0];
+      if (candidateMajor > major || (candidateMajor === major && (
+        candidateMinor > minor || (candidateMinor === minor && candidatePatch > patch)
+      ))) {
+        fail(`${path.relative(binariesDir, binary)} requires macOS ${minVersion ?? 'unknown'}, package targets ${minimum}`);
+      }
+    }
+    if (exitCode === 0) ok(`${binaries.length} Mach-O files target macOS ${minimum} or earlier`);
+  } catch (error) {
+    fail(`Unable to verify macOS deployment targets: ${error.message}`);
+  }
   for (const eng of requiredEngines) {
     const p = binPath(eng);
     try {

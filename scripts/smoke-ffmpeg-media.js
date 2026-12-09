@@ -3,10 +3,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import { createServer } from 'node:http';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveTargetTriple } from './engine-workspace.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -16,6 +16,8 @@ const engineRoot = process.env.FIRELINK_ENGINE_OUTPUT_ROOT
   ? path.join(path.resolve(process.env.FIRELINK_ENGINE_OUTPUT_ROOT), target)
   : path.join(repoRoot, 'src-tauri', 'binaries');
 const ffmpegPath = path.join(engineRoot, `ffmpeg-${target}${suffix}`);
+const ytdlpPath = path.join(engineRoot, `yt-dlp-${target}${suffix}`);
+const quickjsPath = path.join(engineRoot, `quickjs-${target}${suffix}`);
 
 if (!fs.existsSync(ffmpegPath)) {
   throw new Error(`The staged FFmpeg binary does not exist for ${target}.`);
@@ -184,6 +186,32 @@ const assertNonEmpty = (label, filePath) => {
   if (size === 0) throw new Error(`${label} produced an empty output.`);
 };
 
+const assertAudioCodec = (file, codec) => {
+  const probe = spawnSync(ffmpegPath, [
+    '-hide_banner', '-nostdin', '-i', file, '-map', '0:a:0', '-f', 'null', '-',
+  ], { cwd: workspace, encoding: 'utf8', timeout: 30_000, windowsHide: true });
+  if (probe.status !== 0 || !new RegExp(`Audio: ${codec}(?:[ ,(]|$)`, 'm').test(probe.stderr)) {
+    throw new Error(`Expected ${codec} audio in ${file}:\n${probe.stderr || probe.error || probe.status}`);
+  }
+};
+
+const assertPackagedAudioConversion = (input, format, output, codec, postprocessorArgs = []) => {
+  const result = spawnSync(ytdlpPath, [
+    '--ignore-config', '--verbose', '--no-progress', '--enable-file-urls',
+    '--ffmpeg-location', ffmpegPath,
+    '--no-js-runtimes', '--js-runtimes', `quickjs:${quickjsPath}`,
+    '-x', '--audio-format', format, ...postprocessorArgs,
+    '-o', `${format}.%(ext)s`,
+    pathToFileURL(path.join(workspace, input)).href,
+  ], { cwd: workspace, encoding: 'utf8', timeout: 30_000, windowsHide: true });
+  const diagnostic = [result.stdout, result.stderr].filter(Boolean).join('\n');
+  if (result.status !== 0 || !/JS runtimes: quickjs-ng-\d/.test(diagnostic)) {
+    throw new Error(`Packaged yt-dlp ${format} conversion or QuickJS discovery failed:\n${diagnostic || result.error}`);
+  }
+  assertNonEmpty(`yt-dlp ${format} conversion`, output);
+  assertAudioCodec(output, codec);
+};
+
 try {
   const source = 'source.mp4';
   const videoOnly = 'video-only.mp4';
@@ -243,6 +271,10 @@ try {
     vorbisAudio,
   ]);
   assertNonEmpty('Vorbis encoding', vorbisAudio);
+  assertPackagedAudioConversion(vorbisAudio, 'mp3', 'mp3.mp3', 'mp3');
+  assertPackagedAudioConversion(audioOnly, 'alac', 'alac.m4a', 'alac', [
+    '--postprocessor-args', 'ExtractAudio+ffmpeg_o:-c:a alac',
+  ]);
   run('Vorbis remux', [
     '-i', videoOnly,
     '-i', vorbisAudio,
@@ -345,7 +377,7 @@ try {
   assertNonEmpty('DASH input remux', dashRemux);
   assertDecodesAudioAndVideo('DASH remux', dashRemux);
 
-  console.log(`FFmpeg media smoke passed for ${target} (Vorbis encode/remux, split/merge, HLS byte ranges, HLS, and DASH).`);
+  console.log(`Media smoke passed for ${target} (QuickJS discovery, yt-dlp audio conversion, split/merge, HLS byte ranges, and DASH).`);
 } finally {
   fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

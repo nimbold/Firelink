@@ -391,27 +391,11 @@ export const PropertiesWindowApp = () => {
   }, [currentWindow]);
 
   const revealWindow = useCallback(async () => {
-    // The native reveal command is session-bound. Before the first snapshot,
-    // the child has not completed its ready handshake yet, so revealing here
-    // would produce a false startup error and leave stale error copy in the
-    // footer. The snapshot path calls reveal again after registration.
-    if (latestSnapshotRevisionRef.current === 0) return;
-    if (hasRevealedWindowRef.current) {
-      if (latestSnapshotRevisionRef.current > 0 && readyRetryTimerRef.current !== undefined) {
-        window.clearInterval(readyRetryTimerRef.current);
-        readyRetryTimerRef.current = undefined;
-      }
-      return;
-    }
-    if (revealInFlightRef.current) return;
+    if (hasRevealedWindowRef.current || revealInFlightRef.current) return;
     revealInFlightRef.current = true;
     try {
       await invoke('properties_window_reveal', { sessionId });
       hasRevealedWindowRef.current = true;
-      if (latestSnapshotRevisionRef.current > 0 && readyRetryTimerRef.current !== undefined) {
-        window.clearInterval(readyRetryTimerRef.current);
-        readyRetryTimerRef.current = undefined;
-      }
     } catch (error) {
       setErrorMessage(errorText(error));
     } finally {
@@ -522,38 +506,24 @@ export const PropertiesWindowApp = () => {
           setDiagnosticPhase(propertiesDiagnosticPhase(false, 'success'));
         }
       } else if (tab === 'files') {
-        const currentStatus = snapshotRef.current?.status ?? '';
-        let nextProgress: TorrentFileProgressSnapshot;
-        if (isTorrentDiagnosticsStatus(currentStatus)) {
-          try {
-            nextProgress = await invoke('get_torrent_file_progress', { id });
-          } catch (progressError) {
-            if (!isExpectedPropertiesDiagnosticUnavailable(progressError)) {
-              throw progressError;
-            }
-            const selection = await invoke('get_torrent_file_selection', { id });
-            nextProgress = {
-              files: selection.files.map(file => ({
-                index: file.index,
-                relativePath: file.relativePath,
-                length: file.length,
-                completedLength: currentStatus === 'completed' && file.selected ? file.length : 0,
-                selected: file.selected,
-              })),
-            };
-          }
-        } else {
+        const loadFileSelection = async (): Promise<TorrentFileProgressSnapshot> => {
           const selection = await invoke('get_torrent_file_selection', { id });
-          nextProgress = {
+          return {
             files: selection.files.map(file => ({
               index: file.index,
               relativePath: file.relativePath,
               length: file.length,
-              completedLength: currentStatus === 'completed' && file.selected ? file.length : 0,
+              completedLength: snapshotRef.current?.status === 'completed' && file.selected ? file.length : 0,
               selected: file.selected,
             })),
           };
-        }
+        };
+        const nextProgress = isTorrentDiagnosticsStatus(snapshotRef.current?.status ?? '')
+          ? await invoke('get_torrent_file_progress', { id }).catch(error => {
+              if (!isExpectedPropertiesDiagnosticUnavailable(error)) throw error;
+              return loadFileSelection();
+            })
+          : await loadFileSelection();
         if (isCurrent()) {
           setFileProgress(nextProgress);
           setDiagnosticPhase(propertiesDiagnosticPhase(false, 'success'));
@@ -645,6 +615,7 @@ export const PropertiesWindowApp = () => {
   useEffect(() => {
     let cancelled = false;
     let readyHeartbeatTimer: number | undefined;
+    let revealFallbackTimer: number | undefined;
     let unlistenSnapshot: UnlistenFn | undefined;
     let unlistenResult: UnlistenFn | undefined;
     let unlistenRemoved: UnlistenFn | undefined;
@@ -822,8 +793,12 @@ export const PropertiesWindowApp = () => {
         // the handshake. Install this before the first attempt so an IPC
         // rejection is recoverable as well as a missed event.
         readyRetryTimerRef.current = window.setInterval(() => {
-          if (cancelled || latestSnapshotRevisionRef.current > 0) return;
-          void revealWindow();
+          if (cancelled) return;
+          if (latestSnapshotRevisionRef.current > 0) {
+            window.clearInterval(readyRetryTimerRef.current);
+            readyRetryTimerRef.current = undefined;
+            return;
+          }
           void sendPropertiesReady(sessionId).catch(() => undefined);
         }, 500);
         // The main webview can restart independently of this child window.
@@ -834,8 +809,19 @@ export const PropertiesWindowApp = () => {
           void sendPropertiesReady(sessionId).catch(() => undefined);
         }, 2000);
         void sendPropertiesReady(sessionId).catch(() => undefined);
+        // If the main bridge cannot produce a snapshot, expose the styled
+        // loading shell so this window can still be moved or closed.
+        revealFallbackTimer = window.setTimeout(() => {
+          void sendPropertiesReady(sessionId).catch(() => undefined).then(() => {
+            if (!cancelled) void revealWindow();
+          });
+        }, 1500);
       } catch (error) {
-        if (!cancelled) setErrorMessage(errorText(error));
+        if (!cancelled) {
+          setErrorMessage(errorText(error));
+          await sendPropertiesReady(sessionId).catch(() => undefined);
+          if (!cancelled) void revealWindow();
+        }
       }
     };
     void start();
@@ -846,6 +832,7 @@ export const PropertiesWindowApp = () => {
         readyRetryTimerRef.current = undefined;
       }
       if (readyHeartbeatTimer !== undefined) window.clearInterval(readyHeartbeatTimer);
+      if (revealFallbackTimer !== undefined) window.clearTimeout(revealFallbackTimer);
       unlistenSnapshot?.();
       unlistenResult?.();
       unlistenRemoved?.();

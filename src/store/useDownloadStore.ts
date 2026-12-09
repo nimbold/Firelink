@@ -2657,7 +2657,8 @@ export const useDownloadStore = create<DownloadState>()(
       });
       const selected = selection.files.filter(file => file.selected).map(file => file.index);
       const allSelected = selection.files.length > 0 && selected.length === selection.files.length;
-      if (assertCurrent) await assertCurrent();
+      // Native selection has committed. Closing Properties cannot cancel
+      // the update to the main store or its durable snapshot.
       get().updateDownload(id, {
         torrentFileIndices: allSelected ? undefined : selected,
       });
@@ -2681,20 +2682,18 @@ export const useDownloadStore = create<DownloadState>()(
         torrentVerifyOnly: true,
         torrentVerifyRestoreStatus: item.status,
       });
-      await commitDownloadState();
       try {
-        if (assertCurrent) await assertCurrent();
         await invoke('verify_torrent_data', { id });
       } catch (verifyError) {
-        try {
-          if (assertCurrent) await assertCurrent();
+        const current = get().downloads.find(download => download.id === id);
+        if (current?.status === item.status
+          && current.torrentVerifyOnly === true
+          && current.torrentVerifyRestoreStatus === item.status) {
           get().updateDownload(id, {
             torrentVerifyOnly: previousVerifyOnly,
             torrentVerifyRestoreStatus: previousRestoreStatus,
           });
           await commitDownloadState();
-        } catch {
-          // A newer lifecycle owns the row now.
         }
         throw verifyError;
       }

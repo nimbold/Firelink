@@ -7055,7 +7055,12 @@ fn media_format_and_container_args(format: &str, safe_filename: &str) -> Vec<Str
     } else if lower_filename.ends_with(".wav") {
         args.extend(["-x".to_string(), "--audio-format".to_string(), "wav".to_string()]);
     } else if lower_filename.ends_with(".alac") {
-        args.extend(["-x".to_string(), "--audio-format".to_string(), "alac".to_string()]);
+        // The pinned yt-dlp maps ALAC to an M4A container without selecting an
+        // encoder. FFmpeg otherwise defaults to AAC for a conversion.
+        args.extend([
+            "-x", "--audio-format", "alac",
+            "--postprocessor-args", "ExtractAudio+ffmpeg_o:-c:a alac",
+        ].map(str::to_string));
     } else if lower_filename.ends_with(".ogg") {
         args.extend(["-x".to_string(), "--audio-format".to_string(), "vorbis".to_string()]);
     } else if lower_filename.ends_with(".mp4") {
@@ -8864,22 +8869,6 @@ fn removal_status_has_completed_payload(status: &serde_json::Value) -> bool {
         || status.get("seeder").is_some_and(|value| value.as_bool() == Some(true) || value.as_str() == Some("true"))
 }
 
-async fn removal_payload_completed(port: u16, secret: &str, gid: &str) -> Result<bool, String> {
-    match rpc_call(port, secret, "aria2.tellStatus",
-        serde_json::json!([gid, ["status", "seeder", "totalLength", "completedLength"]])).await {
-        Ok(status) => {
-            let bytes = |key: &str| status.get(key).and_then(serde_json::Value::as_str)
-                .and_then(|value| value.parse::<u64>().ok());
-            Ok(removal_status_has_completed_payload(&status)
-                || matches!((bytes("totalLength"), bytes("completedLength")), (Some(total), Some(done)) if total > 0 && done == total))
-        }
-        // A purged result cannot prove that the payload was unfinished.
-        // Preserve it through Trash instead of permitting irreversible cleanup.
-        Err(error) if aria2_gid_not_found(&error) => Ok(true),
-        Err(error) => Err(error),
-    }
-}
-
 async fn remove_download_inner(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
@@ -8920,18 +8909,12 @@ async fn remove_download_inner(
             &app_handle.state::<crate::db::DbState>(),
             &id,
         )?;
-        let daemon_completed = if let Some(gid) = state.queue_manager.aria2_gid_for_download(&id) {
-            removal_payload_completed(state.aria2_port.load(std::sync::atomic::Ordering::Relaxed),
-                &state.aria2_secret, &gid).await?
-        } else { false };
-        if daemon_completed {
-            let db = app_handle.state::<crate::db::DbState>();
-            crate::db::mutate_download(&mut *db.lock()?, &id, db.is_portable(), |row| {
-                row.insert("status".into(), serde_json::json!("completed"));
-                Ok(())
-            })?;
-        }
-        !daemon_completed && !matches!(persisted.status, crate::ipc::DownloadStatus::Completed | crate::ipc::DownloadStatus::Seeding | crate::ipc::DownloadStatus::WaitingToSeed)
+        !matches!(
+            persisted.status,
+            crate::ipc::DownloadStatus::Completed
+                | crate::ipc::DownloadStatus::Seeding
+                | crate::ipc::DownloadStatus::WaitingToSeed
+        )
     } else {
         false
     };
@@ -8998,34 +8981,27 @@ async fn remove_download_inner(
         // confirmed. If removal fails, terminal events from this lifecycle
         // must still be accepted so the permit and mapping can be cleaned up.
         state.queue_manager.cancel_aria2_retries(&id).await;
-        let removal_result = async {
-            force_remove_aria2_gid(
-                state.aria2_port.load(std::sync::atomic::Ordering::Relaxed),
-                &state.aria2_secret,
-                gid,
-            )
-            .await?;
-            wait_for_aria2_stopped(
-                state.aria2_port.load(std::sync::atomic::Ordering::Relaxed),
-                &state.aria2_secret,
-                gid,
-            )
-            .await
-        }
-        .await;
-        if let Err(error) = removal_result {
-            state.queue_manager.allow_aria2_retries(&id).await;
-            return Err(error);
-        }
-        if permanent_asset_removal && removal_payload_completed(
+        let removal_outcome = force_remove_aria2_gid(
             state.aria2_port.load(std::sync::atomic::Ordering::Relaxed),
-            &state.aria2_secret, gid).await?
-        {
-            let db = app_handle.state::<crate::db::DbState>();
-            crate::db::mutate_download(&mut *db.lock()?, &id, db.is_portable(), |row| {
-                row.insert("status".into(), serde_json::json!("completed"));
-                Ok(())
-            })?;
+            &state.aria2_secret,
+            gid,
+        )
+        .await;
+        let removal_outcome = match removal_outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                state.queue_manager.allow_aria2_retries(&id).await;
+                return Err(error);
+            }
+        };
+        if permanent_asset_removal && removal_outcome != Some(false) {
+            if removal_outcome == Some(true) {
+                let db = app_handle.state::<crate::db::DbState>();
+                crate::db::mutate_download(&mut *db.lock()?, &id, db.is_portable(), |row| {
+                    row.insert("status".into(), serde_json::json!("completed"));
+                    Ok(())
+                })?;
+            }
             permanent_asset_removal = false;
         }
         let paused_epoch = state.queue_manager.next_aria2_control_epoch(&id).await;
@@ -9118,52 +9094,45 @@ async fn remove_download_inner(
                 return Err("download lifecycle changed while waiting for aria2 dispatch".to_string());
             }
             if let Some(late_gid) = state.queue_manager.aria2_gid_for_download(&id) {
-            if let Err(error) = state
-                .queue_manager
-                .reconcile_aria2_torrent_ownership(&id, &late_gid)
-                .await
-            {
-                log::debug!(
-                    "aria2 remove [{}]: could not resolve files for late gid {}: {}",
-                    id,
-                    late_gid,
-                    error
-                );
-            }
-            let removal_result = async {
-                force_remove_aria2_gid(
+                if let Err(error) = state
+                    .queue_manager
+                    .reconcile_aria2_torrent_ownership(&id, &late_gid)
+                    .await
+                {
+                    log::debug!(
+                        "aria2 remove [{}]: could not resolve files for late gid {}: {}",
+                        id,
+                        late_gid,
+                        error
+                    );
+                }
+                let removal_outcome = force_remove_aria2_gid(
                     state.aria2_port.load(std::sync::atomic::Ordering::Relaxed),
                     &state.aria2_secret,
                     &late_gid,
                 )
-                .await?;
-                wait_for_aria2_stopped(
-                    state.aria2_port.load(std::sync::atomic::Ordering::Relaxed),
-                    &state.aria2_secret,
-                    &late_gid,
-                )
-                .await
-            }
-            .await;
-            if let Err(error) = removal_result {
-                state.queue_manager.allow_aria2_retries(&id).await;
-                return Err(error);
-            }
-            if permanent_asset_removal && removal_payload_completed(
-                state.aria2_port.load(std::sync::atomic::Ordering::Relaxed),
-                &state.aria2_secret, &late_gid).await?
-            {
-                let db = app_handle.state::<crate::db::DbState>();
-                crate::db::mutate_download(&mut *db.lock()?, &id, db.is_portable(), |row| {
-                    row.insert("status".into(), serde_json::json!("completed"));
-                    Ok(())
-                })?;
-                permanent_asset_removal = false;
-            }
-            state.queue_manager.next_aria2_control_epoch(&id).await;
-            state.queue_manager.clear_aria2_retry_state(&id).await;
-            state.queue_manager.forget_torrent_telemetry(&id).await;
-            state.queue_manager.forget_aria2_gid(&id).await;
+                .await;
+                let removal_outcome = match removal_outcome {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        state.queue_manager.allow_aria2_retries(&id).await;
+                        return Err(error);
+                    }
+                };
+                if permanent_asset_removal && removal_outcome != Some(false) {
+                    if removal_outcome == Some(true) {
+                        let db = app_handle.state::<crate::db::DbState>();
+                        crate::db::mutate_download(&mut *db.lock()?, &id, db.is_portable(), |row| {
+                            row.insert("status".into(), serde_json::json!("completed"));
+                            Ok(())
+                        })?;
+                    }
+                    permanent_asset_removal = false;
+                }
+                state.queue_manager.next_aria2_control_epoch(&id).await;
+                state.queue_manager.clear_aria2_retry_state(&id).await;
+                state.queue_manager.forget_torrent_telemetry(&id).await;
+                state.queue_manager.forget_aria2_gid(&id).await;
             } else if !state
                 .queue_manager
                 .is_aria2_control_epoch_current(&id, removal_epoch)
@@ -10858,29 +10827,19 @@ async fn detach_download_for_reconfigure_locked(
         // the detach. A failed pause must leave terminal-event reconciliation
         // and permit ownership intact.
         state.queue_manager.cancel_aria2_retries(id).await;
+        let port = state.aria2_port.load(Ordering::Acquire);
         let removal_result = async {
-            let pause_res = rpc_call(
-                state.aria2_port.load(std::sync::atomic::Ordering::Relaxed),
-                &state.aria2_secret,
-                "aria2.forcePause",
-                serde_json::json!([gid]),
-            )
-            .await;
-
-            if let Err(e) = pause_res {
-                if !e.contains("cannot be paused now") {
-                    return Err(e);
-                }
+            match rpc_call(port, &state.aria2_secret, "aria2.forcePause", serde_json::json!([gid])).await {
+                Ok(result) => ensure_aria2_gid_result("forcePause", gid, &result)?,
+                Err(error) if error.contains("cannot be paused now") || aria2_gid_not_found(&error) => {}
+                Err(error) => return Err(error),
             }
-
-            wait_for_aria2_stopped(
-                state.aria2_port.load(std::sync::atomic::Ordering::Relaxed),
-                &state.aria2_secret,
-                gid,
-            )
-            .await
-        }
-        .await;
+            // Pausing flushes the resume data. Remove the reserved group only
+            // after the pause settles so a reconfigured group can be admitted.
+            wait_for_aria2_inactive(port, &state.aria2_secret, gid, true).await?;
+            force_remove_aria2_gid(port, &state.aria2_secret, gid).await?;
+            Ok(())
+        }.await;
         if let Err(error) = removal_result {
             state.queue_manager.allow_aria2_retries(id).await;
             return Err(error);
@@ -11124,40 +11083,27 @@ async fn reconcile_aria2_downloads(app_handle: &tauri::AppHandle) -> bool {
                     gid,
                     error
                 );
-                let mut recovered = false;
-                if aria2_gid_not_found(&error)
-                    && state.queue_manager.has_active_permit(&id).await
-                    && state
-                        .queue_manager
-                        .aria2_gid_mapping(&gid)
-                        .is_some_and(|mapping| mapping.id == id)
-                {
-                    if let Some(mapping) = state.queue_manager.aria2_gid_mapping(&gid) {
-                        log::warn!(
-                            "aria2 reconnect reconciliation [{}]: mapped gid {} is missing; attempting payload recovery",
-                            id,
-                            gid
-                        );
-                        match state
-                            .queue_manager
-                            .refresh_aria2_connections(&id, &gid, mapping.epoch)
-                            .await
-                        {
-                            Ok(()) => {
-                                recovered = true;
-                            }
-                            Err(recovery_error) => {
-                                log::warn!(
-                                    "aria2 reconnect reconciliation [{}]: payload recovery for missing gid {} failed: {}",
-                                    id,
-                                    gid,
-                                    recovery_error
-                                );
-                            }
-                        }
+                if !aria2_gid_not_found(&error) {
+                    reconciled = false;
+                    continue;
+                }
+                let Some(mapping) = state.queue_manager.aria2_gid_mapping(&gid)
+                    .filter(|mapping| mapping.id == id)
+                else {
+                    continue;
+                };
+                if state.queue_manager.has_active_permit(&id).await {
+                    match state.queue_manager.refresh_aria2_connections(&id, &gid, mapping.epoch).await {
+                        Ok(()) if !state.queue_manager.is_current_aria2_gid_mapping(&gid, &mapping) => continue,
+                        Ok(()) => {}
+                        Err(error) => log::warn!("aria2 recovery [{id}] could not rebuild the missing GID: {error}"),
                     }
                 }
-                if !recovered {
+                if state.queue_manager.aria2_dispatch_held() {
+                    // A missing GID on the replacement daemon cannot become live again.
+                    // Leave unrecoverable work resumable and release its stale ownership.
+                    state.queue_manager.pause_missing_aria2_gid(&gid, &mapping).await;
+                } else {
                     reconciled = false;
                 }
                 continue;
@@ -11215,29 +11161,7 @@ async fn reconcile_aria2_downloads(app_handle: &tauri::AppHandle) -> bool {
     reconciled
 }
 
-async fn aria2_daemon_is_reachable(port: u16, secret: &str) -> bool {
-    for attempt in 0..2 {
-        if rpc_call(
-            port,
-            secret,
-            "aria2.getVersion",
-            serde_json::json!([]),
-        )
-        .await
-        .is_ok()
-        {
-            return true;
-        }
-        if attempt == 0 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-    }
-    false
-}
-
-/// Distinguish a temporary RPC/WebSocket outage from a daemon that actually
-/// exited. The latter invalidates Aria2 GIDs and permits; the former must leave
-/// them intact so reconnect reconciliation can recover the transfer.
+/// A transport outage alone cannot establish that the Aria2 process exited.
 fn aria2_daemon_process_exited(app_handle: &tauri::AppHandle) -> bool {
     let guard = app_handle.state::<Aria2DaemonGuard>();
     let Ok(mut child) = guard.child.lock() else {
@@ -11276,106 +11200,105 @@ async fn remove_aria2_download_result_best_effort(port: u16, secret: &str, gid: 
     }
 }
 
-async fn force_remove_single_aria2_gid(port: u16, secret: &str, gid: &str) -> Result<(), String> {
-    let result = match rpc_call(port, secret, "aria2.forceRemove", serde_json::json!([gid])).await {
-        Ok(result) => ensure_aria2_gid_result("forceRemove", gid, &result),
-        Err(error) if aria2_gid_not_found(&error) => {
-            log::info!("aria2 forceRemove: gid {} was already absent", gid);
-            Ok(())
-        }
-        Err(error) => match aria2_download_status(port, secret, gid).await {
-            Ok(status) if matches!(status.as_str(), "complete" | "error" | "removed") => {
-                log::info!(
-                    "aria2 forceRemove: gid {} raced to terminal state {}",
-                    gid,
-                    status
-                );
-                Ok(())
-            }
-            _ => Err(format!("failed to remove aria2 gid {gid}: {error}")),
-        },
-    };
-    if result.is_ok() {
-        remove_aria2_download_result_best_effort(port, secret, gid).await;
-    }
-    result
-}
-
-async fn query_aria2_followed_by(port: u16, secret: &str, gid: &str) -> Vec<String> {
-    rpc_call(
-        port,
-        secret,
-        "aria2.tellStatus",
-        serde_json::json!([gid, ["followedBy"]]),
-    )
-    .await
-    .ok()
-    .and_then(|status| status.get("followedBy").and_then(|value| value.as_array()).cloned())
-    .unwrap_or_default()
-    .into_iter()
-    .filter_map(|value| value.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-    .collect()
-}
-
-async fn force_remove_aria2_gid(port: u16, secret: &str, gid: &str) -> Result<(), String> {
-    let mut queue = std::collections::VecDeque::new();
-    let mut visited = std::collections::HashSet::new();
-    queue.push_back(gid.to_string());
-    visited.insert(gid.to_string());
-
-    let mut root_result = Ok(());
-    let mut first_child_error: Option<String> = None;
+async fn force_remove_aria2_gid(
+    port: u16,
+    secret: &str,
+    gid: &str,
+) -> Result<Option<bool>, String> {
+    const MAX_RELATED_GIDS: usize = 16;
+    let mut queue = VecDeque::from([gid.to_string()]);
+    let mut visited = HashSet::from([gid.to_string()]);
+    let mut stopped = Vec::new();
+    let mut completed = false;
+    let mut unknown = false;
 
     while let Some(current_gid) = queue.pop_front() {
-        for child_gid in query_aria2_followed_by(port, secret, &current_gid).await {
-            if visited.insert(child_gid.clone()) {
-                queue.push_back(child_gid);
-            }
+        let removal = rpc_call(port, secret, "aria2.forceRemove", serde_json::json!([current_gid])).await;
+        if let Ok(result) = removal.as_ref() {
+            ensure_aria2_gid_result("forceRemove", &current_gid, result)?;
         }
-        let remove_result = force_remove_single_aria2_gid(port, secret, &current_gid).await;
-        // Re-check followedBy in case a magnet transitioned right before forceRemove.
-        for child_gid in query_aria2_followed_by(port, secret, &current_gid).await {
-            if visited.insert(child_gid.clone()) {
-                queue.push_back(child_gid);
+        // forceRemove replies before active transfers have finished stopping.
+        // A terminal metadata result can also report children created during removal.
+        let status = wait_for_aria2_inactive(port, secret, &current_gid, false)
+            .await
+            .map_err(|error| match removal {
+                Ok(_) => error,
+                Err(remove_error) => format!("{error}; forceRemove failed: {remove_error}"),
+            })?;
+        let Some(status) = status else {
+            unknown = true;
+            continue;
+        };
+        stopped.push(current_gid);
+        if let Some(children) = status
+            .get("followedBy")
+            .and_then(serde_json::Value::as_array)
+            .filter(|children| !children.is_empty())
+        {
+            for child in children {
+                let child = child
+                    .as_str()
+                    .filter(|gid| gid.len() == 16 && gid.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    .ok_or_else(|| "aria2 returned an invalid Torrent child GID".to_string())?;
+                if visited.insert(child.to_string()) {
+                    if visited.len() > MAX_RELATED_GIDS {
+                        return Err("aria2 returned too many related Torrent GIDs".to_string());
+                    }
+                    queue.push_back(child.to_string());
+                } else {
+                    unknown = true;
+                }
             }
-        }
-        if current_gid == gid {
-            root_result = remove_result;
-        } else if let Err(error) = remove_result {
-            log::warn!(
-                "aria2 forceRemove: failed to clean followedBy child gid {} of {}: {}",
-                current_gid,
-                gid,
-                error
-            );
-            if first_child_error.is_none() {
-                first_child_error = Some(error);
-            }
+        } else {
+            let total = aria2_u64(status.get("totalLength"));
+            let downloaded = aria2_u64(status.get("completedLength"));
+            completed |= removal_status_has_completed_payload(&status)
+                || matches!((total, downloaded), (Some(total), Some(done)) if total > 0 && done == total);
         }
     }
 
-    root_result?;
-    if let Some(child_error) = first_child_error {
-        return Err(child_error);
+    // Keep the parent result available for retries until every child stopped.
+    for gid in stopped.iter().rev() {
+        remove_aria2_download_result_best_effort(port, secret, gid).await;
     }
-    Ok(())
+
+    Ok(if completed { Some(true) } else if unknown { None } else { Some(false) })
+}
+
+async fn wait_for_aria2_inactive(
+    port: u16,
+    secret: &str,
+    gid: &str,
+    allow_paused: bool,
+) -> Result<Option<serde_json::Value>, String> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let result = rpc_call(
+                port,
+                secret,
+                "aria2.tellStatus",
+                serde_json::json!([gid, ["status", "followedBy", "seeder", "totalLength", "completedLength"]]),
+            )
+            .await;
+            match result {
+                Ok(status) => match status.get("status").and_then(serde_json::Value::as_str) {
+                    Some("complete" | "error" | "removed") => return Ok(Some(status)),
+                    Some("paused") if allow_paused => return Ok(Some(status)),
+                    Some(_) => {}
+                    None => return Err(format!("aria2.tellStatus returned no status for gid {gid}")),
+                },
+                Err(error) if aria2_gid_not_found(&error) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| format!("aria2 gid {gid} did not stop within 3 seconds"))?
 }
 
 async fn wait_for_aria2_stopped(port: u16, secret: &str, gid: &str) -> Result<(), String> {
-    for _ in 0..30 {
-        match aria2_download_status(port, secret, gid).await {
-            Ok(status) if matches!(status.as_str(), "complete" | "error" | "removed") => {
-                return Ok(());
-            }
-            Ok(_) => {}
-            Err(error) if aria2_gid_not_found(&error) => return Ok(()),
-            Err(error) => return Err(error),
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    Err(format!(
-        "aria2 gid {gid} did not stop within 3 seconds after forceRemove"
-    ))
+    wait_for_aria2_inactive(port, secret, gid, false).await.map(|_| ())
 }
 
 static NEXT_DOCK_BADGE_SESSION: std::sync::atomic::AtomicU64 =
@@ -12162,7 +12085,10 @@ fn expected_torrent_output_paths<R: tauri::Runtime>(
         }
         Ok(paths)
     };
-    let selected_paths = resolve_paths(selected_relative)?;
+    let mut selected_paths = resolve_paths(selected_relative)?;
+    selected_paths.extend(resolve_paths(
+        metadata.padding_files.iter().map(|file| format!("{filename}/{}", file.path)).collect(),
+    )?);
     let unselected_paths = if torrent_remove_unselected_file {
         let selected_indices = selected
             .as_deref()
@@ -12173,7 +12099,7 @@ fn expected_torrent_output_paths<R: tauri::Runtime>(
             .iter()
             .filter(|file| !selected_indices.contains(&file.index))
             .map(|file| {
-                if metadata.files.len() == 1 {
+                if !metadata.is_multi_file {
                     file.path.clone()
                 } else {
                     format!("{}/{}", filename, file.path)
@@ -12190,7 +12116,7 @@ fn expected_torrent_output_paths<R: tauri::Runtime>(
     } else {
         Vec::new()
     };
-    let primary = if metadata.files.len() == 1 {
+    let primary = if !metadata.is_multi_file {
         selected_paths
             .first()
             .cloned()
@@ -14193,6 +14119,7 @@ fn persist_torrent_file_selection(
             } else {
                 object.remove("torrentFileIndices");
             }
+            object.insert("torrentFileIndicesNative".to_string(), serde_json::json!(selected));
             Ok(())
         },
     )
@@ -15140,17 +15067,10 @@ async fn move_torrent_data(
     } else {
         new_destination.join(&item.file_name)
     };
-    let new_paths = old_paths
-        .iter()
-        .map(|path| {
-            if !path.is_file()
-                || std::fs::symlink_metadata(path)
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
-            {
-                return Err("managed Torrent output is missing or symbolic".to_string());
-            }
-            torrent_move_path_pair(&old_root, &new_root, path)
-        })
+    let padding_paths: HashSet<_> = metadata.padding_files.iter()
+        .map(|file| crate::platform::path_identity(&old_root.join(&file.path)))
+        .collect();
+    let new_paths = old_paths.iter().map(|path| torrent_move_path_pair(&old_root, &new_root, path))
         .collect::<Result<Vec<_>, _>>()?;
     let old_primary = ownership
         .primary
@@ -15162,8 +15082,19 @@ async fn move_torrent_data(
         .iter()
         .map(|path| torrent_move_path_pair(&old_root, &new_root, path))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut move_old_paths = old_paths.clone();
-    let mut move_new_paths = new_paths.clone();
+    let mut move_old_paths = Vec::new();
+    let mut move_new_paths = Vec::new();
+    for (source, destination) in old_paths.iter().zip(&new_paths) {
+        match std::fs::symlink_metadata(source) {
+            Ok(metadata) if metadata.is_file() && !metadata_is_link_or_reparse(&metadata) => {
+                move_old_paths.push(source.clone());
+                move_new_paths.push(destination.clone());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                && padding_paths.contains(&crate::platform::path_identity(source)) => {}
+            _ => return Err("managed Torrent output is missing or symbolic".to_string()),
+        }
+    }
     for (old_path, new_path) in ownership.removal.iter().zip(new_removal_paths.iter()) {
         match std::fs::symlink_metadata(old_path) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
@@ -15182,28 +15113,16 @@ async fn move_torrent_data(
             Err(_) => return Err("managed Torrent removal path could not be inspected".to_string()),
         }
     }
-    let control_base_name = if metadata.is_multi_file {
-        metadata.name.as_str()
-    } else {
-        item.file_name.as_str()
-    };
-    let mut old_aria2_control_os = old_destination.join(control_base_name).into_os_string();
-    old_aria2_control_os.push(".aria2");
-    let old_aria2_control_path = std::path::PathBuf::from(old_aria2_control_os);
-    let mut new_aria2_control_os = new_destination.join(control_base_name).into_os_string();
-    new_aria2_control_os.push(".aria2");
-    let new_aria2_control_path = std::path::PathBuf::from(new_aria2_control_os);
-    if let Ok(control_meta) = std::fs::symlink_metadata(&old_aria2_control_path) {
-        if control_meta.is_file() && !control_meta.file_type().is_symlink() {
-            if std::fs::symlink_metadata(&new_aria2_control_path).is_ok() {
-                return Err(
-                    "the Torrent move destination already contains an Aria2 control file"
-                        .to_string(),
-                );
-            }
-            move_old_paths.push(old_aria2_control_path);
-            move_new_paths.push(new_aria2_control_path);
+    let old_control = metadata.aria2_control_path(&old_destination, &item.file_name);
+    let new_control = metadata.aria2_control_path(&new_destination, &item.file_name);
+    if metadata.owns_aria2_control_file(&old_control)? {
+        ensure_enqueue_output_paths_unclaimed(&app_handle, &id, &[old_control.clone(), new_control.clone()])?;
+        match std::fs::symlink_metadata(&new_control) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("the Torrent move destination already contains an Aria2 control file".to_string()),
         }
+        move_old_paths.push(old_control);
+        move_new_paths.push(new_control);
     }
     if new_paths.iter().any(|path| std::fs::symlink_metadata(path).is_ok())
         || new_removal_paths
@@ -17170,6 +17089,7 @@ fn merge_durable_torrent_telemetry(existing: &[String], data: &str) -> Result<St
             Option<String>,
             bool,
             Option<serde_json::Value>,
+            Option<serde_json::Value>,
             Option<String>,
         ),
     > = HashMap::new();
@@ -17205,6 +17125,7 @@ fn merge_durable_torrent_telemetry(existing: &[String], data: &str) -> Result<St
                     .and_then(serde_json::Value::as_bool)
                     == Some(true),
                 object.get("torrentWebSeedsNative").cloned(),
+                object.get("torrentFileIndicesNative").cloned(),
                 object
                     .get("torrentVerifyNative")
                     .and_then(serde_json::Value::as_str)
@@ -17231,6 +17152,7 @@ fn merge_durable_torrent_telemetry(existing: &[String], data: &str) -> Result<St
             native_destination,
             relocation_check_pending,
             native_web_seeds,
+            native_file_indices,
             native_verify_restore_status,
         )) = native_state.get(id).cloned()
         else {
@@ -17267,6 +17189,18 @@ fn merge_durable_torrent_telemetry(existing: &[String], data: &str) -> Result<St
             } else {
                 object.insert("torrentWebSeeds".to_string(), native_web_seeds.clone());
                 object.insert("torrentWebSeedsNative".to_string(), native_web_seeds);
+            }
+        }
+        if let Some(indices) = native_file_indices {
+            if object.get("torrentFileIndices").unwrap_or(&serde_json::Value::Null) == &indices {
+                object.remove("torrentFileIndicesNative");
+            } else {
+                if indices.is_null() {
+                    object.remove("torrentFileIndices");
+                } else {
+                    object.insert("torrentFileIndices".to_string(), indices.clone());
+                }
+                object.insert("torrentFileIndicesNative".to_string(), indices);
             }
         }
         if let Some(restore_status) = native_verify_restore_status {
@@ -18510,6 +18444,42 @@ mod tests {
         assert!(!super::removal_status_has_completed_payload(&serde_json::json!({})));
     }
 
+    #[tokio::test]
+    async fn aria2_pause_and_removal_wait_for_the_right_terminal_state() {
+        use axum::{Json, Router, routing::post};
+        const ROOT: &str = "0123456789abcdef";
+        const CHILD: &str = "fedcba9876543210";
+        let steps = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            ("aria2.tellStatus", ROOT, json!({"status": "paused"})),
+            ("aria2.forceRemove", ROOT, json!(ROOT)),
+            ("aria2.tellStatus", ROOT, json!({"status": "paused"})),
+            ("aria2.tellStatus", ROOT, json!({"status": "complete", "followedBy": [CHILD]})),
+            ("aria2.forceRemove", CHILD, json!(CHILD)),
+            ("aria2.tellStatus", CHILD, json!({"status": "removed", "totalLength": "20", "completedLength": "7"})),
+            ("aria2.removeDownloadResult", CHILD, json!("OK")),
+            ("aria2.removeDownloadResult", ROOT, json!("OK")),
+        ])));
+        let rpc_steps = steps.clone();
+        let router = Router::new().route("/jsonrpc", post(move |Json(body): Json<serde_json::Value>| {
+            let rpc_steps = rpc_steps.clone();
+            async move {
+                let (method, gid, result) = rpc_steps.lock().unwrap().pop_front().expect("unexpected RPC");
+                assert_eq!(body["method"], method);
+                assert_eq!(body["params"][1], gid);
+                Json(json!({"jsonrpc": "2.0", "id": "1", "result": result}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let paused = super::wait_for_aria2_inactive(port, "secret", ROOT, true)
+            .await.unwrap().unwrap();
+        assert_eq!(paused["status"], "paused");
+        assert_eq!(super::force_remove_aria2_gid(port, "secret", ROOT).await.unwrap(), Some(false));
+        assert!(steps.lock().unwrap().is_empty());
+        server.abort();
+    }
+
     use super::{
         aggregate_media_byte_progress, aggregate_media_fraction, aggregate_media_fraction_for_track,
         append_ytdlp_config_option,
@@ -19646,6 +19616,22 @@ mod tests {
         .unwrap();
         let acknowledged: serde_json::Value = serde_json::from_str(&acknowledged).unwrap();
         assert!(acknowledged[0].get("torrentWebSeedsNative").is_none());
+    }
+
+    #[test]
+    fn renderer_download_snapshots_preserve_native_all_files_selection() {
+        let existing = vec![json!({
+            "id": "torrent-1",
+            "torrentFileIndicesNative": null
+        }).to_string()];
+        let stale = json!([{ "id": "torrent-1", "torrentFileIndices": [1] }]).to_string();
+        let merged = merge_durable_torrent_telemetry(&existing, &stale).unwrap();
+        let records: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert!(records[0].get("torrentFileIndices").is_none());
+        assert_eq!(records[0].get("torrentFileIndicesNative"), Some(&serde_json::Value::Null));
+        let ack = json!([{ "id": "torrent-1" }]).to_string();
+        let merged = merge_durable_torrent_telemetry(&existing, &ack).unwrap();
+        assert_eq!(merged, ack);
     }
 
     #[test]
@@ -26262,23 +26248,22 @@ pub fn run() {
                     ws_retries += 1;
                     let state = app_handle_bg.state::<AppState>();
                     let port = state.aria2_port.load(std::sync::atomic::Ordering::Relaxed);
-                    if !app_handle_bg.state::<Aria2DaemonGuard>().is_shutting_down()
+                    let guard = app_handle_bg.state::<Aria2DaemonGuard>();
+                    if !guard.is_shutting_down()
                         && port != 0
-                        && !aria2_daemon_is_reachable(port, &state.aria2_secret).await
-                        && !app_handle_bg.state::<Aria2DaemonGuard>().is_shutting_down()
                         && aria2_daemon_process_exited(&app_handle_bg)
                     {
-                        log::error!(
-                            "aria2 daemon exited unexpectedly on port {}; scheduling automatic restart",
-                            port
-                        );
-                        state.queue_manager.clear_aria2_permits().await;
-                        state.queue_manager.set_aria2_dispatch_hold(true);
-                        state.aria2_port.store(0, std::sync::atomic::Ordering::Release);
-                        let guard = app_handle_bg.state::<Aria2DaemonGuard>();
-                        if let Ok(mut startup_error) = guard.startup_error.lock() {
-                            *startup_error = Some("aria2 daemon exited unexpectedly".to_string());
-                        };
+                        let _restart_guard = guard.restart_lock.lock().await;
+                        if !guard.is_shutting_down()
+                            && state.aria2_port.load(Ordering::Acquire) == port
+                            && aria2_daemon_process_exited(&app_handle_bg)
+                        {
+                            log::warn!("aria2 daemon exited on port {port}; scheduling restart");
+                            state.queue_manager.set_aria2_dispatch_hold(true);
+                            *guard.startup_error.lock().unwrap_or_else(|error| error.into_inner()) =
+                                Some("aria2 daemon exited unexpectedly".to_string());
+                            state.aria2_port.store(0, Ordering::Release);
+                        }
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(4)).await;
                 }

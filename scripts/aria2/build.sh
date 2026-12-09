@@ -10,6 +10,7 @@ if [[ $# -gt 4 || ( $# -ge 3 && "$run_tests" != "--check" ) ]]; then
   exit 1
 fi
 host_os="$(uname -s)"
+script_dir="$(cd "$(dirname "$0")" && pwd)"
 if command -v cygpath >/dev/null 2>&1; then
   if [[ "${MSYSTEM:-}" != "UCRT64" ]]; then
     echo "Windows Aria2 builds require the MSYS2 UCRT64 environment (MSYSTEM=UCRT64)." >&2
@@ -28,9 +29,12 @@ fi
 
 if [[ "$host_os" == Darwin ]]; then
   brew_prefix="$(brew --prefix)"
+  deps_prefix="${FIRELINK_MACOS_DEPS_PREFIX:-$brew_prefix}"
+  export MACOSX_DEPLOYMENT_TARGET="$(/usr/bin/plutil -extract bundle.macOS.minimumSystemVersion raw \
+    "$script_dir/../../src-tauri/tauri.macos.conf.json")"
   export PATH="$brew_prefix/opt/gettext/bin:$PATH"
   export ACLOCAL_PATH="$brew_prefix/opt/gettext/share/aclocal${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
-  export PKG_CONFIG_PATH="$brew_prefix/opt/c-ares/lib/pkgconfig:$brew_prefix/opt/libssh2/lib/pkgconfig:$brew_prefix/opt/cppunit/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+  export PKG_CONFIG_PATH="$deps_prefix/lib/pkgconfig:$deps_prefix/opt/c-ares/lib/pkgconfig:$deps_prefix/opt/libssh2/lib/pkgconfig:$brew_prefix/opt/cppunit/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 fi
 
 copy_mingw_runtime_dependencies() {
@@ -65,7 +69,7 @@ copy_darwin_runtime_dependencies() {
   while IFS= read -r dependency; do
     case "$dependency" in
       ''|/usr/lib/*|/System/Library/*|@loader_path/*) continue ;;
-      "$brew_prefix"/*) ;;
+      "$deps_prefix"/*) ;;
       *)
         echo "Unexpected macOS Aria2 library: $dependency" >&2
         return 1

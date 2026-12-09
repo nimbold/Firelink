@@ -51,6 +51,15 @@ Firelink never falls back to system-installed media tools.
   invocation-owned temporary workspace.
 - `scripts/verify-binaries.js` runs architecture, packaging, version, and RPC checks.
 
+The Apple silicon bundle targets the macOS version in
+`src-tauri/tauri.macos.conf.json`. Build the pinned Aria2 and FFmpeg
+dependencies in `engines.lock.json` for that same deployment target, install
+them into one prefix, and set `FIRELINK_MACOS_DEPS_PREFIX` to that prefix when
+running the engine build scripts. Build the pinned QuickJS source with
+`-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0`, `-DBUILD_SHARED_LIBS=OFF`, and the
+`qjs_exe` target. Engine verification checks the Mach-O deployment version of
+the executables and their bundled runtime libraries.
+
 Aria2 allocation telemetry is a required bundle capability. Windows and Linux
 provisioning now builds the checksum-pinned upstream source archive with
 `scripts/aria2/firelink.patch`; this patch also retains Firelink's native DNS,

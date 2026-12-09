@@ -21,9 +21,28 @@
             "networkTargetPolicy": "firelink-v1",
             "networkTargetPolicyDigest": "sha256:064503d30f1a043e79113f7e44ddfb517fbf2c578a332896355180743eaf1705"
           },
-          "sha256": "0f8de9c7f69603f4eaee47b6afc1a5f88b6182b12495a5365ca584f584ab33f6",
+          "sha256": "63359b321504459e82fa084a775a71a061dbaf646df77557022becd3a4c70148",
           "allocationTelemetry": true,
-          "patchSha256": "6d6dab9e16c571de6bf7e842e3c8abb7a6f01d8e3637a0823f61d1eb7759e51d"
+          "patchSha256": "13115f609b6f645bd182a7f3ec1546df705cd2255b41313d12a92f3ba2138fe4",
+          "url": "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.xz",
+          "sourceSha256": "60a420ad7085eb616cb6e2bdf0a7206d68ff3d37fb5a956dc44242eb2f79b66b",
+          "buildDependencies": {
+            "c-ares": {
+              "version": "1.34.9",
+              "url": "https://github.com/c-ares/c-ares/releases/download/v1.34.9/c-ares-1.34.9.tar.gz",
+              "sha256": "9364b70a12eb59a06830fb488d9357f90100dff0d98b23ea3593a183d43e6f2f"
+            },
+            "libssh2": {
+              "version": "1.11.1",
+              "url": "https://libssh2.org/download/libssh2-1.11.1.tar.gz",
+              "sha256": "d9ec76cbe34db98eec3539fe2c899d26b0c837cb3eb466a56b0f109cabf658f7"
+            },
+            "openssl@3": {
+              "version": "3.5.10",
+              "url": "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+              "sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+            }
+          }
         },
         "ffmpeg": {
           "version": "9.1",
@@ -31,15 +50,37 @@
           "build": "Minimal static LGPLv2.1+ remux/audio build via scripts/ffmpeg/build.sh",
           "url": "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz",
           "sourceSha256": "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433",
-          "sha256": "829b56b4f568733b225a6ba18ded1fa54063b6a59ac9b9efb000b2ed6a7ee985"
+          "sha256": "75dc675b8200d72f9f84f0f83f36c382aa0dbca1b03708ee8bf303e1b0b8f235",
+          "buildDependencies": {
+            "lame": {
+              "version": "4.0",
+              "url": "https://downloads.sourceforge.net/project/lame/lame/4.0/lame-4.0.tar.gz",
+              "sha256": "3df5124d5ad3a98312ffd7ba6a9b36230e4f8a3e66d3ce0f425e336c32d216eb"
+            },
+            "libogg": {
+              "version": "1.3.6",
+              "url": "https://ftp.osuosl.org/pub/xiph/releases/ogg/libogg-1.3.6.tar.gz",
+              "sha256": "83e6704730683d004d20e21b8f7f55dcb3383cdf84c0daedf30bde175f774638"
+            },
+            "libvorbis": {
+              "version": "1.3.7",
+              "url": "https://ftp.osuosl.org/pub/xiph/releases/vorbis/libvorbis-1.3.7.tar.xz",
+              "sha256": "b33cc4934322bcbf6efcbacf49e3ca01aadbea4114ec9589d1b1e9d20f72954b"
+            },
+            "opus": {
+              "version": "1.6.1",
+              "url": "https://ftp.osuosl.org/pub/xiph/releases/opus/opus-1.6.1.tar.gz",
+              "sha256": "6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1"
+            }
+          }
         },
         "quickjs": {
           "version": "0.18.0",
           "source": "https://github.com/quickjs-ng/quickjs",
-          "build": "official qjs-darwin-arm64 executable",
-          "url": "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-darwin-arm64",
-          "sourceSha256": "9c4ea115f0693c124260639aec3d6d9b9fe4db24fe2496c1e5698fb987035d54",
-          "sha256": "9c4ea115f0693c124260639aec3d6d9b9fe4db24fe2496c1e5698fb987035d54"
+          "build": "CMake MinSizeRel, qjs_exe target with static libraries",
+          "url": "https://codeload.github.com/quickjs-ng/quickjs/tar.gz/d7215b0ad3fc2c562e8317fd9bca058fd4863804",
+          "sourceSha256": "a49defe70cbcae9226d9fac025af116e87ebae2440dcff1ca3c80b79e1cdef0b",
+          "sha256": "e3a33949f24a11111a5579462bb1e1514104ee836747b3b8bcdb8156babbb883"
         }
       },
       "runtimeTrees": {
@@ -48,8 +89,8 @@
           "sha256": "6dffc08b650e2697fbc687098d30ac9549d9a3105214a722b1ad28c32aed8392"
         },
         "aria2-libs": {
-          "files": 7,
-          "sha256": "f6735fa4162513ca79adcc6bb65afdccdcd34c7c05e5d45c78da6d2e0c359e57"
+          "files": 4,
+          "sha256": "d860388fe45b9af4c0c47ebd3387a93be96bab305e5c81a2911c44ec9b45a16b"
         }
       }
     }

@@ -2191,14 +2191,13 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 self.emit_waiting_to_seed(&id, remaining).await;
             }
             Err(error) => {
-                // An unverified unpause must not release either the seed
-                // owner or its download permit: the daemon may already be
-                // active even though the RPC/status check was unavailable.
+                // An unverified unpause still owns the seed slot. Aria2 may
+                // already be active even though status could not be verified.
                 // Keep the item fenced in the starting state and retry the
                 // status-verified control until the daemon or a newer
                 // lifecycle resolves it.
                 log::warn!(
-                    "Torrent seed resume [{}] could not be verified; retaining seed ownership and permit: {}",
+                    "Torrent seed resume [{}] could not be verified; retaining seed ownership: {}",
                     id,
                     error
                 );
@@ -2334,7 +2333,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 }
                 Err(error) => {
                     log::warn!(
-                        "Torrent seed resume [{}] remains unverified; retaining seed ownership and permit: {}",
+                        "Torrent seed resume [{}] remains unverified; retaining seed ownership: {}",
                         waiter.id,
                         error
                     );
@@ -4137,7 +4136,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 crate::redact_sensitive_text(&error)
             )
         })?;
-        let snapshot = parse_torrent_file_progress(result, &metadata.files)?;
+        let snapshot = parse_torrent_file_progress(result, &metadata.files, &metadata.padding_files)?;
 
         let still_current = self.is_registered(id).await
             && self
@@ -4937,35 +4936,29 @@ impl<R: tauri::Runtime> QueueManager<R> {
         self.notify.notify_waiters();
     }
 
-    /// Clear all permits belonging to aria2. Useful when aria2 WS connection drops.
-    pub async fn clear_aria2_permits(&self) {
-        let Ok(_terminal_work) = self.enter_shutdown_terminal_work().await else {
+    /// Retire a GID the replacement daemon confirmed absent. Keep the
+    /// durable download and files so the user can resume it.
+    pub(crate) async fn pause_missing_aria2_gid(&self, gid: &str, mapping: &Aria2GidMapping) {
+        let id = &mapping.id;
+        let _control_guard = self.acquire_aria2_control(id).await;
+        if self.aria2_shutdown_requested()
+            || self.removal_requested(id)
+            || !self.is_current_aria2_gid_mapping(gid, mapping)
+            || self.aria2_gid_for_download(id).as_deref() != Some(gid)
+        {
             return;
-        };
-        let ids_to_fail: Vec<String> = {
-            let kinds = self.active_kinds.lock().await;
-            kinds
-                .iter()
-                .filter(|(_, kind)| matches!(kind, TaskKind::Aria2))
-                .map(|(id, _)| id.clone())
-                .collect()
-        };
-
-        for id in ids_to_fail {
-            let _control_guard = self.acquire_aria2_control(&id).await;
-            if matches!(self.active_kind(&id).await, Some(TaskKind::Aria2)) {
-                self.apply_completion_locked_unfenced(
-                    &id,
-                    PendingOutcome::Error("Aria2 WebSocket connection lost".to_string()),
-                )
-                .await;
-            }
         }
-        // Unknown start notifications belong to the current Aria2 daemon
-        // session. A reconnect/restart invalidates that association; the
-        // poller will provide a fresh positive-progress fallback after the
-        // next GID mapping instead of letting an old GID clear a new phase.
-        self.pending_download_starts.lock().await.clear();
+        let generation = self.registered_lifecycle_generation(id).await.unwrap_or_default();
+        let epoch = self.next_aria2_control_epoch(id).await;
+        self.cancel_aria2_retries(id).await;
+        self.clear_aria2_retry_state(id).await;
+        self.forget_aria2_gid(id).await;
+        self.release_registered_id(id).await;
+        self.release_permit(id).await;
+        use tauri::Emitter;
+        let event = DownloadStateEvent::new(id, DownloadStatus::Paused)
+            .with_aria2_owner(gid, generation, epoch, mapping.owner_revision);
+        let _ = self.app_handle.emit("download-state", event);
     }
 
     /// Number of un-acquired permits currently in the semaphore pool.
@@ -7040,6 +7033,16 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 .is_none_or(|path| !crate::platform::path_is_within(&path, &canonical_destination))
         }) {
             return Err("aria2 returned a torrent output path outside its destination".to_string());
+        }
+        if payload.torrent_path.is_some() {
+            let owned: HashSet<_> = crate::download_ownership::owned_paths_for_id(&self.app_handle, id)?
+                .iter()
+                .map(|path| crate::platform::path_identity(path))
+                .collect();
+            if paths.iter().any(|path| !owned.contains(&crate::platform::path_identity(path))) {
+                return Err("aria2 returned a Torrent file outside its registered outputs".to_string());
+            }
+            return Ok(());
         }
         let primary = if paths.len() == 1 {
             paths[0].clone()
@@ -9827,14 +9830,20 @@ fn parse_aria2_selected(value: Option<&serde_json::Value>) -> Result<bool, Strin
 pub(crate) fn parse_torrent_file_progress(
     result: serde_json::Value,
     metadata_files: &[crate::ipc::TorrentFile],
+    padding_files: &[crate::ipc::TorrentFile],
 ) -> Result<crate::ipc::TorrentFileProgressSnapshot, String> {
     let files = result
         .as_array()
         .ok_or_else(|| "aria2.getFiles returned a non-array result".to_string())?;
-    if files.len() != metadata_files.len() {
+    if files.len() != metadata_files.len() + padding_files.len() {
         return Err("aria2.getFiles returned an unexpected file count".to_string());
     }
 
+    let metadata_by_index: HashMap<_, _> = metadata_files
+        .iter()
+        .chain(padding_files)
+        .map(|file| (file.index, file))
+        .collect();
     let mut parsed = HashMap::<u32, crate::ipc::TorrentFileProgress>::with_capacity(files.len());
     for file in files {
         let object = file
@@ -9843,9 +9852,8 @@ pub(crate) fn parse_torrent_file_progress(
         let index = parse_aria2_decimal(object.get("index"), "file index")?
             .try_into()
             .map_err(|_| "aria2.getFiles returned an invalid file index".to_string())?;
-        let metadata = metadata_files
-            .iter()
-            .find(|metadata| metadata.index == index)
+        let metadata = metadata_by_index
+            .get(&index)
             .ok_or_else(|| "aria2.getFiles returned an unknown file index".to_string())?;
         if parsed.contains_key(&index) {
             return Err("aria2.getFiles returned a duplicate file index".to_string());
@@ -9881,9 +9889,6 @@ pub(crate) fn parse_torrent_file_progress(
                 .ok_or_else(|| "aria2.getFiles returned a missing file index".to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if !parsed.is_empty() {
-        return Err("aria2.getFiles returned unexpected file data".to_string());
-    }
     Ok(crate::ipc::TorrentFileProgressSnapshot { files })
 }
 
@@ -10722,16 +10727,8 @@ impl SidecarSpawner for ProductionSpawner {
                     &metadata.files,
                 )?;
                 if torrent_seeding_requested(payload) && !payload.torrent_check_integrity {
-                    let control_base_name = if metadata.is_multi_file {
-                        metadata.name.as_str()
-                    } else {
-                        payload.filename.as_str()
-                    };
-                    let mut control_os = resolved_dest.join(control_base_name).into_os_string();
-                    control_os.push(".aria2");
-                    let control_path = std::path::PathBuf::from(control_os);
-                    if !control_path.exists()
-                        && crate::torrent::aria2_output_paths(
+                    let control_path = metadata.aria2_control_path(&resolved_dest, &payload.filename);
+                    if !control_path.exists() && crate::torrent::aria2_output_paths(
                             &metadata,
                             selected.as_deref(),
                             &payload.filename,
@@ -10743,7 +10740,11 @@ impl SidecarSpawner for ProductionSpawner {
                         options.insert("bt-hash-check-seed".to_string(), serde_json::json!("true"));
                     }
                 }
-                if let Some(indices) = selected {
+                let selected_for_aria2 = selected.or_else(|| {
+                    (!metadata.padding_files.is_empty())
+                        .then(|| metadata.files.iter().map(|file| file.index).collect())
+                });
+                if let Some(indices) = selected_for_aria2 {
                     options.insert(
                         "select-file".to_string(),
                         serde_json::json!(indices.iter().map(u32::to_string).collect::<Vec<_>>().join(",")),
@@ -13804,6 +13805,25 @@ mod tests {
     }
 
     #[test]
+    fn torrent_progress_hides_padding_without_reindexing_payload_files() {
+        let files = [
+            crate::ipc::TorrentFile { index: 1, path: "first".into(), length: 10 },
+            crate::ipc::TorrentFile { index: 3, path: "last".into(), length: 20 },
+        ];
+        let padding = [crate::ipc::TorrentFile { index: 2, path: "padding".into(), length: 6 }];
+        let status = serde_json::json!([
+            {"index": "1", "length": "10", "completedLength": "10", "selected": "true"},
+            {"index": "2", "length": "6", "completedLength": "6", "selected": "false"},
+            {"index": "3", "length": "20", "completedLength": "8", "selected": "true"},
+        ]);
+        let progress = parse_torrent_file_progress(status, &files, &padding).unwrap();
+        assert_eq!(
+            progress.files.iter().map(|file| (file.index, file.completed_length)).collect::<Vec<_>>(),
+            [(1, 10), (3, 8)]
+        );
+    }
+
+    #[test]
     fn aria2_expands_unscoped_web_seed_baselines_per_torrent_file() {
         let metadata = crate::torrent::ParsedTorrent {
             name: "bundle".to_string(),
@@ -13820,6 +13840,7 @@ mod tests {
                     length: 1,
                 },
             ],
+            padding_files: Vec::new(),
             is_multi_file: true,
             info_hash: "0123456789abcdef0123456789abcdef01234567".to_string(),
             web_seeds: Vec::new(),
@@ -14285,7 +14306,7 @@ mod tests {
             }
         ]);
 
-        let snapshot = parse_torrent_file_progress(result, &test_torrent_progress_metadata()).unwrap();
+        let snapshot = parse_torrent_file_progress(result, &test_torrent_progress_metadata(), &[]).unwrap();
         assert_eq!(snapshot.files[0].relative_path, "folder/one.bin");
         assert_eq!(snapshot.files[0].completed_length, 12);
         assert!(snapshot.files[0].selected);
@@ -14360,10 +14381,10 @@ mod tests {
         ];
 
         for (result, expected) in cases {
-            let error = parse_torrent_file_progress(result, &metadata).unwrap_err();
+            let error = parse_torrent_file_progress(result, &metadata, &[]).unwrap_err();
             assert!(error.contains(expected), "{error}");
         }
-        let error = parse_torrent_file_progress(serde_json::json!([]), &metadata).unwrap_err();
+        let error = parse_torrent_file_progress(serde_json::json!([]), &metadata, &[]).unwrap_err();
         assert!(error.contains("file count"));
     }
 

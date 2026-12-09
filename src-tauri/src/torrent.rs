@@ -19,11 +19,39 @@ pub struct ParsedTorrent {
     pub name: String,
     pub total_bytes: u64,
     pub files: Vec<TorrentFile>,
+    pub padding_files: Vec<TorrentFile>,
     pub is_multi_file: bool,
     pub info_hash: String,
     /// URL-list entries from the torrent metainfo. These are validated again
     /// at enqueue time because Aria2 consumes the original torrent bytes.
     pub web_seeds: Vec<String>,
+}
+
+impl ParsedTorrent {
+    pub(crate) fn aria2_control_path(&self, destination: &Path, filename: &str) -> PathBuf {
+        let name = if self.is_multi_file { &self.name } else { filename };
+        let mut path = destination.join(name).into_os_string();
+        path.push(".aria2");
+        path.into()
+    }
+
+    pub(crate) fn owns_aria2_control_file(&self, path: &Path) -> Result<bool, String> {
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Ok(metadata) if metadata.is_file() && !crate::metadata_is_link_or_reparse(&metadata) => {}
+            _ => return Err("Torrent control file could not be inspected safely".to_string()),
+        }
+        let mut header = [0; 30];
+        std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .map_err(|_| "Torrent control file header is unreadable".to_string())?;
+        // Aria2 v1 stores a network-order version, extension flags and
+        // info-hash length immediately before the 20-byte Torrent info hash.
+        if header[..10] != [0, 1, 0, 0, 0, 1, 0, 0, 0, 20] {
+            return Ok(false);
+        }
+        Ok(header[10..].iter().map(|byte| format!("{byte:02x}")).collect::<String>() == self.info_hash)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -252,6 +280,7 @@ fn parse_info(info: &BencodeValue) -> Result<ParsedTorrent, String> {
     }
 
     let mut files = Vec::new();
+    let mut padding_files = Vec::new();
     let is_multi_file = info_dict.contains_key(b"files".as_slice());
     let total_bytes = if let Some(files_value) = info_dict.get(b"files".as_slice()) {
         let entries = match files_value {
@@ -262,6 +291,7 @@ fn parse_info(info: &BencodeValue) -> Result<ParsedTorrent, String> {
             return Err(format!("torrent contains too many files (max {MAX_TORRENT_FILES})"));
         }
         let mut total = 0u64;
+        let mut storage_total = 0u64;
         let mut paths = HashSet::new();
         let mut dir_prefixes = HashSet::new();
         for (position, entry) in entries.iter().enumerate() {
@@ -287,14 +317,21 @@ fn parse_info(info: &BencodeValue) -> Result<ParsedTorrent, String> {
             if path_parts.is_empty() {
                 return Err(format!("torrent file entry {} path is empty", position + 1));
             }
-            if is_pad_file {
-                continue;
-            }
             let sanitized_parts = path_parts
                 .iter()
                 .map(|part| safe_path_component(part, "file path"))
                 .collect::<Result<Vec<_>, _>>()?;
             let path = sanitized_parts.join("/");
+            let length = positive_length(entry.get(b"length".as_slice()), "file length")?;
+            storage_total = storage_total
+                .checked_add(length)
+                .filter(|total| *total <= i64::MAX as u64)
+                .ok_or_else(|| "torrent total size is too large".to_string())?;
+            let index = (position + 1) as u32;
+            if is_pad_file {
+                padding_files.push(TorrentFile { index, path, length });
+                continue;
+            }
             let path_lower = path.to_lowercase();
             if dir_prefixes.contains(&path_lower) {
                 return Err("torrent contains colliding file and directory paths".to_string());
@@ -315,15 +352,8 @@ fn parse_info(info: &BencodeValue) -> Result<ParsedTorrent, String> {
             if !paths.insert(path_lower) {
                 return Err("torrent contains duplicate output paths".to_string());
             }
-            let length = positive_length(entry.get(b"length".as_slice()), "file length")?;
-            total = total
-                .checked_add(length)
-                .ok_or_else(|| "torrent total size is too large".to_string())?;
-            files.push(TorrentFile {
-                index: (position + 1) as u32,
-                path,
-                length,
-            });
+            total += length;
+            files.push(TorrentFile { index, path, length });
         }
         if files.is_empty() {
             return Err("torrent has no files".to_string());
@@ -342,12 +372,26 @@ fn parse_info(info: &BencodeValue) -> Result<ParsedTorrent, String> {
     let mut encoded = Vec::new();
     encode(info, &mut encoded);
     let digest = Sha1::digest(encoded);
-    let info_hash = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let info_hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    if !padding_files.is_empty() {
+        let directory = format!(".firelink-padding-{info_hash}");
+        if files.iter().any(|file| {
+            file.path.split('/').next().is_some_and(|name| name.eq_ignore_ascii_case(&directory))
+        }) {
+            return Err("torrent contains a reserved padding path".to_string());
+        }
+        // Aria2 can write an unselected file when it shares a piece with a
+        // selected file. Give each padding entry its own managed path.
+        for file in &mut padding_files {
+            file.path = format!("{directory}/{}", file.index);
+        }
+    }
 
     Ok(ParsedTorrent {
         name,
         total_bytes,
         files,
+        padding_files,
         is_multi_file,
         info_hash,
         web_seeds: Vec::new(),
@@ -829,6 +873,7 @@ fn magnet_metadata(source: &str) -> Result<ParsedTorrent, String> {
         name,
         total_bytes: 0,
         files: Vec::new(),
+        padding_files: Vec::new(),
         is_multi_file: false,
         info_hash,
         web_seeds: Vec::new(),
@@ -1027,6 +1072,7 @@ pub fn aria2_index_outputs(parsed: &ParsedTorrent, output_name: &str) -> Vec<Str
     parsed
         .files
         .iter()
+        .chain(&parsed.padding_files)
         .map(|file| {
             let output = if !parsed.is_multi_file {
                 output_name.to_string()
@@ -1342,13 +1388,8 @@ pub fn validate_selected_indices_for_files(
     selected: Option<&[u32]>,
     files: &[TorrentFile],
 ) -> Result<Option<Vec<u32>>, String> {
-    let has_pad_files = files.iter().any(|file| file.index as usize > files.len());
     let Some(selected) = selected else {
-        return if has_pad_files {
-            Ok(Some(files.iter().map(|file| file.index).collect()))
-        } else {
-            Ok(None)
-        };
+        return Ok(None);
     };
     let valid_indices: HashSet<u32> = files.iter().map(|file| file.index).collect();
     if selected.is_empty() || selected.iter().any(|index| !valid_indices.contains(index)) {
@@ -1357,7 +1398,7 @@ pub fn validate_selected_indices_for_files(
     let mut normalized = selected.to_vec();
     normalized.sort_unstable();
     normalized.dedup();
-    if normalized.len() == files.len() && !has_pad_files {
+    if normalized.len() == files.len() {
         Ok(None)
     } else {
         Ok(Some(normalized))
@@ -2532,13 +2573,22 @@ mod tests {
 
         assert_eq!(
             validate_selected_indices_for_files(None, &parsed.files).unwrap(),
-            Some(vec![1, 4])
+            None
         );
         assert_eq!(
             validate_selected_indices_for_files(Some(&[4, 1]), &parsed.files).unwrap(),
-            Some(vec![1, 4])
+            None
         );
         assert!(validate_selected_indices_for_files(Some(&[2]), &parsed.files).is_err());
+        assert_eq!(
+            aria2_index_outputs(&parsed, "HybridRelease"),
+            [
+                "1=HybridRelease/a.bin".to_string(),
+                "4=HybridRelease/b.bin".to_string(),
+                format!("2=HybridRelease/.firelink-padding-{}/2", parsed.info_hash),
+                format!("3=HybridRelease/.firelink-padding-{}/3", parsed.info_hash),
+            ]
+        );
     }
 
     #[test]
