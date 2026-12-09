@@ -343,6 +343,48 @@ fn replace_staged_file(temporary: &Path, destination: &Path) -> io::Result<()> {
     }
 }
 
+/// Publish a staged file atomically without replacing another writer's file.
+pub(crate) fn publish_new_file(source: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let source = CString::new(source.as_os_str().as_bytes())?;
+        let destination = CString::new(destination.as_os_str().as_bytes())?;
+        // SAFETY: The paths are NUL-terminated and valid for the call.
+        #[cfg(target_os = "macos")]
+        let result = unsafe {
+            libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL)
+        };
+        #[cfg(target_os = "linux")]
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                destination.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+
+        let source: Vec<_> = source.as_os_str().encode_wide().chain([0]).collect();
+        let destination: Vec<_> = destination.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: The paths are NUL-terminated and valid for the call.
+        let result = unsafe {
+            MoveFileExW(source.as_ptr(), destination.as_ptr(), MOVEFILE_WRITE_THROUGH)
+        };
+        if result != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+}
+
 pub fn target_arch() -> &'static str {
     if cfg!(target_arch = "aarch64") {
         "aarch64"

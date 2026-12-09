@@ -75,13 +75,16 @@ elif [[ "$host_os" == Linux ]]; then
   )
 else
   extra_ldflags+=("-static")
+  # UCRT64's static LAME archive uses mpg123 for its decoder interface.
+  # FFmpeg's configure probe also needs the archive's Windows system library.
+  mpg123_libs="$(pkg-config --static --libs libmpg123 2>/dev/null || printf '%s' '-lmpg123')"
   platform_flags+=(
     --pkg-config-flags="--static"
     --enable-zlib
     --enable-iconv
     --enable-schannel
     --enable-libxml2
-    --extra-libs="-liconv -lws2_32 -lbcrypt -lsecur32 -lcrypt32 -lncrypt"
+    --extra-libs="$mpg123_libs -lshlwapi -liconv -lws2_32 -lbcrypt -lsecur32 -lcrypt32 -lncrypt"
   )
 fi
 

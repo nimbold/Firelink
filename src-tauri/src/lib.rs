@@ -14466,45 +14466,8 @@ fn torrent_move_journal_path(state: &AppState, id: &str) -> Result<std::path::Pa
         .join(format!("{id}.json")))
 }
 
-async fn write_torrent_move_journal(
-    path: &std::path::Path,
-    phase: &str,
-    id: &str,
-    old_destination: &std::path::Path,
-    new_destination: &std::path::Path,
-    old_primary: Option<&std::path::Path>,
-    old_removal_paths: &[std::path::PathBuf],
-    new_primary: &std::path::Path,
-    new_removal_paths: &[std::path::PathBuf],
-    staging_root: &std::path::Path,
-    staging_paths: &[std::path::PathBuf],
-    old_paths: &[std::path::PathBuf],
-    new_paths: &[std::path::PathBuf],
-    total_bytes: u64,
-) -> Result<(), String> {
-    let data = serde_json::json!({
-        "phase": phase,
-        "id": id,
-        "oldDestination": old_destination,
-        "newDestination": new_destination,
-        "oldPrimary": old_primary,
-        "oldRemovalPaths": old_removal_paths,
-        "newPrimary": new_primary,
-        "newRemovalPaths": new_removal_paths,
-        "stagingRoot": staging_root,
-        "stagingPaths": staging_paths,
-        "oldPaths": old_paths,
-        "newPaths": new_paths,
-        "totalBytes": total_bytes,
-    });
-    let bytes = serde_json::to_vec_pretty(&data)
-        .map_err(|_| "could not encode Torrent move journal".to_string())?;
-    crate::platform::atomic_write_replace(path, &bytes)
-        .await
-        .map_err(|_| "could not commit Torrent move journal".to_string())
-}
-
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct TorrentMoveJournal {
     phase: String,
     id: String,
@@ -14515,6 +14478,8 @@ struct TorrentMoveJournal {
     #[serde(default)]
     old_removal_paths: Vec<std::path::PathBuf>,
     #[serde(default)]
+    old_owned_paths: Option<Vec<std::path::PathBuf>>,
+    #[serde(default)]
     new_primary: Option<std::path::PathBuf>,
     #[serde(default)]
     new_removal_paths: Vec<std::path::PathBuf>,
@@ -14524,6 +14489,58 @@ struct TorrentMoveJournal {
     staging_paths: Vec<std::path::PathBuf>,
     old_paths: Vec<std::path::PathBuf>,
     new_paths: Vec<std::path::PathBuf>,
+    #[serde(default)]
+    source_files: Vec<TorrentMoveFile>,
+    #[serde(default)]
+    staged_files: Vec<TorrentMoveFile>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct TorrentMoveFile {
+    identity: String,
+    bytes: u64,
+    modified: String,
+}
+
+impl TorrentMoveFile {
+    fn inspect(path: &std::path::Path) -> Result<Option<Self>, String> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() && !metadata_is_link_or_reparse(&metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            _ => return Err("Torrent move could not verify a regular file".to_string()),
+        };
+        if path_has_symlink_component(path) {
+            return Err("Torrent move encountered a symbolic path".to_string());
+        }
+        let identity = target_identity(path, &metadata);
+        if identity.starts_with("windows-path:") {
+            return Err("Torrent move file identity is unavailable".to_string());
+        }
+        Ok(Some(Self {
+            identity,
+            bytes: metadata.len(),
+            modified: target_modified(&metadata),
+        }))
+    }
+
+    fn remove_if_unchanged(&self, path: &std::path::Path) -> Result<(), String> {
+        match Self::inspect(path)? {
+            None => Ok(()),
+            Some(current) if current == *self => remove_torrent_move_file(path),
+            Some(_) => Err("Torrent move left a file that changed after copying".to_string()),
+        }
+    }
+}
+
+async fn write_torrent_move_journal(
+    path: &std::path::Path,
+    journal: &TorrentMoveJournal,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(&journal)
+        .map_err(|_| "could not encode Torrent move journal".to_string())?;
+    crate::platform::atomic_write_replace(path, &bytes)
+        .await
+        .map_err(|_| "could not commit Torrent move journal".to_string())
 }
 
 fn validate_torrent_move_recovery_path(
@@ -14648,7 +14665,7 @@ async fn copy_torrent_move_file(
             }
             _ => "Torrent move destination could not be created".to_string(),
         })?;
-    let mut buffer = [0u8; 1024 * 1024];
+    let mut buffer = vec![0u8; 256 * 1024];
     loop {
         let read = input
             .read(&mut buffer)
@@ -14668,15 +14685,21 @@ async fn copy_torrent_move_file(
         .map_err(|_| "Torrent move destination could not be synchronized".to_string())
 }
 
-async fn cleanup_torrent_move_outputs(
-    new_paths: &[std::path::PathBuf],
-    staging_paths: &[std::path::PathBuf],
-    staging_root: &std::path::Path,
-) {
-    for path in new_paths.iter().chain(staging_paths.iter()) {
-        let _ = tokio::fs::remove_file(path).await;
+fn cleanup_torrent_move_outputs(journal: &TorrentMoveJournal) -> Result<(), String> {
+    for (path, staged) in journal.new_paths.iter().zip(&journal.staged_files) {
+        // A file from another writer can appear after the destination check.
+        // Leave it alone even when rolling back earlier successful publishes.
+        if TorrentMoveFile::inspect(path).ok().flatten().as_ref() == Some(staged) {
+            staged.remove_if_unchanged(path)?;
+        }
     }
-    let _ = tokio::fs::remove_dir(staging_root).await;
+    for path in &journal.staging_paths {
+        remove_torrent_move_file(path)?;
+    }
+    if let Some(root) = &journal.staging_root {
+        remove_torrent_move_staging_root(root)?;
+    }
+    Ok(())
 }
 
 async fn digest_torrent_move_file(path: &std::path::Path) -> Result<[u8; 32], String> {
@@ -14692,7 +14715,7 @@ async fn digest_torrent_move_file(path: &std::path::Path) -> Result<[u8; 32], St
     use sha2::Digest;
     use tokio::io::AsyncReadExt;
     let mut digest = sha2::Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
+    let mut buffer = vec![0u8; 256 * 1024];
     loop {
         let read = file
             .read(&mut buffer)
@@ -14752,6 +14775,8 @@ fn recover_torrent_move_journals(
             || path.file_stem().and_then(|value| value.to_str()) != Some(journal.id.as_str())
             || journal.old_paths.is_empty()
             || journal.new_paths.len() != journal.old_paths.len()
+            || (!journal.source_files.is_empty() && journal.source_files.len() != journal.old_paths.len())
+            || (!journal.staged_files.is_empty() && journal.staged_files.len() != journal.new_paths.len())
         {
             log::warn!("leaving invalid Torrent move journal for manual recovery");
             continue;
@@ -14761,6 +14786,7 @@ fn recover_torrent_move_journals(
             .iter()
             .chain(journal.new_paths.iter())
             .chain(journal.old_removal_paths.iter())
+            .chain(journal.old_owned_paths.iter().flatten())
             .chain(journal.new_removal_paths.iter())
             .chain(journal.old_primary.iter())
             .chain(journal.new_primary.iter());
@@ -14788,6 +14814,7 @@ fn recover_torrent_move_journals(
             .old_paths
             .iter()
             .chain(journal.old_removal_paths.iter())
+            .chain(journal.old_owned_paths.iter().flatten())
             .chain(journal.old_primary.iter());
         let mut new_owned_paths = journal
             .new_paths
@@ -14819,17 +14846,26 @@ fn recover_torrent_move_journals(
         let database_committed = current_destination
             .as_deref()
             .is_some_and(|value| crate::platform::paths_equal(value, &journal.new_destination));
-        if database_committed
-            || matches!(journal.phase.as_str(), "databaseCommitted" | "sourceCleanupPending")
-        {
+        if database_committed {
             let mut cleanup_error = None;
-            for old_path in &journal.old_paths {
-                if let Err(error) = remove_torrent_move_file(old_path) {
-                    cleanup_error = Some(error);
-                    break;
-                }
+            // Older journals recorded only paths. They can restore ownership,
+            // but they cannot prove that an existing file can be removed.
+            if !journal.staged_files.is_empty()
+                && journal.new_paths.iter().zip(&journal.staged_files).any(|(path, staged)| {
+                    TorrentMoveFile::inspect(path).ok().flatten().as_ref() != Some(staged)
+                })
+            {
+                cleanup_error = Some("Torrent move destination changed before recovery".to_string());
             }
             if cleanup_error.is_none() {
+                for (path, source) in journal.old_paths.iter().zip(&journal.source_files) {
+                    if let Err(error) = source.remove_if_unchanged(path) {
+                        cleanup_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            if cleanup_error.is_none() && !journal.source_files.is_empty() {
                 if let Err(error) = remove_empty_torrent_move_directories(
                     &journal.old_paths,
                     &journal.old_destination,
@@ -14874,51 +14910,22 @@ fn recover_torrent_move_journals(
             );
             continue;
         }
-        let mut cleanup_error = None;
-        for new_path in &journal.new_paths {
-            if let Err(error) = remove_torrent_move_file(new_path) {
-                cleanup_error = Some(error);
-                break;
-            }
-        }
-        if cleanup_error.is_none() {
-            for staging_path in &journal.staging_paths {
-                if let Err(error) = remove_torrent_move_file(staging_path) {
-                    cleanup_error = Some(error);
-                    break;
-                }
-            }
-        }
-        if cleanup_error.is_none() {
-            if let Some(root) = journal.staging_root.as_ref() {
-                if let Err(error) = remove_torrent_move_staging_root(root) {
-                    cleanup_error = Some(error);
-                }
-            }
-        }
-        if let Some(error) = cleanup_error {
-            log::warn!(
-                "Torrent move recovery [{}] retained the journal: {}",
-                journal.id,
-                error
-            );
+        if let Err(error) = cleanup_torrent_move_outputs(&journal) {
+            log::warn!("Torrent move recovery [{}] retained the journal: {}", journal.id, error);
             continue;
         }
         let old_primary = journal
             .old_primary
             .as_ref()
             .or_else(|| journal.old_paths.first());
-        let old_owned_paths = journal
-            .old_paths
-            .iter()
-            .filter(|path| {
-                !journal
-                    .old_removal_paths
-                    .iter()
-                    .any(|removal| crate::platform::paths_equal(path, removal))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let old_owned_paths = journal.old_owned_paths.unwrap_or_else(|| {
+            journal.old_paths.iter()
+                .filter(|path| !journal.old_removal_paths.iter().any(|removal| {
+                    crate::platform::paths_equal(path, removal)
+                }))
+                .cloned()
+                .collect()
+        });
         if let Some(old_primary) = old_primary {
             if let Err(error) = crate::download_ownership::set_owned_paths_with_primary_and_removal(
                 app_handle,
@@ -15131,12 +15138,10 @@ async fn move_torrent_data(
     {
         return Err("the Torrent move destination already contains managed output".to_string());
     }
-    let total_bytes = move_old_paths
-        .iter()
-        .map(|path| std::fs::metadata(path).map(|metadata| metadata.len()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| "could not read Torrent data size".to_string())?
-        .into_iter()
+    let source_files = move_old_paths.iter().map(|path| {
+        TorrentMoveFile::inspect(path)?.ok_or_else(|| "Torrent source disappeared".to_string())
+    }).collect::<Result<Vec<_>, _>>()?;
+    let total_bytes = source_files.iter().map(|file| file.bytes)
         .try_fold(0u64, u64::checked_add)
         .ok_or_else(|| "Torrent move size overflowed".to_string())?;
     let staging_root = new_destination.join(format!(".firelink-torrent-move-{id}"));
@@ -15158,6 +15163,14 @@ async fn move_torrent_data(
         }
     }
 
+    // Reserve all affected destinations against competing Firelink tasks.
+    let mut move_targets = new_paths.clone();
+    move_targets.extend(new_removal_paths.iter().cloned());
+    move_targets.extend(move_new_paths.iter().cloned());
+    move_targets.push(new_primary.clone());
+    let _target_guards = lock_download_targets(&mut move_targets).await;
+    ensure_enqueue_output_paths_unclaimed(&app_handle, &id, &move_targets)?;
+
     let journal = torrent_move_journal_path(&state, &id)?;
     if let Some(parent) = journal.parent() {
         tokio::fs::create_dir_all(parent)
@@ -15176,24 +15189,24 @@ async fn move_torrent_data(
             return Err(error);
         }
     }
-    if let Err(error) = write_torrent_move_journal(
-        &journal,
-        "reserved",
-        &id,
-        &old_destination,
-        &new_destination,
-        ownership.primary.as_deref(),
-        &ownership.removal,
-        &new_primary,
-        &new_removal_paths,
-        &staging_root,
-        &staging_paths,
-        &move_old_paths,
-        &move_new_paths,
-        total_bytes,
-    )
-    .await
-    {
+    let mut move_journal = TorrentMoveJournal {
+        phase: "reserved".to_string(),
+        id: id.clone(),
+        old_destination: old_destination.clone(),
+        new_destination: new_destination.clone(),
+        old_primary: ownership.primary.clone(),
+        old_removal_paths: ownership.removal.clone(),
+        old_owned_paths: Some(old_paths.clone()),
+        new_primary: Some(new_primary.clone()),
+        new_removal_paths: new_removal_paths.clone(),
+        staging_root: Some(staging_root.clone()),
+        staging_paths: staging_paths.clone(),
+        old_paths: move_old_paths.clone(),
+        new_paths: move_new_paths.clone(),
+        source_files,
+        staged_files: Vec::new(),
+    };
+    if let Err(error) = write_torrent_move_journal(&journal, &move_journal).await {
         state.queue_manager.finish_torrent_move(&id);
         return Err(error);
     }
@@ -15209,6 +15222,7 @@ async fn move_torrent_data(
         &new_paths,
         &new_removal_paths,
     ) {
+        let _ = tokio::fs::remove_dir(&staging_root).await;
         let _ = tokio::fs::remove_file(&journal).await;
         state.queue_manager.finish_torrent_move(&id);
         return Err(error);
@@ -15216,141 +15230,72 @@ async fn move_torrent_data(
 
     use tauri::Emitter;
     let _ = app_handle.emit("download-state", crate::ipc::DownloadStateEvent::new(&id, crate::ipc::DownloadStatus::Moving));
-    let move_restore_event = || {
-        crate::ipc::DownloadStateEvent::new(&id, item.status)
-            .with_destination(old_destination.to_string_lossy())
-    };
-    let mut copied_bytes = 0u64;
-    for (source, target) in move_old_paths.iter().zip(staging_paths.iter()) {
+    let copy_result = async {
+        let mut copied_bytes = 0u64;
+        for ((source, staged), original) in move_old_paths.iter().zip(&staging_paths).zip(&move_journal.source_files) {
+            if state.queue_manager.torrent_move_cancelled(&id) {
+                return Err("Torrent move canceled".to_string());
+            }
+            copy_torrent_move_file(source, staged).await?;
+            let staged_file = TorrentMoveFile::inspect(staged)?
+                .ok_or_else(|| "Torrent staging file disappeared".to_string())?;
+            if staged_file.bytes != original.bytes
+                || digest_torrent_move_file(source).await? != digest_torrent_move_file(staged).await?
+                || TorrentMoveFile::inspect(source)?.as_ref() != Some(original)
+            {
+                return Err("Torrent data changed during relocation".to_string());
+            }
+            move_journal.staged_files.push(staged_file);
+            copied_bytes += original.bytes;
+            let _ = app_handle.emit("torrent-move-progress", crate::ipc::TorrentMoveProgressEvent {
+                id: id.clone(),
+                fraction: if total_bytes == 0 { 1.0 } else { copied_bytes as f64 / total_bytes as f64 },
+                copied_bytes,
+                total_bytes,
+            });
+        }
         if state.queue_manager.torrent_move_cancelled(&id) {
-            cleanup_torrent_move_outputs(&move_new_paths, &staging_paths, &staging_root).await;
-            let _ = restore_download_ownership(&app_handle, &id, ownership.clone());
-            let _ = tokio::fs::remove_file(&journal).await;
-            state.queue_manager.finish_torrent_move(&id);
-            let _ = app_handle.emit("download-state", move_restore_event());
             return Err("Torrent move canceled".to_string());
         }
-        if let Err(error) = copy_torrent_move_file(source, target).await {
-            cleanup_torrent_move_outputs(&move_new_paths, &staging_paths, &staging_root).await;
-            let _ = restore_download_ownership(&app_handle, &id, ownership.clone());
-            let _ = tokio::fs::remove_file(&journal).await;
-            state.queue_manager.finish_torrent_move(&id);
-            let _ = app_handle.emit("download-state", move_restore_event());
-            return Err(error);
-        }
-        let source_size = match tokio::fs::metadata(source).await {
-            Ok(metadata) => metadata.len(),
-            Err(_) => {
-                cleanup_torrent_move_outputs(&move_new_paths, &staging_paths, &staging_root).await;
-                let _ = restore_download_ownership(&app_handle, &id, ownership.clone());
-                let _ = tokio::fs::remove_file(&journal).await;
-                state.queue_manager.finish_torrent_move(&id);
-                let _ = app_handle.emit(
-                    "download-state",
-                    move_restore_event(),
-                );
-                return Err("Torrent source changed during relocation".to_string());
+        move_journal.phase = "publishing".to_string();
+        write_torrent_move_journal(&journal, &move_journal).await?;
+        for ((staged, target), verified) in staging_paths
+            .iter()
+            .zip(&move_new_paths)
+            .zip(&move_journal.staged_files)
+        {
+            if TorrentMoveFile::inspect(staged)?.as_ref() != Some(verified)
+                || path_has_symlink_component(target)
+            {
+                return Err("Torrent move paths changed before publication".to_string());
             }
-        };
-        let target_size = match tokio::fs::metadata(target).await {
-            Ok(metadata) => metadata.len(),
-            Err(_) => {
-                cleanup_torrent_move_outputs(&move_new_paths, &staging_paths, &staging_root).await;
-                let _ = restore_download_ownership(&app_handle, &id, ownership.clone());
+            crate::platform::publish_new_file(staged, target)
+                .map_err(|error| format!("Torrent move destination could not be published: {error}"))?;
+        }
+        tokio::fs::remove_dir(&staging_root).await
+            .map_err(|_| "Torrent move staging could not be finalized".to_string())?;
+        Ok(())
+    }.await;
+    let restore_move = |error: String| async {
+        let cleanup = cleanup_torrent_move_outputs(&move_journal);
+        let restore = restore_download_ownership(&app_handle, &id, ownership.clone());
+        let error = match cleanup.and(restore) {
+            Ok(()) => {
                 let _ = tokio::fs::remove_file(&journal).await;
-                state.queue_manager.finish_torrent_move(&id);
-                let _ = app_handle.emit(
-                    "download-state",
-                    move_restore_event(),
-                );
-                return Err("Torrent destination could not be verified".to_string());
+                error
             }
+            Err(rollback_error) => format!("{error}; Torrent move rollback needs recovery: {rollback_error}"),
         };
-        if source_size != target_size {
-            cleanup_torrent_move_outputs(&move_new_paths, &staging_paths, &staging_root).await;
-            let _ = restore_download_ownership(&app_handle, &id, ownership.clone());
-            let _ = tokio::fs::remove_file(&journal).await;
-            state.queue_manager.finish_torrent_move(&id);
-            let _ = app_handle.emit("download-state", move_restore_event());
-            return Err("Torrent data changed during relocation".to_string());
-        }
-        let source_digest = digest_torrent_move_file(source).await;
-        let target_digest = digest_torrent_move_file(target).await;
-        if source_digest.is_err() || target_digest.is_err() || source_digest.ok() != target_digest.ok() {
-            cleanup_torrent_move_outputs(&move_new_paths, &staging_paths, &staging_root).await;
-            let _ = restore_download_ownership(&app_handle, &id, ownership.clone());
-            let _ = tokio::fs::remove_file(&journal).await;
-            state.queue_manager.finish_torrent_move(&id);
-            let _ = app_handle.emit("download-state", move_restore_event());
-            return Err("Torrent data changed during relocation".to_string());
-        }
-        copied_bytes = copied_bytes.saturating_add(target_size);
-        let _ = app_handle.emit("torrent-move-progress", crate::ipc::TorrentMoveProgressEvent {
-            id: id.clone(),
-            fraction: if total_bytes == 0 { 1.0 } else { copied_bytes as f64 / total_bytes as f64 },
-            copied_bytes,
-            total_bytes,
-        });
-    }
-    if state.queue_manager.torrent_move_cancelled(&id) {
-        cleanup_torrent_move_outputs(&move_new_paths, &staging_paths, &staging_root).await;
-        let _ = restore_download_ownership(&app_handle, &id, ownership.clone());
-        let _ = tokio::fs::remove_file(&journal).await;
-        state.queue_manager.finish_torrent_move(&id);
-        let _ = app_handle.emit("download-state", move_restore_event());
-        return Err("Torrent move canceled".to_string());
-    }
-    for (staged, target) in staging_paths.iter().zip(move_new_paths.iter()) {
-        if tokio::fs::rename(staged, target).await.is_err() {
-            cleanup_torrent_move_outputs(&move_new_paths, &staging_paths, &staging_root).await;
-            let _ = restore_download_ownership(&app_handle, &id, ownership.clone());
-            let _ = tokio::fs::remove_file(&journal).await;
-            state.queue_manager.finish_torrent_move(&id);
-            let _ = app_handle.emit(
-                "download-state",
-                move_restore_event(),
-            );
-            return Err("Torrent move destination could not be published".to_string());
-        }
-    }
-    if tokio::fs::remove_dir(&staging_root).await.is_err() {
-        cleanup_torrent_move_outputs(&move_new_paths, &staging_paths, &staging_root).await;
-        let _ = restore_download_ownership(&app_handle, &id, ownership.clone());
-        let _ = tokio::fs::remove_file(&journal).await;
         state.queue_manager.finish_torrent_move(&id);
         let _ = app_handle.emit(
             "download-state",
-            move_restore_event(),
+            crate::ipc::DownloadStateEvent::new(&id, item.status)
+                .with_destination(old_destination.to_string_lossy()),
         );
-        return Err("Torrent move staging could not be finalized".to_string());
-    }
-    if let Err(error) = write_torrent_move_journal(
-        &journal,
-        "copied",
-        &id,
-        &old_destination,
-        &new_destination,
-        ownership.primary.as_deref(),
-        &ownership.removal,
-        &new_primary,
-        &new_removal_paths,
-        &staging_root,
-        &staging_paths,
-        &move_old_paths,
-        &move_new_paths,
-        total_bytes,
-    )
-    .await
-    {
-        cleanup_torrent_move_outputs(&move_new_paths, &staging_paths, &staging_root).await;
-        let _ = restore_download_ownership(&app_handle, &id, ownership.clone());
-        let _ = tokio::fs::remove_file(&journal).await;
-        state.queue_manager.finish_torrent_move(&id);
-        let _ = app_handle.emit(
-            "download-state",
-            move_restore_event(),
-        );
-        return Err(error);
+        error
+    };
+    if let Err(error) = copy_result {
+        return Err(restore_move(error).await);
     }
     let relocation_check_pending = item.torrent_relocation_check_pending == Some(true)
         || matches!(
@@ -15363,49 +15308,23 @@ async fn move_torrent_data(
         &new_destination.to_string_lossy(),
         relocation_check_pending,
     ) {
-        cleanup_torrent_move_outputs(&move_new_paths, &staging_paths, &staging_root).await;
-        let _ = restore_download_ownership(&app_handle, &id, ownership.clone());
-        let _ = tokio::fs::remove_file(&journal).await;
-        state.queue_manager.finish_torrent_move(&id);
-        let _ = app_handle.emit("download-state", move_restore_event());
-        return Err(error);
+        return Err(restore_move(error).await);
     }
-    if let Err(error) = write_torrent_move_journal(
-        &journal,
-        "databaseCommitted",
-        &id,
-        &old_destination,
-        &new_destination,
-        ownership.primary.as_deref(),
-        &ownership.removal,
-        &new_primary,
-        &new_removal_paths,
-        &staging_root,
-        &staging_paths,
-        &move_old_paths,
-        &move_new_paths,
-        total_bytes,
-    )
-    .await
+    // The durable destination decides recovery, including a crash immediately
+    // after committing the row and before source cleanup.
+    let mut cleanup_error = None;
+    for ((path, source), (destination, staged)) in move_old_paths
+        .iter()
+        .zip(&move_journal.source_files)
+        .zip(move_new_paths.iter().zip(&move_journal.staged_files))
     {
-        // The database is already authoritative. Keep the prior journal and
-        // let startup recovery finish old-source cleanup from the committed
-        // destination rather than rolling the row back after commit.
-        let _ = persist_torrent_relocation_check(database.inner(), &id, true);
-        state.queue_manager.finish_torrent_move(&id);
-        let _ = app_handle.emit(
-            "download-state",
-            crate::ipc::DownloadStateEvent::new(&id, item.status)
-                .with_destination(new_destination.to_string_lossy()),
-        );
-        return Err(format!("Torrent data moved; cleanup recovery remains pending: {error}"));
-    }
-    let mut cleanup_error: Option<String> = None;
-    for path in &move_old_paths {
-        if let Err(error) = tokio::fs::remove_file(path).await {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                cleanup_error = Some(error.to_string());
-            }
+        if TorrentMoveFile::inspect(destination).ok().flatten().as_ref() != Some(staged) {
+            cleanup_error = Some("Torrent move destination changed before source cleanup".to_string());
+            break;
+        }
+        if let Err(error) = source.remove_if_unchanged(path) {
+            cleanup_error = Some(error);
+            break;
         }
     }
     if cleanup_error.is_none() {
@@ -15418,32 +15337,6 @@ async fn move_torrent_data(
     }
     if let Some(error) = cleanup_error {
         let _ = persist_torrent_destination(database.inner(), &id, &new_destination.to_string_lossy(), true);
-        if let Err(journal_error) = write_torrent_move_journal(
-            &journal,
-            "sourceCleanupPending",
-            &id,
-            &old_destination,
-            &new_destination,
-            ownership.primary.as_deref(),
-            &ownership.removal,
-            &new_primary,
-            &new_removal_paths,
-            &staging_root,
-            &staging_paths,
-            &move_old_paths,
-            &move_new_paths,
-            total_bytes,
-        ).await {
-        state.queue_manager.finish_torrent_move(&id);
-            let _ = app_handle.emit(
-                "download-state",
-                crate::ipc::DownloadStateEvent::new(&id, item.status)
-                    .with_destination(new_destination.to_string_lossy()),
-            );
-            return Err(format!(
-                "Torrent data moved, but cleanup recovery could not be recorded: {journal_error}"
-            ));
-        }
         state.queue_manager.finish_torrent_move(&id);
         let _ = app_handle.emit(
             "download-state",
@@ -18442,6 +18335,45 @@ mod tests {
         }
         assert!(!super::removal_status_has_completed_payload(&serde_json::json!({"status": "active", "seeder": "false"})));
         assert!(!super::removal_status_has_completed_payload(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn torrent_move_journal_rolls_back_only_files_it_published() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let staging = root_path.join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let first_staged = staging.join("first");
+        let second_staged = staging.join("second");
+        let first_final = root_path.join("first");
+        let second_final = root_path.join("second");
+        std::fs::write(&first_staged, b"torrent one").unwrap();
+        std::fs::write(&second_staged, b"torrent two").unwrap();
+        let journal: super::TorrentMoveJournal = serde_json::from_value(json!({
+            "phase": "publishing",
+            "id": "move",
+            "oldDestination": root_path.join("old"),
+            "newDestination": root_path,
+            "oldPaths": [root_path.join("old/first"), root_path.join("old/second")],
+            "newPaths": [&first_final, &second_final],
+            "stagingRoot": staging,
+            "stagingPaths": [&first_staged, &second_staged],
+            "stagedFiles": [
+                super::TorrentMoveFile::inspect(&first_staged).unwrap().unwrap(),
+                super::TorrentMoveFile::inspect(&second_staged).unwrap().unwrap()
+            ]
+        })).unwrap();
+        let persisted = serde_json::to_vec(&journal).unwrap();
+        let journal = serde_json::from_slice(&persisted).unwrap();
+
+        crate::platform::publish_new_file(&first_staged, &first_final).unwrap();
+        std::fs::write(&second_final, b"another writer").unwrap();
+        assert!(crate::platform::publish_new_file(&second_staged, &second_final).is_err());
+        super::cleanup_torrent_move_outputs(&journal).unwrap();
+
+        assert!(!first_final.exists());
+        assert!(!staging.exists());
+        assert_eq!(std::fs::read(second_final).unwrap(), b"another writer");
     }
 
     #[tokio::test]
