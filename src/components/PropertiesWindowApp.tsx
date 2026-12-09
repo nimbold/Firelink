@@ -417,14 +417,28 @@ export const PropertiesWindowApp = () => {
     } finally {
       revealInFlightRef.current = false;
     }
-  }, []);
+  }, [sessionId]);
 
   useEffect(() => {
-    // Native creation is hidden. Reveal after React has committed the loading
-    // shell so the first visible frame is styled and clipped by its radius,
-    // independent of the bridge snapshot timing.
-    void revealWindow();
-  }, [revealWindow]);
+    // Native creation is hidden. Wait until the first snapshot has committed
+    // and painted (two animation frames) before revealing the native window so
+    // the user never sees a loading-shell flash before the populated UI.
+    if (!downloadId || !snapshot || hasRevealedWindowRef.current) return;
+    let frame1 = 0;
+    let frame2 = 0;
+    let cancelled = false;
+    frame1 = window.requestAnimationFrame(() => {
+      if (cancelled) return;
+      frame2 = window.requestAnimationFrame(() => {
+        if (!cancelled) void revealWindow();
+      });
+    });
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(frame1);
+      window.cancelAnimationFrame(frame2);
+    };
+  }, [downloadId, revealWindow, snapshot]);
 
   useEffect(() => {
     draftTabRef.current = draftTab;
@@ -721,7 +735,6 @@ export const PropertiesWindowApp = () => {
           setSnapshot(event.payload.snapshot);
           if (draftTabRef.current === null) hydrateDraft(event.payload.snapshot);
           void currentWindow.setTitle(safeTitle(event.payload.snapshot.fileName)).catch(() => undefined);
-          await revealWindow();
         }, { target: propertiesWindowEventTarget(windowLabel) });
         if (cancelled) {
           snapshotListener();
