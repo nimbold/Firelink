@@ -419,19 +419,20 @@ export const PropertiesWindowApp = () => {
     }
   }, [sessionId]);
 
+  const hasSnapshot = Boolean(downloadId && snapshot);
   useEffect(() => {
     // Native creation is hidden. Flush layout for the first committed snapshot
     // and reveal via setTimeout (WKWebView suspends requestAnimationFrame while
     // the parent NSWindow is hidden) so the populated UI paints without flashing.
-    if (!downloadId || !snapshot || hasRevealedWindowRef.current) return;
+    if (!hasSnapshot || hasRevealedWindowRef.current) return;
     void document.documentElement.offsetHeight;
     const timer = window.setTimeout(() => {
       void revealWindow();
-    }, 16);
+    }, 40);
     return () => {
       window.clearTimeout(timer);
     };
-  }, [downloadId, revealWindow, snapshot]);
+  }, [hasSnapshot, revealWindow]);
 
   useEffect(() => {
     draftTabRef.current = draftTab;

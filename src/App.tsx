@@ -1230,7 +1230,7 @@ function App() {
     });
   }, [addToast, coreReady, exitPreparing, showKeychainModal]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (fontFamily === 'outfit') {
       void import('@fontsource-variable/outfit/wght.css');
     } else if (fontFamily === 'roboto') {

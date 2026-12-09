@@ -11,8 +11,21 @@ import { invokeCommand as invoke } from './ipc';
 import { useWindowFocusState } from './utils/windowFocus';
 import { syncPlatformDatasetFromUserAgent } from './utils/platform';
 import { useWindowMaximizedState } from './utils/windowMaximized';
+import { applyDocumentAppearance } from './utils/documentAppearance';
+import { resolveAppLocale } from './i18n/locales';
 
 syncPlatformDatasetFromUserAgent(navigator.userAgent);
+applyDocumentAppearance(
+  document,
+  {
+    theme: 'system',
+    fontFamily: 'system',
+    appFontSize: 'standard',
+    listRowDensity: 'standard',
+    locale: resolveAppLocale(navigator.language),
+  },
+  typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches,
+);
 
 const isPropertiesWindow = getCurrentWindow().label.startsWith('properties-');
 
