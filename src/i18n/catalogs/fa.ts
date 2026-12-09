@@ -1251,7 +1251,7 @@ const fa = {
       automaticUpdates: 'بررسی خودکار برای به‌روزرسانی‌ها',
       createdBy: 'ایجادشده توسط NimBold',
       mitLicense: 'مجوز MIT',
-      credits: 'اعتبارات: aria2، yt-dlp، FFmpeg و Deno.',
+      credits: 'اعتبارات: aria2، yt-dlp، FFmpeg و QuickJS.',
       copyright: 'حق کپی‌رایت © 2026 NimBold. تمامی حقوق محفوظ است.',
       donate: 'حمایت مالی',
       donateDescription: 'اگر Firelink برایتان مفید است و مایل به حمایت از توسعه آن هستید، سپاسگزاریم.',

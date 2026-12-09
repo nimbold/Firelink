@@ -3960,11 +3960,11 @@ async fn fetch_media_playlist_metadata_uncached(
     cookies: Option<String>,
     proxy: Option<String>,
 ) -> Result<MediaPlaylistMetadata, String> {
-    let deno_path = resolve_bundled_binary_path(&app_handle, "deno")
-        .map_err(|e| format!("failed to find bundled deno: {e}"))?;
+    let quickjs_path = resolve_bundled_binary_path(&app_handle, "quickjs")
+        .map_err(|e| format!("failed to find bundled quickjs: {e}"))?;
     let ffmpeg_path = resolve_bundled_binary_path(&app_handle, "ffmpeg")
         .map_err(|e| format!("failed to find bundled ffmpeg: {e}"))?;
-    let deno_runtime = format!("deno:{}", deno_path.to_string_lossy());
+    let quickjs_runtime = format!("quickjs:{}", quickjs_path.to_string_lossy());
     let trusted_path = crate::platform::trusted_system_path()?;
 
     let (ytdlp_path, _) = resolve_metadata_ytdlp_path(&app_handle)?;
@@ -3976,8 +3976,9 @@ async fn fetch_media_playlist_metadata_uncached(
         .env("PATH", trusted_path)
         .arg("--ffmpeg-location")
         .arg(&ffmpeg_path)
+        .arg("--no-js-runtimes")
         .arg("--js-runtimes")
-        .arg(&deno_runtime)
+        .arg(&quickjs_runtime)
         .arg("--no-warnings")
         .arg("--ignore-errors")
         .arg("--flat-playlist")
@@ -4075,11 +4076,11 @@ async fn fetch_media_metadata_uncached(
 ) -> Result<MediaMetadata, String> {
     // Pass bundled tools by absolute path so extraction never depends on
     // system Python, a user-managed PATH, or auto-detection heuristics.
-    let deno_path = resolve_bundled_binary_path(&app_handle, "deno")
-        .map_err(|e| format!("failed to find bundled deno: {e}"))?;
+    let quickjs_path = resolve_bundled_binary_path(&app_handle, "quickjs")
+        .map_err(|e| format!("failed to find bundled quickjs: {e}"))?;
     let ffmpeg_path = resolve_bundled_binary_path(&app_handle, "ffmpeg")
         .map_err(|e| format!("failed to find bundled ffmpeg: {e}"))?;
-    let deno_runtime = format!("deno:{}", deno_path.to_string_lossy());
+    let quickjs_runtime = format!("quickjs:{}", quickjs_path.to_string_lossy());
     let trusted_path = crate::platform::trusted_system_path()?;
 
     let (ytdlp_path, _) = resolve_metadata_ytdlp_path(&app_handle)?;
@@ -4091,8 +4092,9 @@ async fn fetch_media_metadata_uncached(
         .env("PATH", trusted_path)
         .arg("--ffmpeg-location")
         .arg(&ffmpeg_path)
+        .arg("--no-js-runtimes")
         .arg("--js-runtimes")
-        .arg(&deno_runtime)
+        .arg(&quickjs_runtime)
         .arg("--no-warnings")
         .arg("--no-playlist")
         .arg("--skip-download")
@@ -6778,8 +6780,20 @@ fn parse_ffmpeg_version(output: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-async fn check_deno(app_handle: &tauri::AppHandle) -> EngineStatusItem {
-    let sidecar_name = "deno";
+fn parse_quickjs_version(output: &str) -> Option<String> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let re = regex::Regex::new(r"(\d+\.\d+\.\d+)").ok()?;
+    re.captures(trimmed)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .or_else(|| Some(trimmed.lines().next()?.trim().to_string()))
+}
+
+async fn check_quickjs(app_handle: &tauri::AppHandle) -> EngineStatusItem {
+    let sidecar_name = "quickjs";
     let expected_sidecar = crate::platform::engine_binary_name(sidecar_name);
 
     let resolved = resolve_bundled_binary_path(app_handle, sidecar_name);
@@ -6792,12 +6806,7 @@ async fn check_deno(app_handle: &tauri::AppHandle) -> EngineStatusItem {
         run_sidecar_version(app_handle, sidecar_name, &["--version"]).await;
     let version = version_raw
         .as_ref()
-        .and_then(|text| {
-            let re = regex::Regex::new(r"deno\s+(\d+\.\d+\.\d+)").ok()?;
-            re.captures(text)
-                .and_then(|c| c.get(1))
-                .map(|m| m.as_str().to_string())
-        })
+        .and_then(|text| parse_quickjs_version(text))
         .or(version_raw);
 
     let error = run_error;
@@ -6806,8 +6815,8 @@ async fn check_deno(app_handle: &tauri::AppHandle) -> EngineStatusItem {
         .and_then(|e| generate_remediation_hint(e, sidecar_name));
 
     EngineStatusItem {
-        name: "Deno".to_string(),
-        kind: "deno".to_string(),
+        name: "QuickJS".to_string(),
+        kind: "quickjs".to_string(),
         expected_sidecar,
         resolved_path,
         version,
@@ -6859,12 +6868,12 @@ async fn get_ffmpeg_engine_status(
 }
 
 #[tauri::command]
-async fn get_deno_engine_status(
+async fn get_quickjs_engine_status(
     caller: tauri::WebviewWindow,
     app_handle: tauri::AppHandle,
 ) -> Result<EngineStatusItem, String> {
     properties_window::ensure_main_window(&caller)?;
-    Ok(check_deno(&app_handle).await)
+    Ok(check_quickjs(&app_handle).await)
 }
 
 fn resolve_bundled_binary_path(
@@ -7162,9 +7171,9 @@ pub(crate) async fn start_media_download_internal(
 
     // Resolve absolute paths to bundled binaries
     let ffmpeg_path = resolve_bundled_binary_path(&app_handle, "ffmpeg")?;
-    let deno_path = resolve_bundled_binary_path(&app_handle, "deno")?;
+    let quickjs_path = resolve_bundled_binary_path(&app_handle, "quickjs")?;
     log::info!("Using bundled FFmpeg engine");
-    log::info!("Using bundled Deno engine");
+    log::info!("Using bundled QuickJS engine");
 
     // yt-dlp accepts an absolute path for its external downloader. Keep every
     // engine explicit so behavior never depends on PATH, symlink privileges,
@@ -7226,8 +7235,9 @@ pub(crate) async fn start_media_download_internal(
             .arg("3")
             .arg("--ffmpeg-location")
             .arg(&ffmpeg_path)
+            .arg("--no-js-runtimes")
             .arg("--js-runtimes")
-            .arg(format!("deno:{}", deno_path.to_string_lossy()))
+            .arg(format!("quickjs:{}", quickjs_path.to_string_lossy()))
             .arg("--concurrent-fragments")
             .arg(effective_concurrent_fragments.to_string())
             .arg("--no-warnings")
@@ -17867,7 +17877,7 @@ async fn export_logs(
         std::env::consts::ARCH,
         jiff::Timestamp::now().to_string(),
     );
-    let (aria2, ytdlp, ffmpeg, deno) = tokio::join!(
+    let (aria2, ytdlp, ffmpeg, quickjs) = tokio::join!(
         check_aria2(
             &app_handle,
             state.aria2_port.load(std::sync::atomic::Ordering::Relaxed),
@@ -17875,10 +17885,10 @@ async fn export_logs(
         ),
         check_ytdlp(&app_handle),
         check_ffmpeg(&app_handle),
-        check_deno(&app_handle),
+        check_quickjs(&app_handle),
     );
     output.push_str("Engine status:\n");
-    for engine in [aria2, ytdlp, ffmpeg, deno] {
+    for engine in [aria2, ytdlp, ffmpeg, quickjs] {
         output.push_str(&format!(
             "- {}: {}{}\n",
             engine.name,
@@ -18530,7 +18540,7 @@ mod tests {
         apply_aria2_server_stat_options,
         aria2_rpc_port_is_occupied,
         aria2_rpc_startup_reports_port_conflict,
-        parse_firelink_deep_link, parse_ffmpeg_version, parse_media_progress_line,
+        parse_firelink_deep_link, parse_ffmpeg_version, parse_quickjs_version, parse_media_progress_line,
         collect_opened_torrent_paths,
         normalize_opened_torrent_argument,
         redact_log_line, redact_log_line_for_output, sanitize_ytdlp_config_value,
@@ -24106,6 +24116,16 @@ mod tests {
     }
 
     #[test]
+    fn parses_quickjs_ng_version() {
+        assert_eq!(parse_quickjs_version("0.18.0\n"), Some("0.18.0".to_string()));
+        assert_eq!(
+            parse_quickjs_version("QuickJS-ng version 0.18.0"),
+            Some("0.18.0".to_string())
+        );
+        assert_eq!(parse_quickjs_version("   "), None);
+    }
+
+    #[test]
     fn uses_fragment_progress_instead_of_temporary_hls_size_estimates() {
         let line = format!(
             "{MEDIA_PROGRESS_PREFIX}{{\"downloaded_bytes\":1024,\"total_bytes_estimate\":1024,\"fragment_index\":0,\"fragment_count\":354,\"_percent_str\":\"100.0%\"}}"
@@ -27274,7 +27294,7 @@ pub fn run() {
         get_aria2_engine_status,
         get_ytdlp_engine_status,
         get_ffmpeg_engine_status,
-        get_deno_engine_status,
+        get_quickjs_engine_status,
     ]);
     let media_startup_handler: FirelinkInvokeHandler = Box::new(tauri::generate_handler![
         pause_download,
@@ -27444,7 +27464,7 @@ pub fn run() {
                 "get_aria2_engine_status"
                 | "get_ytdlp_engine_status"
                 | "get_ffmpeg_engine_status"
-                | "get_deno_engine_status" => engine_handler(invoke),
+                | "get_quickjs_engine_status" => engine_handler(invoke),
                 "pause_download"
                 | "resume_download"
                 | "fetch_metadata"

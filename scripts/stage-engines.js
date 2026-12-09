@@ -26,7 +26,7 @@ const outputRoot = assertSafeOutputRoot(resolveOutputRoot(), [
 ]);
 const isWindowsTarget = target.includes('windows');
 const suffix = isWindowsTarget ? '.exe' : '';
-const engines = ['yt-dlp', 'aria2c', 'ffmpeg', 'deno'];
+const engines = ['yt-dlp', 'aria2c', 'ffmpeg', 'quickjs'];
 const expectedNames = engines.map(engine => `${engine}-${target}${suffix}`);
 const targetLock = lock.targets?.[target];
 

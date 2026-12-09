@@ -102,7 +102,7 @@ const configuredRoot = argValue('--root')
 const binariesDir = configuredRoot
   ? path.resolve(configuredRoot)
   : path.join(scriptsDir, '..', 'src-tauri', 'binaries');
-const requiredEngines = ['yt-dlp', 'aria2c', 'ffmpeg', 'deno'];
+const requiredEngines = ['yt-dlp', 'aria2c', 'ffmpeg', 'quickjs'];
 const stagedVerification = process.argv.includes('--staged');
 const sourceTargetLock = sourceLock.targets?.[targetTriple];
 
@@ -557,13 +557,13 @@ if (canExecuteTarget) {
   runEngine('yt-dlp cold start', 'yt-dlp', ['--version'], coldStartTimeout);
   runEngine('yt-dlp warm start', 'yt-dlp', ['--version'], 8000);
   runEngine('ffmpeg cold start', 'ffmpeg', ['-version'], coldStartTimeout);
-  runEngine('deno cold start', 'deno', ['--version'], coldStartTimeout);
+  runEngine('quickjs cold start', 'quickjs', ['--version'], coldStartTimeout);
   runEngine('aria2c cold start', 'aria2c', ['--version'], coldStartTimeout);
   if (isMacOS) {
     // Unsigned binaries can incur a one-time macOS provenance scan after copying.
     // Warm checks enforce engine startup performance after that OS validation.
     runEngine('ffmpeg warm start', 'ffmpeg', ['-version'], 8000);
-    runEngine('deno warm start', 'deno', ['--version'], 8000);
+    runEngine('quickjs warm start', 'quickjs', ['--version'], 8000);
     runEngine('aria2c warm start', 'aria2c', ['--version'], 8000);
   }
 } else {

@@ -65,11 +65,11 @@ function verifyMacPackage(root) {
 
 test('final macOS package verification rejects a tampered locked executable', t => {
   const root = packageFixture(t);
-  replaceWithTamperedFile(path.join(root, `deno-${target}`));
+  replaceWithTamperedFile(path.join(root, `quickjs-${target}`));
 
   const result = verifyMacPackage(root);
   assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, new RegExp(`deno-${target} SHA-256 does not match engines\\.lock\\.json`));
+  assert.match(result.stderr, new RegExp(`quickjs-${target} SHA-256 does not match engines\\.lock\\.json`));
 });
 
 test('final macOS package verification rejects a tampered locked runtime tree', t => {

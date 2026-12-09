@@ -87,7 +87,7 @@ type CommandMap = {
  get_aria2_engine_status: { args: undefined; result: EngineStatusItem };
  get_ytdlp_engine_status: { args: undefined; result: EngineStatusItem };
  get_ffmpeg_engine_status: { args: undefined; result: EngineStatusItem };
- get_deno_engine_status: { args: undefined; result: EngineStatusItem };
+ get_quickjs_engine_status: { args: undefined; result: EngineStatusItem };
   reveal_in_file_manager: { args: { path: string }; result: void };
   open_downloaded_file: { args: { path: string }; result: void };
   /** True when the pause won; false when a terminal/inactive lifecycle won. */

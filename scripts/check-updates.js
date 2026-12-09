@@ -76,18 +76,18 @@ const targetGithubAssets = {
       name: 'yt-dlp_linux.zip',
     },
   },
-  deno: {
+  quickjs: {
     'aarch64-apple-darwin': {
-      repository: 'denoland/deno',
-      name: 'deno-aarch64-apple-darwin.zip',
+      repository: 'quickjs-ng/quickjs',
+      name: 'qjs-darwin-arm64',
     },
     'x86_64-pc-windows-msvc': {
-      repository: 'denoland/deno',
-      name: 'deno-x86_64-pc-windows-msvc.zip',
+      repository: 'quickjs-ng/quickjs',
+      name: 'qjs-windows-x86_64.exe',
     },
     'x86_64-unknown-linux-gnu': {
-      repository: 'denoland/deno',
-      name: 'deno-x86_64-unknown-linux-gnu.zip',
+      repository: 'quickjs-ng/quickjs',
+      name: 'qjs-linux-x86_64',
     },
   },
 };
@@ -124,10 +124,10 @@ function releaseTargetAsset(release, { repository, name }) {
   };
 }
 
-function providerAssetHashes({ ytDlp, deno, aria2 }) {
+function providerAssetHashes({ ytDlp, quickjs, aria2 }) {
   const hashesByTargetEngine = {};
   const urlsByTargetEngine = {};
-  for (const [engine, release] of [['yt-dlp', ytDlp], ['deno', deno]]) {
+  for (const [engine, release] of [['yt-dlp', ytDlp], ['quickjs', quickjs]]) {
     for (const [target, identity] of Object.entries(targetGithubAssets[engine])) {
       const asset = releaseTargetAsset(release, identity);
       if (!asset) continue;
@@ -747,14 +747,19 @@ function checkRows(
     const versionOutdated = compareVersions(current, wanted) < 0;
     const sourceOutdated = Boolean(latestUrl && row.url && row.url !== latestUrl);
     const latestHash = latestHashesByTargetEngine[targetKey]
-      || (['yt-dlp', 'deno', 'ffmpeg'].includes(row.engine)
+      || (['yt-dlp', 'quickjs', 'ffmpeg'].includes(row.engine)
         ? undefined
         : latestHashesByUrl[row.url]);
     const checkedHash = row.sourceSha256 || row.sha256;
     const currentHash = typeof checkedHash === 'string' ? checkedHash.toLowerCase() : '';
     const hashMismatch = Boolean(latestHash && currentHash !== latestHash);
+    const isOfficialFfmpegTarball = row.engine === 'ffmpeg'
+      && typeof row.url === 'string'
+      && row.url.startsWith('https://ffmpeg.org/releases/')
+      && (!latestUrl || row.url === latestUrl);
     const hashRequired =
-      (Object.hasOwn(row, 'sha256') || Object.hasOwn(row, 'sourceSha256'))
+      !isOfficialFfmpegTarball
+      && (Object.hasOwn(row, 'sha256') || Object.hasOwn(row, 'sourceSha256'))
       && (typeof row.sourceSha256 === 'string' || typeof row.url === 'string');
     const hashUnavailable = Boolean(hashRequired && !latestHash);
     const status = versionOutdated
@@ -802,9 +807,9 @@ async function main() {
       status: 'available',
       value: await githubLatest('yt-dlp/yt-dlp'),
     })],
-    ['Deno latest release', async () => ({
+    ['QuickJS latest release', async () => ({
       status: 'available',
-      value: await githubLatest('denoland/deno'),
+      value: await githubLatest('quickjs-ng/quickjs'),
     })],
     ['aria2 latest release', async () => ({
       status: 'available',
@@ -816,44 +821,6 @@ async function main() {
         const version = await ffmpegStablePromise;
         if (!version) throw new Error('FFmpeg release provider response has no usable version');
         return { status: 'available', value: version };
-      },
-    ],
-    [
-      'Martin Riedl macOS release',
-      async () => {
-        const build = await latestMartinRiedlMacArm64Release();
-        const stableVersion = await ffmpegStablePromise;
-        if (
-          !build?.version ||
-          !build.url ||
-          !build.sha256 ||
-          compareVersions(build.version, stableVersion) !== 0
-        ) {
-          return {
-            status: 'provider-behind',
-            detail: 'no complete matching macOS arm64 stable build is published',
-          };
-        }
-        return { status: 'available', value: build };
-      },
-    ],
-    [
-      'BtbN FFmpeg Windows/Linux build',
-      async () => {
-        const build = await latestBtbnFfmpegStableBuild(await ffmpegStablePromise);
-        if (
-          !build?.version ||
-          !build.urls?.windows ||
-          !build.urls?.linux ||
-          !build.hashes?.windows ||
-          !build.hashes?.linux
-        ) {
-          return {
-            status: 'provider-behind',
-            detail: 'no complete matching Windows/Linux stable build with SHA-256 digests is published',
-          };
-        }
-        return { status: 'available', value: build };
       },
     ],
   ];
@@ -887,19 +854,17 @@ async function main() {
   const providerValue = index =>
     providerOutcomes[index].status === 'available' ? providerOutcomes[index].value : undefined;
   const ytDlp = providerValue(0);
-  const deno = providerValue(1);
+  const quickjs = providerValue(1);
   const aria2 = providerValue(2);
   const ffmpeg = providerValue(3);
-  const martinRiedlMacArm64Release = providerValue(4);
-  const btbnFfmpegStableBuild = providerValue(5);
   const latestByEngine = {
     'yt-dlp': ytDlp?.tag_name,
-    deno: deno?.tag_name,
+    quickjs: quickjs?.tag_name,
     aria2c: aria2?.tag_name,
     ffmpeg,
   };
   const latestByTargetEngine = {};
-  const assetData = providerAssetHashes({ ytDlp, deno, aria2 });
+  const assetData = providerAssetHashes({ ytDlp, quickjs, aria2 });
   const latestUrlsByTargetEngine = { ...assetData.urlsByTargetEngine };
   const latestHashesByTargetEngine = { ...assetData.hashesByTargetEngine };
   const latestHashesByUrl = assetData.hashesByUrl;
@@ -908,26 +873,21 @@ async function main() {
     : { status: outcome.status, detail: outcome.detail };
   const providerStatusesByEngine = {
     'yt-dlp': providerStatus(providerOutcomes[0]),
-    deno: providerStatus(providerOutcomes[1]),
+    quickjs: providerStatus(providerOutcomes[1]),
     aria2c: providerStatus(providerOutcomes[2]),
+    ffmpeg: providerStatus(providerOutcomes[3]),
   };
-  const providerStatusesByTargetEngine = {
-    'aarch64-apple-darwin:ffmpeg': providerStatus(providerOutcomes[4]),
-    'x86_64-pc-windows-msvc:ffmpeg': providerStatus(providerOutcomes[5]),
-    'x86_64-unknown-linux-gnu:ffmpeg': providerStatus(providerOutcomes[5]),
-  };
-  if (btbnFfmpegStableBuild?.version && btbnFfmpegStableBuild.urls?.windows && btbnFfmpegStableBuild.urls?.linux) {
-    latestByTargetEngine['x86_64-pc-windows-msvc:ffmpeg'] = btbnFfmpegStableBuild.version;
-    latestByTargetEngine['x86_64-unknown-linux-gnu:ffmpeg'] = btbnFfmpegStableBuild.version;
-    latestUrlsByTargetEngine['x86_64-pc-windows-msvc:ffmpeg'] = btbnFfmpegStableBuild.urls.windows;
-    latestUrlsByTargetEngine['x86_64-unknown-linux-gnu:ffmpeg'] = btbnFfmpegStableBuild.urls.linux;
-    latestHashesByTargetEngine['x86_64-pc-windows-msvc:ffmpeg'] = btbnFfmpegStableBuild.hashes?.windows;
-    latestHashesByTargetEngine['x86_64-unknown-linux-gnu:ffmpeg'] = btbnFfmpegStableBuild.hashes?.linux;
-  }
-  if (martinRiedlMacArm64Release?.version && martinRiedlMacArm64Release.url) {
-    latestByTargetEngine['aarch64-apple-darwin:ffmpeg'] = martinRiedlMacArm64Release.version;
-    latestUrlsByTargetEngine['aarch64-apple-darwin:ffmpeg'] = martinRiedlMacArm64Release.url;
-    latestHashesByTargetEngine['aarch64-apple-darwin:ffmpeg'] = martinRiedlMacArm64Release.sha256;
+  const providerStatusesByTargetEngine = {};
+  if (ffmpeg) {
+    const ffmpegSourceUrl = `https://ffmpeg.org/releases/ffmpeg-${normalizeVersion(ffmpeg)}.tar.xz`;
+    for (const target of [
+      'aarch64-apple-darwin',
+      'x86_64-pc-windows-msvc',
+      'x86_64-unknown-linux-gnu',
+    ]) {
+      latestByTargetEngine[`${target}:ffmpeg`] = ffmpeg;
+      latestUrlsByTargetEngine[`${target}:ffmpeg`] = ffmpegSourceUrl;
+    }
   }
   const displayVersion = value => (value ? normalizeVersion(value) : 'unavailable');
 
@@ -935,9 +895,6 @@ async function main() {
   for (const [engine, version] of Object.entries(latestByEngine)) {
     console.log(`  ${engine}: ${displayVersion(version)}`);
   }
-  console.log('\nlatest engine provider builds:');
-  console.log(`  BtbN FFmpeg stable Windows/Linux: ${displayVersion(btbnFfmpegStableBuild?.version)}`);
-  console.log(`  Martin Riedl FFmpeg macOS arm64 stable: ${displayVersion(martinRiedlMacArm64Release?.version)}`);
 
   const targetSpecificEngines = new Set(['ffmpeg']);
   const engineReports = [];

@@ -167,7 +167,7 @@ function verifyMachOObjects(appPath, label) {
   for (const filePath of machOFiles) {
     const relative = path.relative(appPath, filePath).split(path.sep).join('/');
     const isPrimaryExecutable = relative === 'Contents/MacOS/firelink';
-    const isDirectEngine = /^Contents\/Resources\/engine-dist\/[^/]+\/(?:yt-dlp|aria2c|ffmpeg|deno)-/.test(relative);
+    const isDirectEngine = /^Contents\/Resources\/engine-dist\/[^/]+\/(?:yt-dlp|aria2c|ffmpeg|quickjs)-/.test(relative);
     const mayWarn = !isPrimaryExecutable && !isDirectEngine;
 
     const result = verifyCodeSignature(filePath, `${label} ${relative}`, {

@@ -75,7 +75,7 @@ const engineChecks = [
   { kind: 'aria2', name: 'Aria2', command: 'get_aria2_engine_status' },
   { kind: 'ytdlp', name: 'yt-dlp', command: 'get_ytdlp_engine_status' },
   { kind: 'ffmpeg', name: 'FFmpeg', command: 'get_ffmpeg_engine_status' },
-  { kind: 'deno', name: 'Deno', command: 'get_deno_engine_status' },
+  { kind: 'quickjs', name: 'QuickJS', command: 'get_quickjs_engine_status' },
 ] as const;
 
 type EngineCheck = typeof engineChecks[number];
@@ -2126,7 +2126,7 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
 
 {(() => {
                 const a2 = findEngine('aria2'); const yt = findEngine('ytdlp');
-                const ff = findEngine('ffmpeg'); const dn = findEngine('deno');
+                const ff = findEngine('ffmpeg'); const qjs = findEngine('quickjs');
                 return (
                   <div className="space-y-4">
                     {/* aria2 card */}
@@ -2145,7 +2145,7 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
                       {renderEngineDetails(a2)}
                     </div>
 
-                    {/* yt-dlp / ffmpeg / deno card */}
+                    {/* yt-dlp / ffmpeg / quickjs card */}
                     <div className="border border-border-modal rounded-lg p-4 space-y-2 bg-item-hover/5">
                       <h4 className="text-[13px] font-bold text-text-primary flex items-center gap-2 border-b border-border-modal pb-1">
                         <Terminal size={14} className="text-orange-500" /> {t($ => $.settings.engine.mediaExtractors)}
@@ -2153,7 +2153,7 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
                       {[
                         { key: 'ytdlp', item: yt, label: 'yt-dlp' },
                         { key: 'ffmpeg', item: ff, label: 'FFmpeg' },
-                        { key: 'deno', item: dn, label: 'Deno' },
+                        { key: 'quickjs', item: qjs, label: 'QuickJS' },
                       ].map(({ key, item, label }) => (
                         <div key={key}>
                           <div className="grid grid-cols-[100px_1fr_80px] text-[13px] items-center gap-x-2">

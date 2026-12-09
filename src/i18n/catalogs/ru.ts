@@ -1251,7 +1251,7 @@ const ru = {
       automaticUpdates: 'Автоматически проверять наличие обновлений',
       createdBy: 'Разработчик: NimBold',
       mitLicense: 'Лицензия MIT',
-      credits: 'Благодарности: aria2, yt-dlp, FFmpeg и Deno.',
+      credits: 'Благодарности: aria2, yt-dlp, FFmpeg и QuickJS.',
       copyright: 'Copyright © 2026 NimBold. Все права защищены.',
       donate: 'Пожертвовать',
       donateDescription: 'Если Firelink полезен для вас и вы хотите поддержать его разработку, спасибо.',

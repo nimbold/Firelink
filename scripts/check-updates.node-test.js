@@ -197,11 +197,11 @@ test('GitHub engine digests require the exact target asset name and release URL'
         },
       ],
     },
-    deno: {
+    quickjs: {
       tag_name: `v${tag}`,
       assets: [{
-        name: 'deno-x86_64-unknown-linux-gnu.zip',
-        browser_download_url: `https://github.com/denoland/deno/releases/download/v${tag}/deno-x86_64-pc-windows-msvc.zip`,
+        name: 'qjs-linux-x86_64',
+        browser_download_url: `https://github.com/quickjs-ng/quickjs/releases/download/v${tag}/qjs-windows-x86_64.exe`,
         digest: `sha256:${'c'.repeat(64)}`,
       }],
     },
@@ -232,25 +232,25 @@ test('GitHub engine digests require the exact target asset name and release URL'
 });
 
 test('GitHub engine assets without a digest remain unverified', () => {
-  const tag = 'v2.9.8';
+  const tag = 'v0.18.0';
   const hashes = providerAssetHashes({
-    deno: {
+    quickjs: {
       tag_name: tag,
       assets: [{
-        name: 'deno-x86_64-unknown-linux-gnu.zip',
-        browser_download_url: `https://github.com/denoland/deno/releases/download/${tag}/deno-x86_64-unknown-linux-gnu.zip`,
+        name: 'qjs-linux-x86_64',
+        browser_download_url: `https://github.com/quickjs-ng/quickjs/releases/download/${tag}/qjs-linux-x86_64`,
       }],
     },
   });
   const report = checkRows(
     [{
       target: 'x86_64-unknown-linux-gnu',
-      engine: 'deno',
-      version: '2.9.8',
-      url: `https://github.com/denoland/deno/releases/download/${tag}/deno-x86_64-unknown-linux-gnu.zip`,
+      engine: 'quickjs',
+      version: '0.18.0',
+      url: `https://github.com/quickjs-ng/quickjs/releases/download/${tag}/qjs-linux-x86_64`,
       sha256: 'd'.repeat(64),
     }],
-    { deno: '2.9.8' },
+    { quickjs: '0.18.0' },
     {},
     hashes.urlsByTargetEngine,
     new Set(),
@@ -320,21 +320,21 @@ test('checkRows preserves independent row results when one provider is unavailab
   const report = checkRows(
     [
       { target: 'test-target', engine: 'yt-dlp', version: '1.0.0', url: 'https://example.test/yt-dlp' },
-      { target: 'test-target', engine: 'deno', version: '1.0.0', url: 'https://example.test/deno' },
+      { target: 'test-target', engine: 'quickjs', version: '1.0.0', url: 'https://example.test/quickjs' },
     ],
-    { 'yt-dlp': '1.0.0', deno: '1.0.0' },
+    { 'yt-dlp': '1.0.0', quickjs: '1.0.0' },
     {},
     {},
     new Set(),
     {},
     {},
     {},
-    { deno: { status: 'unverified', detail: 'GitHub response failed' } },
+    { quickjs: { status: 'unverified', detail: 'GitHub response failed' } },
   );
 
   assert.deepEqual(
     report.rows.map(row => [row.engine, row.status]),
-    [['yt-dlp', 'current'], ['deno', 'unverified']],
+    [['yt-dlp', 'current'], ['quickjs', 'unverified']],
   );
   assert.equal(report.counts.current, 1);
   assert.equal(report.counts.unverified, 1);
@@ -357,14 +357,31 @@ test('checkRows reports provider-behind instead of using generic FFmpeg data', (
   assert.equal(report.counts['provider-behind'], 1);
 });
 
-test('checkRows still reports Deno after an FFmpeg provider failure', () => {
+test('checkRows treats official ffmpeg.org source tarballs as current when version and URL match', () => {
+  const url = 'https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz';
+  const report = checkRows(
+    [{ target: 'x86_64-unknown-linux-gnu', engine: 'ffmpeg', version: '9.1', url, sha256: 'a'.repeat(64) }],
+    { ffmpeg: '9.1' },
+    { 'x86_64-unknown-linux-gnu:ffmpeg': '9.1' },
+    { 'x86_64-unknown-linux-gnu:ffmpeg': url },
+    new Set(['ffmpeg']),
+    {},
+    {},
+    {},
+  );
+
+  assert.equal(report.rows[0].status, 'current');
+  assert.equal(report.counts.current, 1);
+});
+
+test('checkRows still reports QuickJS after an FFmpeg provider failure', () => {
   const report = checkRows(
     [
       { target: 'test-target', engine: 'ffmpeg', version: '9.0.1', url: 'https://example.test/ffmpeg' },
-      { target: 'test-target', engine: 'deno', version: '2.9.6', url: 'https://example.test/deno' },
+      { target: 'test-target', engine: 'quickjs', version: '0.17.0', url: 'https://example.test/quickjs' },
     ],
-    { ffmpeg: '9.0.2', deno: '2.9.7' },
-    { 'test-target:deno': '2.9.7' },
+    { ffmpeg: '9.0.2', quickjs: '0.18.0' },
+    { 'test-target:quickjs': '0.18.0' },
     {},
     new Set(['ffmpeg']),
     {},
@@ -374,7 +391,7 @@ test('checkRows still reports Deno after an FFmpeg provider failure', () => {
 
   assert.deepEqual(
     report.rows.map(row => [row.engine, row.status]),
-    [['ffmpeg', 'unverified'], ['deno', 'outdated']],
+    [['ffmpeg', 'unverified'], ['quickjs', 'outdated']],
   );
   assert.equal(report.rows.length, 2);
   assert.equal(report.counts.unverified, 1);

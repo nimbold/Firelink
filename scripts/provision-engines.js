@@ -94,10 +94,11 @@ function throwIfProvisioningAborted() {
 async function download(name, source) {
   throwIfProvisioningAborted();
   const sourcePath = new URL(source.url).pathname;
-  const archive = path.join(
-    temporary,
-    `${name}${sourcePath.endsWith('.tar.xz') ? '.tar.xz' : '.zip'}`
-  );
+  const isArchive = sourcePath.endsWith('.tar.xz') || sourcePath.endsWith('.zip');
+  const fileName = isArchive
+    ? `${name}${sourcePath.endsWith('.tar.xz') ? '.tar.xz' : '.zip'}`
+    : path.basename(sourcePath) || name;
+  const archive = path.join(temporary, fileName);
   await downloadEngineArchive({
     name,
     url: source.url,
@@ -108,6 +109,10 @@ async function download(name, source) {
   throwIfProvisioningAborted();
   const extracted = path.join(temporary, `${name}-extracted`);
   fs.mkdirSync(extracted);
+  if (!isArchive) {
+    fs.copyFileSync(archive, path.join(extracted, fileName));
+    return extracted;
+  }
   if (archive.endsWith('.zip') && process.platform !== 'win32') {
     await execFileAsync('unzip', ['-q', archive, '-d', extracted], {
       stdio: 'inherit',
@@ -190,11 +195,32 @@ try {
     preserveTimestamps: true
   });
 
-  const deno = await download('deno', targetSources.deno);
-  copyExecutable(findFile(deno, isWindows ? ['deno.exe'] : ['deno']), 'deno');
+  const quickjs = await download('quickjs', targetSources.quickjs);
+  copyExecutable(
+    findFile(quickjs, isWindows ? ['qjs-windows-x86_64.exe', 'qjs.exe'] : ['qjs-linux-x86_64', 'qjs']),
+    'quickjs'
+  );
 
   const ffmpeg = await download('ffmpeg', targetSources.ffmpeg);
-  copyExecutable(findFile(ffmpeg, isWindows ? ['ffmpeg.exe'] : ['ffmpeg']), 'ffmpeg');
+  if (targetSources.ffmpeg.buildFromSource === true) {
+    const ffmpegSourceRoots = fs.readdirSync(ffmpeg, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && fs.existsSync(path.join(ffmpeg, entry.name, 'configure')))
+      .map(entry => path.join(ffmpeg, entry.name));
+    if (ffmpegSourceRoots.length !== 1) {
+      throw new Error('FFmpeg archive must contain exactly one source root');
+    }
+    const [ffmpegSourceRoot] = ffmpegSourceRoots;
+    const bash = isWindows ? path.join(process.env.FIRELINK_MSYS2_ROOT || 'C:/msys64', 'usr/bin/bash.exe') : 'bash';
+    await execFileAsync(bash, [path.join(repoRoot, 'scripts/ffmpeg/build.sh').replaceAll('\\', '/'), ffmpegSourceRoot], {
+      signal: provisioningAbortController.signal,
+      env: { ...process.env, ...(isWindows ? { MSYSTEM: 'UCRT64' } : {}) },
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: 30 * 60 * 1000,
+    });
+    copyExecutable(path.join(ffmpegSourceRoot, 'firelink-build', `ffmpeg${executableSuffix}`), 'ffmpeg');
+  } else {
+    copyExecutable(findFile(ffmpeg, isWindows ? ['ffmpeg.exe'] : ['ffmpeg']), 'ffmpeg');
+  }
 
   const aria2Source = targetSources.aria2c;
   if (aria2Source.buildFromSource !== true || aria2Source.allocationTelemetry !== true) {

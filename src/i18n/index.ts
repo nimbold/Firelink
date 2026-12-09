@@ -30,7 +30,6 @@ const localeLoaders: Record<AppLocale, LocaleLoader> = {
 };
 
 const localeFontLoaders: Partial<Record<AppLocale, () => Promise<unknown>>> = {
-  'zh-CN': () => import('@fontsource-variable/noto-sans-sc/wght.css'),
   he: () => import('@fontsource-variable/noto-sans-hebrew/wght.css'),
   fa: () => import('@fontsource-variable/vazirmatn/wght.css'),
 };

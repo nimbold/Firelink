@@ -9,7 +9,7 @@
           "build": "PyInstaller onedir distribution with embedded Python and yt_dlp_ejs",
           "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_macos.zip",
           "sourceSha256": "c3cbf6c48e3bfcee55a645b4d801b3840641ba49e1223afc2c2db42e7d91f58a",
-          "sha256": "0387cfb6df2f0dc0d00cf9d6a6645ab88d2765c744507cb43a7224a9f112228c"
+          "sha256": "23731187d05015b860243859badacde2383e0ef54c5cbdfe404fadb1ebbec297"
         },
         "aria2c": {
           "version": "1.37.0-firelink-native-dns-v1",
@@ -28,24 +28,24 @@
         "ffmpeg": {
           "version": "9.1",
           "source": "https://ffmpeg.org/",
-          "build": "Stable GPLv3 build identified by binary as https://www.martin-riedl.de",
-          "url": "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffmpeg.zip",
-          "sourceSha256": "1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1",
-          "sha256": "bc18dd239c4e699e080f0d92d3707004a160da54e12f8d4946e4145080143d40"
+          "build": "Minimal static LGPLv2.1+ remux/audio build via scripts/ffmpeg/build.sh",
+          "url": "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz",
+          "sourceSha256": "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433",
+          "sha256": "829b56b4f568733b225a6ba18ded1fa54063b6a59ac9b9efb000b2ed6a7ee985"
         },
-        "deno": {
-          "version": "2.9.8",
-          "source": "https://github.com/denoland/deno",
-          "build": "official aarch64-apple-darwin executable",
-          "url": "https://github.com/denoland/deno/releases/download/v2.9.8/deno-aarch64-apple-darwin.zip",
-          "sourceSha256": "9f0bf660393da2eaff044cdc7444cb08c73f235849b61d224d825a194ce7c98e",
-          "sha256": "d1e99265e5e6ee096c5780d88ff7d3e6cfdf33b1953a118b4889cab8ca6980ba"
+        "quickjs": {
+          "version": "0.18.0",
+          "source": "https://github.com/quickjs-ng/quickjs",
+          "build": "official qjs-darwin-arm64 executable",
+          "url": "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-darwin-arm64",
+          "sourceSha256": "9c4ea115f0693c124260639aec3d6d9b9fe4db24fe2496c1e5698fb987035d54",
+          "sha256": "9c4ea115f0693c124260639aec3d6d9b9fe4db24fe2496c1e5698fb987035d54"
         }
       },
       "runtimeTrees": {
         "_internal": {
-          "files": 133,
-          "sha256": "1616233fd481a88a32dafaca79d542ce77281a00be2de1ac46a911947d626d8e"
+          "files": 130,
+          "sha256": "6dffc08b650e2697fbc687098d30ac9549d9a3105214a722b1ad28c32aed8392"
         },
         "aria2-libs": {
           "files": 7,

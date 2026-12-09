@@ -18,15 +18,16 @@ const SOURCES = {
     url: 'https://example.invalid/yt-dlp.zip',
     sha256: 'a'.repeat(64),
   },
-  deno: {
-    version: '2.9.6',
-    url: 'https://example.invalid/deno.zip',
+  quickjs: {
+    version: '0.18.0',
+    url: 'https://example.invalid/qjs',
     sha256: 'b'.repeat(64),
   },
   ffmpeg: {
-    version: '9.0.1',
+    version: '9.1',
     url: 'https://example.invalid/ffmpeg.tar.xz',
     sha256: 'c'.repeat(64),
+    buildFromSource: true,
   },
   aria2c: {
     version: '1.37.0-firelink-native-dns-v1',

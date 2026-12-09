@@ -1251,7 +1251,7 @@ const common = {
       automaticUpdates: 'Automatically check for updates',
       createdBy: 'Created by NimBold',
       mitLicense: 'MIT License',
-      credits: 'Credits: aria2, yt-dlp, FFmpeg, and Deno.',
+      credits: 'Credits: aria2, yt-dlp, FFmpeg, and QuickJS.',
       copyright: 'Copyright © 2026 NimBold. All rights reserved.',
       donate: 'Donate',
       donateDescription: 'If you find Firelink useful and would like to support its development, thank you.',

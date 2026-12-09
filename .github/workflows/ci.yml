@@ -138,7 +138,11 @@ jobs:
             libc-ares-dev \
             libexpat1-dev \
             libsqlite3-dev \
-            zlib1g-dev
+            zlib1g-dev \
+            libmp3lame-dev \
+            libopus-dev \
+            libvorbis-dev \
+            libxml2-dev
       - run: npm ci
       - name: Test Rust backend
         if: runner.os != 'Windows'
@@ -189,6 +193,8 @@ jobs:
             mingw-w64-ucrt-x86_64-libssh2 mingw-w64-ucrt-x86_64-c-ares
             mingw-w64-ucrt-x86_64-expat mingw-w64-ucrt-x86_64-sqlite3
             mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-lame mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-libvorbis mingw-w64-ucrt-x86_64-libxml2
       - name: Fingerprint engine toolchain
         id: engine-toolchain
         if: runner.os != 'macOS'
@@ -207,7 +213,7 @@ jobs:
           # The target, toolchain fingerprint (installed packages/compilers),
           # lockfiles, provisioning code, and payload validators all invalidate
           # the key without churning on unrelated workflow edits.
-          key: firelink-engine-payload-v1-${{ matrix.target }}-${{ steps.engine-toolchain.outputs.fingerprint }}-${{ hashFiles('engine-sources.lock.json', 'engines.lock.json', 'scripts/aria2/**', 'scripts/engine-*.js', 'scripts/provision-engines.js', 'scripts/stage-engines.js', 'scripts/verify-binaries.js', 'scripts/aria2-route-contract.js') }}
+          key: firelink-engine-payload-v1-${{ matrix.target }}-${{ steps.engine-toolchain.outputs.fingerprint }}-${{ hashFiles('engine-sources.lock.json', 'engines.lock.json', 'scripts/aria2/**', 'scripts/ffmpeg/**', 'scripts/engine-*.js', 'scripts/provision-engines.js', 'scripts/stage-engines.js', 'scripts/verify-binaries.js', 'scripts/aria2-route-contract.js') }}
       - name: Validate restored engine payload
         id: engine-cache-validation
         if: runner.os != 'macOS' && steps.engine-cache.outputs.cache-hit == 'true'
@@ -279,4 +285,4 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: src-tauri/provisioned-engines/${{ matrix.target }}
-          key: firelink-engine-payload-v1-${{ matrix.target }}-${{ steps.engine-toolchain.outputs.fingerprint }}-${{ hashFiles('engine-sources.lock.json', 'engines.lock.json', 'scripts/aria2/**', 'scripts/engine-*.js', 'scripts/provision-engines.js', 'scripts/stage-engines.js', 'scripts/verify-binaries.js', 'scripts/aria2-route-contract.js') }}
+          key: firelink-engine-payload-v1-${{ matrix.target }}-${{ steps.engine-toolchain.outputs.fingerprint }}-${{ hashFiles('engine-sources.lock.json', 'engines.lock.json', 'scripts/aria2/**', 'scripts/ffmpeg/**', 'scripts/engine-*.js', 'scripts/provision-engines.js', 'scripts/stage-engines.js', 'scripts/verify-binaries.js', 'scripts/aria2-route-contract.js') }}

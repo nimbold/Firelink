@@ -29,8 +29,11 @@ export function buildPayloadProvenance(targetSources) {
         sha256: source.sha256 || source.sourceSha256,
         ...(source.buildFromSource === true
           ? {
-            patchSha256: source.patchSha256,
-            allocationTelemetry: source.allocationTelemetry === true,
+            buildFromSource: true,
+            ...(source.patchSha256 ? { patchSha256: source.patchSha256 } : {}),
+            ...(name === 'aria2c'
+              ? { allocationTelemetry: source.allocationTelemetry === true }
+              : {}),
           }
           : {}),
         ...(name === 'aria2c' && source.firelinkRouteContract

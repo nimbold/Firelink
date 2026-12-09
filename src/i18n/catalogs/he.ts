@@ -1251,7 +1251,7 @@ const he = {
       automaticUpdates: 'בדוק עדכונים אוטומטית',
       createdBy: 'נוצר על ידי NimBold',
       mitLicense: 'רישיון MIT',
-      credits: 'קרדיטים: aria2, yt-dlp, FFmpeg ו-Deno.',
+      credits: 'קרדיטים: aria2, yt-dlp, FFmpeg ו-QuickJS.',
       copyright: 'כל הזכויות שמורות © 2026 NimBold.',
       donate: 'תרומה',
       donateDescription: 'אם Firelink מועילה לך וברצונך לתמוך בפיתוח שלה, תודה רבה.',

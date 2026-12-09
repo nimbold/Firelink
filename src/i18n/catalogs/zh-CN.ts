@@ -1251,7 +1251,7 @@ const zhCN = {
       automaticUpdates: '自动检查更新',
       createdBy: '由 NimBold 创建',
       mitLicense: 'MIT 许可证',
-      credits: '致谢：aria2、yt-dlp、FFmpeg 和 Deno。',
+      credits: '致谢：aria2、yt-dlp、FFmpeg 和 QuickJS。',
       copyright: '版权所有 © 2026 NimBold。保留所有权利。',
       donate: '捐赠',
       donateDescription: '如果 Firelink 对你有帮助并愿意支持其开发，非常感谢。',

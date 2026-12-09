@@ -1251,7 +1251,7 @@ const uk = {
       automaticUpdates: 'Автоматично перевіряти наявність оновлень',
       createdBy: 'Створено NimBold',
       mitLicense: 'Ліцензія MIT',
-      credits: 'Подяки: aria2, yt-dlp, FFmpeg та Deno.',
+      credits: 'Подяки: aria2, yt-dlp, FFmpeg та QuickJS.',
       copyright: 'Авторське право © 2026 NimBold. Всі права захищені.',
       donate: 'Підтримати',
       donateDescription: 'Якщо Firelink корисний для вас і ви хочете підтримати його розробку, дякуємо.',

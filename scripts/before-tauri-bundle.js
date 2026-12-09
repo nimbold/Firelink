@@ -17,7 +17,7 @@ const target = resolveTargetTriple();
 const outputRoot = resolveOutputRoot();
 const suffix = target.includes('windows') ? '.exe' : '';
 const destination = path.join(outputRoot, target);
-const expectedNames = ['yt-dlp', 'aria2c', 'ffmpeg', 'deno']
+const expectedNames = ['yt-dlp', 'aria2c', 'ffmpeg', 'quickjs']
   .map(engine => `${engine}-${target}${suffix}`);
 
 for (const name of expectedNames) {

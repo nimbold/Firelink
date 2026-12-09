@@ -17,7 +17,6 @@ license and author information are available from the linked project sources.
 - Roboto: <https://github.com/googlefonts/roboto-classic>
 - Vazirmatn: <https://github.com/rastikerdar/vazirmatn>
 - Noto Sans Hebrew: <https://github.com/notofonts/hebrew>
-- Noto Sans SC: <https://github.com/notofonts/noto-cjk>
 
 Fontsource distribution: <https://github.com/fontsource/font-files>
 
@@ -43,9 +42,7 @@ The archive, patch checksum, and build provenance are recorded in
 - Project and source: <https://ffmpeg.org/>
 - License information: <https://ffmpeg.org/legal.html>
 
-Current macOS binary reports `--enable-gpl --enable-version3`; distribution therefore follows GNU GPL version 3 requirements. Exact build identity is recorded in `engines.lock.json`.
-
-Windows and Linux archives come from checksum-pinned BtbN FFmpeg GPL builds. Build project: <https://github.com/BtbN/FFmpeg-Builds>.
+Firelink distributes a minimal static FFmpeg build compiled from the checksum-pinned official FFmpeg source archive via `scripts/ffmpeg/build.sh` under GNU LGPL version 2.1 or later on macOS/Windows and GNU LGPL version 3 on Linux (with `libmp3lame`, `libopus`, `libvorbis`, and OpenSSL 3 on Linux). Exact versions and source hashes are recorded in `engines.lock.json` and `engine-sources.lock.json`.
 
 ## yt-dlp
 
@@ -54,9 +51,9 @@ Windows and Linux archives come from checksum-pinned BtbN FFmpeg GPL builds. Bui
 
 Firelink uses a self-contained PyInstaller onedir distribution. Embedded Python packages keep their own license files inside `_internal` where supplied.
 
-## Deno
+## QuickJS-NG
 
-- Project and source: <https://github.com/denoland/deno>
+- Project and source: <https://github.com/quickjs-ng/quickjs>
 - License: MIT
 
 ## OpenSSL and bundled native libraries

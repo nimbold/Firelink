@@ -281,7 +281,7 @@ html[data-platform="windows"] {
   --font-stack-outfit: "Outfit Variable", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, var(--font-locale-fallback), "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol";
   --font-stack-vazirmatn: "Vazirmatn Variable", var(--font-stack-system);
   --font-stack-noto-sans-hebrew: "Noto Sans Hebrew Variable", var(--font-stack-system);
-  --font-stack-noto-sans-sc: "Noto Sans SC Variable", var(--font-stack-system);
+  --font-stack-noto-sans-sc: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", var(--font-stack-system);
   --font-stack-roboto: "Roboto Variable", var(--font-stack-system);
   --font-stack-serif: Georgia, "Times New Roman", var(--font-locale-fallback), serif;
   --font-stack-monospace: ui-monospace, "SF Mono", Monaco, "Cascadia Code", "Fira Code", "JetBrains Mono", var(--font-locale-fallback), monospace;

@@ -25,6 +25,10 @@ const WINDOWS_PACKAGES = [
   'mingw-w64-ucrt-x86_64-expat',
   'mingw-w64-ucrt-x86_64-sqlite3',
   'mingw-w64-ucrt-x86_64-zlib',
+  'mingw-w64-ucrt-x86_64-lame',
+  'mingw-w64-ucrt-x86_64-opus',
+  'mingw-w64-ucrt-x86_64-libvorbis',
+  'mingw-w64-ucrt-x86_64-libxml2',
 ];
 
 const LINUX_PACKAGES = [
@@ -46,6 +50,10 @@ const LINUX_PACKAGES = [
   'libexpat1-dev',
   'libsqlite3-dev',
   'zlib1g-dev',
+  'libmp3lame-dev',
+  'libopus-dev',
+  'libvorbis-dev',
+  'libxml2-dev',
 ];
 
 function run(command, args) {
