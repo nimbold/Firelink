@@ -420,23 +420,16 @@ export const PropertiesWindowApp = () => {
   }, [sessionId]);
 
   useEffect(() => {
-    // Native creation is hidden. Wait until the first snapshot has committed
-    // and painted (two animation frames) before revealing the native window so
-    // the user never sees a loading-shell flash before the populated UI.
+    // Native creation is hidden. Flush layout for the first committed snapshot
+    // and reveal via setTimeout (WKWebView suspends requestAnimationFrame while
+    // the parent NSWindow is hidden) so the populated UI paints without flashing.
     if (!downloadId || !snapshot || hasRevealedWindowRef.current) return;
-    let frame1 = 0;
-    let frame2 = 0;
-    let cancelled = false;
-    frame1 = window.requestAnimationFrame(() => {
-      if (cancelled) return;
-      frame2 = window.requestAnimationFrame(() => {
-        if (!cancelled) void revealWindow();
-      });
-    });
+    void document.documentElement.offsetHeight;
+    const timer = window.setTimeout(() => {
+      void revealWindow();
+    }, 16);
     return () => {
-      cancelled = true;
-      window.cancelAnimationFrame(frame1);
-      window.cancelAnimationFrame(frame2);
+      window.clearTimeout(timer);
     };
   }, [downloadId, revealWindow, snapshot]);
 
