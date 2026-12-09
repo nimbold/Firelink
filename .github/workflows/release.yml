@@ -317,17 +317,10 @@ jobs:
           set -euo pipefail
           DMG="$(find src-tauri/target/${{ matrix.target }}/release/bundle/dmg -name '*.dmg' -print -quit)"
           test -n "$DMG"
-          npm run verify:macos-signing -- --dmg "$DMG"
-          MOUNT_POINT="$(mktemp -d "$RUNNER_TEMP/firelink-dmg-mount.XXXXXX")"
-          cleanup() {
-            hdiutil detach "$MOUNT_POINT" -quiet || hdiutil detach "$MOUNT_POINT" -force -quiet || true
-            rmdir "$MOUNT_POINT" 2>/dev/null || true
-          }
-          trap cleanup EXIT
-          hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT_POINT" "$DMG" >/dev/null
-          APP_COUNT="$(find "$MOUNT_POINT" -maxdepth 1 -type d -name 'Firelink.app' | wc -l | tr -d ' ')"
-          test "$APP_COUNT" -eq 1
-          APP="$(find "$MOUNT_POINT" -maxdepth 1 -type d -name 'Firelink.app' -print -quit)"
+          INSTALL_DIR="$(mktemp -d "$RUNNER_TEMP/firelink-dmg-install.XXXXXX")"
+          trap 'rm -rf "$INSTALL_DIR"' EXIT
+          npm run verify:macos-signing -- --dmg "$DMG" --install-dir "$INSTALL_DIR"
+          APP="$INSTALL_DIR/Firelink.app"
           FIRELINK_MACOS_APP="$APP" node scripts/app-associations.node-test.js
           node scripts/verify-binaries.js --search-root "$APP" --target ${{ matrix.target }}
           ARIA2="$(find "$APP" -type f -name 'aria2c-${{ matrix.target }}' -print -quit)"

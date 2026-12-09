@@ -11,6 +11,7 @@ function argValue(name) {
 
 const appArg = argValue('--app');
 const dmgArg = argValue('--dmg');
+const installDirArg = argValue('--install-dir');
 
 if (process.platform !== 'darwin') {
   console.error('macOS signing verification must run on a macOS host.');
@@ -19,6 +20,10 @@ if (process.platform !== 'darwin') {
 
 if (!appArg && !dmgArg) {
   console.error('Pass --app <Firelink.app> and/or --dmg <Firelink.dmg>.');
+  process.exit(1);
+}
+if (installDirArg && !dmgArg) {
+  console.error('--install-dir requires --dmg.');
   process.exit(1);
 }
 
@@ -260,7 +265,7 @@ function detachDmg(mountPoint) {
   fs.rmSync(mountPoint, { recursive: true, force: true });
 }
 
-function verifyDmg(dmgPath) {
+function verifyDmg(dmgPath, installDir) {
   const resolved = path.resolve(dmgPath);
   if (!fs.existsSync(resolved)) {
     fail(`DMG does not exist at ${resolved}`);
@@ -269,6 +274,7 @@ function verifyDmg(dmgPath) {
 
   reportQuarantine(resolved, 'DMG');
   let mount;
+  let installedApp;
   try {
     mount = attachDmg(resolved);
     ok(`DMG mounted at ${mount.mountPoint}`);
@@ -279,7 +285,17 @@ function verifyDmg(dmgPath) {
       fail(`Expected exactly one .app inside DMG, found ${apps.length}`);
       return;
     }
-    verifyApp(apps[0], 'DMG app');
+    if (installDir) {
+      const destination = path.resolve(installDir, path.basename(apps[0]));
+      if (fs.existsSync(destination)) {
+        fail(`The DMG install destination already exists at ${destination}`);
+        return;
+      }
+      run('/usr/bin/ditto', [apps[0], destination], { timeout: 60000 });
+      installedApp = destination;
+    } else {
+      verifyApp(apps[0], 'DMG app');
+    }
   } catch (error) {
     fail(`DMG verification failed: ${error.stderr?.trim() || error.message}`);
   } finally {
@@ -287,6 +303,7 @@ function verifyDmg(dmgPath) {
       detachDmg(mount.mountPoint);
     }
   }
+  if (installedApp) verifyApp(installedApp, 'Installed DMG app');
 }
 
 if (appArg) {
@@ -294,7 +311,7 @@ if (appArg) {
 }
 
 if (dmgArg) {
-  verifyDmg(dmgArg);
+  verifyDmg(dmgArg, installDirArg);
 }
 
 console.log('');
