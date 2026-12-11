@@ -62,6 +62,8 @@ describe('add download metadata workflow', () => {
   });
 
   it('classifies invalid browser profile folders for translated metadata feedback', () => {
+    expect(classifyMediaMetadataError('ERROR: [vimeo] The web client only works when logged-in.')).toBe('vimeo-auth');
+    expect(classifyMediaMetadataError('ERROR: [zoom] This video is protected by a passcode.')).toBe('zoom-passcode');
     expect(classifyMediaMetadataError(
       'MEDIA_COOKIE_PROFILE_INVALID: browser profile folder is missing or inaccessible'
     )).toBe('cookie-profile');

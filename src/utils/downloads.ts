@@ -5,6 +5,9 @@ import type { TorrentWebSeed } from '../bindings/TorrentWebSeed';
 export type { DownloadCategory } from '../bindings/DownloadCategory';
 
 import { invokeCommand as invoke } from '../ipc';
+import mediaUrlPatterns from '../shared/media-url-patterns.json';
+
+const MEDIA_URL_PATTERNS = mediaUrlPatterns.map(pattern => new RegExp(pattern));
 
 let MEDIA_DOMAINS = [
   'youtube.com',
@@ -631,7 +634,7 @@ export const isMediaUrl = (rawUrl: string): boolean => {
   try {
     const url = new URL(rawUrl);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
-    return MEDIA_DOMAINS.some(domain =>
+    return MEDIA_URL_PATTERNS.some(pattern => pattern.test(url.href)) || MEDIA_DOMAINS.some(domain =>
       url.hostname === domain || url.hostname.endsWith(`.${domain}`)
     );
   } catch {

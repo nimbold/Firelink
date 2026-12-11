@@ -20,10 +20,18 @@ export type MetadataBlockedReason =
   | 'cookie-profile'
   | 'youtube-bot'
   | 'youtube-auth'
-  | 'youtube-po-token';
+  | 'youtube-po-token'
+  | 'vimeo-auth'
+  | 'zoom-passcode';
 
 export const classifyMediaMetadataError = (message: string): Exclude<MetadataBlockedReason, 'unsafe-url'> | undefined => {
   const lower = message.toLowerCase();
+  if (lower.includes('[vimeo') && (
+    lower.includes('only works when logged-in')
+    || lower.includes('login required')
+    || lower.includes('private video')
+  )) return 'vimeo-auth';
+  if (lower.includes('[zoom') && lower.includes('passcode')) return 'zoom-passcode';
   if (lower.includes('media_cookie_file_invalid')) return 'cookie-file';
   if (lower.includes('media_cookie_profile_invalid')) return 'cookie-profile';
   if (

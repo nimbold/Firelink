@@ -230,6 +230,7 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             Some(DownloadAssetRemovalPolicy::PermanentIfUnfinished),
             None,
             true,
+            false,
         )
         .await;
         let mut finished_job = job.clone();

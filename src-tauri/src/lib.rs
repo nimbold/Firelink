@@ -724,7 +724,18 @@ fn is_excluded_yt_dlp_format(value: &serde_json::Value) -> bool {
         }
     }
 
-    !(has_video_stream(value) || has_audio_stream(value))
+    if has_video_stream(value) || has_audio_stream(value) {
+        return false;
+    }
+    // Some extractors supply a final media URL without declaring codecs.
+    // Keep it selectable, while still excluding images and streams whose
+    // extractor explicitly says both tracks are absent.
+    let may_have_tracks = [json_str(value, "vcodec"), json_str(value, "acodec")]
+        .into_iter()
+        .any(|codec| codec.is_none_or(|codec| !codec.eq_ignore_ascii_case("none")));
+    !(may_have_tracks
+        && matches!(ext.as_str(), "mp4" | "webm" | "mkv" | "mov" | "m4a" | "mp3" | "ogg" | "opus")
+        && json_str(value, "format_id").is_some())
 }
 
 fn format_height(value: &serde_json::Value) -> Option<u64> {
@@ -928,8 +939,14 @@ fn raw_media_format(
             .map(|height| format!("{height}p"))
             .or_else(|| json_str(value, "resolution").map(ToOwned::to_owned))
             .unwrap_or_else(|| "Video".to_string())
-    } else {
+    } else if json_str(value, "vcodec").is_some_and(|codec| codec.eq_ignore_ascii_case("none"))
+        && has_audio_stream(value)
+    {
         "Audio only".to_string()
+    } else {
+        format_height(value)
+            .map(|height| format!("{height}p"))
+            .unwrap_or_else(|| "Original format".to_string())
     };
 
     let format_label = if has_video_stream(value) && has_audio_stream(value) {
@@ -2601,16 +2618,25 @@ fn cookie_scope_for_url<'a>(
     cookie_scopes: Option<&'a [extension_server::ExtensionCookieScope]>,
 ) -> Option<&'a str> {
     let current = reqwest::Url::parse(current_url).ok()?;
-    cookie_scopes?.iter().find_map(|scope| {
+    let scopes = cookie_scopes?;
+    if let Some(cookies) = scopes.iter().find_map(|scope| {
         let scope_url = reqwest::Url::parse(&scope.url).ok()?;
-        let same_googleusercontent_site = scope_url.scheme() == current.scheme()
-            && scope_url.port_or_known_default() == current.port_or_known_default()
-            && scope_url.host_str() == Some("googleusercontent.com")
-            && current
-                .host_str()
-                .is_some_and(|host| host.ends_with(".googleusercontent.com"));
-        (same_origin(&scope_url, &current) || same_googleusercontent_site)
-            .then_some(scope.cookies.as_str())
+        same_origin(&scope_url, &current).then_some(scope.cookies.as_str())
+    }) {
+        return Some(cookies);
+    }
+    if current.scheme() != "https"
+        || current.port_or_known_default() != Some(443)
+        || !current.host_str().is_some_and(|host| host.ends_with(".googleusercontent.com"))
+    {
+        return None;
+    }
+    scopes.iter().find_map(|scope| {
+        let scope_url = reqwest::Url::parse(&scope.url).ok()?;
+        (scope_url.scheme() == "https"
+            && scope_url.port_or_known_default() == Some(443)
+            && scope_url.host_str() == Some("googleusercontent.com"))
+        .then_some(scope.cookies.as_str())
     })
 }
 
@@ -2627,7 +2653,7 @@ fn metadata_authentication_error(current_url: &str, content_type: Option<&str>) 
             || url.query().is_some_and(|query| query.contains("continue=")));
 
     (is_google_auth_host && (is_html || path.contains("signin"))).then(|| {
-        "The server returned a Google sign-in page instead of the requested attachment. Re-authenticate in the browser and try again.".to_string()
+        "The server returned a Google sign-in page instead of the requested file. Re-authenticate in the browser and try again.".to_string()
     })
 }
 
@@ -5609,6 +5635,10 @@ pub mod error;
 #[allow(dead_code)]
 pub mod ipc;
 mod network;
+mod nzbget_engine;
+mod nzbget_session;
+mod usenet;
+mod socks_proxy;
 mod parity;
 mod updater;
 mod power;
@@ -8923,6 +8953,7 @@ async fn remove_download(
     preserve_resumable: Option<bool>,
     asset_removal_policy: Option<crate::ipc::DownloadAssetRemovalPolicy>,
     expected_lifecycle_generation: Option<String>,
+    reset_usenet_job: Option<bool>,
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
     removal_jobs::ensure_not_removing(&app_handle, &id)?;
@@ -8930,7 +8961,7 @@ async fn remove_download(
         return Err("Firelink is preparing to exit".to_string());
     };
     remove_download_inner(app_handle, state, id, delete_assets, preserve_resumable,
-        asset_removal_policy, expected_lifecycle_generation, false).await
+        asset_removal_policy, expected_lifecycle_generation, false, reset_usenet_job.unwrap_or(false)).await
 }
 
 fn removal_status_has_completed_payload(status: &serde_json::Value) -> bool {
@@ -8947,6 +8978,7 @@ async fn remove_download_inner(
     asset_removal_policy: Option<crate::ipc::DownloadAssetRemovalPolicy>,
     expected_lifecycle_generation: Option<String>,
     durable_removal_job: bool,
+    reset_usenet_job: bool,
 ) -> Result<(), String> {
     log::info!("remove_download called for id: {}", id);
     let preserve_resumable = preserve_resumable.unwrap_or(false);
@@ -8967,6 +8999,9 @@ async fn remove_download_inner(
     let mut control_guard = Some(state.queue_manager.acquire_aria2_control(&id).await);
     if !durable_removal_job {
         removal_jobs::ensure_not_removing(&app_handle, &id)?;
+    }
+    if reset_usenet_job {
+        usenet::validate_redownload(&app_handle, &id).await?;
     }
     let mut cleanup_control_guard: Option<queue::Aria2ControlGuard> = None;
     // Classify the removal from the durable row only after taking the same
@@ -9421,6 +9456,11 @@ async fn remove_download_inner(
             remove_managed_torrent_permanently(&app_handle, &id).await?;
         } else {
             crate::torrent::remove_managed_torrent(&app_handle, &id).await;
+        }
+        if reset_usenet_job {
+            usenet::reset_managed_job(&app_handle, &id).await?;
+        } else if !preserve_resumable {
+            usenet::remove_managed_job(&app_handle, &id).await?;
         }
         if !removal_jobs::has_job(&app_handle, &id)? {
             crate::download_ownership::remove(&app_handle, &id)?;
@@ -12231,6 +12271,14 @@ fn register_download_ownership(
         &item.destination,
         &item.filename,
     )?;
+    if usenet::is_nzb_reference(&item.url) && primary.exists() {
+        let files = usenet::recovered_files(app_handle, &item.id, &item.url, &primary)?
+            .ok_or("The Usenet destination folder already exists.")?;
+        ensure_enqueue_output_paths_unclaimed(app_handle, &item.id, &files)?;
+        return crate::download_ownership::set_owned_paths_with_primary(
+            app_handle, &item.id, &primary, &files,
+        );
+    }
     set_download_output_ownership(
         app_handle,
         &item.id,
@@ -13412,7 +13460,11 @@ async fn enqueue_download_locked(
     _control_guard: &queue::Aria2ControlGuard,
 ) -> Result<crate::ipc::EnqueueAccepted, AppError> {
     removal_jobs::ensure_not_removing(app_handle, &item.id).map_err(AppError::Internal)?;
-    if item.is_torrent.unwrap_or(false) {
+    if usenet::is_nzb_reference(&item.url) {
+        usenet::validate_enqueue(app_handle, &item)
+            .await
+            .map_err(AppError::Internal)?;
+    } else if item.is_torrent.unwrap_or(false) {
         validate_torrent_enqueue(app_handle, &mut item)
             .await
             .map_err(AppError::Internal)?;
@@ -13428,7 +13480,7 @@ async fn enqueue_download_locked(
     let id = item.id.clone();
     item.filename = crate::download_ownership::canonical_download_filename(&item.filename);
     let accepted_filename = item.filename.clone();
-    let target_path = if item.is_torrent.unwrap_or(false) {
+    let target_path = if item.is_torrent.unwrap_or(false) || usenet::is_nzb_reference(&item.url) {
         None
     } else {
         Some(
@@ -13603,6 +13655,8 @@ async fn enqueue_many(
         let _control_guard = state.queue_manager.acquire_aria2_control(&id).await;
         let validation = if let Err(error) = removal_jobs::ensure_not_removing(&app_handle, &id) {
             Err(error)
+        } else if usenet::is_nzb_reference(&item.url) {
+            usenet::validate_enqueue(&app_handle, &item).await
         } else if item.is_torrent.unwrap_or(false) {
             validate_torrent_enqueue(&app_handle, &mut item).await
         } else {
@@ -13638,7 +13692,7 @@ async fn enqueue_many(
         }
         item.filename = crate::download_ownership::canonical_download_filename(&item.filename);
         let filename = item.filename.clone();
-        let target_path = if item.is_torrent.unwrap_or(false) {
+        let target_path = if item.is_torrent.unwrap_or(false) || usenet::is_nzb_reference(&item.url) {
             None
         } else {
             match crate::download_ownership::expected_primary_path(
@@ -22167,6 +22221,19 @@ mod tests {
         );
         assert!(!metadata_cookie_header_present(None, None, Some(&scopes[..0])));
         assert!(metadata_cookie_header_present(None, None, Some(&scopes)));
+        let mut scopes = scopes;
+        scopes.push(crate::extension_server::ExtensionCookieScope {
+            url: "https://mail-attachment.googleusercontent.com/".into(),
+            cookies: "session=exact".into(),
+        });
+        assert_eq!(
+            cookie_scope_for_url("https://mail-attachment.googleusercontent.com/file", Some(&scopes)),
+            Some("session=exact")
+        );
+        assert_eq!(
+            cookie_scope_for_url("https://mail-attachment.googleusercontent.com:444/file", Some(&scopes)),
+            None
+        );
     }
 
     #[test]
@@ -23492,6 +23559,20 @@ mod tests {
         assert!(links
             .iter()
             .all(|link| parse_firelink_deep_link(link) == FirelinkDeepLink::Invalid));
+    }
+
+    #[test]
+    fn keeps_zoom_hls_and_vimeo_progressive_formats_without_codec_metadata() {
+        for protocol in ["m3u8_native", "https"] {
+            let formats = build_media_format_options(&[serde_json::json!({
+                "format_id": "0",
+                "protocol": protocol,
+                "ext": "mp4"
+            })], None);
+            assert_eq!(formats.len(), 1);
+            assert_eq!(formats[0].format_id, "0");
+            assert_eq!(formats[0].resolution, "Original format");
+        }
     }
 
     #[test]
@@ -27617,6 +27698,9 @@ pub fn run() {
         removal_jobs::retry_download_removal,
         get_download_primary_path,
         detach_download_for_reconfigure,
+        usenet::get_usenet_settings,
+        usenet::save_usenet_settings,
+        usenet::import_nzb,
         enqueue_download,
         enqueue_many,
         cancel_enqueue_generation,
@@ -27790,7 +27874,10 @@ pub fn run() {
                 | "properties_window_registry_remove_for_download" => {
                     commands_and_properties_handler(invoke)
                 }
-                "get_system_proxy"
+                "get_usenet_settings"
+                | "save_usenet_settings"
+                | "import_nzb"
+                | "get_system_proxy"
                 | "get_file_category"
                 | "check_for_updates"
                 | "install_app_update"

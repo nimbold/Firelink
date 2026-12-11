@@ -1885,7 +1885,12 @@ describe('useDownloadStore', () => {
   it('normalizes proxy settings for download dispatch', async () => {
     expect(normalizeCustomProxy('127.0.0.1', 8080)).toBe('http://127.0.0.1:8080');
     expect(normalizeCustomProxy('http://proxy.local:9000', 8080)).toBe('http://proxy.local:9000');
-    expect(normalizeCustomProxy(' socks5://127.0.0.1 ', 1080)).toBeNull();
+    expect(normalizeCustomProxy('http://proxy.local:80', 8080)).toBe('http://proxy.local');
+    expect(normalizeCustomProxy('http://user:password@[::1]:80', 8080)).toBe('http://user:password@[::1]');
+    expect(normalizeCustomProxy('http://[::1]', 8080)).toBe('http://[::1]:8080');
+    expect(normalizeCustomProxy(' socks5://127.0.0.1 ', 1080)).toBe('socks5://127.0.0.1:1080');
+    expect(normalizeCustomProxy('socks5h://[::1]:1100', 1080)).toBe('socks5h://[::1]:1100');
+    expect(normalizeCustomProxy('socks5://127.0.0.1/invalid', 1080)).toBeNull();
     expect(normalizeCustomProxy('https://proxy.local', 8443)).toBeNull();
     expect(normalizeCustomProxy('127.0.0.1', NaN)).toBeNull();
     expect(normalizeCustomProxy('127.0.0.1:9000', 8080)).toBeNull();
@@ -1919,6 +1924,13 @@ describe('useDownloadStore', () => {
       proxyHost: 'http://127.0.0.1',
       proxyPort: 1080
     } as ReturnType<typeof useSettingsStore.getState>)).toBe('http://127.0.0.1:1080');
+
+    await expect(getProxyArgs({
+      proxyMode: 'custom',
+      proxyHost: 'socks5h://',
+      proxyPort: 1080
+    } as ReturnType<typeof useSettingsStore.getState>)).rejects.toThrow();
+
   });
 
   it('keeps an item queued when system proxy resolution fails closed', async () => {

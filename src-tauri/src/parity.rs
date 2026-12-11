@@ -1106,6 +1106,14 @@ pub async fn create_category_directories(
     }
 }
 
+static MEDIA_URL_PATTERNS: std::sync::LazyLock<regex::RegexSet> =
+    std::sync::LazyLock::new(|| {
+        let patterns: Vec<String> =
+            serde_json::from_str(include_str!("../../src/shared/media-url-patterns.json"))
+                .expect("invalid media URL pattern document");
+        regex::RegexSet::new(patterns).expect("invalid media URL pattern")
+    });
+
 pub static SUPPORTED_DOMAINS: &[&str] = &[
     "youtube.com",
     "youtu.be",
@@ -1138,6 +1146,9 @@ pub fn is_supported_media(url: String) -> bool {
         if !matches!(parsed_url.scheme(), "http" | "https") {
             return false;
         }
+        if MEDIA_URL_PATTERNS.is_match(parsed_url.as_str()) {
+            return true;
+        }
         if let Some(host) = parsed_url.host_str() {
             let host_lower = host.to_lowercase();
             for domain in SUPPORTED_DOMAINS.iter() {
@@ -1165,6 +1176,27 @@ mod tests {
             get_file_category("Example.mkv".to_string()),
             DownloadCategory::Movies
         ));
+    }
+
+    #[test]
+    fn recognizes_recordings_rejected_as_direct_files_before() {
+        for url in [
+            "https://us02web.zoom.us/rec/share/example",
+            "https://zoom.us/recording/play/example",
+            "https://zoom.us/clips/share/example",
+            "https://www.redgifs.com/watch/example",
+            "https://thumbs2.redgifs.com/example.mp4",
+        ] {
+            assert!(is_supported_media(url.to_string()), "{url}");
+        }
+        for url in [
+            "https://zoom.us/j/12345",
+            "https://zoom.us/rec/share/",
+            "https://evil.example/rec/share/example",
+            "https://zoom.us.evil.example/rec/share/example",
+        ] {
+            assert!(!is_supported_media(url.to_string()), "{url}");
+        }
     }
 
     #[test]

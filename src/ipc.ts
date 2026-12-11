@@ -51,7 +51,18 @@ export type TrayActionClaim = {
   execution: TrayActionExecution | null;
 };
 
+export type UsenetSettings = {
+  enabled: boolean;
+  host: string;
+  port: number;
+  username: string;
+  connections: number;
+};
+
 type CommandMap = {
+  get_usenet_settings: { args: undefined; result: UsenetSettings };
+  save_usenet_settings: { args: UsenetSettings & { password?: string }; result: void };
+  import_nzb: { args: { path: string }; result: { id: string; url: string; fileName: string } };
   fetch_metadata: {
     args: { url: string; userAgent: string | null; username: string | null; password: string | null; headers: string | null; cookies: string | null; cookieScopes: Array<ExtensionCookieScope> | null; proxy: string | null; deferCookies?: boolean };
     result: MetadataResponse;
@@ -103,6 +114,7 @@ type CommandMap = {
       id: string;
       deleteAssets: boolean;
       preserveResumable?: boolean;
+      resetUsenetJob?: boolean;
       expectedLifecycleGeneration?: string;
       assetRemovalPolicy?: DownloadAssetRemovalPolicy;
     };

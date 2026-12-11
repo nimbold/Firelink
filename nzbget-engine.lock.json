@@ -1,0 +1,96 @@
+{
+  "version": "26.3",
+  "source": "https://github.com/nzbgetcom/nzbget/archive/674787848dddabf9047b8fc1a75cf92fe6e41c55.tar.gz",
+  "targets": {
+    "aarch64-apple-darwin": {
+      "7za": {
+        "bytes": 3005888,
+        "sha256": "1377a1e6bd0783e062eb329d51b44c18276dbbb6a4514d21dd6f9756332cbad2"
+      },
+      "COPYING": {
+        "bytes": 18091,
+        "sha256": "f9c375a1be4a41f7b70301dd83c91cb89e41567478859b77eef375a52d782505"
+      },
+      "cacert.pem": {
+        "bytes": 188900,
+        "sha256": "f66dff1bdf8f96060b8177976f8b7d9254bc89bc4db933d769f7384d28480bc9"
+      },
+      "license-7zip.txt": {
+        "bytes": 6341,
+        "sha256": "9ac2b4a97ab5d523965534d8b2d5868e511b39096d51fff458ab72c38b80fccc"
+      },
+      "license-unrar.txt": {
+        "bytes": 1976,
+        "sha256": "6ecc1687808b7d66b24f874755abfed7464d9751ed0001cd4e8e5d9bf397ff8a"
+      },
+      "nzbget": {
+        "bytes": 7328064,
+        "sha256": "9df1437e4c0d81a78b3591e3807b34a7672a87c281397c8639ee161ec312b148"
+      },
+      "unrar": {
+        "bytes": 414352,
+        "sha256": "9c29e11dc7e1ad6a246afd027a3b0c7dc463eb820ddf06648672e8df08cef44f"
+      }
+    },
+    "x86_64-pc-windows-msvc": {
+      "7za.exe": {
+        "bytes": 1334784,
+        "sha256": "35d4d69d7cd6cb44558f208c3b1334268013f9daf82d2dda848893a1c30c59c2"
+      },
+      "COPYING": {
+        "bytes": 18429,
+        "sha256": "11c4a8b414a534365f02da7dad9dc3e471d35b15ed31df9d4006fb2a144c4443"
+      },
+      "cacert.pem": {
+        "bytes": 188900,
+        "sha256": "f66dff1bdf8f96060b8177976f8b7d9254bc89bc4db933d769f7384d28480bc9"
+      },
+      "license-7zip.txt": {
+        "bytes": 6341,
+        "sha256": "9ac2b4a97ab5d523965534d8b2d5868e511b39096d51fff458ab72c38b80fccc"
+      },
+      "license-unrar.txt": {
+        "bytes": 1976,
+        "sha256": "6ecc1687808b7d66b24f874755abfed7464d9751ed0001cd4e8e5d9bf397ff8a"
+      },
+      "nzbget.exe": {
+        "bytes": 10786584,
+        "sha256": "0ab2e83ae0c985132fd456fcde3a67774583ea9f8ed74652a656e4302861e29f"
+      },
+      "unrar.exe": {
+        "bytes": 560848,
+        "sha256": "0d3715001790f0fd18d3e850f947b540530b2d2deb9a2e6a9e84f2ed7b234235"
+      }
+    },
+    "x86_64-unknown-linux-gnu": {
+      "7za": {
+        "bytes": 1694128,
+        "sha256": "7cc4bad8def119f5342743142301b9a55342f1b9a0a8c5dd9e6d125c08553718"
+      },
+      "COPYING": {
+        "bytes": 18091,
+        "sha256": "f9c375a1be4a41f7b70301dd83c91cb89e41567478859b77eef375a52d782505"
+      },
+      "cacert.pem": {
+        "bytes": 188900,
+        "sha256": "f66dff1bdf8f96060b8177976f8b7d9254bc89bc4db933d769f7384d28480bc9"
+      },
+      "license-7zip.txt": {
+        "bytes": 6341,
+        "sha256": "9ac2b4a97ab5d523965534d8b2d5868e511b39096d51fff458ab72c38b80fccc"
+      },
+      "license-unrar.txt": {
+        "bytes": 1976,
+        "sha256": "6ecc1687808b7d66b24f874755abfed7464d9751ed0001cd4e8e5d9bf397ff8a"
+      },
+      "nzbget": {
+        "bytes": 10059816,
+        "sha256": "ad1f6777d0d10d6acdcfb00c5caa301eea33c961b633a5ce8cdaaead604d3499"
+      },
+      "unrar": {
+        "bytes": 478224,
+        "sha256": "0a984c6f20f8ed893724ea68f0822a4e11cefadfd686ca98113585be38ca1497"
+      }
+    }
+  }
+}

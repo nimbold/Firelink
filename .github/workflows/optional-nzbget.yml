@@ -1,0 +1,42 @@
+name: Package optional NZBGet engine
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package and smoke-test ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Find runner's 7-Zip installation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\7-Zip'
+      - name: Assemble the pinned optional payload
+        run: python scripts/package-nzbget.py --cache upstream --output optional-engine --check-lock nzbget-engine.lock.json ${{ matrix.target }}
+      - name: Verify native startup and persisted queue recovery
+        shell: bash
+        run: python scripts/smoke-nzbget.py optional-engine/nzbget-*-${{ matrix.target }}.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nzbget-${{ matrix.target }}
+          path: optional-engine/*.zip
+          if-no-files-found: error

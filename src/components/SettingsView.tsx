@@ -1,3 +1,4 @@
+import { UsenetSettings } from './UsenetSettings';
 import { useCallback, useRef, useState, useEffect } from 'react';
 import {
   type AppFontSize,
@@ -1581,6 +1582,7 @@ runEngineChecks(false);
                   </div>
                   <p className="settings-group-footer">{t($ => $.settings.network.userAgentOverrides)}</p>
                 </div>
+                {networkSection === 'general' && <UsenetSettings />}
               </div>
 
               <div id="network-settings-panel-discovery" className="settings-network-panel" role="tabpanel" aria-labelledby="network-settings-tab-discovery" hidden={networkSection !== 'discovery'} tabIndex={0}>

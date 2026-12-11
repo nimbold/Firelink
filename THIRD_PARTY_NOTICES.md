@@ -66,3 +66,22 @@ Engine payloads may contain OpenSSL, SQLite, c-ares, libssh2, gettext/libintl, z
 Release engineering must review each newly added target payload before adding its
 hashes to the applicable engine lock file. Missing provenance or license data
 blocks release.
+
+## Optional NZBGet engine
+
+Firelink's own code is MIT licensed. When enabled in Network settings, Usenet uses
+NZBGet 26.3 as a separate process controlled through its public JSON-RPC API.
+The base Firelink installer contains no NZBGet binaries.
+
+- NZBGet executable and license: GNU GPL version 2 or later. The optional payload
+  includes `COPYING`. The source for the released binary is pinned to
+  [NZBGet commit 674787848dddabf9047b8fc1a75cf92fe6e41c55](https://github.com/nzbgetcom/nzbget/tree/674787848dddabf9047b8fc1a75cf92fe6e41c55),
+  including its build recipes.
+- The independent `unrar` and `7za` archive helpers retain their upstream terms.
+  Their notices are in `license-unrar.txt` and `license-7zip.txt` in the engine
+  package. Upstream source projects are [UnRAR](https://www.rarlab.com/rar_add.htm)
+  and [7-Zip](https://www.7-zip.org/download.html).
+- Firelink does not rebuild these binaries in its repackaging step. It verifies the
+  upstream release assets, selects the matching target executables and notices, and
+  checks their hashes against [nzbget-engine.lock.json](nzbget-engine.lock.json).
+  The repackaging script is [scripts/package-nzbget.py](scripts/package-nzbget.py).

@@ -1,0 +1,807 @@
+//! Firelink-owned settings, descriptors, and queue jobs for the optional Usenet engine.
+use serde::{Deserialize, Serialize};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::{
+    nzbget_session::{Provider, Session, MAX_NZB_BYTES},
+    queue::{SpawnPayload, MEDIA_RUN_CANCELLED},
+};
+
+const URL_PREFIX: &str = "firelink-nzb://";
+const CREDENTIAL_PREFIX: &str = "usenet-provider-";
+static CONFIG_GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Settings {
+    enabled: bool,
+    host: String,
+    port: u16,
+    username: String,
+    connections: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential_id: Option<String>,
+}
+
+fn data_dir(app: &AppHandle) -> PathBuf {
+    app.state::<crate::AppState>()
+        .storage_layout
+        .data_dir()
+        .join("usenet")
+}
+
+async fn read_settings(app: &AppHandle) -> Result<Settings, String> {
+    let file = data_dir(app).join("settings.json");
+    match tokio::fs::read(file).await {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|_| "Usenet settings could not be read.".into())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings {
+            port: 563,
+            connections: 8,
+            ..Settings::default()
+        }),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn get_usenet_settings(
+    caller: tauri::WebviewWindow,
+    app: AppHandle,
+) -> Result<Settings, String> {
+    crate::properties_window::ensure_main_window(&caller)?;
+    let mut settings = read_settings(&app).await?;
+    settings.credential_id = None;
+    Ok(settings)
+}
+
+#[tauri::command]
+pub(crate) async fn save_usenet_settings(
+    caller: tauri::WebviewWindow,
+    app: AppHandle,
+    enabled: bool,
+    host: String,
+    port: u16,
+    username: String,
+    connections: u8,
+    password: Option<String>,
+) -> Result<(), String> {
+    crate::properties_window::ensure_main_window(&caller)?;
+    let _guard = CONFIG_GATE
+        .try_write()
+        .map_err(|_| "Pause active Usenet downloads before changing Usenet settings.")?;
+    let mut settings = read_settings(&app).await?;
+    let previous_key = settings.credential_id.clone();
+    let mut new_key = None;
+    if enabled {
+        let host = host.trim();
+        let username = username.trim();
+        let saved_password = match (&password, &previous_key) {
+            (None, Some(id)) if settings.host == host && settings.username == username => {
+                Some(read_password(app.clone(), id.clone()).await?)
+            }
+            _ => None,
+        };
+        let pass = password
+            .as_deref()
+            .or(saved_password.as_deref())
+            .unwrap_or_default();
+        Provider {
+            host,
+            port,
+            username,
+            password: pass,
+            connections,
+        }
+        .validate()?;
+        crate::nzbget_engine::install_engine(&app).await?;
+        if let Some(pass) = password {
+            if !pass.is_empty() {
+                crate::require_keychain_access(&app.state::<crate::AppState>())?;
+                let id = format!("{CREDENTIAL_PREFIX}{}", uuid::Uuid::new_v4());
+                let key = id.clone();
+                tokio::task::spawn_blocking(move || crate::db::set_keychain_password(&key, &pass))
+                    .await
+                    .map_err(|error| error.to_string())??;
+                new_key = Some(id);
+            }
+        }
+        settings = Settings {
+            enabled,
+            host: host.to_string(),
+            port,
+            username: username.to_string(),
+            connections,
+            credential_id: new_key
+                .clone()
+                .or(previous_key.clone().filter(|_| saved_password.is_some())),
+        };
+    } else {
+        settings.enabled = false;
+    }
+    let result = write_settings(&app, &settings).await;
+    let erase = if result.is_ok() {
+        previous_key.filter(|id| settings.credential_id.as_ref() != Some(id))
+    } else {
+        new_key
+    };
+    if let Some(id) = erase {
+        let _ = tokio::task::spawn_blocking(move || crate::db::delete_keychain_password(&id)).await;
+    }
+    result
+}
+
+async fn write_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
+    let dir = data_dir(app);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|error| error.to_string())?;
+    if crate::path_has_symlink_component(&dir) {
+        return Err("Usenet settings require an app data directory without symbolic links.".into());
+    }
+    let bytes = serde_json::to_vec(settings).map_err(|error| error.to_string())?;
+    crate::platform::atomic_write_replace(&dir.join("settings.json"), &bytes)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn read_password(app: AppHandle, id: String) -> Result<String, String> {
+    if !id
+        .strip_prefix(CREDENTIAL_PREFIX)
+        .is_some_and(|value| uuid::Uuid::parse_str(value).is_ok())
+    {
+        return Err("The Usenet credential reference is invalid.".into());
+    }
+    crate::require_keychain_access(&app.state::<crate::AppState>())?;
+    tokio::task::spawn_blocking(move || crate::db::get_keychain_password(&id))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+pub(crate) fn is_nzb_reference(url: &str) -> bool {
+    url.starts_with(URL_PREFIX)
+}
+
+fn job_dir(app: &AppHandle, id: &str, url: &str) -> Result<PathBuf, String> {
+    let reference = url
+        .strip_prefix(URL_PREFIX)
+        .ok_or("Invalid NZB reference.")?;
+    let reference_id = uuid::Uuid::parse_str(reference).map_err(|_| "Invalid NZB reference.")?;
+    if reference != reference_id.to_string() || reference != id {
+        return Err("The NZB descriptor belongs to another download.".into());
+    }
+    let dir = data_dir(app).join("jobs").join(reference);
+    if crate::path_has_symlink_component(&dir) {
+        return Err("The NZB descriptor path contains a symbolic link.".into());
+    }
+    Ok(dir)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ImportedNzb {
+    id: String,
+    url: String,
+    file_name: String,
+}
+
+#[tauri::command]
+pub(crate) async fn import_nzb(
+    caller: tauri::WebviewWindow,
+    app: AppHandle,
+    path: PathBuf,
+) -> Result<ImportedNzb, String> {
+    crate::properties_window::ensure_main_window(&caller)?;
+    let _guard = CONFIG_GATE.read().await;
+    if !read_settings(&app).await?.enabled {
+        return Err("Enable Usenet in Settings first.".into());
+    }
+    if !path.is_absolute()
+        || !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("nzb"))
+        || crate::path_has_symlink_component(&path)
+    {
+        return Err("Choose a local .nzb file.".into());
+    }
+    let file_name = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .ok_or("The NZB filename is invalid.")?;
+    let file_name = crate::download_ownership::canonical_download_filename(file_name);
+    let id = uuid::Uuid::new_v4().to_string();
+    let url = format!("{URL_PREFIX}{id}");
+    let dir = job_dir(&app, &id, &url)?;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let bytes = read_descriptor(&path)?;
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        if let Err(error) = std::fs::write(dir.join("source.nzb"), bytes) {
+            let _ = std::fs::remove_dir_all(dir);
+            return Err(error.to_string());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    Ok(ImportedNzb { id, url, file_name })
+}
+
+fn read_descriptor(path: &Path) -> Result<Vec<u8>, String> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if !metadata.is_file()
+        || crate::metadata_is_link_or_reparse(&metadata)
+        || !(1..=MAX_NZB_BYTES as u64).contains(&metadata.len())
+    {
+        return Err("Choose an NZB descriptor between 1 byte and 16 MiB.".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|error| error.to_string())?
+        .take(MAX_NZB_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.is_empty() || bytes.len() > MAX_NZB_BYTES {
+        return Err("Choose an NZB descriptor between 1 byte and 16 MiB.".into());
+    }
+    Ok(bytes)
+}
+
+pub(crate) async fn validate_redownload(app: &AppHandle, id: &str) -> Result<(), String> {
+    if !read_settings(app).await?.enabled {
+        return Err("Enable Usenet in Settings before restarting this download.".into());
+    }
+    let dir = job_dir(app, id, &format!("{URL_PREFIX}{id}"))?;
+    crate::nzbget_engine::installed_engine(app).await?;
+    read_descriptor(&dir.join("source.nzb"))?;
+    Ok(())
+}
+
+pub(crate) async fn reset_managed_job(app: &AppHandle, id: &str) -> Result<(), String> {
+    let dir = job_dir(app, id, &format!("{URL_PREFIX}{id}"))?;
+    let mut entries = tokio::fs::read_dir(dir)
+        .await
+        .map_err(|error| error.to_string())?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        if entry.file_name() == "source.nzb" {
+            continue;
+        }
+        let file_type = entry.file_type().await.map_err(|error| error.to_string())?;
+        if file_type.is_dir() {
+            tokio::fs::remove_dir_all(entry.path()).await
+        } else {
+            tokio::fs::remove_file(entry.path()).await
+        }
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn remove_managed_job(app: &AppHandle, id: &str) -> Result<(), String> {
+    if !uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
+        return Ok(());
+    }
+    let expected = data_dir(app).join("jobs").join(id);
+    if !expected.join("source.nzb").is_file() {
+        return Ok(());
+    }
+    let dir = job_dir(app, id, &format!("{URL_PREFIX}{id}"))?;
+    match tokio::fs::remove_dir_all(dir).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(crate) async fn validate_enqueue(
+    app: &AppHandle,
+    item: &crate::queue::EnqueueItem,
+) -> Result<(), String> {
+    if item.is_torrent.unwrap_or(false)
+        || item.replace_existing_fingerprint.is_some()
+        || item.mirrors.as_ref().is_some_and(|value| !value.is_empty())
+    {
+        return Err(
+            "A Usenet job requires its original NZB descriptor and a new destination folder."
+                .into(),
+        );
+    }
+    let dir = job_dir(app, &item.id, &item.url)?;
+    let target =
+        crate::download_ownership::expected_primary_path(app, &item.destination, &item.filename)?;
+    if recover_published_output(&dir, &target)?.is_some() {
+        return Ok(());
+    }
+    if matches!(
+        crate::network::NetworkRoute::from_proxy(item.proxy.as_deref()),
+        crate::network::NetworkRoute::Proxy(_)
+    ) {
+        return Err("Usenet requires a direct TLS connection to its provider. Turn off the download proxy before starting this job.".into());
+    }
+    if !read_settings(app).await?.enabled {
+        return Err("Enable Usenet in Settings before starting this download.".into());
+    }
+    tokio::task::spawn_blocking(move || read_descriptor(&dir.join("source.nzb")))
+        .await
+        .map_err(|error| error.to_string())??;
+    Ok(())
+}
+
+pub(crate) async fn run(
+    app: &AppHandle,
+    id: &str,
+    payload: &SpawnPayload,
+    generation: u64,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<PathBuf, String> {
+    let _guard = CONFIG_GATE.read().await;
+    let dir = job_dir(app, id, &payload.url)?;
+    let target = crate::download_ownership::expected_primary_path(
+        app,
+        &payload.destination,
+        &payload.filename,
+    )?;
+    if let Some(files) = recover_published_output(&dir, &target)? {
+        let mut targets = files.clone();
+        targets.push(target.clone());
+        let _locks = crate::lock_download_targets(&mut targets).await;
+        let files = recover_published_output(&dir, &target)?
+            .ok_or("The Usenet destination changed during completion.")?;
+        register_published_output(app, id, &target, &files)?;
+        clear_completed_payload(&dir).await;
+        return Ok(target);
+    }
+    if target.exists() {
+        return Err("The Usenet destination folder already exists.".into());
+    }
+    if *cancel.borrow() {
+        return Err(MEDIA_RUN_CANCELLED.into());
+    }
+    let settings = read_settings(app).await?;
+    if !settings.enabled {
+        return Err("Enable Usenet in Settings before starting this download.".into());
+    }
+    let engine = crate::nzbget_engine::installed_engine(app).await?;
+    let password = match settings.credential_id {
+        Some(key) => read_password(app.clone(), key).await?,
+        None => String::new(),
+    };
+    let session = Session::spawn(
+        &engine,
+        &dir,
+        &Provider {
+            host: &settings.host,
+            port: settings.port,
+            username: &settings.username,
+            password: &password,
+            connections: settings.connections,
+        },
+    )
+    .await?;
+    let result = track_job(
+        app,
+        &session,
+        id,
+        &dir,
+        &payload.filename,
+        generation,
+        cancel,
+    )
+    .await;
+    let stopped = session.stop().await;
+    result?;
+    stopped?;
+    let source = dir.join("complete");
+    let destination = target.clone();
+    let copy_cancel = cancel.clone();
+    let staged = tokio::task::spawn_blocking(move || {
+        stage_output(&source, &destination, &|| *copy_cancel.borrow())
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    if *cancel.borrow() {
+        return Err(MEDIA_RUN_CANCELLED.into());
+    }
+    let staged = staged?;
+    let files: Vec<_> = staged
+        .record
+        .files
+        .iter()
+        .map(|path| target.join(path))
+        .collect();
+    {
+        let mut targets = files.clone();
+        targets.push(target.clone());
+        let _locks = crate::lock_download_targets(&mut targets).await;
+        crate::ensure_enqueue_output_paths_unclaimed(app, id, &targets)?;
+        if *cancel.borrow() {
+            return Err(MEDIA_RUN_CANCELLED.into());
+        }
+        let publish_job = dir.clone();
+        tokio::task::spawn_blocking(move || staged.publish(&publish_job))
+            .await
+            .map_err(|error| error.to_string())??;
+        register_published_output(app, id, &target, &files)?;
+    }
+    clear_completed_payload(&dir).await;
+    Ok(target)
+}
+
+fn register_published_output(
+    app: &AppHandle,
+    id: &str,
+    target: &Path,
+    files: &[PathBuf],
+) -> Result<(), String> {
+    crate::ensure_enqueue_output_paths_unclaimed(app, id, files)?;
+    crate::download_ownership::set_owned_paths_with_primary(app, id, target, files)
+}
+
+async fn clear_completed_payload(job_dir: &Path) {
+    let payload = job_dir.join("complete");
+    if !crate::path_has_symlink_component(&payload) {
+        let _ = tokio::fs::remove_dir_all(payload).await;
+    }
+}
+
+pub(crate) fn recovered_files(
+    app: &AppHandle,
+    id: &str,
+    url: &str,
+    target: &Path,
+) -> Result<Option<Vec<PathBuf>>, String> {
+    recover_published_output(&job_dir(app, id, url)?, target)
+}
+
+async fn track_job(
+    app: &AppHandle,
+    session: &Session,
+    id: &str,
+    dir: &Path,
+    filename: &str,
+    generation: u64,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    let queue = session.queue().await?;
+    let history = session.history().await?;
+    let job = match (queue.as_slice(), history.as_slice()) {
+        ([entry], []) => entry.id,
+        ([active], [done]) if active.id == done.id => return terminal(&done.status),
+        ([], [entry]) => return terminal(&entry.status),
+        ([], []) => {
+            let descriptor = dir.join("source.nzb");
+            let bytes = tokio::task::spawn_blocking(move || read_descriptor(&descriptor))
+                .await
+                .map_err(|error| error.to_string())??;
+            session
+                .append(&format!("{filename}.nzb"), &bytes, id)
+                .await?
+        }
+        _ => return Err("The private NZBGet queue contains unexpected jobs.".into()),
+    };
+    if *cancel.borrow() {
+        return Err(MEDIA_RUN_CANCELLED.into());
+    }
+    session.resume(job).await?;
+    let checkpoint = uuid::Uuid::new_v4().to_string();
+    let mut progress = crate::MediaProgressEmitterState::new();
+    let mut reported_status = None;
+    loop {
+        if let Some(entry) = session
+            .queue()
+            .await?
+            .into_iter()
+            .find(|entry| entry.id == job)
+        {
+            use crate::ipc::{DownloadStateEvent, DownloadStatus};
+            let status = match entry.status.as_str() {
+                "QUEUED" | "DOWNLOADING" | "FETCHING" | "PAUSED" => DownloadStatus::Downloading,
+                _ => DownloadStatus::Processing,
+            };
+            if reported_status != Some(status.as_str()) {
+                let _ = app.emit(
+                    "download-state",
+                    DownloadStateEvent::new(id, status.clone())
+                        .with_lifecycle_generation(generation),
+                );
+                reported_status = Some(status.as_str());
+            }
+            let (downloaded, total) = entry.bytes();
+            let fraction = if total > 0 {
+                downloaded as f64 / total as f64
+            } else {
+                0.0
+            };
+            crate::emit_media_progress(
+                app,
+                id,
+                generation,
+                &checkpoint,
+                crate::MediaProgress {
+                    fraction,
+                    speed: String::new(),
+                    eta: String::new(),
+                    size: None,
+                    downloaded_bytes: Some(downloaded as f64),
+                    total_bytes: Some(total as f64),
+                    total_is_estimate: false,
+                    track_id: None,
+                },
+                1.0,
+                &mut progress,
+            );
+            if entry.status == "PAUSED" {
+                return Err("NZBGet paused this job before it could finish.".into());
+            }
+        } else if let Some(entry) = session
+            .history()
+            .await?
+            .iter()
+            .find(|entry| entry.id == job)
+        {
+            return terminal(&entry.status);
+        } else {
+            return Err("NZBGet no longer owns this download.".into());
+        }
+        tokio::select! {
+            _ = cancel.changed() => return Err(MEDIA_RUN_CANCELLED.into()),
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+    }
+}
+
+fn terminal(status: &str) -> Result<(), String> {
+    if status.starts_with("SUCCESS/") {
+        return Ok(());
+    }
+    let safe_status: String = status
+        .chars()
+        .filter(|ch| ch.is_ascii_uppercase() || *ch == '/')
+        .take(48)
+        .collect();
+    Err(format!(
+        "NZBGet could not complete this download ({safe_status})."
+    ))
+}
+
+#[derive(Deserialize, Serialize)]
+struct PublishedOutput {
+    target: PathBuf,
+    identity: String,
+    files: Vec<PathBuf>,
+}
+
+fn recover_published_output(job: &Path, target: &Path) -> Result<Option<Vec<PathBuf>>, String> {
+    let bytes = match std::fs::read(job.join("published.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let record: PublishedOutput =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    if record.target != target || !target.exists() {
+        return Ok(None);
+    }
+    if crate::path_has_symlink_component(target)
+        || crate::platform::directory_identity(target).map_err(|error| error.to_string())?
+            != record.identity
+    {
+        return Err("The Usenet destination changed during completion.".into());
+    }
+    let mut files = Vec::new();
+    for relative in record.files {
+        if !relative
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err("Invalid file in the Usenet completion journal.".into());
+        }
+        let file = target.join(relative);
+        if crate::path_has_symlink_component(&file) || !file.is_file() {
+            return Err("A completed Usenet output file is missing or changed.".into());
+        }
+        files.push(file);
+    }
+    Ok(Some(files))
+}
+
+struct StagedOutput {
+    _stage: tempfile::TempDir,
+    payload: PathBuf,
+    record: PublishedOutput,
+}
+
+fn stage_output(
+    source: &Path,
+    target: &Path,
+    cancelled: &impl Fn() -> bool,
+) -> Result<StagedOutput, String> {
+    let parent = target.parent().ok_or("Invalid Usenet destination.")?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    if crate::path_has_symlink_component(parent) || crate::path_has_symlink_component(source) {
+        return Err("Usenet output paths cannot contain symbolic links.".into());
+    }
+    let stage = tempfile::Builder::new()
+        .prefix(".firelink-nzb-")
+        .tempdir_in(parent)
+        .map_err(|error| error.to_string())?;
+    let payload = stage.path().join("payload");
+    std::fs::create_dir(&payload).map_err(|error| error.to_string())?;
+    let mut files = Vec::new();
+    copy_directory(source, &payload, Path::new(""), &mut files, cancelled)
+        .map_err(|error| error.to_string())?;
+    if files.is_empty() {
+        return Err("NZBGet completed without producing any files.".into());
+    }
+    let record = PublishedOutput {
+        target: target.to_path_buf(),
+        identity: crate::platform::directory_identity(&payload)
+            .map_err(|error| error.to_string())?,
+        files,
+    };
+    Ok(StagedOutput {
+        _stage: stage,
+        payload,
+        record,
+    })
+}
+
+impl StagedOutput {
+    fn publish(self, job: &Path) -> Result<(), String> {
+        let target = &self.record.target;
+        if crate::path_has_symlink_component(target) || target.exists() {
+            return Err("The Usenet destination folder already exists or changed.".into());
+        }
+        let mut journal =
+            tempfile::NamedTempFile::new_in(job).map_err(|error| error.to_string())?;
+        serde_json::to_writer(journal.as_file_mut(), &self.record)
+            .map_err(|error| error.to_string())?;
+        journal
+            .as_file()
+            .sync_all()
+            .map_err(|error| error.to_string())?;
+        journal
+            .persist(job.join("published.json"))
+            .map_err(|error| error.to_string())?;
+        crate::platform::publish_new_file(&self.payload, target)
+            .map_err(|error| format!("Could not publish Usenet output: {error}"))
+    }
+}
+
+fn copy_directory(
+    source: &Path,
+    stage: &Path,
+    prefix: &Path,
+    files: &mut Vec<PathBuf>,
+    cancelled: &impl Fn() -> bool,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    for entry in std::fs::read_dir(source.join(prefix))? {
+        if cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let entry = entry?;
+        let relative = prefix.join(entry.file_name());
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        if crate::metadata_is_link_or_reparse(&metadata)
+            || (!metadata.is_dir() && !metadata.is_file())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid NZBGet output entry.",
+            ));
+        }
+        let destination = stage.join(&relative);
+        if metadata.is_dir() {
+            std::fs::create_dir(&destination)?;
+            copy_directory(source, stage, &relative, files, cancelled)?;
+        } else {
+            let mut input = std::fs::File::open(entry.path())?;
+            let mut output = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(destination)?;
+            let mut buffer = [0; 64 * 1024];
+            loop {
+                if cancelled() {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let count = input.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                output.write_all(&buffer[..count])?;
+            }
+            output.sync_all()?;
+            files.push(relative);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn publish_output(job: &Path, source: &Path, target: &Path) -> Result<Vec<PathBuf>, String> {
+        stage_output(source, target, &|| false)?.publish(job)?;
+        recover_published_output(job, target)?.ok_or("Missing published output".into())
+    }
+
+    #[test]
+    fn publishes_multiple_files_and_recovers_without_replacing_another_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let job = root.join("job");
+        let source = job.join("complete");
+        let target = root.join("download");
+        std::fs::create_dir_all(source.join("nested")).unwrap();
+        std::fs::write(source.join("cover.jpg"), "cover").unwrap();
+        std::fs::write(source.join("nested/video.mp4"), "video").unwrap();
+
+        let files = publish_output(&job, &source, &target).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(target.join("cover.jpg")).unwrap(),
+            "cover"
+        );
+        assert_eq!(
+            recover_published_output(&job, &target).unwrap(),
+            Some(files)
+        );
+        let collision = root.join("collision");
+        let staged = stage_output(&source, &collision, &|| false).unwrap();
+        std::fs::create_dir(&collision).unwrap();
+        std::fs::write(collision.join("user-file"), "untouched").unwrap();
+        assert!(staged.publish(&job).is_err());
+        assert_eq!(
+            std::fs::read_to_string(collision.join("user-file")).unwrap(),
+            "untouched"
+        );
+        assert!(recover_published_output(&job, &target).unwrap().is_some());
+    }
+
+    #[test]
+    fn cancelled_output_staging_never_publishes_or_discards_downloaded_data() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let source = root_path.join("source");
+        let target = root_path.join("target");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("fixture"), "important").unwrap();
+        assert!(stage_output(&source, &target, &|| true).is_err());
+        assert!(!target.exists());
+        assert_eq!(
+            std::fs::read_to_string(source.join("fixture")).unwrap(),
+            "important"
+        );
+        assert_eq!(std::fs::read_dir(root_path).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn never_copies_a_symbolic_link_from_the_engine() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let job = root.join("job");
+        let source = job.join("complete");
+        std::fs::create_dir_all(&source).unwrap();
+        let other = root.join("unrelated");
+        std::fs::write(&other, "preserve").unwrap();
+        std::os::unix::fs::symlink(&other, source.join("link")).unwrap();
+        let target = root.join("download");
+        assert!(publish_output(&job, &source, &target).is_err());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "preserve");
+    }
+}

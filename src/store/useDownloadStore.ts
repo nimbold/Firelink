@@ -731,9 +731,14 @@ export const normalizeCustomProxy = (host: string, port: number): string | null 
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmedHost)) {
     try {
       const parsed = new URL(trimmedHost);
-      if (parsed.protocol !== 'http:') return null;
-      if (!parsed.hostname) return null;
-      if (!parsed.port) parsed.port = String(normalizedPort);
+      if (!['http:', 'socks5:', 'socks5h:'].includes(parsed.protocol)) return null;
+      if (!parsed.hostname || parsed.port === '0' || !['', '/'].includes(parsed.pathname)
+        || parsed.search || parsed.hash) return null;
+      // URL removes the explicit default HTTP port. Preserve the chosen
+      // endpoint when the host field already supplied it.
+      const authority = trimmedHost.split('://', 2)[1].split(/[/?#]/, 1)[0];
+      const explicitPort = /:\d+$/.test(authority.slice(authority.lastIndexOf('@') + 1));
+      if (!parsed.port && !explicitPort) parsed.port = String(normalizedPort);
       return parsed.toString().replace(/\/$/, '');
     } catch {
       return null;
@@ -771,7 +776,9 @@ export const getProxyArgs = async (settings: ReturnType<typeof useSettingsStore.
     }
   }
   if (settings.proxyMode === 'custom') {
-    return normalizeCustomProxy(settings.proxyHost, settings.proxyPort) ?? "none";
+    const proxy = normalizeCustomProxy(settings.proxyHost, settings.proxyPort);
+    if (!proxy) throw new Error(i18n.t($ => $.settings.network.invalidCustomProxy));
+    return proxy;
   }
   if (settings.proxyMode === 'none') {
     return "none";
@@ -2992,7 +2999,11 @@ export const useDownloadStore = create<DownloadState>()(
 
     // Remove from backend to clear its state and delete the existing file so we can overwrite
     try {
-      await invoke('remove_download', { id, deleteAssets: true });
+      await invoke('remove_download', {
+        id,
+        deleteAssets: true,
+        ...(url.startsWith('firelink-nzb://') ? { resetUsenetJob: true } : {}),
+      });
       get().unregisterBackendIds([id]);
     } catch (e) {
       console.warn("Could not remove old download from backend", e);
@@ -3791,7 +3802,7 @@ export const useDownloadStore = create<DownloadState>()(
           proxy = await getProxyArgs(settings);
         } catch (error) {
           const message = errorMessage(error);
-          console.error('Could not safely resolve the system proxy during startup resume:', error);
+          console.error('Could not safely resolve the proxy during startup resume:', error);
           const activeIds = new Set(active.map(item => item.id));
           set(state => ({
             downloads: state.downloads.map(item =>

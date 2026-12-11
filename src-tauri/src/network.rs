@@ -241,7 +241,7 @@ impl NetworkRoute {
                     || parsed.scheme().to_ascii_lowercase().starts_with("socks");
                 if is_socks {
                     return Err(
-                        "SOCKS system proxies are not supported for normal file downloads because aria2 only accepts HTTP/HTTPS/FTP proxy URLs. Use an HTTP proxy endpoint for normal downloads, or use media downloads where yt-dlp supports SOCKS."
+                        "This transfer type does not support the configured SOCKS proxy. Direct HTTP/HTTPS file downloads support SOCKS5."
                             .to_string(),
                     );
                 }

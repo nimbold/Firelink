@@ -596,6 +596,12 @@ jobs:
         with:
           node-version: 24.22.3
           cache: npm
+      - name: Verify the publicly downloadable optional NZBGet engine
+        shell: bash
+        run: |
+          version="$(node -p 'require("./nzbget-engine.lock.json").version')"
+          python3 scripts/package-nzbget.py --check-lock nzbget-engine.lock.json \
+            --verify-release "https://github.com/${GITHUB_REPOSITORY}/releases/download/nzbget-v${version}"
       - run: npm ci
       - uses: actions/download-artifact@v8.0.2
         with:

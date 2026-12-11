@@ -1686,7 +1686,7 @@ fn hash_update_file(file: impl Read, limit: u64) -> Result<String, String> {
     Ok(sha256_hex(hash))
 }
 
-fn sha256_hex(hash: Sha256) -> String {
+pub(crate) fn sha256_hex(hash: Sha256) -> String {
     hash.finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))

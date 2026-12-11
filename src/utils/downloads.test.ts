@@ -59,6 +59,11 @@ describe('download category detection', () => {
     expect(isMediaUrl('ftp://youtube.com/video.mp4')).toBe(false);
     expect(isMediaUrl('sftp://youtube.com/video.mp4')).toBe(false);
     expect(isMediaUrl('magnet://youtube.com/video')).toBe(false);
+    expect(isMediaUrl('https://us02web.zoom.us/rec/share/example')).toBe(true);
+    expect(isMediaUrl('https://zoom.us/clips/share/example')).toBe(true);
+    expect(isMediaUrl('https://www.redgifs.com/watch/example')).toBe(true);
+    expect(isMediaUrl('https://zoom.us/j/12345')).toBe(false);
+    expect(isMediaUrl('https://zoom.us.evil.example/rec/share/example')).toBe(false);
   });
 
   it('recognizes only exact HTTP(S) direct media manifest suffixes', () => {

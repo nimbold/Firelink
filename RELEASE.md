@@ -213,3 +213,24 @@ the portable executable with both `--assert-no-visible-child-windows` and
 release QA results.
 
 No target may silently skip missing engines, failed extraction, checksum mismatch, or missing package output.
+
+## Optional NZBGet assets
+
+Run the **Package optional NZBGet engine** workflow to assemble the three ZIPs
+and check that the native executable starts on each release target. The workflow
+produces artifacts and leaves publication to the release maintainer.
+
+Before shipping a Firelink build with Usenet support, publish the verified ZIPs as
+assets of the separate `nzbget-v26.3` GitHub release. Mark that release as non-latest
+(`gh release create --latest=false`) so Firelink's app updater continues to see the
+desktop release. Keep the asset filenames from the workflow. Firelink’s release
+job checks the public engine ZIPs against the pinned file hashes before publishing. Include the notices in the ZIPs
+and make the exact corresponding source, build scripts, and required helper source
+for the binaries retrievable alongside the binaries. See
+[third-party notices](THIRD_PARTY_NOTICES.md#optional-nzbget-engine). The optional
+release has a separate tag prefix so it does not start the Firelink app release.
+
+To exercise installation locally with a debug build, point
+`FIRELINK_NZBGET_PACKAGE_DIR` at the folder containing the workflow ZIPs, then
+enable Usenet in Network settings. The installer still checks every file against
+the lock. The release app obtains the ZIP from GitHub.

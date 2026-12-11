@@ -111,20 +111,19 @@ const cookieScopeForUrl = (context: PendingAddRequestContext | undefined, target
   if (!context?.cookieScopes?.length) return '';
   try {
     const target = new URL(targetUrl);
-    return context.cookieScopes.find(scope => {
+    const scopes = context.cookieScopes.flatMap(scope => {
       try {
-        const scopeUrl = new URL(scope.url);
-        const sameGoogleusercontentSite = scopeUrl.protocol === target.protocol
-          && scopeUrl.port === target.port
-          && scopeUrl.hostname.toLowerCase() === 'googleusercontent.com'
-          && target.hostname.toLowerCase().endsWith('.googleusercontent.com');
-        return sameGoogleusercontentSite || (scopeUrl.protocol === target.protocol
-          && scopeUrl.hostname.toLowerCase() === target.hostname.toLowerCase()
-          && scopeUrl.port === target.port);
+        return [{ url: new URL(scope.url), cookies: scope.cookies.trim() }];
       } catch {
-        return false;
+        return [];
       }
-    })?.cookies.trim() || '';
+    });
+    const exact = scopes.find(scope => scope.url.origin === target.origin);
+    if (exact) return exact.cookies;
+    if (target.protocol !== 'https:' || target.port || !target.hostname.endsWith('.googleusercontent.com')) {
+      return '';
+    }
+    return scopes.find(scope => scope.url.origin === 'https://googleusercontent.com')?.cookies || '';
   } catch {
     return '';
   }
@@ -134,6 +133,8 @@ const isGoogleAuthenticatedCaptureUrl = (rawUrl: string) => {
   try {
     const hostname = new URL(rawUrl).hostname.toLowerCase();
     return hostname === 'mail.google.com'
+      || hostname === 'drive.google.com'
+      || hostname === 'drive.usercontent.google.com'
       || hostname === 'accounts.google.com'
       || hostname === 'googleusercontent.com'
       || hostname.endsWith('.googleusercontent.com');
@@ -197,6 +198,21 @@ export const AddDownloadsModal = () => {
       queues: state.queues,
     }))
   );
+  const [usenetEnabled, setUsenetEnabled] = useState(false);
+  const [importingNzb, setImportingNzb] = useState(false);
+
+  useEffect(() => {
+    if (!isAddModalOpen) {
+      setUsenetEnabled(false);
+      return;
+    }
+    let disposed = false;
+    void invoke('get_usenet_settings').then(settings => {
+      if (!disposed) setUsenetEnabled(settings.enabled);
+    }).catch(() => {});
+    return () => { disposed = true; };
+  }, [isAddModalOpen]);
+
   const {
     baseDownloadFolder,
     rememberLastUsedDownloadDirectory,
@@ -223,6 +239,8 @@ export const AddDownloadsModal = () => {
       case 'cookie-profile': return t($ => $.addDownloads.cookieBrowserProfileInvalid);
       case 'youtube-bot': return t($ => $.addDownloads.youtubeBotBlocked);
       case 'youtube-auth': return t($ => $.addDownloads.youtubeAuthenticationRequired);
+      case 'vimeo-auth': return t($ => $.addDownloads.vimeoAuthenticationRequired);
+      case 'zoom-passcode': return t($ => $.addDownloads.zoomPasscodeRequired);
       case 'youtube-po-token': return t($ => $.addDownloads.youtubePoTokenRequired);
       case 'unsafe-url': return t($ => $.addDownloads.unsafeUrl);
       default: return t($ => $.addDownloads.metadataFailed);
@@ -352,6 +370,31 @@ export const AddDownloadsModal = () => {
   );
   const [freeSpace, setFreeSpace] = useState('Unknown');
   const freeSpaceRequestRef = useRef(0);
+
+  const startNzbFile = async () => {
+    if (importingNzb) return;
+    setImportingNzb(true);
+    try {
+      const path = await open({ multiple: false, filters: [{ name: 'NZB', extensions: ['nzb'] }] });
+      if (typeof path !== 'string') return;
+      const imported = await invoke('import_nzb', { path });
+      const accepted = await addDownload({
+        ...imported,
+        category: categoryForFileName(imported.fileName),
+        destination: selectedGroup?.destination ?? (saveLocation.trim() || undefined),
+        groupId: selectedGroup?.id,
+        dateAdded: new Date().toISOString(),
+        resumable: true,
+      }, { type: 'start-now' });
+      if (!accepted) throw new Error(useDownloadStore.getState().downloads.find(row => row.id === imported.id)?.lastError
+        || t($ => $.addDownloads.backendRejectedStart));
+      addToast({ message: t($ => $.addDownloads.addedOne), variant: 'success' });
+    } catch (error) {
+      addToast({ message: error instanceof Error ? error.message : String(error), variant: 'error' });
+    } finally {
+      setImportingNzb(false);
+    }
+  };
 
   const addTorrentFiles = async () => {
     try {
@@ -2661,6 +2704,14 @@ export const AddDownloadsModal = () => {
                   <p id="add-download-links-hint" className="add-download-input-hint min-w-0 flex-1 text-[10px] leading-4 text-text-muted">
                     {t($ => $.addDownloads.pasteHint)}
                   </p>
+                  {usenetEnabled && (
+                    <button type="button" disabled={importingNzb}
+                      onClick={() => void startNzbFile()}
+                      className="add-download-link-button flex items-center gap-1.5 text-[11px] font-medium"
+                    >
+                      <FolderPlus size={12} /> {t($ => $.settings.usenet.startNzb)}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void addTorrentFiles()}

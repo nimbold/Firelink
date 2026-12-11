@@ -1,0 +1,5 @@
+[
+  "^https?://(?:[^./:@]+\\.)?zoom\\.us/(?:rec(?:ording)?/(?:play|share)|clips/share)/[A-Za-z0-9_.-]+",
+  "^https?://(?:www\\.)?redgifs\\.com/(?:watch/|ifr/|users/|browse\\?)[^/?#]+",
+  "^https?://thumbs2\\.redgifs\\.com/[A-Za-z0-9]+"
+]

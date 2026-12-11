@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, Notify, OnceCell, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use ts_rs::TS;
 
 /// Default capacity when no setting is read yet.
@@ -1379,6 +1379,7 @@ pub struct QueueManager<R: tauri::Runtime = tauri::Wry> {
     /// Keeps pending Aria2 work queued while its daemon is offline or being
     /// recovered. Media work uses a separate runner and remains admissible.
     aria2_dispatch_hold: AtomicBool,
+    aria2_socks_bridge: OnceCell<crate::socks_proxy::Aria2SocksBridge>,
     /// Prevents new enqueue/admission work after a system action has passed
     /// its final safety check. The flag is set while holding admission_gate so
     /// the check and the fence are one state transition.
@@ -1522,6 +1523,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             aria2_handoff_notify: Arc::new(Notify::new()),
             admission_gate: Mutex::new(()),
             aria2_dispatch_hold: AtomicBool::new(false),
+            aria2_socks_bridge: OnceCell::new(),
             system_action_pending: AtomicBool::new(false),
             dispatch_cursor: Mutex::new(None),
             target_capacity: AtomicUsize::new(capacity),
@@ -10591,12 +10593,21 @@ impl SidecarSpawner for ProductionSpawner {
         if payload.is_torrent {
             crate::torrent::validate_output_name(&payload.filename)?;
         }
-        let proxy_value = payload
-            .proxy
-            .as_deref()
-            .map(aria2_all_proxy_value)
-            .transpose()?
-            .flatten();
+        let socks = match (payload.is_torrent, payload.proxy.as_deref()) {
+            (false, proxy) => crate::socks_proxy::SocksRoute::parse(proxy)?,
+            (true, _) => None,
+        };
+        if socks.is_none() {
+            let proxy = payload
+                .proxy
+                .as_deref()
+                .map(aria2_all_proxy_value)
+                .transpose()?
+                .flatten();
+            if let Some(proxy) = proxy {
+                options.insert("all-proxy".to_string(), serde_json::json!(proxy));
+            }
+        }
         options.insert(
             "dir".to_string(),
             serde_json::json!(resolved_dest.to_string_lossy().to_string()),
@@ -10615,6 +10626,21 @@ impl SidecarSpawner for ProductionSpawner {
             } else {
                 let requested_uris =
                     crate::collect_download_uris(&payload.url, payload.mirrors.as_deref());
+                if let Some(route) = socks {
+                    if requested_uris.iter().any(|uri| {
+                        !reqwest::Url::parse(uri)
+                            .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+                    }) {
+                        return Err("SOCKS5 supports direct HTTP and HTTPS file downloads only.".into());
+                    }
+                    state
+                        .queue_manager
+                        .aria2_socks_bridge
+                        .get_or_try_init(crate::socks_proxy::Aria2SocksBridge::start)
+                        .await?
+                        .apply(&mut options, route)
+                        .await?;
+                }
                 let requested_connections =
                     clamp_download_connections(payload.connections.unwrap_or(DOWNLOAD_CONNECTIONS_MIN));
                 if let Err(error) = validate_aria2_transfer_network_policy(&requested_uris).await {
@@ -10706,9 +10732,6 @@ impl SidecarSpawner for ProductionSpawner {
             );
         }
         apply_aria2_header_options(&mut options, payload, credentials_allowed);
-        if let Some(prox) = proxy_value {
-            options.insert("all-proxy".to_string(), serde_json::json!(prox));
-        }
         let retry_strike = state.queue_manager.aria2_retry_strike(id).await;
         let transfer_host = transfer_uris
             .first()
@@ -11245,6 +11268,8 @@ impl SidecarSpawner for ProductionSpawner {
         drop(control_guard);
         let outcome = if *cancel_rx.borrow() {
             Err(crate::queue::MEDIA_RUN_CANCELLED.to_string())
+        } else if crate::usenet::is_nzb_reference(&payload.url) {
+            crate::usenet::run(&self.app_handle, id, payload, lifecycle_generation, &mut cancel_rx).await
         } else {
             crate::start_media_download_internal(
                 self.app_handle.clone(),
@@ -11298,8 +11323,10 @@ impl SidecarSpawner for ProductionSpawner {
                     if state.queue_manager.persist_completed_removal_payload(id).is_err() {
                         log::error!("could not persist media completion before removal acknowledgement [id={}]", id);
                     }
-                    if let Err(error) = crate::download_ownership::set_primary_path(&self.app_handle, id, path) {
-                        log::error!("could not persist completed media path [id={}]: {}", id, error);
+                    if !crate::usenet::is_nzb_reference(&payload.url) {
+                        if let Err(error) = crate::download_ownership::set_primary_path(&self.app_handle, id, path) {
+                            log::error!("could not persist completed media path [id={}]: {}", id, error);
+                        }
                     }
                 }
             }
@@ -11455,7 +11482,7 @@ impl EnqueueItem {
     pub fn into_task(self) -> QueuedTask {
         let mut item = self;
         item.strip_torrent_credentials();
-        let media = item.is_media.unwrap_or(false);
+        let media = item.is_media.unwrap_or(false) || crate::usenet::is_nzb_reference(&item.url);
         let kind = if media {
             TaskKind::Media
         } else {
@@ -13070,6 +13097,20 @@ mod tests {
         assert!(task.payload.password.is_none());
         assert!(task.payload.headers.is_none());
         assert!(task.payload.cookies.is_none());
+    }
+
+    #[test]
+    fn nzb_reference_uses_the_cancellable_runner_in_the_selected_queue() {
+        let task = EnqueueItem {
+            id: "2ef5660b-8924-4aa5-800a-7997926a3b60".into(),
+            queue_id: "scheduled".into(),
+            url: "firelink-nzb://2ef5660b-8924-4aa5-800a-7997926a3b60".into(),
+            lifecycle_generation: Some("3".into()),
+            ..Default::default()
+        }.into_task();
+        assert!(matches!(task.kind, TaskKind::Media));
+        assert_eq!(task.lifecycle_generation, 3);
+        assert_eq!(task.queue_id, "scheduled");
     }
 
     #[test]
@@ -15382,7 +15423,7 @@ mod tests {
         );
         assert!(aria2_all_proxy_value("socks5://127.0.0.1:1080")
             .unwrap_err()
-            .contains("SOCKS system proxies are not supported"));
+            .contains("does not support the configured SOCKS proxy"));
     }
 
     #[test]
