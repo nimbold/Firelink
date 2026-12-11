@@ -1759,7 +1759,19 @@ fn hex_digit(value: u8) -> Option<u8> {
 fn is_allowed_origin(origin: &str) -> bool {
     Url::parse(origin)
         .ok()
-        .is_some_and(|url| matches!(url.scheme(), "moz-extension" | "chrome-extension"))
+        .is_some_and(|url| {
+            url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port().is_none()
+                && url.path().is_empty()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && matches!(
+                    url.scheme(),
+                    "moz-extension" | "chrome-extension" | "safari-web-extension"
+                )
+        })
 }
 
 #[cfg(test)]
@@ -2269,6 +2281,18 @@ mod tests {
     fn rejects_invalid_origins() {
         let mut headers = HeaderMap::new();
         assert!(has_allowed_request_origin(&headers));
+
+        headers.insert(
+            "origin",
+            HeaderValue::from_static("safari-web-extension://firelink"),
+        );
+        assert!(has_allowed_request_origin(&headers));
+
+        headers.insert(
+            "origin",
+            HeaderValue::from_static("safari-web-extension:firelink"),
+        );
+        assert!(!has_allowed_request_origin(&headers));
 
         headers.insert(
             "origin",

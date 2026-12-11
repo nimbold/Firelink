@@ -97,6 +97,7 @@ describe('useDownloadStore', () => {
     } as unknown as ReturnType<typeof useSettingsStore.getState>);
     useDownloadStore.setState({
       downloads: [],
+      groups: [],
       backendRegisteredIds: new Set(),
       allocationPendingIds: new Set(),
       pendingOrder: [],
@@ -117,6 +118,48 @@ describe('useDownloadStore', () => {
       queues: [{ id: MAIN_QUEUE_ID, name: 'Main Queue', isMain: true }],
     });
     useDownloadProgressStore.setState({ progressMap: {}, retainedProgressMap: {}, moveProgressMap: {} });
+  });
+
+  it('rolls back a failed group write without undoing transfer completion or a later group assignment', async () => {
+    const original = { id: 'original', name: 'Original', destination: '/original' };
+    const target = { id: 'target', name: 'Target', destination: '/target' };
+    const item = {
+      id: 'active', url: 'https://example.com/file', fileName: 'file',
+      status: 'downloading' as const, category: 'Other' as const, dateAdded: '',
+      groupId: original.id, queueId: MAIN_QUEUE_ID, destination: '/original'
+    };
+    useDownloadStore.setState({ downloads: [item], groups: [original, target] });
+    let failFirstWrite!: (error: Error) => void;
+    const firstWrite = new Promise<never>((_resolve, reject) => { failFirstWrite = reject; });
+    let savedAssignments: Array<string | undefined> = [];
+    vi.mocked(ipc.invokeCommand).mockImplementation(async (command, args) => {
+      if (command === 'db_commit_download_state') {
+        const payload = args as { downloadsData: string };
+        const groupId = JSON.parse(payload.downloadsData)[0].groupId;
+        savedAssignments.push(groupId);
+        if (savedAssignments.length === 1) await firstWrite;
+      }
+      return undefined as never;
+    });
+    const dispose = initializeDownloadPersistence('main');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const first = useDownloadStore.getState().assignToGroup([item.id], target.id);
+      const rejected = expect(first).rejects.toThrow('disk full');
+      await vi.waitFor(() => expect(savedAssignments).toEqual([target.id]));
+      useDownloadStore.getState().updateDownload(item.id, { status: 'completed' });
+      const later = useDownloadStore.getState().assignToGroup([item.id], undefined);
+      failFirstWrite(new Error('disk full'));
+      await rejected;
+      await later;
+      expect(useDownloadStore.getState().downloads[0]).toMatchObject({
+        status: 'completed', queueId: MAIN_QUEUE_ID, destination: '/original', groupId: undefined
+      });
+      expect(savedAssignments.pop()).toBeUndefined();
+    } finally {
+      dispose();
+      log.mockRestore();
+    }
   });
 
   it('closes confirmation before slow removal and keeps other downloads controllable', async () => {

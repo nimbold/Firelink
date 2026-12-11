@@ -1811,19 +1811,91 @@ pub fn replace_downloads(
         .map_err(|error| format!("failed to commit download save: {error}"))
 }
 
-pub fn replace_downloads_and_queues(
+#[cfg(test)]
+fn replace_downloads_and_queues(
     connection: &mut Connection,
     downloads_data: &str,
     queues_data: &str,
     portable: bool,
 ) -> Result<(), String> {
+    replace_download_state(connection, downloads_data, queues_data, None, portable)
+}
+
+pub fn load_download_groups(connection: &Connection) -> Result<Vec<DownloadGroup>, String> {
+    let data: Option<String> = connection
+        .query_row(
+            "SELECT value FROM metadata WHERE key = 'download_groups'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("failed to load download groups: {error}"))?;
+    let Some(data) = data else { return Ok(Vec::new()) };
+    let Ok(entries) = serde_json::from_str::<Vec<Value>>(&data) else {
+        log::warn!("Ignoring malformed download group metadata");
+        return Ok(Vec::new());
+    };
+    let mut groups = Vec::new();
+    let mut ids = HashSet::new();
+    for entry in entries {
+        match serde_json::from_value::<DownloadGroup>(entry) {
+            Ok(group) if group.is_valid() && ids.insert(group.id.clone()) => groups.push(group),
+            _ => log::warn!("Ignoring an invalid or duplicate download group"),
+        }
+    }
+    Ok(groups)
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadGroup {
+    pub id: String,
+    pub name: String,
+    pub destination: String,
+}
+
+impl DownloadGroup {
+    fn is_valid(&self) -> bool {
+        !self.id.trim().is_empty()
+            && !self.name.trim().is_empty()
+            && !self.destination.trim().is_empty()
+    }
+}
+
+pub fn replace_download_state(
+    connection: &mut Connection,
+    downloads_data: &str,
+    queues_data: &str,
+    groups: Option<Vec<DownloadGroup>>,
+    portable: bool,
+) -> Result<(), String> {
     let downloads = prepare_download_strings(downloads_data, portable)?;
     let queues = prepare_queue_strings(queues_data)?;
+    let group_data = groups
+        .map(|groups| {
+            let mut ids = HashSet::new();
+            if groups.iter().any(|group| !group.is_valid() || !ids.insert(&group.id)) {
+                return Err("invalid download groups".to_string());
+            }
+            serde_json::to_string(&groups)
+                .map_err(|error| format!("failed to encode download groups: {error}"))
+        })
+        .transpose()?;
     let transaction = connection
         .transaction()
         .map_err(|error| format!("failed to begin download state save: {error}"))?;
     replace_downloads_tx(&transaction, &downloads)?;
     replace_queues_tx(&transaction, &queues)?;
+    if let Some(data) = group_data {
+        transaction
+            .execute(
+                "INSERT INTO metadata (key, value) VALUES ('download_groups', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                 WHERE metadata.value <> excluded.value",
+                [data],
+            )
+            .map_err(|error| format!("failed to save download groups: {error}"))?;
+    }
     transaction
         .commit()
         .map_err(|error| format!("failed to commit download state save: {error}"))
@@ -3517,6 +3589,79 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::TempDir;
+
+    #[test]
+    fn malformed_download_group_metadata_does_not_hide_downloads_or_valid_groups() {
+        let root = TempDir::new().unwrap();
+        let database = init_at_path(root.path()).unwrap();
+        let mut connection = database.lock().unwrap();
+        replace_downloads(
+            &mut connection,
+            r#"[{"id":"file","groupId":"iphone","status":"completed"}]"#,
+            false,
+        )
+        .unwrap();
+        connection.execute(
+            "INSERT INTO metadata (key, value) VALUES ('download_groups', ?1)",
+            [r#"[null,{"id":"iphone","name":"iPhone","destination":"/valid"},{"id":"iphone","name":"duplicate","destination":"/duplicate"}]"#],
+        ).unwrap();
+        let groups = load_download_groups(&connection).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].destination, "/valid");
+        connection.execute(
+            "UPDATE metadata SET value = 'invalid JSON' WHERE key = 'download_groups'",
+            [],
+        ).unwrap();
+        assert!(load_download_groups(&connection).unwrap().is_empty());
+        assert!(load_downloads(&connection).unwrap()[0].contains("iphone"));
+    }
+
+    #[test]
+    fn download_groups_and_member_paths_survive_reopen_independently_of_queues() {
+        let root = TempDir::new().unwrap();
+        {
+            let database = init_at_path(root.path()).unwrap();
+            let mut connection = database.lock().unwrap();
+            assert!(load_download_groups(&connection).unwrap().is_empty());
+            let downloads = json!([
+                { "id": "video", "groupId": "iphone", "queueId": "main",
+                  "status": "paused", "destination": "/downloads/iPhone" },
+                { "id": "archive", "groupId": "iphone", "queueId": "overnight",
+                  "status": "queued", "destination": "/projects/iPhone" },
+                { "id": "legacy", "queueId": "main", "status": "completed" }
+            ]);
+            let groups = vec![DownloadGroup {
+                id: "iphone".into(),
+                name: "iPhone".into(),
+                destination: "/external/iPhone".into(),
+            }];
+            replace_download_state(
+                &mut connection, &downloads.to_string(), "[]", Some(groups), false,
+            ).unwrap();
+            assert!(replace_download_state(
+                &mut connection, "[]", "[]", Some(vec![DownloadGroup {
+                    id: String::new(), name: "invalid".into(), destination: "/invalid".into(),
+                }]), false,
+            ).is_err());
+        }
+        let database = init_at_path(root.path()).unwrap();
+        let connection = database.lock().unwrap();
+        let groups = load_download_groups(&connection).unwrap();
+        assert_eq!(groups[0].destination, "/external/iPhone");
+        let records: Vec<Value> = load_downloads(&connection).unwrap().into_iter()
+            .map(|row| serde_json::from_str(&row).unwrap()).collect();
+        assert_eq!(records.len(), 3);
+        let video = records.iter().find(|row| row["id"] == "video").unwrap();
+        assert_eq!(video["groupId"], "iphone");
+        assert_eq!(video["destination"], "/downloads/iPhone");
+        assert_eq!(video["status"], "paused");
+        let archive = records.iter().find(|row| row["id"] == "archive").unwrap();
+        assert_eq!(archive["groupId"], "iphone");
+        assert_eq!(archive["queueId"], "overnight");
+        assert_eq!(archive["destination"], "/projects/iPhone");
+        let legacy = records.iter().find(|row| row["id"] == "legacy").unwrap();
+        assert!(legacy.get("groupId").is_none());
+    }
 
     #[test]
     fn try_lock_never_waits_for_a_busy_database() {

@@ -92,6 +92,7 @@ vi.mock('react', async importOriginal => {
     useRef: testState.useRef,
     useCallback: testState.useCallback,
     useEffect: testState.useEffect,
+    useMemo: (factory: () => unknown) => factory(),
   };
 });
 
@@ -325,6 +326,12 @@ describe('AddDownloadsModal link review and dispatch', () => {
       releasePendingAddHandoffs: vi.fn(() => ({ handoffs: [], mediaDiscoveryUpdates: [] })),
       addDownload: testState.addDownload,
       queues: [{ id: 'main', name: 'Main Queue', isMain: true }],
+      groups: [],
+      resolveGroupForAdd: vi.fn(async (id: string, destination: string) => {
+        const group = testState.storeState.groups.find((entry: { id: string }) => entry.id === id);
+        if (!group || group.destination !== destination) throw new Error('Group destination changed');
+        return group;
+      }),
       downloads: [],
     };
     vi.stubGlobal('window', {
@@ -350,6 +357,50 @@ describe('AddDownloadsModal link review and dispatch', () => {
     expect(download.isMedia).toBe(false);
     expect(download.isTorrent).toBe(false);
     expect(action).toEqual({ type: 'start-now' });
+  });
+
+  it('adds more files to a saved group, using its destination for each transfer', async () => {
+    const destination = '/downloads/projects/iPhone';
+    testState.storeState.groups = [{ id: 'iphone', name: 'iPhone', destination }];
+    testState.invoke.mockImplementation((command: string, args?: { url?: string }) =>
+      command === 'fetch_metadata'
+        ? Promise.resolve({ filename: args?.url?.split('/').pop(), size_bytes: 12, resumable: true })
+        : defaultInvoke(command)
+    );
+    linkInput().props.onChange({ target: { value: 'https://example.com/one.bin\nhttps://example.com/two.bin' } });
+    await waitForPostcondition(() => previewRows().length === 2 && !startButton()?.props.disabled);
+    const groupPicker = elements(tree).find(element => element.type === 'select'
+      && elements(element).some(option => option.type === 'option' && option.props.value === 'group:iphone'));
+    expect(groupPicker).toBeDefined();
+    groupPicker.props.onChange({ target: { value: 'group:iphone' } });
+    renderUntilStable();
+    await startReviewedDownload();
+
+    expect(testState.addDownload.mock.calls.map(([draft]) => ({
+      groupId: draft.groupId, destination: draft.destination, fileName: draft.fileName
+    }))).toEqual([
+      { groupId: 'iphone', destination, fileName: 'one.bin' },
+      { groupId: 'iphone', destination, fileName: 'two.bin' }
+    ]);
+  });
+
+  it('keeps the draft open if the reviewed group destination changes before submission', async () => {
+    const group = { id: 'iphone', name: 'iPhone', destination: '/downloads/iPhone' };
+    testState.storeState.groups = [group];
+    await enterLink('https://example.com/sample.bin');
+    const groupPicker = elements(tree).find(element => element.type === 'select'
+      && elements(element).some(option => option.props.value === 'group:iphone'));
+    groupPicker.props.onChange({ target: { value: 'group:iphone' } });
+    renderUntilStable();
+    testState.storeState.resolveGroupForAdd
+      .mockResolvedValueOnce(group)
+      .mockRejectedValueOnce(new Error('Group destination changed'));
+    startButton().props.onClick();
+    await waitForPostcondition(() => testState.addToast.mock.calls.some(
+      ([toast]) => toast.message === 'Group destination changed'
+    ));
+    expect(testState.addDownload).not.toHaveBeenCalled();
+    expect(linkInput().props.value).toContain('https://example.com/sample.bin');
   });
 
   it('inspects a magnet even when earlier file links have filled the other metadata lane', async () => {

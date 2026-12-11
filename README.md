@@ -40,6 +40,7 @@ The app bundles its download and media engines, so you can start downloading aft
 
 - **Add window** — Preview metadata, handle duplicates, choose destinations, or drop links, text, and `.torrent` files directly into Firelink.
 - **Persistent queues** — Pause, resume, retry, redownload, and schedule transfers with categories and custom save locations.
+- **Reusable download groups** — Name a batch in the Add window, choose its folder, or assign existing downloads from the list. A group’s default folder applies to future additions and each download keeps its own queue.
 - **Search and bulk actions** — Jump to search in downloads or logs with **Cmd/Ctrl+F**, or multi-select transfers to resume, pause, or remove them together.
 - **Download and Torrent Properties** — Live transfer details, allocation and resume status, Torrent diagnostics, and data relocation.
 

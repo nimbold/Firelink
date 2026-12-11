@@ -1,4 +1,5 @@
 import type { DownloadRemovalJob } from "./bindings/DownloadRemovalJob";
+import type { DownloadGroup } from './utils/downloadGroups';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { error as logError } from './utils/logger';
 import { listen as tauriListen, type Event, type EventCallback, type UnlistenFn } from '@tauri-apps/api/event';
@@ -232,10 +233,11 @@ type CommandMap = {
   db_get_all_downloads: { args: undefined; result: string[] };
   db_replace_downloads: { args: { data: string }; result: void };
   db_commit_download_state: {
-    args: { downloadsData: string; queuesData: string };
+    args: { downloadsData: string; queuesData: string; groups?: DownloadGroup[] };
     result: void;
   };
   db_get_all_queues: { args: undefined; result: string[] };
+  db_get_download_groups: { args: undefined; result: DownloadGroup[] };
   db_replace_queues: { args: { data: string }; result: void };
   create_category_directories: {
     args: { baseFolder: string; subfolders: Record<string, string> };

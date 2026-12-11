@@ -1,4 +1,4 @@
-import { useCallback, useState, useEffect, useRef } from 'react';
+import { useCallback, useState, useEffect, useMemo, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
   useDownloadStore,
@@ -10,6 +10,7 @@ import {
 import { beginDownloadWork } from '../store/downloadWorkBarrier';
 import { useSettingsStore } from '../store/useSettingsStore';
 import type { DownloadItem } from '../bindings/DownloadItem';
+import { downloadGroupOptions, type DownloadGroup } from '../utils/downloadGroups';
 import type { MediaPlaylistMetadata } from '../bindings/MediaPlaylistMetadata';
 import { FolderPlus, Save, Settings, Shield, RefreshCw, FileText, HardDrive, Database, Link, ArrowRight, Play, ChevronDown, ChevronRight, Video, Film, Music, Copy, type LucideIcon } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -298,6 +299,13 @@ export const AddDownloadsModal = () => {
   const [pendingUseSharedDestination, setPendingUseSharedDestination] = useState(false);
   const [pendingDestinationOverrides, setPendingDestinationOverrides] = useState<Record<string | number, string>>({});
   const [resolvedLocation, setResolvedLocation] = useState('');
+  const groups = useDownloadStore(state => state.groups);
+  const [groupChoice, setGroupChoice] = useState('');
+  const [groupName, setGroupName] = useState('');
+  const [pendingGroup, setPendingGroup] = useState<Omit<DownloadGroup, 'id'> & { id?: string }>();
+  const [newGroupDestination, setNewGroupDestination] = useState('');
+  const groupOptions = useMemo(() => downloadGroupOptions(groups), [groups]);
+  const selectedGroup = groups.find(group => `group:${group.id}` === groupChoice);
   const [isQueueMenuOpen, setIsQueueMenuOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const isSubmittingRef = useRef(false);
@@ -543,6 +551,9 @@ export const AddDownloadsModal = () => {
     setSaveLocation(initialLocation.path);
     setIsSaveLocationManual(initialLocation.isManual);
     setSaveInDedicatedFolder(false);
+    setGroupChoice('');
+    setGroupName('');
+    setPendingGroup(undefined);
     dedicatedFolderNameEditedRef.current = false;
     setDedicatedFolderName(deriveBatchFolderName(pendingAddBatchName, pendingAddReferer));
     setUrls(initialUrls);
@@ -714,9 +725,10 @@ export const AddDownloadsModal = () => {
 
   useEffect(() => {
     const requestId = ++freeSpaceRequestRef.current;
-    if (!isAddModalOpen || !saveLocation) return;
+    const location = selectedGroup?.destination ?? saveLocation;
+    if (!isAddModalOpen || !location) return;
 
-    invoke('get_free_space', { path: saveLocation })
+    invoke('get_free_space', { path: location })
       .then(space => {
         if (freeSpaceRequestRef.current === requestId) {
           setFreeSpace(space);
@@ -727,7 +739,7 @@ export const AddDownloadsModal = () => {
           setFreeSpace('Unknown');
         }
       });
-  }, [saveLocation, isAddModalOpen]);
+  }, [saveLocation, selectedGroup?.destination, isAddModalOpen]);
 
   useEffect(() => {
     const activeUrls = new Set(
@@ -1213,6 +1225,20 @@ export const AddDownloadsModal = () => {
     ));
   }, [isAddModalOpen, parsedItems, pendingAddBatchName, pendingAddReferer]);
 
+  useEffect(() => {
+    if (groupChoice !== 'new' || !sanitizeBatchFolderName(groupName)) {
+      setNewGroupDestination('');
+      return;
+    }
+    let current = true;
+    setNewGroupDestination('');
+    void resolveSubfolderDestination(saveLocation, groupName).then(
+      destination => { if (current) setNewGroupDestination(destination); },
+      () => { if (current) setNewGroupDestination(''); }
+    );
+    return () => { current = false; };
+  }, [groupChoice, groupName, saveLocation]);
+
   if (!isAddModalOpen) return null;
 
   const handleBrowse = async () => {
@@ -1397,7 +1423,11 @@ export const AddDownloadsModal = () => {
     ) {
       return;
     }
-    if (saveInDedicatedFolder && !sanitizeBatchFolderName(dedicatedFolderName)) {
+    if (groupChoice === 'new' && !sanitizeBatchFolderName(groupName)) {
+      addToast({ message: t($ => $.addDownloads.invalidDownloadGroupName), variant: 'error', isActionable: true });
+      return;
+    }
+    if (!groupChoice && saveInDedicatedFolder && !sanitizeBatchFolderName(dedicatedFolderName)) {
       addToast({
         message: t($ => $.addDownloads.dedicatedFolderNameRequired),
         variant: 'error',
@@ -1442,7 +1472,29 @@ export const AddDownloadsModal = () => {
     const destinationOverrides: Record<string | number, string> = {};
     const settings = useSettingsStore.getState();
     const platform = await getPlatformInfo().catch(() => ({ os: 'unknown' }));
-    if (settings.askWhereToSaveEachFile && parsedItems.length > 0) {
+    let submissionGroup: typeof pendingGroup;
+    try {
+      if (groupChoice === 'new') {
+        const name = sanitizeBatchFolderName(groupName);
+        submissionGroup = { name, destination: await resolveSubfolderDestination(finalLocation, name) };
+      } else if (groupChoice) {
+        if (!selectedGroup) throw new Error('Selected download group no longer exists');
+        submissionGroup = await useDownloadStore.getState().resolveGroupForAdd(
+          selectedGroup.id, selectedGroup.destination
+        );
+      }
+      if (!isCurrentPromptRequest()) {
+        finishPromptRequest();
+        return;
+      }
+    } catch {
+      if (isCurrentPromptRequest()) {
+        addToast({ message: t($ => $.addDownloads.groupDestinationFailed), variant: 'error', isActionable: true });
+      }
+      finishPromptRequest();
+      return;
+    }
+    if (!submissionGroup && settings.askWhereToSaveEachFile && parsedItems.length > 0) {
       try {
         const result = await runAddWindowFolderPrompt({
           items: parsedItems,
@@ -1505,7 +1557,7 @@ export const AddDownloadsModal = () => {
       let finalFile = item.isMedia
         ? mediaFileNameForSelectedFormat(item.file, item)
         : canonicalizeDownloadFileName(item.file);
-      const itemLocation = await destinationForFile(
+      const itemLocation = submissionGroup?.destination ?? await destinationForFile(
         finalFile,
         finalLocation,
         useSharedDestination,
@@ -1710,6 +1762,7 @@ export const AddDownloadsModal = () => {
       setPendingAction(action);
       setPendingUseSharedDestination(useSharedDestination);
       setPendingDestinationOverrides(destinationOverrides);
+      setPendingGroup(submissionGroup);
       setShowingDuplicates(true);
       isSubmittingRef.current = false;
       setIsSubmitting(false);
@@ -1717,7 +1770,13 @@ export const AddDownloadsModal = () => {
     }
 
     try {
-      await executeAddDownloads(action, finalLocation, useSharedDestination, undefined, destinationOverrides);
+      await executeAddDownloads(action, finalLocation, useSharedDestination, undefined, destinationOverrides, submissionGroup);
+    } catch (error) {
+      addToast({
+        message: error instanceof Error ? error.message : String(error),
+        variant: 'error',
+        isActionable: true
+      });
     } finally {
       flushQueuedExtensionHandoffs();
       isSubmittingRef.current = false;
@@ -1734,13 +1793,28 @@ export const AddDownloadsModal = () => {
       resolution: 'rename' | 'replace' | 'skip';
       replaceFingerprint?: string;
     }[],
-    destinationOverrides: Record<string | number, string> = {}
+    destinationOverrides: Record<string | number, string> = {},
+    submissionGroup?: typeof pendingGroup
   ) => {
       let itemsToAdd: Array<AddDownloadDraftRow | null> = parsedItems.map(item =>
         item.selected === false ? null : item
       );
       const platform = await getPlatformInfo().catch(() => ({ os: 'unknown' }));
       let updatedCount = 0;
+      const replacedGroupIds = new Map<number, string>();
+      if (submissionGroup?.id) {
+        await useDownloadStore.getState().resolveGroupForAdd(submissionGroup.id, submissionGroup.destination);
+      }
+      let groupCreation: Promise<DownloadGroup> | undefined;
+      const ensureGroupId = async () => {
+        if (!submissionGroup || submissionGroup.id) return submissionGroup?.id;
+        groupCreation ??= useDownloadStore.getState().createGroup(
+          submissionGroup.name, submissionGroup.destination
+        );
+        const group = await groupCreation;
+        setGroupChoice(`group:${group.id}`);
+        return group.id;
+      };
 
       if (resolutions) {
          for (const res of resolutions) {
@@ -1760,7 +1834,7 @@ export const AddDownloadsModal = () => {
                  let finalFile = item.isMedia
                    ? mediaFileNameForSelectedFormat(item.file, item)
                    : canonicalizeDownloadFileName(item.file);
-        const itemLocation = await destinationForFile(
+        const itemLocation = submissionGroup?.destination ?? await destinationForFile(
           finalFile,
           finalLocation,
           useSharedDestination,
@@ -1779,7 +1853,7 @@ export const AddDownloadsModal = () => {
                      ? mediaFileNameForSelectedFormat(candidate.file, candidate)
                      : canonicalizeDownloadFileName(candidate.file);
                    const candidateOverride = destinationOverrides[candidate.id] ?? destinationOverrides[candidateIndex];
-                   const candidateLocation = await destinationForFile(
+                   const candidateLocation = submissionGroup?.destination ?? await destinationForFile(
                      candidateFile,
                      finalLocation,
                      useSharedDestination,
@@ -1846,10 +1920,13 @@ export const AddDownloadsModal = () => {
                   : canonicalizeDownloadFileName(item.file);
                 throw new Error(t($ => $.addDownloads.cannotReplace, { file: finalFile }));
               }
+              // A group persistence failure must never happen for the first
+              // time after the existing completed file has been removed.
+              const replacementGroupId = await ensureGroupId();
               const finalFile = item.isMedia
                 ? mediaFileNameForSelectedFormat(item.file, item)
                 : canonicalizeDownloadFileName(item.file);
-        const itemLocation = await destinationForFile(
+        const itemLocation = submissionGroup?.destination ?? await destinationForFile(
           finalFile,
           finalLocation,
           useSharedDestination,
@@ -1958,6 +2035,7 @@ export const AddDownloadsModal = () => {
           // differs from a normal file transfer. Unfinished ordinary rows
           // use the in-place path to preserve their resumable assets and
           // progress.
+          if (existingItem.groupId) replacedGroupIds.set(idx, existingItem.groupId);
           await store.removeDownload(existingItem.id, true, false);
          } else {
            const contextUrl = requestContextUrlForRow(item);
@@ -1974,6 +2052,7 @@ export const AddDownloadsModal = () => {
              const rejected = useDownloadStore.getState().downloads.find(download => download.id === existingItem.id);
              throw new Error(rejected?.lastError || t($ => $.addDownloads.backendRejectedStart));
            }
+           if (replacementGroupId) await store.assignToGroup([existingItem.id], replacementGroupId);
 
            // The existing row was updated in place; do not create a
            // second identity for the same filename.
@@ -2028,6 +2107,7 @@ export const AddDownloadsModal = () => {
         const itemOverride = destinationOverrides[item.id] ?? destinationOverrides[itemIndex];
         const added = await addDownload({
           id,
+          groupId: await ensureGroupId() ?? replacedGroupIds.get(itemIndex),
           url: item.downloadUrl,
           fileName: finalFile,
           category,
@@ -2048,7 +2128,7 @@ export const AddDownloadsModal = () => {
             : undefined,
           cookies: item.isTorrent ? undefined : cookiesForRow(item.sourceUrl, item.downloadUrl, item.isMedia, item.mediaMode, contextUrl) || undefined,
           mirrors: item.sourceUrl === mirrorTarget?.sourceUrl ? normalizedMirrors : undefined,
-          destination: useSharedDestination || saveInDedicatedFolder || itemOverride
+          destination: submissionGroup?.destination ?? (useSharedDestination || saveInDedicatedFolder || itemOverride
             ? await destinationForFile(
                 finalFile,
                 finalLocation,
@@ -2056,7 +2136,7 @@ export const AddDownloadsModal = () => {
                 itemOverride,
                 item.isTorrent === true
               )
-            : undefined,
+            : undefined),
           isMedia: item.isMedia,
           resumable: item.resumable,
           mediaFormatSelector: formatSelector,
@@ -2514,7 +2594,8 @@ export const AddDownloadsModal = () => {
               resolvedLocation,
               pendingUseSharedDestination,
               resolutions,
-              pendingDestinationOverrides
+              pendingDestinationOverrides,
+              pendingGroup
             )
               .catch(error => {
                 addToast({
@@ -3465,24 +3546,55 @@ export const AddDownloadsModal = () => {
                 <div className="add-download-section-title flex items-center gap-2 mb-3">
                   <FolderPlus size={16} className="text-blue-500" /> {t($ => $.addDownloads.saveLocation)}
                 </div>
+                <div className="mb-3 flex flex-wrap items-end gap-2">
+                  <label className="flex min-w-40 flex-1 flex-col gap-1 text-xs">
+                    {t($ => $.addDownloads.downloadGroup)}
+                    <select
+                      value={groupChoice}
+                      disabled={isSubmitting}
+                      onChange={event => setGroupChoice(event.target.value)}
+                      className="add-download-control px-2 py-1.5"
+                    >
+                      <option value="">{t($ => $.addDownloads.noDownloadGroup)}</option>
+                      <option value="new">{t($ => $.addDownloads.newDownloadGroup)}</option>
+                      {groupOptions.map(option => <option key={option.id} value={option.value}>{option.label}</option>)}
+                    </select>
+                  </label>
+                  {groupChoice === 'new' && (
+                    <label className="flex min-w-40 flex-1 flex-col gap-1 text-xs">
+                      {t($ => $.addDownloads.downloadGroupName)}
+                      <input
+                        value={groupName}
+                        disabled={isSubmitting}
+                        onChange={event => setGroupName(event.target.value)}
+                        className="add-download-control px-2 py-1.5"
+                      />
+                    </label>
+                  )}
+                </div>
                 <div className="flex gap-2">
                   <input
                     type="text"
                     readOnly
-                    value={saveLocation}
+                    value={selectedGroup?.destination ?? saveLocation}
                     className="add-download-control flex-1 px-3 py-1.5 text-xs text-text-muted font-mono"
                     aria-label={t($ => $.addDownloads.saveLocation)}
                   />
                   <button
                     type="button"
                     onClick={handleBrowse}
-                    disabled={isSubmitting}
+                    disabled={isSubmitting || Boolean(selectedGroup)}
                     className="add-download-button add-download-button-secondary px-3 text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {t($ => $.addDownloads.browse)}
                   </button>
                 </div>
-                {parsedItems.length > 1 && (
+                {groupChoice === 'new' && newGroupDestination && (
+                  <p className="mt-2 break-all text-xs text-text-muted">
+                    {t($ => $.addDownloads.groupDestination)} · <span className="font-mono">{newGroupDestination}</span>
+                  </p>
+                )}
+                {!groupChoice && parsedItems.length > 1 && (
                   <div className="mt-3">
                     <label className="flex items-center gap-2 text-xs text-text-secondary font-medium cursor-pointer">
                       <input
@@ -3540,12 +3652,12 @@ export const AddDownloadsModal = () => {
                     )}
                   </div>
                 )}
-                {parsedItems.length > 1 && !isSaveLocationManual && (
+                {!groupChoice && parsedItems.length > 1 && !isSaveLocationManual && (
                   <p className="mt-2 text-[11px] text-text-muted">
                     {t($ => $.addDownloads.categoryFolders)}
                   </p>
                 )}
-                {isSaveLocationManual && !saveInDedicatedFolder && (
+                {!groupChoice && isSaveLocationManual && !saveInDedicatedFolder && (
                   <p className="mt-2 text-[11px] text-text-muted">
                     {t($ => $.addDownloads.sharedFolder)}
                   </p>

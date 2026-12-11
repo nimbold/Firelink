@@ -5812,6 +5812,8 @@ impl MainWindowRestoreState {
 const MAIN_WINDOW_MINIMIZE_MENU_ID: &str = "main_window_minimize";
 #[cfg(target_os = "macos")]
 const MAIN_WINDOW_QUIT_MENU_ID: &str = "main_window_quit";
+#[cfg(target_os = "macos")]
+const CLOSE_WINDOW_MENU_ID: &str = "close_focused_window";
 
 const KEYCHAIN_CONSENT_REQUIRED_ERROR: &str =
     "Credential-store access requires explicit user consent";
@@ -17064,18 +17066,30 @@ fn db_commit_download_state(
     state: tauri::State<'_, crate::db::DbState>,
     downloads_data: String,
     queues_data: String,
+    groups: Option<Vec<crate::db::DownloadGroup>>,
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
     let portable = state.is_portable();
     let mut connection = state.lock()?;
     let existing = crate::db::load_downloads(&connection)?;
     let downloads_data = merge_durable_torrent_telemetry(&existing, &downloads_data)?;
-    crate::db::replace_downloads_and_queues(
+    crate::db::replace_download_state(
         &mut connection,
         &downloads_data,
         &queues_data,
+        groups,
         portable,
     )
+}
+
+#[tauri::command]
+fn db_get_download_groups(
+    caller: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::db::DbState>,
+) -> Result<Vec<crate::db::DownloadGroup>, String> {
+    properties_window::ensure_main_window(&caller)?;
+    let connection = state.lock()?;
+    crate::db::load_download_groups(&connection)
 }
 
 fn persisted_destinations_equal(left: &str, right: &str) -> bool {
@@ -24728,7 +24742,7 @@ fn should_hide_main_window_for_login(started_at_login: bool, tray_available: boo
 }
 
 fn should_hide_main_window_on_close(tray_available: bool) -> bool {
-    tray_available
+    cfg!(target_os = "macos") || tray_available
 }
 
 fn should_report_startup_tray_unavailable(tray_requested: bool, tray_available: bool) -> bool {
@@ -24763,9 +24777,12 @@ mod tray_startup_policy_tests {
     }
 
     #[test]
-    fn closing_the_main_window_hides_only_when_a_tray_can_restore_it() {
+    fn closing_the_main_window_hides_when_the_dock_or_tray_can_restore_it() {
         assert!(should_hide_main_window_on_close(true));
-        assert!(!should_hide_main_window_on_close(false));
+        assert_eq!(
+            should_hide_main_window_on_close(false),
+            cfg!(target_os = "macos")
+        );
     }
 
     #[test]
@@ -25479,6 +25496,39 @@ pub fn run() {
                 window_menu
                     .insert(&minimize_item, 0)
                     .map_err(|error| format!("failed to install minimize menu item: {error}"))?;
+                // Tauri supplies two predefined Close items. Their AppKit
+                // action cannot close our undecorated main window. Install a
+                // single shortcut that goes through Tauri's CloseRequested
+                // path, including the Properties window's unsaved-changes veto.
+                let file_menu = app_menu
+                    .items()?
+                    .get(1)
+                    .and_then(|item| item.as_submenu().cloned())
+                    .ok_or_else(|| "application File menu is missing".to_string())?;
+                let native_close = file_menu
+                    .remove_at(0)?
+                    .ok_or_else(|| "native File menu has no Close item".to_string())?;
+                let close_label = native_close
+                    .as_predefined_menuitem()
+                    .ok_or_else(|| "expected a native File menu Close item".to_string())?
+                    .text()?;
+                let close_position = window_menu
+                    .items()?
+                    .len()
+                    .checked_sub(1)
+                    .ok_or_else(|| "application Window menu is empty".to_string())?;
+                window_menu
+                    .remove_at(close_position)?
+                    .and_then(|item| item.as_predefined_menuitem().cloned())
+                    .ok_or_else(|| "native Window menu has no Close item".to_string())?;
+                let close_item = MenuItem::with_id(
+                    app.handle(),
+                    CLOSE_WINDOW_MENU_ID,
+                    &close_label,
+                    true,
+                    Some("CmdOrCtrl+W"),
+                )?;
+                file_menu.insert(&close_item, 0)?;
                 app.on_menu_event(|app, event| {
                     match event.id.as_ref() {
                         MAIN_WINDOW_MINIMIZE_MENU_ID => {
@@ -25487,6 +25537,17 @@ pub fn run() {
                             }
                         }
                         MAIN_WINDOW_QUIT_MENU_ID => app.exit(0),
+                        CLOSE_WINDOW_MENU_ID => {
+                            if let Some(window) = app
+                                .webview_windows()
+                                .into_values()
+                                .find(|window| window.is_focused().unwrap_or(false))
+                            {
+                                if let Err(error) = window.close() {
+                                    log::warn!("could not close focused window: {error}");
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 });
@@ -27597,6 +27658,7 @@ pub fn run() {
         db_get_all_downloads,
         db_replace_downloads,
         db_commit_download_state,
+        db_get_download_groups,
         clear_torrent_removal_paths,
         reconcile_torrent_removal_reservations,
         db_get_all_queues,
@@ -27742,6 +27804,7 @@ pub fn run() {
                 | "db_get_all_downloads"
                 | "db_replace_downloads"
                 | "db_commit_download_state"
+                | "db_get_download_groups"
                 | "clear_torrent_removal_paths"
                 | "reconcile_torrent_removal_reservations"
                 | "db_get_all_queues"
@@ -27802,7 +27865,11 @@ pub fn run() {
                 has_visible_windows,
                 ..
             } => {
-                if !has_visible_windows {
+                let main_window_hidden = app_handle
+                    .get_webview_window("main")
+                    .and_then(|window| window.is_visible().ok())
+                    == Some(false);
+                if !has_visible_windows || main_window_hidden {
                     restore_main_window(app_handle);
                 }
             }

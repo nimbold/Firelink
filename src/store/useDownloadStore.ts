@@ -1,5 +1,6 @@
 import type { DownloadRemovalJob } from "../bindings/DownloadRemovalJob";
 import { listenEvent } from "../ipc";
+import type { DownloadGroup } from '../utils/downloadGroups';
 import { create } from 'zustand';
 import { subscribeWithSelector } from 'zustand/middleware';
 import { info } from '../utils/logger';
@@ -15,7 +16,7 @@ import type { ExtensionCookieScope } from '../bindings/ExtensionCookieScope';
 import type { Queue } from '../bindings/Queue';
 import { useSettingsStore } from './useSettingsStore';
 import { useDownloadProgressStore } from './downloadProgressStore';
-import { waitForPendingDownloadWork } from './downloadWorkBarrier';
+import { beginDownloadWork, waitForPendingDownloadWork } from './downloadWorkBarrier';
 import { canonicalizeDownloadFileName, categoryForDownload, categoryForFileName, hasCredentialBearingHeaders, headerNameHasCredentialMaterial, headersWithoutCredentialMaterial, isActiveDownloadStatus, isDirectMediaManifestUrl, isMediaUrl, isTransferActiveStatus, isValidTorrentExcludeTrackerList, isValidTorrentTrackerList, MAX_TORRENT_STOP_TIMEOUT, normalizeSpeedLimitForBackend, normalizeTorrentEncryptionPolicy, normalizeTorrentFileAllocation, normalizeTorrentPrioritizePiece, normalizeTorrentTrackerInterval, normalizeTorrentTrackerTimeout, redactDownloadForPersistence, resolveDownloadConnections } from '../utils/downloads';
 import type { MediaMode } from '../utils/downloads';
 import {
@@ -1304,6 +1305,11 @@ interface DownloadState {
   applyRemovalJob: (job: DownloadRemovalJob) => void;
   retryRemoval: (id: string) => Promise<void>;
   downloads: DownloadItem[];
+  groups: DownloadGroup[];
+  createGroup: (name: string, destination: string, ids?: string[]) => Promise<DownloadGroup>;
+  changeGroupDestination: (id: string, destination: string) => Promise<void>;
+  assignToGroup: (ids: string[], groupId: string | undefined) => Promise<void>;
+  resolveGroupForAdd: (id: string, destination: string) => Promise<DownloadGroup>;
   queues: Queue[];
   pendingOrder: string[];
   setPendingOrder: (order: string[]) => void;
@@ -1417,6 +1423,54 @@ interface DownloadState {
 
 export const useDownloadStore = create<DownloadState>()(
   subscribeWithSelector((set, get) => {
+  let groupMutationTail: Promise<unknown> = Promise.resolve();
+  const runGroupMutation = <T,>(mutate: () => Promise<T>): Promise<T> => {
+    const release = beginDownloadWork();
+    if (!release) return Promise.reject(new Error(i18n.t($ => $.addDownloads.groupDestinationFailed)));
+    const operation = groupMutationTail.then(mutate);
+    groupMutationTail = operation.catch(() => undefined);
+    return operation.finally(release);
+  };
+
+  const persistGroupChange = async (
+    groups: DownloadGroup[],
+    ids: string[] = [],
+    groupId?: string
+  ) => {
+    if (!downloadPersistenceReady) throw new Error(i18n.t($ => $.addDownloads.groupDestinationFailed));
+    const state = get();
+    const selected = new Set(ids);
+    const previousMembership = new Map<string, string | undefined>();
+    const downloads = ids.length ? state.downloads.map(download => {
+      if (!selected.has(download.id) || state.removalJobs[download.id] || download.groupId === groupId) {
+        return download;
+      }
+      previousMembership.set(download.id, download.groupId);
+      return { ...download, groupId };
+    }) : state.downloads;
+    if (groups === state.groups && previousMembership.size === 0) return;
+    set({ groups, downloads });
+    try {
+      await commitDownloadState();
+    } catch (error) {
+      // Group commands are serialized, but transfers can report progress or
+      // finish while the DB write is pending. Revert only the fields we own.
+      set(current => ({
+        groups: state.groups,
+        downloads: previousMembership.size === 0 ? current.downloads : current.downloads.map(download =>
+          previousMembership.has(download.id)
+            ? { ...download, groupId: previousMembership.get(download.id) }
+            : download
+        )
+      }));
+      // A transfer checkpoint may already have queued a snapshot of the
+      // optimistic membership. Drain the corrective snapshot before returning
+      // the failure so that checkpoint cannot be the last durable state.
+      await commitDownloadState().catch(() => undefined);
+      throw error;
+    }
+  };
+
   const applyPropertiesInternal = async (id: string, updates: Partial<DownloadItem>): Promise<void> => {
     await waitForPendingStartupResume();
     const initialItem = get().downloads.find(download => download.id === id);
@@ -1444,7 +1498,9 @@ export const useDownloadStore = create<DownloadState>()(
         // when the previous row owned one; restoring only the React object
         // would leave a visible queued row that can never dispatch.
         set(current => ({
-          downloads: current.downloads.map(download => download.id === id ? previousItem : download),
+          downloads: current.downloads.map(download =>
+            download.id === id ? { ...previousItem, groupId: download.groupId } : download
+          ),
           pendingOrder: previousPendingOrder,
           backendRegisteredIds: new Set(
             [...current.backendRegisteredIds].filter(registeredId => registeredId !== id)
@@ -1456,7 +1512,7 @@ export const useDownloadStore = create<DownloadState>()(
             set(current => ({
               downloads: current.downloads.map(download =>
                 download.id === id
-                  ? { ...previousItem, status: 'failed' as const, hasBeenDispatched: false, lastError: errorMessage(error) }
+                  ? { ...previousItem, groupId: download.groupId, status: 'failed' as const, hasBeenDispatched: false, lastError: errorMessage(error) }
                   : download
               ),
               pendingOrder: current.pendingOrder.filter(value => value !== id),
@@ -1822,6 +1878,40 @@ export const useDownloadStore = create<DownloadState>()(
   return {
   isInitialized: false,
   downloads: [],
+  groups: [],
+  createGroup: (name, destination, ids = []) => runGroupMutation(async () => {
+    const state = get();
+    const selected = new Set(ids);
+    if (selected.size && !state.downloads.some(download => selected.has(download.id) && !state.removalJobs[download.id])) {
+      throw new Error(i18n.t($ => $.addDownloads.groupDestinationFailed));
+    }
+    const existing = state.groups.find(group => group.name === name && group.destination === destination);
+    const group = existing ?? { id: crypto.randomUUID(), name, destination };
+    await persistGroupChange(existing ? state.groups : [...state.groups, group], ids, group.id);
+    return group;
+  }),
+  changeGroupDestination: (id, destination) => runGroupMutation(async () => {
+    const groups = get().groups;
+    const group = groups.find(group => group.id === id);
+    if (!group) throw new Error(i18n.t($ => $.addDownloads.groupDestinationFailed));
+    if (group.destination === destination) return;
+    await persistGroupChange(groups.map(group => group.id === id ? { ...group, destination } : group));
+  }),
+  assignToGroup: (ids, groupId) => runGroupMutation(async () => {
+    const groups = get().groups;
+    if (groupId && !groups.some(group => group.id === groupId)) {
+      throw new Error(i18n.t($ => $.addDownloads.groupDestinationFailed));
+    }
+    await persistGroupChange(groups, ids, groupId);
+  }),
+  resolveGroupForAdd: async (id, destination) => {
+    await groupMutationTail;
+    const group = get().groups.find(candidate => candidate.id === id);
+    if (!group || group.destination !== destination) {
+      throw new Error(i18n.t($ => $.addDownloads.groupDestinationFailed));
+    }
+    return group;
+  },
   queues: [{ id: MAIN_QUEUE_ID, name: 'Main Queue', isMain: true }],
   pendingOrder: [],
   setPendingOrder: (order) => set({ pendingOrder: order }),
@@ -4012,6 +4102,7 @@ export const useDownloadStore = create<DownloadState>()(
       const normalizedQueueState = normalizePersistedQueueState(persistedQueues);
       const queues = normalizedQueueState.queues;
       const knownQueueIds = new Set(queues.map(queue => queue.id));
+      const groups = (await invoke('db_get_download_groups')) ?? [];
       const downloads = (await invoke('db_get_all_downloads')).flatMap(value => {
         try {
           const parsed: unknown = JSON.parse(value);
@@ -4032,6 +4123,7 @@ export const useDownloadStore = create<DownloadState>()(
       
       set(state => ({
         queues,
+        groups,
         downloads: normalizeQueuePositions(downloads.filter(download =>
           state.removalJobs[download.id]?.phase !== 'completed'
         ).map(download => state.removalJobs[download.id]?.phase === 'failed'
@@ -4080,6 +4172,7 @@ type PersistenceSnapshot = {
   key: string;
   downloadsData: string;
   queuesData: string;
+  groups: DownloadGroup[];
   revision: number;
 };
 
@@ -4266,7 +4359,7 @@ const flushPendingProgressCheckpoints = (): void => {
   for (const id of durableProgressCheckpoints.keys()) promotePendingProgressCheckpoint(id);
 };
 
-const persistenceSnapshotForState = (state: Pick<DownloadState, 'downloads' | 'queues'>): Omit<PersistenceSnapshot, 'revision'> => {
+const persistenceSnapshotForState = (state: Pick<DownloadState, 'downloads' | 'queues' | 'groups'>): Omit<PersistenceSnapshot, 'revision'> => {
   // Strip secret fields (password/cookies/headers) and live progress before
   // writing to disk. Paused media fractions are retained as the engine's last
   // progress checkpoint; secrets remain in memory for the active session.
@@ -4280,9 +4373,10 @@ const persistenceSnapshotForState = (state: Pick<DownloadState, 'downloads' | 'q
   }));
   const queuesData = JSON.stringify(state.queues);
   return {
-    key: JSON.stringify([downloadsData, queuesData]),
+    key: JSON.stringify([downloadsData, queuesData, state.groups]),
     downloadsData,
-    queuesData
+    queuesData,
+    groups: state.groups
   };
 };
 
@@ -4335,7 +4429,8 @@ async function processPersistenceSave(): Promise<void> {
       try {
         await invoke('db_commit_download_state', {
           downloadsData: snapshot.downloadsData,
-          queuesData: snapshot.queuesData
+          queuesData: snapshot.queuesData,
+          groups: snapshot.groups
         });
         lastCommittedPersistenceKey = snapshot.key;
         committedPersistenceRevision = snapshot.revision;
@@ -4484,7 +4579,7 @@ export const initializeDownloadPersistence = (windowLabel: string): (() => void)
       : false;
     const durableDownloadsChanged = state.downloads !== prevState.downloads
       && hasDurableDownloadChange(state.downloads, prevState.downloads);
-    if (state.queues !== prevState.queues || checkpointChanged || durableDownloadsChanged) {
+    if (state.queues !== prevState.queues || state.groups !== prevState.groups || checkpointChanged || durableDownloadsChanged) {
       void queuePersistenceSnapshot(persistenceSnapshotForState(state)).catch(error => {
         console.error('Failed to persist download state:', error);
       });

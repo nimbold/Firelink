@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback, useLayoutEffect } from 'react';
 import { createPortal } from 'react-dom';
+import { open } from '@tauri-apps/plugin-dialog';
 import { useShallow } from 'zustand/react/shallow';
 import { useDownloadStore, DownloadItem, MAIN_QUEUE_ID } from '../store/useDownloadStore';
 import { useDownloadProgressStore } from '../store/downloadProgressStore';
@@ -9,14 +10,17 @@ import { SidebarFilter } from './Sidebar';
 import {
   Play, Pause, Plus, FileText, Image as ImageIcon, Music, Film, Box, Archive, FileQuestion, Magnet,
   ArrowDownCircle, ArrowUp, ArrowDown, Command, ChevronUp, ChevronDown, MoreHorizontal,
-  AlignLeft, AlignCenter, AlignRight, GripVertical, Search, X, Trash2
+  AlignLeft, AlignCenter, AlignRight, GripVertical, Search, X, Trash2, ChevronRight, Folder, FolderOpen
 } from 'lucide-react';
 import { DownloadItem as DownloadItemComponent } from './DownloadItem';
 import { invokeCommand as invoke } from '../ipc';
 import {
   resolveCategoryDestination,
-  resolveDownloadFilePath
+  resolveDownloadFilePath,
+  resolveSubfolderDestination,
+  sanitizeBatchFolderName
 } from '../utils/downloadLocations';
+import { downloadGroupOptions, groupDownloadList, type DownloadGroup } from '../utils/downloadGroups';
 import {
   canPauseDownload,
   canRedownload,
@@ -183,6 +187,13 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
     }))
   );
   const progressMap = useDownloadProgressStore(state => state.progressMap);
+  const groups = useDownloadStore(state => state.groups);
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [newGroupName, setNewGroupName] = useState('');
+  const [groupActionPending, setGroupActionPending] = useState(false);
+  const groupActionInFlight = useRef(false);
+  const groupOptions = useMemo(() => downloadGroupOptions(groups), [groups]);
   const { addToast } = useToast();
   const isMac = navigator.userAgent.includes('Mac');
   const [isReadingClipboard, setIsReadingClipboard] = useState(false);
@@ -1498,6 +1509,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
 
   const isQueueFilter = filter.startsWith('queue:');
   const hasSearchQuery = searchQuery.trim().length > 0;
+  const groupNamesById = useMemo(() => new Map(groups.map(group => [group.id, group.name])), [groups]);
   const filteredDownloads = useMemo(() => downloads.filter((d: DownloadItem) => {
     const matchesFilter = (() => {
       if (isQueueFilter) {
@@ -1511,8 +1523,10 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
         default: return d.category === filter;
       }
     })();
-    return matchesFilter && matchesDownloadSearch(d, searchQuery);
-  }), [downloads, filter, isQueueFilter, searchQuery]);
+    return matchesFilter && matchesDownloadSearch(
+      d, searchQuery, d.groupId ? groupNamesById.get(d.groupId) : undefined
+    );
+  }), [downloads, filter, isQueueFilter, searchQuery, groupNamesById]);
 
   // Queue views use the persisted queue order until the user explicitly sorts
   // a column. This keeps move-up/down controls truthful while still making
@@ -1563,6 +1577,13 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
     );
   }, [queueDragPreviewOrder, queueReorderableDownloads, queueReorderableIds, queueReorderingEnabled, sortedDownloads]);
   queueDragItemsRef.current = renderedDownloads.filter(download => queueReorderableIds.has(download.id));
+
+  const listEntries = useMemo(() => groupDownloadList(renderedDownloads, isQueueFilter ? [] : groups),
+    [renderedDownloads, isQueueFilter, groups]);
+  const visibleDownloads = useMemo(() => listEntries.flatMap(entry =>
+    entry.kind === 'download' ? [entry.download]
+      : hasSearchQuery || !collapsedGroups.has(entry.group.id) ? entry.downloads : []
+  ), [listEntries, collapsedGroups, hasSearchQuery]);
 
   const queueRowOrderKey = useMemo(
     () => renderedDownloads.map(download => download.id).join('\u0001'),
@@ -1812,16 +1833,58 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
     }
     return positions;
   }, [downloads, queueDragPreviewOrder, queueDragState?.active, queueReorderingEnabled]);
-  sortedDownloadsRef.current = sortedDownloads;
+  sortedDownloadsRef.current = visibleDownloads;
 
   useEffect(() => {
-    const visibleIds = new Set(sortedDownloads.map(download => download.id));
+    const visibleIds = new Set(visibleDownloads.map(download => download.id));
     setSelectedIds(current => {
       const next = new Set(Array.from(current).filter(id => visibleIds.has(id)));
       return next.size === current.size ? current : next;
     });
     setLastSelectedId(current => current && visibleIds.has(current) ? current : null);
-  }, [sortedDownloads]);
+  }, [visibleDownloads]);
+
+  const runGroupAction = async (action: () => Promise<void>) => {
+    if (groupActionInFlight.current) return;
+    groupActionInFlight.current = true;
+    setGroupActionPending(true);
+    try {
+      await action();
+    } catch (error) {
+      addToast({ message: String(error), variant: 'error', isActionable: true });
+    } finally {
+      groupActionInFlight.current = false;
+      setGroupActionPending(false);
+    }
+  };
+
+  const chooseGroupRoot = async (title: string) => {
+    const selected = await open({ directory: true, multiple: false, title });
+    return typeof selected === 'string'
+      ? useSettingsStore.getState().approveDownloadRoot(selected)
+      : undefined;
+  };
+
+  const changeGroupFolder = (group: DownloadGroup) => void runGroupAction(async () => {
+    const root = await chooseGroupRoot(t($ => $.addDownloads.changeGroupDestination));
+    if (!root) return;
+    const destination = await resolveSubfolderDestination(root, group.name);
+    await useDownloadStore.getState().changeGroupDestination(group.id, destination);
+  });
+
+  const createGroupForSelection = () => {
+    const name = sanitizeBatchFolderName(newGroupName);
+    if (!name) return;
+    const ids = selectedDownloads.map(download => download.id);
+    void runGroupAction(async () => {
+      const root = await chooseGroupRoot(t($ => $.addDownloads.groupDestination));
+      if (!root) return;
+      const destination = await resolveSubfolderDestination(root, name);
+      await useDownloadStore.getState().createGroup(name, destination, ids);
+      setCreatingGroup(false);
+      setNewGroupName('');
+    });
+  };
 
   useEffect(() => {
     setContextMenu(null);
@@ -2217,6 +2280,34 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
       .map(id => queueReorderableDownloads.find(download => download.id === id))
       .find((download): download is DownloadItem => Boolean(download))
     : null;
+  const renderDownload = (d: DownloadItem) => (
+    <DownloadItemComponent
+      key={d.id}
+      download={d}
+      allocationPending={allocationPendingIds.has(d.id)}
+      queueIndex={queuePositionsByDownloadId.get(d.id)?.index ?? -1}
+      columnOrder={orderedColumns}
+      columnAlignments={columnAlignments}
+      tableGridTemplate={tableGridTemplate}
+      tableMinWidth={tableMinWidthWithPadding}
+      setContextMenu={handleContextMenu}
+      handlePause={handlePause}
+      handleResume={handleResume}
+      handlePauseSelected={handlePauseSelected}
+      handleResumeSelected={handleResumeSelected}
+      getCategoryIcon={getCategoryIcon}
+      isSelected={selectedIds.has(d.id)}
+      selectedDownloadCount={selectedDownloads.length}
+      selectedActionCounts={selectedActionCounts}
+      isQueueReorderable={queueReorderableIds.has(d.id)}
+      isQueueDragSource={Boolean(queueDragState?.active && queueDragState.ids.includes(d.id))}
+      onMoveInQueue={handleMoveInQueue}
+      onQueueDragStart={stableHandleQueueDragStart}
+      onClick={handleItemClick}
+      onRowKeyDown={handleRowKeyDown}
+    />
+  );
+
   return (
     <div ref={downloadsViewRef} className="downloads-view flex-1 flex flex-col h-full min-w-0">
       <div
@@ -2283,6 +2374,33 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
           ) : null}
         </div>
         <div className="downloads-header-actions">
+          {selectedDownloads.length > 0 && (
+            <select
+              aria-label={t($ => $.addDownloads.assignDownloadGroup)}
+              className="app-button px-2 py-1 text-xs"
+              disabled={groupActionPending}
+              value=""
+              onChange={event => {
+                const choice = event.target.value;
+                if (choice === 'new') {
+                  setCreatingGroup(true);
+                  return;
+                }
+                const groupId = groupOptions.find(option => option.value === choice)?.id;
+                if (choice !== 'none' && !groupId) return;
+                setCreatingGroup(false);
+                const ids = selectedDownloads.map(download => download.id);
+                void runGroupAction(() => useDownloadStore.getState().assignToGroup(ids, groupId));
+              }}
+            >
+              <option value="" disabled>{t($ => $.addDownloads.assignDownloadGroup)}</option>
+              <option value="new">{t($ => $.addDownloads.newDownloadGroup)}</option>
+              {groupOptions.map(option => <option key={option.id} value={option.value}>{option.label}</option>)}
+              {selectedDownloads.some(download => download.groupId) && (
+                <option value="none">{t($ => $.addDownloads.noDownloadGroup)}</option>
+              )}
+            </select>
+          )}
           {selectedDownloads.length > 0 ? (
             <span className="downloads-selection-status">
               {t($ => $.downloadTable.summary.selected, { count: selectedDownloads.length })}
@@ -2509,6 +2627,26 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
             </>
           )}
 
+          {creatingGroup && selectedDownloads.length > 0 && (
+            <form className="flex items-end gap-2 px-3 py-2" onSubmit={event => {
+              event.preventDefault();
+              createGroupForSelection();
+            }}>
+              <label className="flex flex-col gap-1 text-xs">
+                {t($ => $.addDownloads.downloadGroupName)}
+                <input className="app-button px-2 py-1" value={newGroupName}
+                  onChange={event => setNewGroupName(event.target.value)} />
+              </label>
+              <button type="submit" className="app-button px-2 py-1 text-xs"
+                disabled={groupActionPending || !sanitizeBatchFolderName(newGroupName)}>
+                {t($ => $.addDownloads.groupDestination)}
+              </button>
+              <button type="button" className="app-button px-2 py-1 text-xs"
+                disabled={groupActionPending} onClick={() => setCreatingGroup(false)}>
+                {t($ => $.actions.cancel)}
+              </button>
+            </form>
+          )}
           <div className="download-table-body" style={{ minWidth: tableMinWidthWithPadding }}>
             <div className="download-table-list" ref={queueListRef}>
               <div className="download-table-list-content" ref={queueRowsContainerRef}>
@@ -2556,33 +2694,43 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
                   </div>
                 ) : (
                   <>
-                    {renderedDownloads.map(d => (
-                      <DownloadItemComponent
-                        key={d.id}
-                        download={d}
-                        allocationPending={allocationPendingIds.has(d.id)}
-                        queueIndex={queuePositionsByDownloadId.get(d.id)?.index ?? -1}
-                        columnOrder={orderedColumns}
-                        columnAlignments={columnAlignments}
-                        tableGridTemplate={tableGridTemplate}
-                        tableMinWidth={tableMinWidthWithPadding}
-                        setContextMenu={handleContextMenu}
-                        handlePause={handlePause}
-                        handleResume={handleResume}
-                        handlePauseSelected={handlePauseSelected}
-                        handleResumeSelected={handleResumeSelected}
-                        getCategoryIcon={getCategoryIcon}
-                        isSelected={selectedIds.has(d.id)}
-                        selectedDownloadCount={selectedDownloads.length}
-                        selectedActionCounts={selectedActionCounts}
-                        isQueueReorderable={queueReorderableIds.has(d.id)}
-                        isQueueDragSource={Boolean(queueDragState?.active && queueDragState.ids.includes(d.id))}
-                        onMoveInQueue={handleMoveInQueue}
-                        onQueueDragStart={stableHandleQueueDragStart}
-                        onClick={handleItemClick}
-                        onRowKeyDown={handleRowKeyDown}
-                      />
-                    ))}
+                    {listEntries.map(entry => {
+                      if (entry.kind === 'download') return renderDownload(entry.download);
+                      const { group, downloads } = entry;
+                      const expanded = hasSearchQuery || !collapsedGroups.has(group.id);
+                      const Chevron = expanded ? ChevronDown : ChevronRight;
+                      return (
+                        <React.Fragment key={`group-${group.id}`}>
+                          <div role="row" aria-label={group.name}>
+                            <div role="cell" aria-colspan={orderedColumns.length}
+                              className="flex items-center gap-3 border-b border-border-color bg-item-hover/40 px-3 text-xs">
+                              <button type="button" className="flex min-w-0 items-center gap-2 py-2 text-start"
+                                aria-expanded={expanded} disabled={hasSearchQuery} onClick={() => {
+                                  setCollapsedGroups(current => {
+                                    const next = new Set(current);
+                                    if (next.has(group.id)) next.delete(group.id);
+                                    else next.add(group.id);
+                                    return next;
+                                  });
+                                }}>
+                                <Chevron size={14} aria-hidden="true" />
+                                <Folder size={14} className="text-accent" aria-hidden="true" />
+                                <span className="truncate font-medium">{group.name}</span>
+                                <span className="text-text-muted">{downloads.length}</span>
+                              </button>
+                              <button type="button" className="app-button my-1 p-1"
+                                disabled={groupActionPending}
+                                aria-label={t($ => $.addDownloads.changeGroupDestination)}
+                                title={`${t($ => $.addDownloads.changeGroupDestination)} · ${group.destination}`}
+                                onClick={() => changeGroupFolder(group)}>
+                                <FolderOpen size={14} aria-hidden="true" />
+                              </button>
+                            </div>
+                          </div>
+                          {expanded && downloads.map(renderDownload)}
+                        </React.Fragment>
+                      );
+                    })}
                     <div className="flex-1 min-h-0 bg-transparent pointer-events-none" />
                   </>
                 )}

@@ -90,7 +90,8 @@ describe('download locations', () => {
       ['example.part1.rar', 'example.part2.rar']
     )).toBe('example');
     expect(sanitizeBatchFolderName('../Example: Parts')).toBe('Example- Parts');
-    expect(sanitizeBatchFolderName('😀'.repeat(100))).toBe('😀'.repeat(96));
+    expect(sanitizeBatchFolderName('😀'.repeat(100))).toBe('😀'.repeat(63));
+    expect(sanitizeBatchFolderName('COM¹.txt')).toBe('batch-COM¹.txt');
   });
 
   it('places the optional folder below an existing category destination', async () => {

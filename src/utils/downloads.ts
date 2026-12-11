@@ -203,7 +203,7 @@ const WINDOWS_RESERVED_FILENAME_STEMS = new Set([
 
 const utf8ByteLength = (value: string): number => new TextEncoder().encode(value).length;
 
-const truncateUtf8ToBytes = (value: string, maxBytes: number): string => {
+export const truncateUtf8ToBytes = (value: string, maxBytes: number): string => {
   if (maxBytes <= 0) return '';
   let bytes = 0;
   let result = '';
@@ -921,7 +921,8 @@ export function matchesDownloadSearch(
     status?: string | null;
     lastError?: string | null;
   },
-  rawQuery: string
+  rawQuery: string,
+  groupName?: string
 ): boolean {
   const normalized = rawQuery.trim().toLowerCase();
   if (!normalized) return true;
@@ -932,6 +933,7 @@ export function matchesDownloadSearch(
     download.category?.toLowerCase() ?? '',
     download.status?.toLowerCase() ?? '',
     download.lastError?.toLowerCase() ?? '',
+    groupName?.toLowerCase() ?? '',
   ];
   return tokens.every(token => fields.some(field => field.includes(token)));
 }

@@ -1,5 +1,6 @@
 import { join, homeDir } from '@tauri-apps/api/path';
 import type { DownloadCategory } from '../bindings/DownloadCategory';
+import { MAX_DOWNLOAD_FILENAME_BYTES, truncateUtf8ToBytes } from './downloads';
 
 export const expandTilde = async (path: string): Promise<string> => {
   if (path.startsWith('~/') || path.startsWith('~\\')) {
@@ -67,7 +68,7 @@ const truncateBatchFolderName = (value: string): string => Array.from(value)
   .join('');
 
 export const sanitizeBatchFolderName = (value: string): string => {
-  const sanitized = truncateBatchFolderName(
+  const name = truncateBatchFolderName(
     value
       .trim()
       .replace(/[\u0000-\u001f\u007f]/g, '-')
@@ -75,13 +76,17 @@ export const sanitizeBatchFolderName = (value: string): string => {
       .replace(/\s+/g, ' ')
       .replace(/-+/g, '-')
       .replace(/^[ .-]+|[ .-]+$/g, '')
-  )
+  );
+  // Preserve room for the reserved Windows device-name prefix when needed.
+  let sanitized = truncateUtf8ToBytes(name, MAX_DOWNLOAD_FILENAME_BYTES)
     .trim()
     .replace(/[ .-]+$/g, '');
 
   if (!sanitized || sanitized === '.' || sanitized === '..') return '';
-  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(sanitized)) {
-    return `batch-${sanitized}`;
+  if (/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/i.test(sanitized)) {
+    sanitized = truncateUtf8ToBytes(
+      truncateBatchFolderName(`batch-${sanitized}`), MAX_DOWNLOAD_FILENAME_BYTES
+    ).replace(/[ .-]+$/g, '');
   }
   return sanitized;
 };

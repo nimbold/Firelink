@@ -236,6 +236,9 @@ pub struct DownloadItem {
     pub destination: Option<String>,
     #[ts(optional)]
     pub is_media: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub group_id: Option<String>,
     #[ts(optional)]
     pub media_format_selector: Option<String>,
     #[ts(optional)]
