@@ -9329,6 +9329,53 @@ fn apply_aria2_connection_options(
     );
 }
 
+fn normal_aria2_checkpoint_piece_length(header: &[u8; 14]) -> Option<u32> {
+    // aria2 control format v1 (network byte order): version, extension
+    // flags, info-hash length, and piece length. Normal transfers have
+    // neither Torrent flags nor an info hash.
+    if header[..10] != [0, 1, 0, 0, 0, 0, 0, 0, 0, 0] {
+        return None;
+    }
+    let length = u32::from_be_bytes(header[10..].try_into().ok()?);
+    (64 * 1024..=1024 * 1024 * 1024).contains(&length).then_some(length)
+}
+
+async fn normal_aria2_checkpoint_piece_length_at(path: &std::path::Path) -> Option<u32> {
+    use tokio::io::AsyncReadExt;
+
+    if !tokio::fs::symlink_metadata(path).await.ok()?.is_file() {
+        return None;
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = options.open(path).await.ok()?;
+    if !file.metadata().await.ok()?.is_file() {
+        return None;
+    }
+    let mut header = [0; 14];
+    file.read_exact(&mut header).await.ok()?;
+    normal_aria2_checkpoint_piece_length(&header)
+}
+
+fn apply_aria2_piece_options(
+    options: &mut serde_json::Map<String, serde_json::Value>,
+    dynamic_split: bool,
+    checkpoint_piece_length: Option<u32>,
+) {
+    if dynamic_split {
+        options.insert("min-split-size".into(), serde_json::json!("256K"));
+    }
+    // Changing the piece length causes aria2 to restore complete pieces only.
+    // Keep the existing layout on resume so partially written pieces survive.
+    if let Some(length) = checkpoint_piece_length {
+        options.insert("piece-length".into(), serde_json::json!(length.to_string()));
+    } else if dynamic_split {
+        options.insert("piece-length".into(), serde_json::json!("256K"));
+    }
+}
+
 fn aria2_add_uri_params(
     transfer_uris: Vec<String>,
     options: serde_json::Map<String, serde_json::Value>,
@@ -10615,7 +10662,7 @@ impl SidecarSpawner for ProductionSpawner {
         let safe_filename =
             crate::download_ownership::canonical_download_filename(&payload.filename);
         if !payload.is_torrent {
-            options.insert("out".to_string(), serde_json::json!(safe_filename));
+            options.insert("out".to_string(), serde_json::json!(&safe_filename));
         }
         let (transfer_uris, requested_connections, transfer_connections, credentials_allowed) =
             if payload.is_torrent {
@@ -10688,11 +10735,13 @@ impl SidecarSpawner for ProductionSpawner {
             };
         if should_apply_aria2_connection_options(payload) {
             apply_aria2_connection_options(&mut options, transfer_connections);
-            if crate::aria2_dynamic_split_supported(&self.app_handle) {
-                options.insert("piece-length".to_string(), serde_json::json!("256K"));
-                options.insert("min-split-size".to_string(), serde_json::json!("256K"));
-                options.insert("allow-piece-length-change".to_string(), serde_json::json!("true"));
-            }
+            let control_path = resolved_dest.join(format!("{safe_filename}.aria2"));
+            let checkpoint_piece_length = normal_aria2_checkpoint_piece_length_at(&control_path).await;
+            apply_aria2_piece_options(
+                &mut options,
+                crate::aria2_dynamic_split_supported(&self.app_handle),
+                checkpoint_piece_length,
+            );
         }
         apply_aria2_normal_reliability_options(&mut options, payload, transfer_uris.len())?;
         apply_aria2_follow_options(&mut options, payload);
@@ -15462,6 +15511,21 @@ mod tests {
             classify_bounded_range_response(reqwest::StatusCode::RANGE_NOT_SATISFIABLE, None),
             BoundedRangeSupport::Unsupported
         );
+    }
+
+    #[test]
+    fn aria2_piece_options_preserve_a_legacy_checkpoint_layout() {
+        let mut header = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0];
+        let mut options = serde_json::Map::new();
+        apply_aria2_piece_options(&mut options, true, normal_aria2_checkpoint_piece_length(&header));
+        assert_eq!(options["piece-length"], "1048576");
+        assert_eq!(options["min-split-size"], "256K");
+        assert!(!options.contains_key("allow-piece-length-change"));
+
+        header[5] = 1;
+        assert_eq!(normal_aria2_checkpoint_piece_length(&header), None);
+        apply_aria2_piece_options(&mut options, true, None);
+        assert_eq!(options["piece-length"], "256K");
     }
 
     #[test]

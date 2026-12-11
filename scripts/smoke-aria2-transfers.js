@@ -595,10 +595,15 @@ try {
   currentStep = 'parallel-range';
   const parallelGid = await rpc(rpcPort, secret, 'aria2.addUri', [[`http://127.0.0.1:${fixturePort}/parallel-range`], {
     ...ARIA2_LOCAL_FIXTURE_OPTIONS,
-    out: 'parallel-range.bin', split: '16', 'max-connection-per-server': '16', 'min-split-size': '1M',
-    'stream-piece-selector': 'inorder',
+    out: 'parallel-range.bin', split: '16', 'max-connection-per-server': '16',
+    // Match ProductionSpawner, including the bundled engine's smaller pieces.
+    'stream-piece-selector': 'default',
+    ...(version.firelinkDynamicSplit === true
+      ? { 'min-split-size': '256K', 'piece-length': '256K' }
+      : { 'min-split-size': '1M' }),
   }]);
   let midTransferConnections = 0;
+  let lateTransferConnections = 0;
   let maxAria2Connections = 0;
   const parallelStatus = await waitForTerminal(rpcPort, secret, parallelGid, 30000, status => {
     const activeConnections = Number(status.connections);
@@ -608,6 +613,9 @@ try {
     const fraction = Number(status.completedLength) / parallelPayload.length;
     if (status.status === 'active' && fraction >= 0.25 && fraction <= 0.75) {
       midTransferConnections = Math.max(midTransferConnections, activeConnections);
+    }
+    if (status.status === 'active' && fraction > 0.75 && fraction <= 0.95) {
+      lateTransferConnections = Math.max(lateTransferConnections, activeConnections);
     }
   });
   if (parallelStatus.status !== 'complete'
@@ -624,6 +632,8 @@ try {
     || midTransferConnections < 12) {
     throw new Error(`configured range pool was underused or exceeded (mid-transfer: ${midTransferConnections}, max-aria2: ${maxAria2Connections}): ${JSON.stringify(connectionStats.parallelRange)}`);
   }
+
+  console.log(`[OK] range pool out of 16 configured connections: ${midTransferConnections} mid-transfer, ${lateTransferConnections} late, ${maxAria2Connections} peak`);
 
   // Direct Aria2 intentionally bypasses Firelink's bounded range preflight.
   // This case checks safe recovery from an ignored Range header; the app-level

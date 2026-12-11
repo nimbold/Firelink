@@ -19,6 +19,14 @@ fn minute_of_day(value: &str) -> Option<u32> {
     (hour < 24 && minute < 60).then_some(hour * 60 + minute)
 }
 
+fn newly_allowed_on_same_day(
+    previous: Option<(jiff::civil::Date, bool)>,
+    today: jiff::civil::Date,
+    allowed_today: bool,
+) -> bool {
+    previous == Some((today, false)) && allowed_today
+}
+
 fn stop_is_due(
     stop_time_enabled: bool,
     stop_minute: Option<u32>,
@@ -100,6 +108,7 @@ fn scheduler_run_snapshot(
         start_key: start_key.to_string(),
         stop_key: stop.as_ref().map(|(key, _)| key.clone()),
         stop_minute: stop.map(|(_, minute)| minute),
+        queue_ids: Some(scheduler.selected_queue_ids.clone()),
     }
 }
 
@@ -243,11 +252,7 @@ fn persist_scheduler_start_trigger(
         );
         state.insert(
             "schedulerActiveRunSnapshot".to_string(),
-            serde_json::json!({
-                "startKey": snapshot.start_key,
-                "stopKey": snapshot.stop_key,
-                "stopMinute": snapshot.stop_minute
-            }),
+            serde_json::json!(&snapshot),
         );
     })?;
 
@@ -277,7 +282,7 @@ pub fn spawn_scheduler(
         let mut triggered_start_key = String::new();
         let mut was_enabled: Option<bool> = None;
         let mut last_start_time = String::new();
-        let mut last_allowed_today: Option<bool> = None;
+        let mut last_day_eligibility = None;
         let mut suppressed_start_key: Option<String> = None;
         loop {
             interval.tick().await;
@@ -306,7 +311,7 @@ pub fn spawn_scheduler(
             {
                 if !scheduler.enabled {
                     was_enabled = Some(false);
-                    last_allowed_today = None;
+                    last_day_eligibility = None;
                     suppressed_start_key = None;
                     continue;
                 }
@@ -325,7 +330,8 @@ pub fn spawn_scheduler(
                 let just_enabled = was_enabled == Some(false);
                 let start_time_changed =
                     !last_start_time.is_empty() && last_start_time != scheduler.start_time;
-                let became_allowed_today = last_allowed_today == Some(false) && allowed_today;
+                let became_allowed_today =
+                    newly_allowed_on_same_day(last_day_eligibility, now.date(), allowed_today);
                 if (just_enabled || start_time_changed || became_allowed_today)
                     && allowed_today
                     && start_minute.is_some_and(|start| current_minute > start)
@@ -334,7 +340,7 @@ pub fn spawn_scheduler(
                     suppressed_start_key = Some(start_key.clone());
                 }
                 was_enabled = Some(true);
-                last_allowed_today = Some(allowed_today);
+                last_day_eligibility = Some((now.date(), allowed_today));
                 last_start_time = scheduler.start_time.clone();
                 if scheduler_last_start_key == start_key {
                     suppressed_start_key = None;
@@ -457,7 +463,8 @@ pub fn spawn_scheduler(
                                 serde_json::json!({
                                     "action": "stop",
                                     "key": key,
-                                    "runKey": run_key
+                                    "runKey": run_key,
+                                    "queueIds": active_snapshot.and_then(|snapshot| snapshot.queue_ids.as_ref())
                                 }),
                             )
                             .is_ok()
@@ -484,13 +491,18 @@ pub fn spawn_scheduler(
                                 continue;
                             }
                         }
+                        let queue_ids = active_snapshot
+                            .filter(|snapshot| snapshot.start_key == key)
+                            .and_then(|snapshot| snapshot.queue_ids.as_ref())
+                            .unwrap_or(&scheduler.selected_queue_ids);
                         if app_handle
                             .emit(
                                 "schedule-trigger",
                                 serde_json::json!({
                                     "action": "start",
                                     "key": key,
-                                    "runKey": key
+                                    "runKey": key,
+                                    "queueIds": queue_ids
                                 }),
                             )
                             .is_ok()
@@ -510,7 +522,8 @@ pub fn spawn_scheduler(
 mod tests {
     use super::{
         active_snapshot_stop_is_due, active_snapshot_stop_is_pending, eligible_start_key,
-        minute_of_day, next_scheduler_action, overnight_stop_is_due, prior_snapshot_stop_is_pending,
+        minute_of_day, newly_allowed_on_same_day, next_scheduler_action, overnight_stop_is_due,
+        prior_snapshot_stop_is_pending,
         scheduler_run_snapshot, scheduler_trigger_matches_state,
         snapshot_belongs_to_active_scheduler_run, snapshot_stop_is_due, stop_is_due,
         OvernightStopCheck, SchedulerAction,
@@ -535,6 +548,14 @@ mod tests {
     }
 
     #[test]
+    fn a_new_allowed_day_after_wake_is_not_a_schedule_edit() {
+        let sunday = "2026-12-13".parse::<jiff::civil::Date>().unwrap();
+        let monday = sunday.tomorrow().unwrap();
+        assert!(!newly_allowed_on_same_day(Some((sunday, false)), monday, true));
+        assert!(newly_allowed_on_same_day(Some((monday, false)), monday, true));
+    }
+
+    #[test]
     fn parses_valid_scheduler_times() {
         assert_eq!(minute_of_day("00:00"), Some(0));
         assert_eq!(minute_of_day("23:59"), Some(1439));
@@ -550,6 +571,18 @@ mod tests {
         assert_eq!(minute_of_day(" 01:02"), None);
         assert_eq!(minute_of_day("01:02 "), None);
         assert_eq!(minute_of_day("bad"), None);
+    }
+
+    #[test]
+    fn run_snapshot_retains_selected_queues_and_reads_older_settings() {
+        let mut settings = scheduler_settings("22:00", true, "06:00");
+        settings.selected_queue_ids = vec!["queue-a".into()];
+        let snapshot = scheduler_run_snapshot("2026-06-22-start", &settings);
+        let mut persisted = serde_json::to_value(snapshot).unwrap();
+        assert_eq!(persisted["queueIds"], serde_json::json!(["queue-a"]));
+        persisted.as_object_mut().unwrap().remove("queueIds");
+        let legacy: crate::ipc::SchedulerRunSnapshot = serde_json::from_value(persisted).unwrap();
+        assert!(legacy.queue_ids.is_none());
     }
 
     #[test]

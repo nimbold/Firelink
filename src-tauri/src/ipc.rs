@@ -701,6 +701,7 @@ pub struct SchedulerRunSnapshot {
     pub start_key: String,
     pub stop_key: Option<String>,
     pub stop_minute: Option<u32>,
+    pub queue_ids: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]

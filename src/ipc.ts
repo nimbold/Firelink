@@ -300,7 +300,7 @@ export function invokeCommand<K extends CommandName>(
 }
 
 type EventMap = {
-  'schedule-trigger': { action: 'start' | 'stop'; key: string; runKey: string };
+  'schedule-trigger': { action: 'start' | 'stop'; key: string; runKey: string; queueIds?: string[] | null };
   'download-progress': DownloadProgressEvent;
   'download-progress-invalidated': {
     id: string;

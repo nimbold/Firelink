@@ -11640,7 +11640,12 @@ fn dispatch_platform_system_action(operation: SystemActionOperation) -> Result<(
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "[void][System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms'); [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)",
+                concat!(
+                    "$ErrorActionPreference = 'Stop'; ",
+                    "Add-Type -AssemblyName System.Windows.Forms; ",
+                    "if (-not [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)) ",
+                    "{ throw 'Windows declined the sleep request' }"
+                ),
             ],
         ),
     }
@@ -11683,18 +11688,29 @@ async fn perform_system_action(
         crate::ipc::PostQueueAction::Shutdown | crate::ipc::PostQueueAction::Restart
     );
     if shutdown_for_power {
-        let _ = state
-            .download_coordinator
-            .cancel_active_media_for_shutdown()
-            .await;
-        let _ = tokio::time::timeout(
-            Duration::from_millis(1200),
+        let preparation = async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                state.download_coordinator.cancel_active_media_for_shutdown(),
+            )
+            .await
+            .map_err(|_| "media runners did not stop before the system action deadline".to_string())??;
+            // The daemon shutdown owns its deadline and returns the child
+            // handle on timeout. An outer timeout could drop it mid-drain.
             shutdown_aria2_daemon(
                 app_handle.clone(),
-                tokio::time::Instant::now() + Duration::from_millis(1200),
-            ),
-        )
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+        }
         .await;
+        if let Err(error) = preparation {
+            state.download_coordinator.reopen_media_registration().await;
+            if state.aria2_port.load(Ordering::Acquire) == 0 {
+                let _ = restart_aria2_daemon(&app_handle, None).await;
+            }
+            return Err(format!("could not prepare downloads for the system action: {error}"));
+        }
         if app_handle.try_state::<crate::db::DbState>().is_some() {
             let app_for_wal = app_handle.clone();
             let _ = tokio::time::timeout(
@@ -11721,7 +11737,8 @@ async fn perform_system_action(
     }
     let result = tokio::task::spawn_blocking(move || execute_system_action(action))
         .await
-        .map_err(|error| format!("system action worker failed: {error}"))?;
+        .map_err(|error| format!("system action worker failed: {error}"))
+        .and_then(|result| result);
     if is_sleep {
         state
             .queue_manager
@@ -24942,6 +24959,28 @@ async fn cleanup_startup_torrent_artifacts(
     }
 }
 
+fn finish_app_exit(app: &tauri::AppHandle, code: i32) {
+    #[cfg(target_os = "macos")]
+    {
+        // Tao's normal exit waits for AppKit's outer run loop to return.
+        // After an accessibility-initiated tray Quit, the status menu can
+        // still be tracking in a nested loop. The download state and
+        // sidecars are already finalized, so clean up Tauri's resources on
+        // the main thread and finish the process without waiting on that loop.
+        let cleanup = app.clone();
+        if app
+            .run_on_main_thread(move || {
+                cleanup.cleanup_before_exit();
+                std::process::exit(code);
+            })
+            .is_ok()
+        {
+            return;
+        }
+    }
+    app.exit(code);
+}
+
 pub(crate) fn request_app_shutdown(
     app_handle: &tauri::AppHandle,
     code: Option<i32>,
@@ -25397,10 +25436,10 @@ pub(crate) fn request_app_shutdown(
             if should_restart {
                 app.request_restart();
             } else {
-                app.exit(0);
+                finish_app_exit(&app, 0);
             }
         } else {
-            app.exit(code.unwrap_or(0));
+            finish_app_exit(&app, code.unwrap_or(0));
         }
     });
 }

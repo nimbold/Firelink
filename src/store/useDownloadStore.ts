@@ -1408,6 +1408,7 @@ interface DownloadState {
   startQueue: (queueId: string) => Promise<string[]>;
   /** IDs accepted by the backend queue while starting every download queue. */
   startAllWithOutcomes: () => Promise<string[]>;
+  prepareQueuePause: (queueIds: ReadonlySet<string>, options?: { includeStaged: boolean }) => string[];
   pauseQueue: (queueId: string) => Promise<number>;
   startAll: () => Promise<number>;
   pauseAll: () => Promise<number>;
@@ -3384,18 +3385,20 @@ export const useDownloadStore = create<DownloadState>()(
     queueStartPromises.set(queueId, trackedOperation);
     return trackedOperation;
   },
-  pauseQueue: async (queueId) => {
-    // Invalidate queued starts before taking the snapshot. This prevents a
-    // start loop that is waiting on metadata/IPC from dispatching later rows
-    // after the user has already requested Pause Queue. Do this before any
-    // startup-resume wait so its batch cannot dispatch past the pause intent.
-    advanceQueueControlGeneration(queueId);
-    const activeIds = get().downloads
+  prepareQueuePause: (queueIds, { includeStaged } = { includeStaged: true }) => {
+    // Fence in-flight queue starts before taking the snapshot, including starts
+    // that are still waiting on metadata or native admission.
+    for (const queueId of queueIds) advanceQueueControlGeneration(queueId);
+    return get().downloads
       .filter(item =>
-        !get().removalJobs[item.id] && (item.queueId || MAIN_QUEUE_ID) === queueId &&
-        (canPauseDownload(item.status) || backendDispatchPromises.has(item.id))
+        !get().removalJobs[item.id] && queueIds.has(item.queueId || MAIN_QUEUE_ID) &&
+        ((canPauseDownload(item.status) && (includeStaged || item.status !== 'staged'))
+          || backendDispatchPromises.has(item.id))
       )
       .map(item => item.id);
+  },
+  pauseQueue: async (queueId) => {
+    const activeIds = get().prepareQueuePause(new Set([queueId]));
 
     if (activeIds.length === 0) return 0;
 

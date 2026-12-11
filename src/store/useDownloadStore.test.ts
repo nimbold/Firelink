@@ -4959,6 +4959,22 @@ describe('useDownloadStore', () => {
     ).toHaveLength(4);
   });
 
+  it('leaves unrelated staged rows out of a scheduled queue stop', () => {
+    useDownloadStore.setState({
+      downloads: [
+        { id: 'staged', status: 'staged', queueId: 'scheduled' },
+        { id: 'queued', status: 'queued', queueId: 'scheduled' },
+        { id: 'other', status: 'queued', queueId: 'other' }
+      ] as any[]
+    });
+
+    const queueIds = new Set(['scheduled']);
+    expect(useDownloadStore.getState().prepareQueuePause(queueIds, { includeStaged: false }))
+      .toEqual(['queued']);
+    expect(useDownloadStore.getState().prepareQueuePause(queueIds))
+      .toEqual(['staged', 'queued']);
+  });
+
   it('does not turn a completed download into paused when completion wins a queue pause race', async () => {
     useDownloadStore.setState({
       downloads: [{

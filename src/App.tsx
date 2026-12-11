@@ -158,12 +158,11 @@ const initializeDownloadState = (): Promise<void> => {
   return downloadStateInitialization;
 };
 
-const getScheduledQueueIds = () => {
+const getScheduledQueueIds = (runQueueIds?: string[] | null) => {
   const downloadState = useDownloadStore.getState();
   const availableQueueIds = new Set(downloadState.queues.map(queue => queue.id));
-  const selectedQueueIds = useSettingsStore.getState().scheduler.selectedQueueIds
-    .filter(queueId => availableQueueIds.has(queueId));
-  return selectedQueueIds;
+  const selectedQueueIds = runQueueIds ?? useSettingsStore.getState().scheduler.selectedQueueIds;
+  return selectedQueueIds.filter(queueId => availableQueueIds.has(queueId));
 };
 
 type AudioContextConstructor = typeof AudioContext;
@@ -209,6 +208,7 @@ function App() {
   const [downloadTableSummary, setDownloadTableSummary] = useState<DownloadTableStatusSummary | null>(null);
   const [coreReady, setCoreReady] = useState(false);
   const [exitPreparing, setExitPreparing] = useState(false);
+  const [schedulerStartPending, setSchedulerStartPending] = useState(false);
   const [keychainConsentVersion, setKeychainConsentVersion] = useState('');
 
   useEffect(() => {
@@ -539,10 +539,12 @@ function App() {
       });
     };
 
-    const toastId = addToast({
+    const toastId: string = addToast({
       variant: 'warning',
       isActionable: true,
-      onDismiss: clearPendingPostActionTimer,
+      onDismiss: () => {
+        if (pendingPostActionToastId.current === toastId) clearPendingPostActionTimer();
+      },
       message: (
         <div className="flex items-center gap-3">
           <span>{t($ => $.app.systemActionCountdown, { action: actionLabel })}</span>
@@ -1438,6 +1440,8 @@ function App() {
     const processingScheduleKeys = new Set<string>();
     const scheduleTriggerQueue = createSerialTaskQueue();
     const initialSchedulerState = useSettingsStore.getState();
+    let acknowledgedStartKey = initialSchedulerState.schedulerLastStartKey;
+    setSchedulerStartPending(Boolean(initialSchedulerState.schedulerTriggeredStartKey));
     let activeSchedulerRunKey = initialSchedulerState.schedulerTriggeredStartKey
       || initialSchedulerState.schedulerLastStartKey
       || null;
@@ -1458,6 +1462,7 @@ function App() {
         const state = useSettingsStore.getState();
         try {
           if (payload.action === 'start') {
+            if (!state.scheduler.enabled || acknowledgedStartKey === payload.runKey) return;
             if (!shouldApplySchedulerTriggerToRun(
               'start', payload.key, payload.runKey, activeSchedulerRunKey,
               latestSchedulerRunKey
@@ -1467,12 +1472,14 @@ function App() {
               });
               return;
             }
+            const retryingStart = activeSchedulerRunKey === payload.runKey;
+            setSchedulerStartPending(true);
             activeSchedulerRunKey = payload.runKey;
             latestSchedulerRunKey = payload.runKey;
             reportedStopFailureKey = null;
             pendingScheduledStopIds.current.clear();
             clearPendingPostActionTimer();
-            const scheduledQueueIds = getScheduledQueueIds();
+            const scheduledQueueIds = getScheduledQueueIds(payload.queueIds);
             const generation = beginSchedulerControl(scheduledQueueIds);
             if (scheduledQueueIds.length === 0) {
               await state.persistSchedulerTracking([]);
@@ -1485,13 +1492,17 @@ function App() {
               await invoke('ack_schedule_trigger', {
                 action: 'start', key: payload.key, runKey: payload.runKey
               });
+              acknowledgedStartKey = payload.runKey;
+              setSchedulerStartPending(false);
               return;
             }
             const previouslyTrackedIds = new Set(state.schedulerActiveDownloadIds);
-            const startedResults = await Promise.all(
+            const startedResults = await Promise.allSettled(
               scheduledQueueIds.map(queueId => useDownloadStore.getState().startQueue(queueId))
             );
-            const acceptedIds = startedResults.flat();
+            const acceptedIds = startedResults.flatMap(result =>
+              result.status === 'fulfilled' ? result.value : []
+            );
             if (!isSchedulerControlCurrent(generation)) {
               const handoffIds = handoffSupersededSchedulerIds(
                 acceptedIds,
@@ -1510,23 +1521,30 @@ function App() {
               await invoke('ack_schedule_trigger', {
                 action: 'start', key: payload.key, runKey: payload.runKey
               });
+              acknowledgedStartKey = payload.runKey;
+              setSchedulerStartPending(false);
               return;
             }
             const scheduledQueueSet = new Set(scheduledQueueIds);
             const handoffIds = consumeSchedulerHandoffIds(generation);
             const trackedIds = useDownloadStore.getState().downloads
               .filter(download =>
-                (previouslyTrackedIds.has(download.id) || handoffIds.has(download.id)) &&
-                scheduledQueueSet.has(download.queueId || MAIN_QUEUE_ID) &&
-                isActiveDownloadStatus(download.status)
+                (retryingStart && previouslyTrackedIds.has(download.id)) ||
+                ((previouslyTrackedIds.has(download.id) || handoffIds.has(download.id)) &&
+                  scheduledQueueSet.has(download.queueId || MAIN_QUEUE_ID) &&
+                  isActiveDownloadStatus(download.status))
               )
               .map(download => download.id);
             const activeIds = [...new Set([...acceptedIds, ...trackedIds])];
             await state.persistSchedulerTracking(activeIds);
+            const failedStart = startedResults.find(result => result.status === 'rejected');
+            if (failedStart) throw failedStart.reason;
             if (!listenerActive) return;
             await invoke('ack_schedule_trigger', {
               action: 'start', key: payload.key, runKey: payload.runKey
             });
+            acknowledgedStartKey = payload.runKey;
+            setSchedulerStartPending(false);
           } else if (payload.action === 'stop') {
             if (!shouldApplySchedulerTriggerToRun(
               'stop', payload.key, payload.runKey, activeSchedulerRunKey
@@ -1541,14 +1559,9 @@ function App() {
             // countdown after it has already cleared the tracked IDs. Always
             // cancel that pending action before applying the stop transition.
             clearPendingPostActionTimer();
-            const scheduledQueueIds = new Set(getScheduledQueueIds());
-            const queuedOrActiveInScheduled = useDownloadStore.getState().downloads
-              .filter(download =>
-                scheduledQueueIds.has(download.queueId || MAIN_QUEUE_ID)
-                && (isActiveDownloadStatus(download.status) || download.status === 'queued')
-              )
-              .map(download => download.id);
-            const trackedIds = [...new Set([...state.schedulerActiveDownloadIds, ...queuedOrActiveInScheduled])];
+            const scheduledQueueIds = new Set(getScheduledQueueIds(payload.queueIds));
+            const pauseTargets = useDownloadStore.getState().prepareQueuePause(scheduledQueueIds, { includeStaged: false });
+            const trackedIds = [...new Set([...state.schedulerActiveDownloadIds, ...pauseTargets])];
             pendingScheduledStopIds.current = new Set(trackedIds);
             const failedIds = new Set<string>();
             if (trackedIds.length > 0) {
@@ -1596,6 +1609,7 @@ function App() {
               action: 'stop', key: payload.key, runKey: payload.runKey
             });
             if (activeSchedulerRunKey === payload.runKey) activeSchedulerRunKey = null;
+            setSchedulerStartPending(false);
             if (reportedStopFailureKey === eventIdentity) reportedStopFailureKey = null;
           }
         } catch (error) {
@@ -1618,7 +1632,7 @@ function App() {
 
   useEffect(() => {
     if (!coreReady || frontendExitPreparing) return;
-    if (!schedulerRunning) return;
+    if (!schedulerRunning || schedulerStartPending) return;
     if (schedulerActiveDownloadIds.length === 0) return;
     clearPendingPostActionTimer();
     const settings = useSettingsStore.getState();
@@ -1644,6 +1658,7 @@ function App() {
     coreReady,
     downloads,
     schedulePostQueueAction,
+    schedulerStartPending,
     schedulerRunning,
     schedulerActiveDownloadIds
   ]);
