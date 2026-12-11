@@ -399,8 +399,14 @@ if (isMacOS && os.platform() === 'darwin') {
         fs.closeSync(fd);
       }
     });
+    // Resolve Xcode's tool once. The /usr/bin shim can spend time setting up
+    // Xcode on a cold runner before it inspects the first Mach-O file.
+    const vtool = execFileSync('xcrun', ['--find', 'vtool'], {
+      encoding: 'utf8',
+      timeout: 30_000,
+    }).trim();
     for (const binary of binaries) {
-      const output = execFileSync('vtool', ['-arch', arch, '-show-build', binary], {
+      const output = execFileSync(vtool, ['-arch', arch, '-show-build', binary], {
         encoding: 'utf8',
         timeout: 5000,
       });
