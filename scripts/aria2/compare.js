@@ -106,7 +106,7 @@ async function compare() {
 
     const binary = path.join(restored, executable);
     if (process.platform === 'darwin') {
-      run('lipo', ['-verify_arch', 'arm64', binary]);
+      run('lipo', [binary, '-verify_arch', 'arm64']);
       for (const relative of Object.keys(validation.manifest.files)) {
         run('codesign', ['--verify', '--strict', path.join(restored, relative)]);
       }

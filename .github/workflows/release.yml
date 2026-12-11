@@ -415,7 +415,8 @@ jobs:
           })
           @{ version = $version; files = $portableFiles } | ConvertTo-Json -Depth 4 -Compress |
             Set-Content -LiteralPath (Join-Path $portableRoot '.firelink-portable-manifest.json') -Encoding utf8NoBOM
-          $portableZip = "$portableArtifactDir/Firelink_${{ github.ref_name }}_Windows-x64-portable.zip"
+          $version = node -p "require('./package.json').version"
+          $portableZip = "$portableArtifactDir/Firelink_${version}_Windows-x64-portable.zip"
           & 7z a -tzip $portableZip "$portableRoot\*" -y
           if ($LASTEXITCODE -ne 0) { throw "7z failed to package the Windows portable archive (exit code $LASTEXITCODE)." }
           $env:FIRELINK_RELEASE_PORTABLE_ZIP = $portableZip
@@ -469,14 +470,14 @@ jobs:
             --pubkey "$FIRELINK_UPDATER_PUBKEY" --version "$VERSION"
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: Firelink-${{ matrix.label }}-${{ github.ref_name }}
+          name: Firelink-${{ matrix.label }}
           path: ${{ matrix.artifact }}
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@v7.0.2
         if: runner.os == 'macOS'
         with:
-          name: Firelink-macOS-arm64-updater-${{ github.ref_name }}
+          name: Firelink-macOS-arm64-updater
           path: |
             src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz
             src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz.sig
@@ -485,35 +486,35 @@ jobs:
       - uses: actions/upload-artifact@v7.0.2
         if: runner.os == 'Windows'
         with:
-          name: Firelink-Windows-x64-updater-sig-${{ github.ref_name }}
+          name: Firelink-Windows-x64-updater-sig
           path: src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe.sig
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@v7.0.2
         if: runner.os == 'Linux'
         with:
-          name: Firelink-Linux-x64-updater-sig-${{ github.ref_name }}
+          name: Firelink-Linux-x64-updater-sig
           path: src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage.sig
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@v7.0.2
         if: runner.os == 'Windows'
         with:
-          name: Firelink-Windows-x64-portable-${{ github.ref_name }}
+          name: Firelink-Windows-x64-portable
           path: ${{ runner.temp }}/firelink-portable/*.zip
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@v7.0.2
         if: runner.os == 'Linux'
         with:
-          name: Firelink-Linux-x64-Deb-${{ github.ref_name }}
+          name: Firelink-Linux-x64-Deb
           path: ${{ runner.temp }}/firelink-native-packages/deb/*.deb
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@v7.0.2
         if: runner.os == 'Linux'
         with:
-          name: Firelink-Linux-x64-RPM-${{ github.ref_name }}
+          name: Firelink-Linux-x64-RPM
           path: ${{ runner.temp }}/firelink-native-packages/rpm/*.rpm
           if-no-files-found: error
           retention-days: 3

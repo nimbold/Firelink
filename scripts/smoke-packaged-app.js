@@ -25,6 +25,7 @@ const stabilityMs = Number.isFinite(stabilityMsValue) && stabilityMsValue >= 0
   ? Math.min(stabilityMsValue, MAX_STABILITY_MS)
   : 5000;
 const READY_PORT_TIMEOUT_MS = 500;
+const FRONTEND_READY_TIMEOUT_MS = 45_000;
 // Portable-package checks intentionally inspect their disposable bundle's
 // data directory. Every other smoke run gets its own disposable profile.
 const smokeStorageRoot = assertPortableData ? null : fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'firelink-smoke-')));
@@ -425,11 +426,19 @@ try {
     await assertPortableStorage();
   }
 
-  await assertStableReady();
-  frontendCoreReadyMs ??= readFrontendReadyElapsedMs();
-  if (frontendCoreReadyMs === null) {
-    throw new Error('Packaged Firelink did not report frontend core readiness.');
+  // The native extension listener can respond while the webview is still
+  // booting. Start the stability window after both parts are ready.
+  const frontendDeadline = Date.now() + FRONTEND_READY_TIMEOUT_MS;
+  while (frontendCoreReadyMs === null && !childExit && Date.now() < frontendDeadline) {
+    frontendCoreReadyMs ??= readFrontendReadyElapsedMs();
+    if (frontendCoreReadyMs === null) await sleep(250);
   }
+  if (frontendCoreReadyMs === null) {
+    throw new Error(
+      `Packaged Firelink did not report frontend core readiness.\n${startupLogTail.slice(-8000)}\n${stderr.slice(-2000)}`,
+    );
+  }
+  await assertStableReady();
 
   console.log(
     `Packaged Firelink smoke passed on 127.0.0.1:${readyPort} with ${stabilityMs}ms stability; ` +
