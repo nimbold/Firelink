@@ -21,9 +21,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # GitHub's macOS 27 arm64 public-preview image uses the xcode-27 label.
+          # Use the macOS 26 arm64 image with the macOS 26 SDK.
           - label: macOS-arm64
-            os: xcode-27
+            os: macos-26
             target: aarch64-apple-darwin
             bundles: app
             artifact: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg

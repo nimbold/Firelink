@@ -42,10 +42,12 @@ test('frontend CI covers the supported Node lines and native builds use the curr
   assert.doesNotMatch(`${ciWorkflow}\n${releaseWorkflow}`, /node-version: 22\.12(?:\D|$)/);
 });
 
-test('macOS CI and release jobs target the macOS 27 arm64 runner image', () => {
-  assert.match(ciWorkflow, /- os: xcode-27\s+target: aarch64-apple-darwin/);
-  assert.match(releaseWorkflow, /os: xcode-27/);
-  assert.doesNotMatch(`${ciWorkflow}\n${releaseWorkflow}`, /os: macos-(?:latest|26)(?:\s|$)/);
+test('macOS workflows use the pinned macOS 26 arm64 image', () => {
+  assert.match(ciWorkflow, /- os: macos-26\s+target: aarch64-apple-darwin/);
+  assert.match(releaseWorkflow, /os: macos-26\s+target: aarch64-apple-darwin/);
+  const comparisonWorkflow = fs.readFileSync(new URL('../.github/workflows/aria2-comparison.yml', import.meta.url), 'utf8');
+  assert.match(comparisonWorkflow, /os: \[macos-26, windows-latest, ubuntu-22\.04\]/);
+  assert.doesNotMatch(`${ciWorkflow}\n${releaseWorkflow}\n${comparisonWorkflow}`, /\b(?:macos-latest|xcode-27)\b/);
 });
 
 test('Windows Aria2 build, dependency fingerprint, and CI install use MSYS2 UCRT64 consistently', () => {
