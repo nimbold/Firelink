@@ -85,3 +85,7 @@ The base Firelink installer contains no NZBGet binaries.
   upstream release assets, selects the matching target executables and notices, and
   checks their hashes against [nzbget-engine.lock.json](nzbget-engine.lock.json).
   The repackaging script is [scripts/package-nzbget.py](scripts/package-nzbget.py).
+- [Local release preparation](scripts/prepare-nzbget-release.py) collects
+  `nzbget-26.3.tar.gz` including the platform build scripts, `7z2602-src.tar.xz`,
+  `unrarsrc-6.2.12.tar.gz` for Linux and `unrarsrc-7.2.3.tar.gz` for macOS
+  and Windows. Each engine ZIP includes the component license texts.

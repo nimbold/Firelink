@@ -257,7 +257,7 @@ pub(crate) fn is_valid_updater_pubkey(pubkey: &str) -> bool {
     key_bytes.len() == 42 && &key_bytes[..2] == b"Ed"
 }
 
-fn read_updater_pubkey(app_handle: &tauri::AppHandle) -> Option<String> {
+pub(crate) fn read_updater_pubkey(app_handle: &tauri::AppHandle) -> Option<String> {
     let updater_cfg = app_handle.config().plugins.0.get("updater")?;
     let pubkey = updater_cfg.get("pubkey")?.as_str()?.trim();
     if is_valid_updater_pubkey(pubkey) {
@@ -621,7 +621,7 @@ fn verify_signed_sha256sums(
     Ok(map)
 }
 
-fn decode_tauri_signature_text(encoded: &str) -> Result<String, String> {
+pub(crate) fn decode_tauri_signature_text(encoded: &str) -> Result<String, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded.trim())
         .map_err(|error| error.to_string())?;

@@ -230,7 +230,31 @@ for the binaries retrievable alongside the binaries. See
 [third-party notices](THIRD_PARTY_NOTICES.md#optional-nzbget-engine). The optional
 release has a separate tag prefix so it does not start the Firelink app release.
 
-To exercise installation locally with a debug build, point
-`FIRELINK_NZBGET_PACKAGE_DIR` at the folder containing the workflow ZIPs, then
-enable Usenet in Network settings. The installer still checks every file against
-the lock. The release app obtains the ZIP from GitHub.
+Prepare a local folder without publishing or signing anything. Point `--packages`
+at the directory containing all three workflow ZIPs. The script verifies their
+contents, downloads or reuses hash-pinned source archives, and writes a manifest
+and checksums into a new directory.
+
+```sh
+python3 scripts/prepare-nzbget-release.py --packages /path/to/zips \
+  --cache build/nzbget-sources --output build/nzbget-v26.3
+(cd build/nzbget-v26.3 && shasum -a 256 -c SHA256SUMS)
+```
+
+Run `python3 scripts/smoke-nzbget.py <native-zip>` on each matching platform.
+In Network settings choose **Set up Usenet → Managed by Firelink → Install from ZIP**
+to exercise the pinned offline installer. Debug builds also accept an absolute
+`FIRELINK_NZBGET_PACKAGE_DIR` for the Install and Repair buttons. Neither path
+bypasses the embedded file hashes.
+
+For a production channel, prepare another directory with `--sign` and the
+Tauri signer environment (`TAURI_SIGNING_PRIVATE_KEY` and its password).
+Verify the signature against the public key shipped with Firelink. Keep
+`nzbget-channel.json` on the separate `nzbget-v26.3` release as the stable
+discovery URL. Each newer engine needs its own `nzbget-v<version>` ZIPs and
+sources. Review the upstream recipes and update the source pins, lock and
+packaging script before preparing each new version. Publish the verified
+assets before replacing the discovery file. The app checks the signed
+manifest on demand and again at installation. It accepts only a newer numeric
+version with the expected filenames for the current platform. The pinned
+initial install works independently of the channel.

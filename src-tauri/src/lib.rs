@@ -5636,6 +5636,7 @@ pub mod error;
 pub mod ipc;
 mod network;
 mod nzbget_engine;
+mod nzbget_remote;
 mod nzbget_session;
 mod usenet;
 mod socks_proxy;
@@ -27852,9 +27853,6 @@ pub fn run() {
         removal_jobs::retry_download_removal,
         get_download_primary_path,
         detach_download_for_reconfigure,
-        usenet::get_usenet_settings,
-        usenet::save_usenet_settings,
-        usenet::import_nzb,
         enqueue_download,
         enqueue_many,
         cancel_enqueue_generation,
@@ -27879,6 +27877,13 @@ pub fn run() {
             properties_window::close_download_properties_window,
             properties_window::properties_window_registry_remove_for_download,
         ]);
+    let usenet_handler: FirelinkInvokeHandler = Box::new(tauri::generate_handler![
+        usenet::get_usenet_settings,
+        usenet::save_usenet_settings,
+        usenet::import_nzb,
+        usenet::manage_nzbget,
+        nzbget_remote::external_nzbget,
+    ]);
     let parity_handler: FirelinkInvokeHandler = Box::new(tauri::generate_handler![
         parity::get_system_proxy,
         parity::get_file_category,
@@ -28031,7 +28036,9 @@ pub fn run() {
                 "get_usenet_settings"
                 | "save_usenet_settings"
                 | "import_nzb"
-                | "get_system_proxy"
+                | "manage_nzbget"
+                | "external_nzbget" => usenet_handler(invoke),
+                "get_system_proxy"
                 | "get_file_category"
                 | "check_for_updates"
                 | "install_app_update"

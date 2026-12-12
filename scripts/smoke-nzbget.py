@@ -39,6 +39,9 @@ def smoke(archive):
         config = root / "smoke.conf"
         config.write_text(
             f"MainDir={root}/job\n"
+            "DestDir=${MainDir}/complete\nInterDir=${MainDir}/incomplete\n"
+            "QueueDir=${MainDir}/queue\nTempDir=${MainDir}/temp\n"
+            "LockFile=${MainDir}/process.lock\n"
             "ScriptDir=\nExtensions=\nWebDir=\nNzbDir=${MainDir}/incoming\n"
             "NzbDirInterval=0\nNzbDirArchiveScan=no\nWriteLog=none\n"
             f"ControlIP=127.0.0.1\nControlPort={port}\nControlUsername=firelink\nControlPassword={token}\n",
@@ -84,11 +87,15 @@ def smoke(archive):
         child = start()
         try:
             version = wait_for_version(child)
+            if rpc("listgroups", [0]):
+                raise RuntimeError("Expected an empty, isolated test queue")
             job_id = rpc("append", ["fixture.nzb", base64.b64encode(NZB).decode(),
                                     "", 0, False, True, "firelink-fixture", 0, "SCORE", False, []])
             rows = rpc("listgroups", [0])
             assert job_id > 0 and len(rows) == 1, rows
             assert rows[0]["NZBID"] == job_id and rows[0]["Status"] == "PAUSED", rows
+            if Path(rows[0]["DestDir"]).resolve().parent != root / "job" / "incomplete":
+                raise RuntimeError("Unexpected NZBGet destination")
             stop(child)
             child = start()
             assert wait_for_version(child) == version

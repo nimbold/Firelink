@@ -92,5 +92,10 @@
         "sha256": "0a984c6f20f8ed893724ea68f0822a4e11cefadfd686ca98113585be38ca1497"
       }
     }
+  },
+  "archiveBytes": {
+    "aarch64-apple-darwin": 4978645,
+    "x86_64-pc-windows-msvc": 5528064,
+    "x86_64-unknown-linux-gnu": 5305272
   }
 }

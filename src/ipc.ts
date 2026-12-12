@@ -59,8 +59,21 @@ export type UsenetSettings = {
   connections: number;
 };
 
+export type NzbgetEngine = {
+  version: string;
+  state: 'missing' | 'ready' | 'damaged';
+  archiveBytes: number;
+  installedBytes: number;
+  portable: boolean;
+  update: [string, number] | null;
+};
+export type NzbgetAction = 'status' | 'check' | 'install' | 'repair' | 'update' | 'offline'
+  | 'remove' | 'forgetPassword' | 'resetProvider';
+
 type CommandMap = {
-  get_usenet_settings: { args: undefined; result: UsenetSettings };
+  manage_nzbget: { args: { action: NzbgetAction; archive?: string; expected?: string }; result: NzbgetEngine };
+  external_nzbget: { args: { server: string; username: string; password: string; path?: string }; result: string };
+  get_usenet_settings: { args: undefined; result: UsenetSettings & { hasCredentials: boolean } };
   save_usenet_settings: { args: UsenetSettings & { password?: string }; result: void };
   import_nzb: { args: { path: string }; result: { id: string; url: string; fileName: string } };
   fetch_metadata: {

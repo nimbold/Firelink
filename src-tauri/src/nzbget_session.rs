@@ -61,6 +61,7 @@ pub(crate) struct Session {
 pub(crate) struct QueueEntry {
     #[serde(rename = "NZBID")]
     pub id: i32,
+    pub dupe_key: String,
     #[cfg(test)]
     #[serde(rename = "NZBName")]
     pub nzb_name: String,
@@ -88,6 +89,7 @@ fn join_words(high: u32, low: u32) -> u64 {
 pub(crate) struct HistoryEntry {
     #[serde(rename = "NZBID")]
     pub id: i32,
+    pub dupe_key: String,
     pub status: String,
 }
 
@@ -166,8 +168,21 @@ impl Session {
         if crate::path_has_symlink_component(state_dir) {
             return Err("The NZBGet job path contains a symbolic link.".into());
         }
+        for name in [
+            "complete",
+            "incomplete",
+            "queue",
+            "temp",
+            "incoming",
+            "process.lock",
+        ] {
+            if crate::path_has_symlink_component(&state_dir.join(name)) {
+                return Err("A private NZBGet path contains a symbolic link.".into());
+            }
+        }
         let client = Client::builder()
             .no_proxy()
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(RPC_TIMEOUT)
             .build()
@@ -202,6 +217,8 @@ impl Session {
             .arg("-c")
             .arg(config.path())
             .arg("-s")
+            // Hold restored downloads until the owning job has been validated.
+            .arg("-P")
             .current_dir(engine_dir)
             .env("PATH", engine_dir)
             .stdin(Stdio::null())
@@ -307,6 +324,7 @@ impl Session {
         if self
             .rpc::<bool>("editqueue", json!(["GroupResume", "", [id]]))
             .await?
+            && self.rpc::<bool>("resumedownload", json!([])).await?
         {
             Ok(())
         } else {
@@ -371,6 +389,7 @@ mod tests {
         let queue = session.queue().await.unwrap();
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].id, id);
+        assert_eq!(queue[0].dupe_key, "firelink-fixture");
         assert_eq!(queue[0].nzb_name, "fixture");
         assert_eq!(queue[0].status, "PAUSED");
         assert_eq!(queue[0].bytes(), (0, 32));
@@ -378,6 +397,44 @@ mod tests {
         session.stop().await.unwrap();
         let restarted = Session::spawn(&engine, &dir, &provider).await.unwrap();
         assert_eq!(restarted.queue().await.unwrap()[0].id, id);
+        assert_eq!(
+            restarted.rpc::<Value>("status", json!([])).await.unwrap()["DownloadPaused"],
+            true
+        );
+        assert_eq!(
+            restarted.queue().await.unwrap()[0].dupe_key,
+            "firelink-fixture"
+        );
+        // Exercise the independent handoff client against a real running server.
+        let server = url::Url::parse(&restarted.endpoint).unwrap();
+        let version =
+            crate::nzbget_remote::request(server.clone(), "firelink", &restarted.token, None)
+                .await
+                .unwrap();
+        assert!(!version.is_empty());
+        let second = String::from_utf8(nzb.to_vec())
+            .unwrap()
+            .replace("fixture", "external");
+        let external = crate::nzbget_remote::request(
+            server,
+            "firelink",
+            &restarted.token,
+            Some(("external.nzb".into(), second.into_bytes())),
+        )
+        .await
+        .unwrap();
+        assert_ne!(external, id.to_string());
+        assert!(restarted
+            .queue()
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.id == id && entry.status == "PAUSED"));
+        restarted.resume(id).await.unwrap();
+        assert_eq!(
+            restarted.rpc::<Value>("status", json!([])).await.unwrap()["DownloadPaused"],
+            false
+        );
         restarted.stop().await.unwrap();
     }
 

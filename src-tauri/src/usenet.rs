@@ -26,6 +26,9 @@ pub(crate) struct Settings {
     connections: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     credential_id: Option<String>,
+    // Persist the cleanup obligation across a crash on either side of key rotation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_deletion: Option<String>,
 }
 
 fn data_dir(app: &AppHandle) -> PathBuf {
@@ -37,6 +40,9 @@ fn data_dir(app: &AppHandle) -> PathBuf {
 
 async fn read_settings(app: &AppHandle) -> Result<Settings, String> {
     let file = data_dir(app).join("settings.json");
+    if crate::path_has_symlink_component(&file) {
+        return Err("Invalid Usenet settings path.".into());
+    }
     match tokio::fs::read(file).await {
         Ok(bytes) => {
             serde_json::from_slice(&bytes).map_err(|_| "Usenet settings could not be read.".into())
@@ -50,15 +56,38 @@ async fn read_settings(app: &AppHandle) -> Result<Settings, String> {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PublicSettings {
+    enabled: bool,
+    host: String,
+    port: u16,
+    username: String,
+    connections: u8,
+    has_credentials: bool,
+}
+
+impl From<Settings> for PublicSettings {
+    fn from(value: Settings) -> Self {
+        Self {
+            enabled: value.enabled,
+            host: value.host,
+            port: value.port,
+            username: value.username,
+            connections: value.connections,
+            has_credentials: value.credential_id.is_some() || value.pending_deletion.is_some(),
+        }
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn get_usenet_settings(
     caller: tauri::WebviewWindow,
     app: AppHandle,
-) -> Result<Settings, String> {
+) -> Result<PublicSettings, String> {
     crate::properties_window::ensure_main_window(&caller)?;
-    let mut settings = read_settings(&app).await?;
-    settings.credential_id = None;
-    Ok(settings)
+    let _guard = CONFIG_GATE.read().await;
+    read_settings(&app).await.map(Into::into)
 }
 
 #[tauri::command]
@@ -77,13 +106,23 @@ pub(crate) async fn save_usenet_settings(
         .try_write()
         .map_err(|_| "Pause active Usenet downloads before changing Usenet settings.")?;
     let mut settings = read_settings(&app).await?;
+    if enabled {
+        finish_credential_cleanup(&app, &mut settings).await?;
+    }
     let previous_key = settings.credential_id.clone();
+    if let Some(id) = &previous_key {
+        validate_key(id)?;
+    }
     let mut new_key = None;
     if enabled {
         let host = host.trim();
         let username = username.trim();
         let saved_password = match (&password, &previous_key) {
-            (None, Some(id)) if settings.host == host && settings.username == username => {
+            (None, Some(id))
+                if settings.host == host
+                    && settings.port == port
+                    && settings.username == username =>
+            {
                 Some(read_password(app.clone(), id.clone()).await?)
             }
             _ => None,
@@ -100,11 +139,13 @@ pub(crate) async fn save_usenet_settings(
             connections,
         }
         .validate()?;
-        crate::nzbget_engine::install_engine(&app).await?;
+        crate::nzbget_engine::installed_engine(&app).await?;
         if let Some(pass) = password {
             if !pass.is_empty() {
                 crate::require_keychain_access(&app.state::<crate::AppState>())?;
                 let id = format!("{CREDENTIAL_PREFIX}{}", uuid::Uuid::new_v4());
+                settings.pending_deletion = Some(id.clone());
+                write_settings(&app, &settings).await?;
                 let key = id.clone();
                 tokio::task::spawn_blocking(move || crate::db::set_keychain_password(&key, &pass))
                     .await
@@ -112,29 +153,44 @@ pub(crate) async fn save_usenet_settings(
                 new_key = Some(id);
             }
         }
+        let credential_id =
+            new_key.or_else(|| previous_key.clone().filter(|_| saved_password.is_some()));
+        let pending_deletion = previous_key.filter(|id| credential_id.as_ref() != Some(id));
+        if pending_deletion.is_some() {
+            crate::require_keychain_access(&app.state::<crate::AppState>())?;
+        }
         settings = Settings {
             enabled,
             host: host.to_string(),
             port,
             username: username.to_string(),
             connections,
-            credential_id: new_key
-                .clone()
-                .or(previous_key.clone().filter(|_| saved_password.is_some())),
+            credential_id,
+            pending_deletion,
         };
     } else {
         settings.enabled = false;
     }
-    let result = write_settings(&app, &settings).await;
-    let erase = if result.is_ok() {
-        previous_key.filter(|id| settings.credential_id.as_ref() != Some(id))
-    } else {
-        new_key
-    };
-    if let Some(id) = erase {
-        let _ = tokio::task::spawn_blocking(move || crate::db::delete_keychain_password(&id)).await;
+    write_settings(&app, &settings).await?;
+    if enabled {
+        finish_credential_cleanup(&app, &mut settings).await?;
     }
-    result
+    Ok(())
+}
+
+async fn finish_credential_cleanup(app: &AppHandle, settings: &mut Settings) -> Result<(), String> {
+    let Some(id) = settings.pending_deletion.take() else {
+        return Ok(());
+    };
+    validate_key(&id)?;
+    if settings.credential_id.as_ref() == Some(&id) {
+        return Err("Invalid Usenet credential cleanup record.".into());
+    }
+    crate::require_keychain_access(&app.state::<crate::AppState>())?;
+    tokio::task::spawn_blocking(move || crate::db::delete_keychain_password(&id))
+        .await
+        .map_err(|e| e.to_string())??;
+    write_settings(app, settings).await
 }
 
 async fn write_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
@@ -151,13 +207,65 @@ async fn write_settings(app: &AppHandle, settings: &Settings) -> Result<(), Stri
         .map_err(|error| error.to_string())
 }
 
-async fn read_password(app: AppHandle, id: String) -> Result<String, String> {
+#[tauri::command]
+pub(crate) async fn manage_nzbget(
+    caller: tauri::WebviewWindow,
+    app: AppHandle,
+    action: String,
+    archive: Option<PathBuf>,
+    expected: Option<String>,
+) -> Result<crate::nzbget_engine::EngineStatus, String> {
+    crate::properties_window::ensure_main_window(&caller)?;
+    if matches!(action.as_str(), "status" | "check") {
+        let _guard = CONFIG_GATE.read().await;
+        return crate::nzbget_engine::manage(&app, &action, None, None).await;
+    }
+    let _guard = CONFIG_GATE
+        .try_write()
+        .map_err(|_| "Pause active Usenet downloads before managing NZBGet.")?;
+    if matches!(
+        action.as_str(),
+        "remove" | "forgetPassword" | "resetProvider"
+    ) {
+        let mut settings = read_settings(&app).await?;
+        if settings.enabled {
+            return Err("Disable Usenet first.".into());
+        }
+        if action != "remove" {
+            finish_credential_cleanup(&app, &mut settings).await?;
+            let pending_deletion = settings.credential_id.take();
+            if let Some(id) = &pending_deletion {
+                validate_key(id)?;
+                crate::require_keychain_access(&app.state::<crate::AppState>())?;
+            }
+            if action == "resetProvider" {
+                settings = Settings {
+                    port: 563,
+                    connections: 8,
+                    ..Settings::default()
+                };
+            }
+            settings.pending_deletion = pending_deletion;
+            write_settings(&app, &settings).await?;
+            finish_credential_cleanup(&app, &mut settings).await?;
+            return crate::nzbget_engine::manage(&app, "status", None, None).await;
+        }
+    }
+    crate::nzbget_engine::manage(&app, &action, archive, expected).await
+}
+
+fn validate_key(id: &str) -> Result<(), String> {
     if !id
         .strip_prefix(CREDENTIAL_PREFIX)
         .is_some_and(|value| uuid::Uuid::parse_str(value).is_ok())
     {
         return Err("The Usenet credential reference is invalid.".into());
     }
+    Ok(())
+}
+
+async fn read_password(app: AppHandle, id: String) -> Result<String, String> {
+    validate_key(&id)?;
     crate::require_keychain_access(&app.state::<crate::AppState>())?;
     tokio::task::spawn_blocking(move || crate::db::get_keychain_password(&id))
         .await
@@ -202,20 +310,7 @@ pub(crate) async fn import_nzb(
     if !read_settings(&app).await?.enabled {
         return Err("Enable Usenet in Settings first.".into());
     }
-    if !path.is_absolute()
-        || !path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("nzb"))
-        || crate::path_has_symlink_component(&path)
-    {
-        return Err("Choose a local .nzb file.".into());
-    }
-    let file_name = path
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .ok_or("The NZB filename is invalid.")?;
-    let file_name = crate::download_ownership::canonical_download_filename(file_name);
+    let file_name = descriptor_name(&path)?;
     let id = uuid::Uuid::new_v4().to_string();
     let url = format!("{URL_PREFIX}{id}");
     let dir = job_dir(&app, &id, &url)?;
@@ -233,7 +328,25 @@ pub(crate) async fn import_nzb(
     Ok(ImportedNzb { id, url, file_name })
 }
 
-fn read_descriptor(path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn descriptor_name(path: &Path) -> Result<String, String> {
+    if !path.is_absolute()
+        || !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("nzb"))
+        || crate::path_has_symlink_component(path)
+    {
+        return Err("Choose a local .nzb file.".into());
+    }
+    let file_name = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .ok_or("The NZB filename is invalid.")?;
+    let file_name = crate::download_ownership::canonical_download_filename(file_name);
+    Ok(file_name)
+}
+
+pub(crate) fn read_descriptor(path: &Path) -> Result<Vec<u8>, String> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if !metadata.is_file()
         || crate::metadata_is_link_or_reparse(&metadata)
@@ -344,7 +457,13 @@ pub(crate) async fn run(
     generation: u64,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<PathBuf, String> {
-    let _guard = CONFIG_GATE.read().await;
+    if *cancel.borrow() {
+        return Err(MEDIA_RUN_CANCELLED.into());
+    }
+    let _guard = tokio::select! {
+        _ = cancel.changed() => return Err(MEDIA_RUN_CANCELLED.into()),
+        guard = CONFIG_GATE.read() => guard,
+    };
     let dir = job_dir(app, id, &payload.url)?;
     let target = crate::download_ownership::expected_primary_path(
         app,
@@ -376,6 +495,9 @@ pub(crate) async fn run(
         Some(key) => read_password(app.clone(), key).await?,
         None => String::new(),
     };
+    if *cancel.borrow() {
+        return Err(MEDIA_RUN_CANCELLED.into());
+    }
     let session = Session::spawn(
         &engine,
         &dir,
@@ -474,6 +596,15 @@ async fn track_job(
 ) -> Result<(), String> {
     let queue = session.queue().await?;
     let history = session.history().await?;
+    if queue
+        .iter()
+        .any(|entry| entry.dupe_key != id || entry.id <= 0)
+        || history
+            .iter()
+            .any(|entry| entry.dupe_key != id || entry.id <= 0)
+    {
+        return Err("The private NZBGet queue belongs to a different download.".into());
+    }
     let job = match (queue.as_slice(), history.as_slice()) {
         ([entry], []) => entry.id,
         ([active], [done]) if active.id == done.id => return terminal(&done.status),
@@ -492,16 +623,33 @@ async fn track_job(
     if *cancel.borrow() {
         return Err(MEDIA_RUN_CANCELLED.into());
     }
+    // Recheck after append and before releasing the startup pause.
+    let current = session.queue().await?;
+    if !matches!(current.as_slice(), [entry] if entry.id == job && entry.dupe_key == id) {
+        let done = session.history().await?;
+        if current.is_empty()
+            && matches!(done.as_slice(), [entry] if entry.id == job && entry.dupe_key == id)
+        {
+            return terminal(&done[0].status);
+        }
+        return Err("The private NZBGet queue changed during startup.".into());
+    }
+    if *cancel.borrow() {
+        return Err(MEDIA_RUN_CANCELLED.into());
+    }
     session.resume(job).await?;
     let checkpoint = uuid::Uuid::new_v4().to_string();
     let mut progress = crate::MediaProgressEmitterState::new();
     let mut reported_status = None;
     loop {
+        if *cancel.borrow() {
+            return Err(MEDIA_RUN_CANCELLED.into());
+        }
         if let Some(entry) = session
             .queue()
             .await?
             .into_iter()
-            .find(|entry| entry.id == job)
+            .find(|entry| entry.id == job && entry.dupe_key == id)
         {
             use crate::ipc::{DownloadStateEvent, DownloadStatus};
             let status = match entry.status.as_str() {
@@ -547,7 +695,7 @@ async fn track_job(
             .history()
             .await?
             .iter()
-            .find(|entry| entry.id == job)
+            .find(|entry| entry.id == job && entry.dupe_key == id)
         {
             return terminal(&entry.status);
         } else {
@@ -769,6 +917,22 @@ fn copy_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_settings_hide_current_and_retired_keys_and_load_legacy_data() {
+        let mut settings: Settings = serde_json::from_str(
+            r#"{"host":"example.org","port":563,"enabled":false,"username":"u","connections":8}"#,
+        )
+        .unwrap();
+        assert!(!PublicSettings::from(settings.clone()).has_credentials);
+        settings.pending_deletion = Some("old".into());
+        assert!(PublicSettings::from(settings.clone()).has_credentials);
+        settings.credential_id = Some("current".into());
+        let public = serde_json::to_value(PublicSettings::from(settings)).unwrap();
+        assert_eq!(public["hasCredentials"], true);
+        assert!(public.get("credentialId").is_none());
+        assert!(public.get("pendingDeletion").is_none());
+    }
 
     fn publish_output(job: &Path, source: &Path, target: &Path) -> Result<Vec<PathBuf>, String> {
         stage_output(source, target, &|| false)?.publish(job)?;

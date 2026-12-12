@@ -25,7 +25,17 @@
 
 Firelink handles direct files, BitTorrent, media, and playlists. Organize transfers in queues or send them from your browser.
 
-The app bundles its download and media engines, so you can start downloading after installation.
+The app bundles its core download and media engines. Usenet is optional and off by default.
+
+In **Settings → Network → Set up Usenet**, choose **Managed by Firelink** to install
+NZBGet separately from a download or a verified ZIP, then enter your Usenet provider
+details. Disable Usenet to remove the engine or clear saved credentials independently.
+Windows Portable keeps the engine in portable data.
+
+If you already run NZBGet, choose **Existing server** to test the connection and
+send an NZB without installing an engine. Use HTTPS for remote servers or HTTP
+on loopback. Firelink shows the accepted job ID. Manage the queue and retrieve
+the files on that server. If a submission times out, check its queue before retrying.
 
 ## Features
 
