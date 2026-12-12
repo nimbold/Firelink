@@ -14914,20 +14914,28 @@ async fn copy_torrent_move_file(
             _ => "Torrent move destination could not be created".to_string(),
         })?;
     let mut buffer = vec![0u8; 256 * 1024];
-    loop {
-        check_cancelled()?;
-        let read = input
-            .read(&mut buffer)
-            .await
-            .map_err(|_| "Torrent source could not be read".to_string())?;
-        if read == 0 {
-            break;
+    let copied = async {
+        loop {
+            check_cancelled()?;
+            let read = input
+                .read(&mut buffer)
+                .await
+                .map_err(|_| "Torrent source could not be read".to_string())?;
+            if read == 0 {
+                break;
+            }
+            output
+                .write_all(&buffer[..read])
+                .await
+                .map_err(|_| "Torrent move destination could not be written".to_string())?;
         }
-        output
-            .write_all(&buffer[..read])
-            .await
-            .map_err(|_| "Torrent move destination could not be written".to_string())?;
-    }
+        Ok::<(), String>(())
+    }.await;
+    // Tokio may still be writing the last chunk when write_all returns.
+    // Drain it even on cancellation or read failure before rollback removes the file.
+    let flushed = output.flush().await;
+    copied?;
+    flushed.map_err(|_| "Torrent move destination could not be written".to_string())?;
     output
         .sync_all()
         .await
