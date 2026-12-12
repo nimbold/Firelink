@@ -13,6 +13,7 @@ export interface DuplicateConflict {
   replaceAllowed?: boolean;
   replaceFingerprint?: string;
   existingDownloadId?: string;
+  existingGeneration?: string;
   existingDownloadUrl?: string;
   existingDownloadFileName?: string;
   existingDownloadDestination?: string;

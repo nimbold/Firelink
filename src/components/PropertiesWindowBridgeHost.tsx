@@ -8,6 +8,7 @@ import { useSettingsStore } from '../store/useSettingsStore';
 import { useDownloadProgressStore } from '../store/downloadProgressStore';
 import {
   MAX_TORRENT_STOP_TIMEOUT,
+  isUsenetReference,
   isValidTorrentExcludeTrackerList,
   isValidTorrentTrackerList,
   normalizeSpeedLimitForBackend,
@@ -443,7 +444,7 @@ export const PropertiesWindowBridgeHost = () => {
               safePatch.username = applySecretPatch(rawPatch.username, item.username);
             }
             if ('mirrors' in rawPatch) {
-              if (item.isTorrent === true || item.isMedia === true) {
+              if (item.isTorrent === true || item.isMedia === true || isUsenetReference(item.url)) {
                 throw new Error('Mirrors are only supported for normal file downloads');
               }
               const nextMirrors = applySecretPatch(rawPatch.mirrors, item.mirrors);

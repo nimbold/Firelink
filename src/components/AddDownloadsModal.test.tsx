@@ -118,6 +118,7 @@ vi.mock('../store/useDownloadStore', () => {
   );
   return {
     useDownloadStore,
+    currentDownloadLifecycleGeneration: () => '1',
     getSiteLogin: vi.fn(() => null),
     getProxyArgs: vi.fn(async () => null),
   };
@@ -171,10 +172,12 @@ vi.mock('../utils/downloadLocations', async importOriginal => {
   };
 });
 
+import { open } from '@tauri-apps/plugin-dialog';
 import { AddDownloadsModal } from './AddDownloadsModal';
 
 const defaultInvoke = async (command: string) => {
   switch (command) {
+    case 'get_usenet_settings': return { enabled: true };
     case 'get_free_space': return '1000000';
     case 'fetch_metadata': return { filename: 'sample.bin', size: '12 B', size_bytes: 12, resumable: true };
     case 'inspect_download_target': return { kind: 'missing', fingerprint: null, ownedBy: null };
@@ -185,21 +188,20 @@ const defaultInvoke = async (command: string) => {
       files: [{ index: 0, path: 'sample.bin', length: 12 }],
       totalBytes: 12,
     };
-    case 'rekey_torrent_metadata': return '/cache/accepted.torrent';
+    case 'copy_torrent_metadata': return '/cache/accepted.torrent';
     default: return undefined;
   }
 };
 
 const makeTranslator = () => {
-  const keys = new Proxy({}, {
+  const keyPath = (parts: string[]): object => new Proxy({}, {
     get(_target, property) {
-      return new Proxy({}, {
-        get(_nestedTarget, nestedProperty) {
-          return `${String(property)}.${String(nestedProperty)}`;
-        },
-      });
+      return property === Symbol.toPrimitive
+        ? () => parts.join('.')
+        : keyPath([...parts, String(property)]);
     },
   });
+  const keys = keyPath([]);
   return (selector: (value: any) => unknown) => String(selector(keys));
 };
 
@@ -359,6 +361,29 @@ describe('AddDownloadsModal link review and dispatch', () => {
     expect(action).toEqual({ type: 'start-now' });
   });
 
+  it('serializes NZB admission and revalidates the selected group after the picker', async () => {
+    const destination = '/downloads/group';
+    testState.storeState.groups = [{ id: 'g', name: 'Group', destination }];
+    await waitForPostcondition(() => Boolean(chooseButton('usenet.startNzb')));
+    const groupPicker = elements(tree).find(element => element.type === 'select'
+      && elements(element).some(option => option.props.value === 'group:g'));
+    groupPicker.props.onChange({ target: { value: 'group:g' } });
+    renderUntilStable();
+    vi.mocked(open).mockResolvedValueOnce('/input/job.nzb');
+    testState.invoke.mockImplementation(async (command: string) => command === 'import_nzb'
+      ? { id: 'job', url: 'firelink-nzb://job', fileName: 'job' }
+      : defaultInvoke(command));
+    const button = chooseButton('usenet.startNzb');
+    button.props.onClick();
+    button.props.onClick();
+    await waitForPostcondition(() => testState.storeState.releasePendingAddHandoffs.mock.calls.length > 0);
+    expect(testState.storeState.resolveGroupForAdd).toHaveBeenCalledWith('g', destination);
+    expect(testState.addDownload).toHaveBeenCalledTimes(1);
+    expect(testState.addDownload).toHaveBeenCalledWith(
+      expect.objectContaining({ groupId: 'g', destination }), { type: 'start-now' }
+    );
+  });
+
   it('adds more files to a saved group, using its destination for each transfer', async () => {
     const destination = '/downloads/projects/iPhone';
     testState.storeState.groups = [{ id: 'iphone', name: 'iPhone', destination }];
@@ -448,6 +473,42 @@ describe('AddDownloadsModal link review and dispatch', () => {
     expect(download.isTorrent).toBe(true);
     expect(download.isMedia).toBe(false);
     expect(action).toEqual({ type: 'start-now' });
+  });
+
+  it('preserves an existing torrent if preparing replacement metadata fails', async () => {
+    const store = testState.storeState;
+    store.removeDownload = vi.fn();
+    store.downloads = [{
+      id: 'old', url: 'torrent:0123456789abcdef', status: 'paused', fileName: 'sample.bin',
+      destination: '/downloads', isTorrent: true, torrentInfoHash: '0123456789abcdef',
+    }];
+    testState.invoke.mockImplementation(async (command: string) => {
+      if (command === 'copy_torrent_metadata') throw new Error('Source disappeared');
+      return defaultInvoke(command);
+    });
+    await enterLink('https://example.com/sample.torrent');
+    await startReviewedDownload();
+    const review = elements(tree).find(element => element.props.conflicts);
+    expect(review.props.conflicts[0].replaceAllowed).toBe(true);
+    review.props.onConfirm([{ id: review.props.conflicts[0].id, resolution: 'replace' }]);
+    await waitForPostcondition(() => testState.addToast.mock.calls.length > 0);
+    expect(testState.invoke).toHaveBeenCalledWith('copy_torrent_metadata', expect.anything());
+    expect(store.removeDownload).not.toHaveBeenCalled();
+    expect(testState.addDownload).not.toHaveBeenCalled();
+  });
+
+  it('keeps both the draft and the retained row retryable after torrent admission fails', async () => {
+    await enterLink('https://example.com/sample.torrent');
+    testState.addDownload.mockImplementationOnce(async (item: any) => {
+      testState.storeState.downloads = [{ ...item, status: 'failed' }];
+      return false;
+    });
+    await startReviewedDownload();
+    expect(testState.invoke).toHaveBeenCalledWith('copy_torrent_metadata', expect.objectContaining({
+      expectedInfoHash: '0123456789abcdef',
+      targetId: testState.storeState.downloads[0].id,
+    }));
+    expect(testState.invoke).not.toHaveBeenCalledWith('remove_torrent_metadata', expect.anything());
   });
 
   it('reviews a remote .torrent URL and dispatches its accepted Torrent metadata', async () => {

@@ -16,8 +16,8 @@ const DOWNLOAD_PROPERTIES_TABS: readonly PropertiesTab[] = [
 
 export const PROPERTIES_TABS_OVERFLOW_BREAKPOINT = 620;
 
-export const getPropertiesTabs = (isTorrent: boolean): readonly PropertiesTab[] =>
-  isTorrent ? TORRENT_PROPERTIES_TABS : DOWNLOAD_PROPERTIES_TABS;
+export const getPropertiesTabs = (isTorrent: boolean, isUsenet = false): readonly PropertiesTab[] =>
+  isUsenet ? ['overview'] : isTorrent ? TORRENT_PROPERTIES_TABS : DOWNLOAD_PROPERTIES_TABS;
 
 export const shouldUsePropertiesTabOverflow = (width: number): boolean =>
   Number.isFinite(width) && width <= PROPERTIES_TABS_OVERFLOW_BREAKPOINT;

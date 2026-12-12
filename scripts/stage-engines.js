@@ -36,16 +36,25 @@ const configuredSource = process.env.FIRELINK_ENGINE_SOURCE_DIR
 const canonicalSource = path.join(binariesRoot, target);
 const provisionedSource = path.join(repoRoot, 'src-tauri', 'provisioned-engines', target);
 const legacyMacSource = target.endsWith('apple-darwin') ? binariesRoot : null;
-const source = [configuredSource, canonicalSource, provisionedSource, legacyMacSource]
+const candidates = configuredSource
+  ? [configuredSource]
+  : [canonicalSource, provisionedSource, legacyMacSource];
+const source = candidates
   .filter(Boolean)
   .find(candidate => expectedNames.every(name => fs.existsSync(path.join(candidate, name))));
 
 if (!source) {
   console.error(`No complete engine payload found for ${target}.`);
-  console.error(`Expected source directory: ${canonicalSource}`);
+  console.error(`Expected source directory: ${configuredSource ?? canonicalSource}`);
   console.error(`Expected files: ${expectedNames.join(', ')}`);
   process.exit(1);
 }
+
+// A promotion must never rename away its own source or recursively stage
+// files from its private workspace.
+const destination = path.join(outputRoot, target);
+assertSafeOutputRoot(outputRoot, [source]);
+assertSafeOutputRoot(source, [destination]);
 
 function verifyStagedPayload(root) {
   if (!targetLock) {
@@ -54,6 +63,9 @@ function verifyStagedPayload(root) {
       throw new Error(`No source lock exists for the provisioned engine target ${target}.`);
     }
     const manifest = readAndValidatePayloadManifest(root, sourceTargetLock, target);
+    if (sourceTargetLock.ffmpeg?.libxml2 && !manifest.files['libxml2-COPYRIGHT.txt']) {
+      throw new Error('Missing required libxml2-COPYRIGHT.txt in the FFmpeg payload.');
+    }
     if (manifest.generatedFrom?.aria2c?.firelinkRouteContract) {
       assertAria2RouteSource(manifest.generatedFrom.aria2c, target);
     }
@@ -86,7 +98,6 @@ function verifyStagedPayload(root) {
 }
 
 fs.mkdirSync(outputRoot, { recursive: true, mode: 0o700 });
-const destination = path.join(outputRoot, target);
 const temporaryRoot = fs.mkdtempSync(path.join(outputRoot, `.staging-${target}-${process.pid}-`));
 const temporaryDestination = path.join(temporaryRoot, target);
 

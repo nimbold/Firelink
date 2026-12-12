@@ -579,6 +579,16 @@ struct PublishedOutput {
     target: PathBuf,
     identity: String,
     files: Vec<PathBuf>,
+    #[serde(default)]
+    file_identities: Option<Vec<String>>,
+}
+
+fn output_identity(file: &Path) -> Result<String, String> {
+    let metadata = std::fs::symlink_metadata(file).map_err(|error| error.to_string())?;
+    if !metadata.is_file() || crate::metadata_is_link_or_reparse(&metadata) {
+        return Err("Invalid Usenet output file.".into());
+    }
+    Ok(crate::legacy_target_fingerprint(file, &metadata))
 }
 
 fn recover_published_output(job: &Path, target: &Path) -> Result<Option<Vec<PathBuf>>, String> {
@@ -599,7 +609,15 @@ fn recover_published_output(job: &Path, target: &Path) -> Result<Option<Vec<Path
         return Err("The Usenet destination changed during completion.".into());
     }
     let mut files = Vec::new();
-    for relative in record.files {
+    if record.files.is_empty()
+        || record
+            .file_identities
+            .as_ref()
+            .is_some_and(|ids| ids.len() != record.files.len())
+    {
+        return Err("Invalid Usenet completion journal.".into());
+    }
+    for (index, relative) in record.files.into_iter().enumerate() {
         if !relative
             .components()
             .all(|component| matches!(component, std::path::Component::Normal(_)))
@@ -609,6 +627,11 @@ fn recover_published_output(job: &Path, target: &Path) -> Result<Option<Vec<Path
         let file = target.join(relative);
         if crate::path_has_symlink_component(&file) || !file.is_file() {
             return Err("A completed Usenet output file is missing or changed.".into());
+        }
+        if let Some(identities) = &record.file_identities {
+            if output_identity(&file)? != identities[index] {
+                return Err("A completed Usenet output file is missing or changed.".into());
+            }
         }
         files.push(file);
     }
@@ -631,6 +654,11 @@ fn stage_output(
     if crate::path_has_symlink_component(parent) || crate::path_has_symlink_component(source) {
         return Err("Usenet output paths cannot contain symbolic links.".into());
     }
+    let canonical_parent = parent.canonicalize().map_err(|error| error.to_string())?;
+    let canonical_source = source.canonicalize().map_err(|error| error.to_string())?;
+    if crate::platform::path_is_within(&canonical_parent, &canonical_source) {
+        return Err("Cannot stage Usenet output inside the engine payload.".into());
+    }
     let stage = tempfile::Builder::new()
         .prefix(".firelink-nzb-")
         .tempdir_in(parent)
@@ -638,8 +666,7 @@ fn stage_output(
     let payload = stage.path().join("payload");
     std::fs::create_dir(&payload).map_err(|error| error.to_string())?;
     let mut files = Vec::new();
-    copy_directory(source, &payload, Path::new(""), &mut files, cancelled)
-        .map_err(|error| error.to_string())?;
+    copy_directory(source, &payload, &mut files, cancelled).map_err(|error| error.to_string())?;
     if files.is_empty() {
         return Err("NZBGet completed without producing any files.".into());
     }
@@ -647,6 +674,12 @@ fn stage_output(
         target: target.to_path_buf(),
         identity: crate::platform::directory_identity(&payload)
             .map_err(|error| error.to_string())?,
+        file_identities: Some(
+            files
+                .iter()
+                .map(|name| output_identity(&payload.join(name)))
+                .collect::<Result<_, _>>()?,
+        ),
         files,
     };
     Ok(StagedOutput {
@@ -681,49 +714,53 @@ impl StagedOutput {
 fn copy_directory(
     source: &Path,
     stage: &Path,
-    prefix: &Path,
     files: &mut Vec<PathBuf>,
     cancelled: &impl Fn() -> bool,
 ) -> std::io::Result<()> {
     use std::io::Write;
-    for entry in std::fs::read_dir(source.join(prefix))? {
-        if cancelled() {
-            return Err(std::io::ErrorKind::Interrupted.into());
-        }
-        let entry = entry?;
-        let relative = prefix.join(entry.file_name());
-        let metadata = std::fs::symlink_metadata(entry.path())?;
-        if crate::metadata_is_link_or_reparse(&metadata)
-            || (!metadata.is_dir() && !metadata.is_file())
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Invalid NZBGet output entry.",
-            ));
-        }
-        let destination = stage.join(&relative);
-        if metadata.is_dir() {
-            std::fs::create_dir(&destination)?;
-            copy_directory(source, stage, &relative, files, cancelled)?;
-        } else {
-            let mut input = std::fs::File::open(entry.path())?;
-            let mut output = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(destination)?;
-            let mut buffer = [0; 64 * 1024];
-            loop {
-                if cancelled() {
-                    return Err(std::io::ErrorKind::Interrupted.into());
-                }
-                let count = input.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                output.write_all(&buffer[..count])?;
+    // Deep archive trees must not consume a stack frame and open directory
+    // handle per level. Reuse the same buffer across the whole transfer.
+    let mut pending = vec![PathBuf::new()];
+    let mut buffer = vec![0; 64 * 1024];
+    while let Some(prefix) = pending.pop() {
+        for entry in std::fs::read_dir(source.join(&prefix))? {
+            if cancelled() {
+                return Err(std::io::ErrorKind::Interrupted.into());
             }
-            output.sync_all()?;
-            files.push(relative);
+            let entry = entry?;
+            let relative = prefix.join(entry.file_name());
+            let metadata = std::fs::symlink_metadata(entry.path())?;
+            if crate::metadata_is_link_or_reparse(&metadata)
+                || (!metadata.is_dir() && !metadata.is_file())
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Invalid NZBGet output entry.",
+                ));
+            }
+            let destination = stage.join(&relative);
+            if metadata.is_dir() {
+                std::fs::create_dir(&destination)?;
+                pending.push(relative);
+            } else {
+                let mut input = std::fs::File::open(entry.path())?;
+                let mut output = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(destination)?;
+                loop {
+                    if cancelled() {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                    let count = input.read(&mut buffer)?;
+                    if count == 0 {
+                        break;
+                    }
+                    output.write_all(&buffer[..count])?;
+                }
+                output.sync_all()?;
+                files.push(relative);
+            }
         }
     }
     Ok(())
@@ -769,6 +806,37 @@ mod tests {
             "untouched"
         );
         assert!(recover_published_output(&job, &target).unwrap().is_some());
+    }
+
+    #[test]
+    fn recovery_does_not_claim_a_replaced_file_inside_the_original_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let job = root.path().canonicalize().unwrap();
+        let source = job.join("complete");
+        let target = job.join("download");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("file"), "original").unwrap();
+        publish_output(&job, &source, &target).unwrap();
+        std::fs::rename(target.join("file"), target.join("moved")).unwrap();
+        std::fs::write(target.join("file"), "new file").unwrap();
+        assert!(recover_published_output(&job, &target).is_err());
+    }
+
+    #[test]
+    fn stages_deep_trees_without_recursing_into_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let job = root.path().canonicalize().unwrap();
+        let source = job.join("complete");
+        let deep = (0..64).fold(source.clone(), |path, _| path.join("a"));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("file"), "content").unwrap();
+        assert!(stage_output(&source, &source.join("inside"), &|| false).is_err());
+        assert_eq!(
+            publish_output(&job, &source, &job.join("download"))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

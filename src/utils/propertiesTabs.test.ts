@@ -8,6 +8,7 @@ import {
 
 describe('Properties tabs', () => {
   it('keeps torrent and normal-download sections concise and stable', () => {
+    expect(getPropertiesTabs(false, true)).toEqual(['overview']);
     expect(getPropertiesTabs(false)).toEqual(['overview', 'transfer', 'advanced']);
     expect(getPropertiesTabs(true)).toEqual(['overview', 'files', 'trackers', 'peers', 'options']);
   });

@@ -7,6 +7,9 @@ export function sha256(file) {
 }
 
 export function collectRegularFiles(root, options = {}) {
+  if (!fs.lstatSync(root).isDirectory()) {
+    throw new Error(`Engine payload root must be a directory: ${root}`);
+  }
   const ignoredNames = new Set(options.ignoredNames || []);
   const files = [];
 
@@ -14,16 +17,14 @@ export function collectRegularFiles(root, options = {}) {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       const file = path.join(directory, entry.name);
       const relative = path.relative(root, file).split(path.sep).join('/');
-      if (ignoredNames.has(entry.name)) {
-        continue;
-      }
       if (entry.isSymbolicLink()) {
         throw new Error(`Unsupported symlink in engine payload: ${relative}`);
       }
       if (entry.isDirectory()) {
         walk(file);
       } else if (entry.isFile()) {
-        files.push(file);
+        // Only the root manifest excludes itself from its file inventory.
+        if (!ignoredNames.has(relative)) files.push(file);
       } else {
         throw new Error(`Unsupported filesystem entry in engine payload: ${relative}`);
       }

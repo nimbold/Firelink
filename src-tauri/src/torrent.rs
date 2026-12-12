@@ -453,6 +453,13 @@ pub fn validate_info_hash(expected: Option<&str>, actual: &str) -> Result<(), St
     Ok(())
 }
 
+/// A queued transfer may outlive the on-disk metadata read during admission.
+pub(crate) fn parse_for_transfer(bytes: &[u8], expected: Option<&str>) -> Result<ParsedTorrent, String> {
+    let metadata = parse_torrent_bytes(bytes)?;
+    validate_info_hash(expected, &metadata.info_hash)?;
+    Ok(metadata)
+}
+
 pub fn parse_torrent_bytes(bytes: &[u8]) -> Result<ParsedTorrent, String> {
     if bytes.is_empty() || bytes.len() > MAX_TORRENT_BYTES {
         return Err(format!("torrent metadata must be between 1 byte and {MAX_TORRENT_BYTES} bytes"));

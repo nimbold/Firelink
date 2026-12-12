@@ -7,6 +7,8 @@ export type { DownloadCategory } from '../bindings/DownloadCategory';
 import { invokeCommand as invoke } from '../ipc';
 import mediaUrlPatterns from '../shared/media-url-patterns.json';
 
+export const isUsenetReference = (url?: string): boolean => url?.startsWith('firelink-nzb://') === true;
+
 const MEDIA_URL_PATTERNS = mediaUrlPatterns.map(pattern => new RegExp(pattern));
 
 let MEDIA_DOMAINS = [

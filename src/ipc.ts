@@ -88,8 +88,8 @@ type CommandMap = {
     };
     result: TorrentMetadata;
   };
-  rekey_torrent_metadata: {
-    args: { sourceId: string; targetId: string };
+  copy_torrent_metadata: {
+    args: { sourceId: string; targetId: string; expectedInfoHash?: string };
     result: string;
   };
   remove_torrent_metadata: {
@@ -114,7 +114,7 @@ type CommandMap = {
       id: string;
       deleteAssets: boolean;
       preserveResumable?: boolean;
-      resetUsenetJob?: boolean;
+      redownload?: boolean;
       expectedLifecycleGeneration?: string;
       assetRemovalPolicy?: DownloadAssetRemovalPolicy;
     };

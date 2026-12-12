@@ -8943,6 +8943,35 @@ fn stale_lifecycle_cleanup_is_noop(
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RemovalMode {
+    StopDispatch,
+    RestartTorrent,
+    RestartUsenet,
+    Remove,
+}
+
+fn removal_mode(
+    generation: Option<u64>,
+    delete_assets: bool,
+    restart: Option<&crate::ipc::DownloadItem>,
+    durable: bool,
+) -> Result<RemovalMode, String> {
+    // Dispatch rollback stops a native owner only. The row still needs its
+    // source, partial data and ownership for resume or subsequent removal.
+    match (generation, delete_assets, restart, durable) {
+        (Some(_), false, None, false) => Ok(RemovalMode::StopDispatch),
+        (None, _, None, _) => Ok(RemovalMode::Remove),
+        (None, true, Some(item), false) if usenet::is_nzb_reference(&item.url) => {
+            Ok(RemovalMode::RestartUsenet)
+        }
+        (None, true, Some(item), false) if item.is_torrent == Some(true) => {
+            Ok(RemovalMode::RestartTorrent)
+        }
+        _ => Err("Invalid download cleanup request".into()),
+    }
+}
+
 #[tauri::command]
 async fn remove_download(
     caller: tauri::WebviewWindow,
@@ -8953,7 +8982,7 @@ async fn remove_download(
     preserve_resumable: Option<bool>,
     asset_removal_policy: Option<crate::ipc::DownloadAssetRemovalPolicy>,
     expected_lifecycle_generation: Option<String>,
-    reset_usenet_job: Option<bool>,
+    redownload: Option<bool>,
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
     removal_jobs::ensure_not_removing(&app_handle, &id)?;
@@ -8961,7 +8990,7 @@ async fn remove_download(
         return Err("Firelink is preparing to exit".to_string());
     };
     remove_download_inner(app_handle, state, id, delete_assets, preserve_resumable,
-        asset_removal_policy, expected_lifecycle_generation, false, reset_usenet_job.unwrap_or(false)).await
+        asset_removal_policy, expected_lifecycle_generation, false, redownload.unwrap_or(false)).await
 }
 
 fn removal_status_has_completed_payload(status: &serde_json::Value) -> bool {
@@ -8978,7 +9007,7 @@ async fn remove_download_inner(
     asset_removal_policy: Option<crate::ipc::DownloadAssetRemovalPolicy>,
     expected_lifecycle_generation: Option<String>,
     durable_removal_job: bool,
-    reset_usenet_job: bool,
+    redownload: bool,
 ) -> Result<(), String> {
     log::info!("remove_download called for id: {}", id);
     let preserve_resumable = preserve_resumable.unwrap_or(false);
@@ -9000,10 +9029,38 @@ async fn remove_download_inner(
     if !durable_removal_job {
         removal_jobs::ensure_not_removing(&app_handle, &id)?;
     }
-    if reset_usenet_job {
-        usenet::validate_redownload(&app_handle, &id).await?;
+    let restart = redownload
+        .then(|| load_persisted_download_item(&app_handle.state::<crate::db::DbState>(), &id))
+        .transpose()?;
+    let mode = removal_mode(
+        expected_lifecycle_generation,
+        delete_assets,
+        restart.as_ref(),
+        durable_removal_job,
+    )?;
+    if let Some(item) = restart {
+        if mode == RemovalMode::RestartUsenet {
+            usenet::validate_redownload(&app_handle, &id).await?;
+        } else if let Some(path) = item.torrent_path.as_deref() {
+            let path = torrent::validate_managed_torrent_path(&app_handle, &id, path)?;
+            let bytes = torrent::read_bounded_torrent_bytes_sync(&path)
+                .map_err(|error| format!("could not read cached torrent metadata: {error}"))?;
+            validate_torrent_metadata_network_policy(&bytes)?;
+            let metadata = torrent::parse_for_transfer(&bytes, item.torrent_info_hash.as_deref())?;
+            torrent::validate_selected_indices_for_files(
+                item.torrent_file_indices.as_deref(),
+                &metadata.files,
+            )?;
+        } else {
+            validate_uncached_magnet(
+                &item.url,
+                item.torrent_info_hash.as_deref(),
+                item.torrent_file_indices.as_deref(),
+                item.torrent_remove_unselected_file.unwrap_or(false),
+            )?;
+        }
     }
-    let mut cleanup_control_guard: Option<queue::Aria2ControlGuard> = None;
+    let _cleanup_control_guard;
     // Classify the removal from the durable row only after taking the same
     // lifecycle guard that protects stopping the native owner. This prevents
     // a completed/unfinished decision from racing a terminal transition or a
@@ -9119,6 +9176,8 @@ async fn remove_download_inner(
         state.queue_manager.forget_torrent_telemetry(&id).await;
         state.queue_manager.forget_aria2_gid(&id).await;
         state.queue_manager.release_permit(&id).await;
+        // Do not open an admission gap between stopping the GID and cleanup.
+        _cleanup_control_guard = control_guard.take();
         log::info!("aria2 remove [{}]: gid {} stopped and forgotten", id, gid);
     } else {
         // There may be an addUri or retry handoff in flight with no mapped
@@ -9168,7 +9227,7 @@ async fn remove_download_inner(
                 .queue_manager
                 .release_registered_id_for_generation(&id, media_lifecycle_generation)
                 .await;
-            cleanup_control_guard = control_guard.take();
+            _cleanup_control_guard = control_guard.take();
         } else {
             // The initial addUri call intentionally runs outside the control
             // lock. Do not delete a guessed path until any late GID has been
@@ -9251,21 +9310,19 @@ async fn remove_download_inner(
             state.queue_manager.clear_aria2_retry_state(&id).await;
             state.queue_manager.forget_torrent_telemetry(&id).await;
             state.queue_manager.forget_aria2_gid(&id).await;
-            cleanup_control_guard = Some(reacquired_control_guard);
+            _cleanup_control_guard = Some(reacquired_control_guard);
         }
     }
 
-    // Keep lifecycle ownership fenced while the exact owned paths and the
-    // durable ownership record are inspected and cleaned. The no-GID branch
-    // already reacquired this guard after waiting for a late dispatch; the
-    // mapped-GID branch can reuse a fresh guard after the daemon stopped.
-    let _cleanup_control_guard = match cleanup_control_guard {
-        Some(guard) => guard,
-        None => {
-            drop(control_guard.take());
-            state.queue_manager.acquire_aria2_control(&id).await
-        }
-    };
+    if mode == RemovalMode::StopDispatch {
+        state.queue_manager
+            .release_registered_id_for_generation(&id, media_lifecycle_generation)
+            .await;
+        state.queue_manager
+            .clear_media_terminal_outcome(&id, media_lifecycle_generation)
+            .await;
+        return Ok(());
+    }
 
     if permanent_asset_removal && state.queue_manager
         .media_payload_completed(&id, media_lifecycle_generation).await
@@ -9452,15 +9509,17 @@ async fn remove_download_inner(
                 .await?;
             }
         }
-        if permanent_asset_removal || durable_removal_job {
-            remove_managed_torrent_permanently(&app_handle, &id).await?;
-        } else {
-            crate::torrent::remove_managed_torrent(&app_handle, &id).await;
-        }
-        if reset_usenet_job {
+        if mode == RemovalMode::Remove {
+            if permanent_asset_removal || durable_removal_job {
+                remove_managed_torrent_permanently(&app_handle, &id).await?;
+            } else {
+                crate::torrent::remove_managed_torrent(&app_handle, &id).await;
+            }
+            if !preserve_resumable {
+                usenet::remove_managed_job(&app_handle, &id).await?;
+            }
+        } else if mode == RemovalMode::RestartUsenet {
             usenet::reset_managed_job(&app_handle, &id).await?;
-        } else if !preserve_resumable {
-            usenet::remove_managed_job(&app_handle, &id).await?;
         }
         if !removal_jobs::has_job(&app_handle, &id)? {
             crate::download_ownership::remove(&app_handle, &id)?;
@@ -10184,6 +10243,7 @@ fn expected_unadmitted_torrent_assets_present<R: tauri::Runtime>(
         destination,
         &canonical_name,
         Some(torrent_path),
+        persisted.torrent_info_hash.as_deref(),
         persisted.torrent_file_indices.as_deref(),
         persisted.torrent_remove_unselected_file.unwrap_or(false),
     )?
@@ -12061,6 +12121,8 @@ async fn validate_torrent_enqueue(
             item.torrent_info_hash.as_deref(),
             &metadata.info_hash,
         )?;
+        // Bind legacy rows without a stored hash to the bytes admitted here.
+        item.torrent_info_hash = Some(metadata.info_hash.clone());
         let selected = crate::torrent::validate_selected_indices_for_files(
             item.torrent_file_indices.as_deref(),
             &metadata.files,
@@ -12083,20 +12145,34 @@ async fn validate_torrent_enqueue(
         return Ok(());
     }
 
-    let parsed = url::Url::parse(&item.url).map_err(|_| "invalid magnet URI".to_string())?;
+    validate_uncached_magnet(
+        &item.url,
+        item.torrent_info_hash.as_deref(),
+        item.torrent_file_indices.as_deref(),
+        item.torrent_remove_unselected_file.unwrap_or(false),
+    )
+}
+
+fn validate_uncached_magnet(
+    source: &str,
+    info_hash: Option<&str>,
+    indices: Option<&[u32]>,
+    remove_unselected: bool,
+) -> Result<(), String> {
+    let parsed = url::Url::parse(source).map_err(|_| "invalid magnet URI".to_string())?;
     if parsed.scheme() != "magnet" {
         return Err("torrent transfer has no magnet URI or cached metadata".to_string());
     }
-    if item.torrent_file_indices.is_some() {
+    if indices.is_some() {
         return Err("magnet file selection requires resolved torrent metadata".to_string());
     }
-    if item.torrent_remove_unselected_file.unwrap_or(false) {
+    if remove_unselected {
         return Err(
             "removing unselected Torrent files requires resolved torrent metadata".to_string(),
         );
     }
-    let metadata = crate::torrent::inspect_source(&item.url)?;
-    crate::torrent::validate_info_hash(item.torrent_info_hash.as_deref(), &metadata.info_hash)
+    let metadata = crate::torrent::inspect_source(source)?;
+    crate::torrent::validate_info_hash(info_hash, &metadata.info_hash)
 }
 
 struct ExpectedTorrentOutputPaths {
@@ -12164,6 +12240,7 @@ fn expected_torrent_output_paths<R: tauri::Runtime>(
     destination: &str,
     filename: &str,
     torrent_path: Option<&str>,
+    torrent_info_hash: Option<&str>,
     torrent_file_indices: Option<&[u32]>,
     torrent_remove_unselected_file: bool,
 ) -> Result<Option<ExpectedTorrentOutputPaths>, String> {
@@ -12173,7 +12250,7 @@ fn expected_torrent_output_paths<R: tauri::Runtime>(
     let torrent_path = crate::torrent::validate_managed_torrent_path(app_handle, id, torrent_path)?;
     let bytes = crate::torrent::read_bounded_torrent_bytes_sync(&torrent_path)
         .map_err(|error| format!("could not read cached torrent metadata: {error}"))?;
-    let metadata = crate::torrent::parse_torrent_bytes(&bytes)?;
+    let metadata = crate::torrent::parse_for_transfer(&bytes, torrent_info_hash)?;
     let selected = crate::torrent::validate_selected_indices_for_files(
         torrent_file_indices,
         &metadata.files,
@@ -12279,6 +12356,7 @@ fn register_download_ownership(
             &item.destination,
             &item.filename,
             item.torrent_path.as_deref(),
+            item.torrent_info_hash.as_deref(),
             item.torrent_file_indices.as_deref(),
             item.torrent_remove_unselected_file.unwrap_or(false),
         );
@@ -12316,6 +12394,7 @@ fn enqueue_output_paths(
             &item.destination,
             &item.filename,
             item.torrent_path.as_deref(),
+            item.torrent_info_hash.as_deref(),
             item.torrent_file_indices.as_deref(),
             item.torrent_remove_unselected_file.unwrap_or(false),
         )? {
@@ -13012,6 +13091,7 @@ fn register_torrent_output_ownership(
     destination: &str,
     filename: &str,
     torrent_path: Option<&str>,
+    torrent_info_hash: Option<&str>,
     torrent_file_indices: Option<&[u32]>,
     torrent_remove_unselected_file: bool,
 ) -> Result<(), String> {
@@ -13021,6 +13101,7 @@ fn register_torrent_output_ownership(
         destination,
         filename,
         torrent_path,
+        torrent_info_hash,
         torrent_file_indices,
         torrent_remove_unselected_file,
     )? else {
@@ -13405,11 +13486,12 @@ async fn inspect_torrent(
 }
 
 #[tauri::command]
-async fn rekey_torrent_metadata(
+async fn copy_torrent_metadata(
     caller: tauri::WebviewWindow,
     app_handle: tauri::AppHandle,
     source_id: String,
     target_id: String,
+    expected_info_hash: Option<String>,
 ) -> Result<String, AppError> {
     properties_window::ensure_main_window(&caller).map_err(AppError::Internal)?;
     let source = crate::torrent::managed_torrent_path(&app_handle, &source_id)
@@ -13425,12 +13507,13 @@ async fn rekey_torrent_metadata(
         .map_err(|error| {
             AppError::Internal(format!("could not read cached torrent metadata: {error}"))
         })?;
-    crate::torrent::parse_torrent_bytes(&bytes).map_err(AppError::Internal)?;
+    validate_torrent_metadata_network_policy(&bytes).map_err(AppError::Internal)?;
+    torrent::parse_for_transfer(&bytes, expected_info_hash.as_deref()).map_err(AppError::Internal)?;
     let target = crate::torrent::cache_torrent_bytes(&app_handle, &target_id, &bytes)
         .await
         .map_err(AppError::Internal)?;
     if let Err(error) = crate::torrent::cache_torrent_info_hash(&app_handle, &bytes).await {
-        log::warn!("could not cache canonical torrent metadata during rekey: {error}");
+        log::warn!("could not cache canonical torrent metadata during copy: {error}");
     }
     let target = crate::torrent::validate_managed_torrent_path(
         &app_handle,
@@ -13438,11 +13521,6 @@ async fn rekey_torrent_metadata(
         &target,
     )
     .map_err(AppError::Internal)?;
-    if source != target {
-        tokio::fs::remove_file(&source).await.map_err(|error| {
-            AppError::Internal(format!("could not remove temporary torrent metadata: {error}"))
-        })?;
-    }
     Ok(target.to_string_lossy().to_string())
 }
 
@@ -14413,6 +14491,7 @@ async fn set_torrent_file_selection(
             &destination,
             filename,
             item.torrent_path.as_deref(),
+            item.torrent_info_hash.as_deref(),
             selected.as_deref(),
             item.torrent_remove_unselected_file.unwrap_or(false),
         )?;
@@ -18914,6 +18993,34 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("the blocking operation must finish after cancellation is attempted");
         assert!(task.await.is_ok());
+    }
+
+    #[test]
+    fn rollback_and_restart_do_not_discard_managed_sources() {
+        use super::{removal_mode, RemovalMode::*};
+        let mut item: crate::ipc::DownloadItem = serde_json::from_value(serde_json::json!({
+            "id": "job", "fileName": "file", "category": "Other", "status": "paused",
+            "dateAdded": "", "url": "file.torrent", "isTorrent": true
+        })).unwrap();
+        assert_eq!(removal_mode(Some(7), false, None, false), Ok(StopDispatch));
+        assert!(removal_mode(Some(7), true, None, false).is_err());
+        assert_eq!(removal_mode(None, true, None, true), Ok(Remove));
+        assert_eq!(removal_mode(None, false, None, false), Ok(Remove));
+        assert_eq!(removal_mode(None, true, Some(&item), false), Ok(RestartTorrent));
+        assert!(removal_mode(None, true, Some(&item), true).is_err());
+        item.is_torrent = None;
+        assert!(removal_mode(None, true, Some(&item), false).is_err());
+        item.url = "firelink-nzb://job".into();
+        assert_eq!(removal_mode(None, true, Some(&item), false), Ok(RestartUsenet));
+    }
+
+    #[test]
+    fn missing_or_mismatched_metadata_blocks_destructive_restart() {
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+        assert!(super::validate_uncached_magnet("file.torrent", None, None, false).is_err());
+        assert!(super::validate_uncached_magnet(magnet, Some(&"a".repeat(40)), None, false).is_err());
+        assert!(super::validate_uncached_magnet(magnet, None, Some(&[1]), false).is_err());
+        assert!(super::validate_uncached_magnet(magnet, None, None, false).is_ok());
     }
 
     #[test]
@@ -27636,7 +27743,7 @@ pub fn run() {
         resume_download,
         fetch_metadata,
         inspect_torrent,
-        rekey_torrent_metadata,
+        copy_torrent_metadata,
         remove_torrent_metadata,
         fetch_media_metadata,
         fetch_media_playlist_metadata,
@@ -27808,7 +27915,7 @@ pub fn run() {
                 | "resume_download"
                 | "fetch_metadata"
                 | "inspect_torrent"
-                | "rekey_torrent_metadata"
+                | "copy_torrent_metadata"
                 | "remove_torrent_metadata"
                 | "fetch_media_metadata"
                 | "fetch_media_playlist_metadata"

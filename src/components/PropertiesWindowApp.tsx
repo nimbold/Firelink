@@ -70,6 +70,7 @@ import {
   TORRENT_ENCRYPTION_POLICY_FORCE_ENCRYPTION,
   TORRENT_ENCRYPTION_POLICY_REQUIRE_CRYPTO,
   isAllocationPhaseVisible,
+  isUsenetReference,
   type TorrentEncryptionPolicy,
   type TorrentFileAllocation,
 } from '../utils/downloads';
@@ -319,7 +320,8 @@ export const PropertiesWindowApp = () => {
   const isTorrent = snapshot?.isTorrent === true;
   const diagnosticLifecycleKey = snapshot ? propertiesDiagnosticLifecycleKey(snapshot) : '';
   const isSftp = Boolean(snapshot?.url.trim().toLowerCase().startsWith('sftp:'));
-  const tabs = useMemo(() => getPropertiesTabs(isTorrent), [isTorrent]);
+  const isUsenet = isUsenetReference(snapshot?.url);
+  const tabs = useMemo(() => getPropertiesTabs(isTorrent, isUsenet), [isTorrent, isUsenet]);
   const peerDiagnosticState = getPropertiesPeerDiagnosticState(peers, diagnosticsLoading, peerDiagnosticPhase);
   const availabilityDiagnosticState = getPropertiesAvailabilityDiagnosticState(availability, diagnosticsLoading, availabilityDiagnosticPhase);
   const urlCanExpand = Boolean(snapshot && (shouldOfferPropertiesUrlExpansion(snapshot.url) || urlHasOverflow));
@@ -1007,7 +1009,7 @@ export const PropertiesWindowApp = () => {
       const nextDestination = destination.trim() ? destination : undefined;
       const currentDestination = snapshot.destination?.trim() ? snapshot.destination : undefined;
       if (nextDestination !== currentDestination) patch.destination = encodePropertiesPatchValue(nextDestination);
-      if (!isTorrent && connections.trim() && Number(connections) !== snapshot.connections) {
+      if (!isTorrent && !isUsenet && connections.trim() && Number(connections) !== snapshot.connections) {
         patch.connections = Number(connections);
       }
     } else if (activeTab === 'files' && isTorrent) {

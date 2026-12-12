@@ -2,9 +2,11 @@ import { useCallback, useState, useEffect, useMemo, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
   useDownloadStore,
+  currentDownloadLifecycleGeneration,
   getSiteLogin,
   getProxyArgs,
   type AddDownloadAction,
+  type DownloadDraft,
   type PendingAddRequestContext
 } from '../store/useDownloadStore';
 import { beginDownloadWork } from '../store/downloadWorkBarrier';
@@ -18,7 +20,7 @@ import { writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-ma
 import { invokeCommand as invoke } from '../ipc';
 import { DuplicateResolutionModal, DuplicateConflict } from './DuplicateResolutionModal';
 import { AddDownloadPreviewRow } from './AddDownloadPreviewRow';
-import { canonicalizeDownloadFileName, categoryForFileName, downloadFileNameWithSuffix, downloadFileNamesMatch, downloadMediaKindsMatch, headerNameHasCredentialMaterial, isDirectMediaManifestUrl, isHttpMediaRouteUrl, isMediaUrl, isValidTorrentExcludeTrackerList, isValidTorrentTrackerList, MAX_TORRENT_STOP_TIMEOUT, MAX_TORRENT_TRACKER_INTERVAL, MAX_TORRENT_TRACKER_TIMEOUT, normalizeSpeedLimitForBackend, normalizeTorrentWebSeedDrafts, normalizeTorrentTrackerInterval, normalizeTorrentTrackerTimeout, serializeTorrentPreviewPriority, TORRENT_ENCRYPTION_POLICY_DISABLED, TORRENT_ENCRYPTION_POLICY_FORCE_ENCRYPTION, TORRENT_ENCRYPTION_POLICY_REQUIRE_CRYPTO, type MediaMode, type TorrentEncryptionPolicy, type TorrentFileAllocation } from '../utils/downloads';
+import { isUsenetReference, canonicalizeDownloadFileName, categoryForFileName, downloadFileNameWithSuffix, downloadFileNamesMatch, downloadMediaKindsMatch, headerNameHasCredentialMaterial, isDirectMediaManifestUrl, isHttpMediaRouteUrl, isMediaUrl, isValidTorrentExcludeTrackerList, isValidTorrentTrackerList, MAX_TORRENT_STOP_TIMEOUT, MAX_TORRENT_TRACKER_INTERVAL, MAX_TORRENT_TRACKER_TIMEOUT, normalizeSpeedLimitForBackend, normalizeTorrentWebSeedDrafts, normalizeTorrentTrackerInterval, normalizeTorrentTrackerTimeout, serializeTorrentPreviewPriority, TORRENT_ENCRYPTION_POLICY_DISABLED, TORRENT_ENCRYPTION_POLICY_FORCE_ENCRYPTION, TORRENT_ENCRYPTION_POLICY_REQUIRE_CRYPTO, type MediaMode, type TorrentEncryptionPolicy, type TorrentFileAllocation } from '../utils/downloads';
 import { fetchMediaMetadataDeduped, fetchMediaPlaylistMetadataDeduped } from '../utils/mediaMetadata';
 import {
   expandTilde,
@@ -199,7 +201,6 @@ export const AddDownloadsModal = () => {
     }))
   );
   const [usenetEnabled, setUsenetEnabled] = useState(false);
-  const [importingNzb, setImportingNzb] = useState(false);
 
   useEffect(() => {
     if (!isAddModalOpen) {
@@ -372,17 +373,38 @@ export const AddDownloadsModal = () => {
   const freeSpaceRequestRef = useRef(0);
 
   const startNzbFile = async () => {
-    if (importingNzb) return;
-    setImportingNzb(true);
+    if (isSubmittingRef.current) return;
+    const name = sanitizeBatchFolderName(groupName);
+    if (groupChoice === 'new' && !name) {
+      addToast({ message: t($ => $.addDownloads.invalidDownloadGroupName), variant: 'error' });
+      return;
+    }
+    isSubmittingRef.current = true;
+    setIsSubmitting(true);
+    setPendingAddModalBusy(true);
+    const request = ++folderPickerRequestRef.current;
+    let release: ReturnType<typeof beginDownloadWork> = null;
     try {
       const path = await open({ multiple: false, filters: [{ name: 'NZB', extensions: ['nzb'] }] });
-      if (typeof path !== 'string') return;
+      if (typeof path !== 'string' || request !== folderPickerRequestRef.current) return;
+      release = beginDownloadWork();
+      if (!release) return;
+      const store = useDownloadStore.getState();
+      let group: DownloadGroup | undefined;
+      if (groupChoice === 'new') {
+        group = await store.createGroup(name, await resolveSubfolderDestination(saveLocation, name));
+        setGroupChoice(`group:${group.id}`);
+      } else if (groupChoice) {
+        if (!selectedGroup) throw new Error(t($ => $.addDownloads.groupDestinationFailed));
+        group = await store.resolveGroupForAdd(selectedGroup.id, selectedGroup.destination);
+      }
+      if (request !== folderPickerRequestRef.current) return;
       const imported = await invoke('import_nzb', { path });
       const accepted = await addDownload({
         ...imported,
         category: categoryForFileName(imported.fileName),
-        destination: selectedGroup?.destination ?? (saveLocation.trim() || undefined),
-        groupId: selectedGroup?.id,
+        destination: group?.destination ?? (saveLocation.trim() || undefined),
+        groupId: group?.id,
         dateAdded: new Date().toISOString(),
         resumable: true,
       }, { type: 'start-now' });
@@ -392,7 +414,12 @@ export const AddDownloadsModal = () => {
     } catch (error) {
       addToast({ message: error instanceof Error ? error.message : String(error), variant: 'error' });
     } finally {
-      setImportingNzb(false);
+      release?.();
+      if (request === folderPickerRequestRef.current) {
+        isSubmittingRef.current = false;
+        setIsSubmitting(false);
+        flushQueuedExtensionHandoffs();
+      }
     }
   };
 
@@ -1639,6 +1666,7 @@ export const AddDownloadsModal = () => {
           resolution: 'rename',
           replaceAllowed: !isTransferLocked(urlMatch.status),
           existingDownloadId: urlMatch.id,
+          existingGeneration: currentDownloadLifecycleGeneration(urlMatch.id),
           existingDownloadUrl: urlMatch.url,
           existingDownloadFileName: urlMatch.fileName,
           existingDownloadDestination: urlMatchDestination,
@@ -1694,6 +1722,7 @@ export const AddDownloadsModal = () => {
 
         if (filenameMatch) {
           const canReplace = !reservedFilenameMatchIds.has(filenameMatch.id)
+            && !isUsenetReference(filenameMatch.url)
             && !isTransferLocked(filenameMatch.status);
           newConflicts.push({
             id: item.id,
@@ -1702,6 +1731,7 @@ export const AddDownloadsModal = () => {
             resolution: canReplace ? 'replace' : 'rename',
             replaceAllowed: canReplace,
             existingDownloadId: filenameMatch.id,
+            existingGeneration: currentDownloadLifecycleGeneration(filenameMatch.id),
             existingDownloadUrl: filenameMatch.url,
             existingDownloadFileName: filenameMatch.fileName,
             existingDownloadDestination: filenameMatchCandidate.destination,
@@ -1749,11 +1779,12 @@ export const AddDownloadsModal = () => {
 
         const fileExistsOnDisk = diskTargetKind !== null && diskTargetKind !== 'missing';
         const hasFirelinkOwnedTarget = Boolean(diskTargetOwner);
-        const diskReplaceAllowed = diskTargetKind === 'regularFile'
+        const diskReplaceAllowed = !item.isTorrent && diskTargetKind === 'regularFile'
           && !diskTargetOwner
           && Boolean(diskTargetFingerprint);
         const canReplaceExistingDownload = existingDownload
-          ? !isTransferLocked(existingDownload.status)
+          ? !isUsenetReference(existingDownload.url)
+            && !isTransferLocked(existingDownload.status)
             && (!diskTargetOwner || diskTargetOwner === existingDownload.id)
           : false;
         if (existingDownload || fileExistsOnDisk || hasFirelinkOwnedTarget) {
@@ -1773,6 +1804,7 @@ export const AddDownloadsModal = () => {
               : {}),
             ...(existingDownload ? {
               existingDownloadId: existingDownload.id,
+              existingGeneration: currentDownloadLifecycleGeneration(existingDownload.id),
               existingDownloadUrl: existingDownload.url,
               existingDownloadFileName: existingDownload.fileName,
               existingDownloadDestination,
@@ -1844,7 +1876,7 @@ export const AddDownloadsModal = () => {
       );
       const platform = await getPlatformInfo().catch(() => ({ os: 'unknown' }));
       let updatedCount = 0;
-      const replacedGroupIds = new Map<number, string>();
+      const replacements = new Map<number, { item: DownloadItem; generation: string }>();
       if (submissionGroup?.id) {
         await useDownloadStore.getState().resolveGroupForAdd(submissionGroup.id, submissionGroup.destination);
       }
@@ -1980,7 +2012,7 @@ export const AddDownloadsModal = () => {
         let existingItem: DownloadItem | undefined;
         if (conflict?.existingDownloadId) {
           existingItem = store.downloads.find(download => download.id === conflict.existingDownloadId);
-          if (!existingItem) {
+          if (!existingItem || conflict.existingGeneration !== currentDownloadLifecycleGeneration(existingItem.id)) {
             throw new Error(t($ => $.addDownloads.cannotReplace, { file: finalFile }));
           }
 
@@ -2078,8 +2110,8 @@ export const AddDownloadsModal = () => {
           // differs from a normal file transfer. Unfinished ordinary rows
           // use the in-place path to preserve their resumable assets and
           // progress.
-          if (existingItem.groupId) replacedGroupIds.set(idx, existingItem.groupId);
-          await store.removeDownload(existingItem.id, true, false);
+          if (!conflict.existingGeneration) throw new Error(t($ => $.addDownloads.cannotReplace, { file: finalFile }));
+          replacements.set(idx, { item: existingItem, generation: conflict.existingGeneration });
          } else {
            const contextUrl = requestContextUrlForRow(item);
            const replaced = await store.replaceDownload(existingItem.id, {
@@ -2120,11 +2152,12 @@ export const AddDownloadsModal = () => {
           let torrentPath = item.torrentPath;
           if (item.isTorrent) {
             if (item.torrentPath) {
-              torrentPath = await invoke('rekey_torrent_metadata', {
+              torrentPath = await invoke('copy_torrent_metadata', {
                 sourceId: item.torrentCacheId || item.id,
-                targetId: id
+                targetId: id,
+                expectedInfoHash: item.torrentInfoHash
               });
-              cachedTorrentDraftIdsRef.current.delete(item.torrentCacheId || item.id);
+              // The preview owns its copy until dismissal, including after a failed submission.
             } else if (!isMagnetUrl(item.sourceUrl)) {
               // Keep a safe fallback for rows restored from an older draft
               // shape that did not retain the preview cache identity.
@@ -2148,9 +2181,10 @@ export const AddDownloadsModal = () => {
           let formatSelector = mediaFormatSelectorForRow(item);
         const category = categoryForFileName(finalFile, item.isTorrent === true);
         const itemOverride = destinationOverrides[item.id] ?? destinationOverrides[itemIndex];
-        const added = await addDownload({
+        const replacement = replacements.get(itemIndex);
+        const draft: DownloadDraft = {
           id,
-          groupId: await ensureGroupId() ?? replacedGroupIds.get(itemIndex),
+          groupId: await ensureGroupId() ?? replacement?.item.groupId,
           url: item.downloadUrl,
           fileName: finalFile,
           category,
@@ -2222,14 +2256,24 @@ export const AddDownloadsModal = () => {
           size: item.size || (item.sizeBytes ? formatBytes(item.sizeBytes) : undefined),
           sizeBytes: item.sizeBytes,
           replaceExistingFingerprint: item.replaceExistingFingerprint
-        }, action);
+        };
+        if (replacement) {
+          // Finish fallible draft preparation before retiring the existing row.
+          const store = useDownloadStore.getState();
+          if (action.type === 'add-to-queue' && !store.queues.some(queue => queue.id === action.queueId)) {
+            throw new Error(t($ => $.addDownloads.cannotReplace, { file: finalFile }));
+          }
+          await store.removeDownload(replacement.item.id, true, false, undefined, replacement);
+        }
+        const added = await addDownload(draft, action);
         if (!added) {
           const rejected = useDownloadStore.getState().downloads.find(download => download.id === id);
           throw new Error(rejected?.lastError || t($ => $.addDownloads.backendRejectedStart));
         }
         addedCount += 1;
         } catch (e) {
-          if (item.isTorrent && allocatedId) {
+          if (item.isTorrent && allocatedId &&
+              !useDownloadStore.getState().downloads.some(row => row.id === allocatedId)) {
             await invoke('remove_torrent_metadata', { id: allocatedId }).catch(error => {
               console.warn('Failed to remove cached torrent metadata after add failure:', error);
             });
@@ -2705,7 +2749,7 @@ export const AddDownloadsModal = () => {
                     {t($ => $.addDownloads.pasteHint)}
                   </p>
                   {usenetEnabled && (
-                    <button type="button" disabled={importingNzb}
+                    <button type="button" disabled={isSubmitting}
                       onClick={() => void startNzbFile()}
                       className="add-download-link-button flex items-center gap-1.5 text-[11px] font-medium"
                     >

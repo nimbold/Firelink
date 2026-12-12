@@ -86,6 +86,9 @@ export function readAndValidatePayloadManifest(root, targetSources, target) {
     throw new Error(`Engine payload manifest is missing for ${target}.`);
   }
 
+  if (!fs.lstatSync(manifestPath).isFile()) {
+    throw new Error(`Engine payload manifest must be a regular file for ${target}.`);
+  }
   let manifest;
   try {
     manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));

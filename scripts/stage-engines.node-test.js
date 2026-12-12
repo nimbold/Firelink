@@ -48,6 +48,18 @@ test('staging rejects a source replaced during copying and preserves the publish
   assert.equal(first.status, 0, first.stderr);
   assert.equal(fs.readFileSync(path.join(output, target, notice), 'utf8'), 'libxml2 license');
 
+  // Even a self-consistent manifest must include the private XML build's notice.
+  const manifestPath = path.join(source, 'payload-manifest.json');
+  const original = fs.readFileSync(manifestPath);
+  const incomplete = JSON.parse(original);
+  delete incomplete.files[notice];
+  fs.unlinkSync(path.join(source, notice));
+  fs.writeFileSync(manifestPath, JSON.stringify(incomplete));
+  assert.match(runStage([]).stderr, /Missing required libxml2-COPYRIGHT/);
+  assert.equal(fs.readFileSync(path.join(output, target, notice), 'utf8'), 'libxml2 license');
+  fs.writeFileSync(manifestPath, original);
+  fs.writeFileSync(path.join(source, notice), 'libxml2 license');
+
   const sourceFfmpeg = path.join(source, `ffmpeg-${target}`);
   const switchSource = `
     import fs from 'node:fs';
@@ -61,4 +73,23 @@ test('staging rejects a source replaced during copying and preserves the publish
   assert.equal(second.status, 1, second.stderr);
   assert.match(second.stderr, /manifest checksum mismatch: ffmpeg-/);
   assert.equal(fs.readFileSync(path.join(output, target, `ffmpeg-${target}`), 'utf8'), 'ffmpeg');
+});
+
+test('an explicit incomplete source cannot fall back to host binaries', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'firelink-source-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, 'missing-source');
+  const script = fileURLToPath(new URL('./stage-engines.js', import.meta.url));
+  const result = spawnSync(process.execPath, [script, '--target', 'aarch64-apple-darwin'], {
+    env: {
+      ...process.env,
+      FIRELINK_ENGINE_SOURCE_DIR: source,
+      FIRELINK_ENGINE_OUTPUT_ROOT: path.join(root, 'out'),
+    },
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(result.status, 1);
+  assert.ok(result.stderr.includes(source), result.stderr);
+  assert.equal(fs.existsSync(path.join(root, 'out')), false);
 });

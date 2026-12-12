@@ -2921,6 +2921,18 @@ describe('useDownloadStore', () => {
     expect(ipc.invokeCommand).not.toHaveBeenCalledWith('enqueue_download', expect.anything());
   });
 
+  it('checks queue membership again after asynchronous destination resolution', async () => {
+    const main = { id: MAIN_QUEUE_ID, name: 'Main Queue', isMain: true };
+    useDownloadStore.setState({ queues: [main, { id: 'removed', name: 'Temporary', isMain: false }] });
+    const admission = useDownloadStore.getState().addDownload({
+      id: 'late-draft', url: 'https://example.com/item', fileName: 'item',
+      category: 'Other', dateAdded: '',
+    }, { type: 'add-to-queue', queueId: 'removed' });
+    useDownloadStore.setState({ queues: [main] });
+    await expect(admission).rejects.toThrow('Queue no longer exists.');
+    expect(useDownloadStore.getState().downloads).toEqual([]);
+  });
+
   it('rejects Add-to-Queue admission when the selected queue was deleted', async () => {
     useDownloadStore.setState({
       queues: [{ id: MAIN_QUEUE_ID, name: 'Main Queue', isMain: true }]
@@ -4689,6 +4701,45 @@ describe('useDownloadStore', () => {
       (args as { id: string; generation: string }).id === id &&
       (args as { id: string; generation: string }).generation === '0'
     )).toHaveLength(2);
+  });
+
+  it('does not delete a replacement target changed while native cancellation was pending', async () => {
+    const item = {
+      id: 'old', url: 'torrent:old', fileName: 'old', destination: '/tmp',
+      status: 'paused', category: 'Torrents', dateAdded: '', isTorrent: true,
+    } as const;
+    useDownloadStore.setState({ downloads: [item] });
+    const generation = currentDownloadLifecycleGeneration(item.id);
+    vi.mocked(ipc.invokeCommand).mockImplementation(async (cmd: string) => {
+      if (cmd === 'cancel_enqueue_generation') {
+        useDownloadStore.getState().updateDownload(item.id, { status: 'downloading' });
+      }
+      return undefined;
+    });
+    await expect(useDownloadStore.getState().removeDownload(
+      item.id, true, false, undefined, { item, generation }
+    )).rejects.toThrow();
+    expect(ipc.invokeCommand).not.toHaveBeenCalledWith('remove_download', expect.anything());
+    expect(useDownloadStore.getState().downloads[0].status).toBe('downloading');
+  });
+
+  it('retains the managed torrent source across a destructive restart', async () => {
+    const torrentPath = '/managed/sample.torrent';
+    useDownloadStore.setState({
+      downloads: [{
+        id: 'sample', url: 'torrent:sample', fileName: 'sample', destination: '/tmp',
+        status: 'completed', category: 'Torrents', dateAdded: '', isTorrent: true, torrentPath,
+      }]
+    });
+    vi.mocked(ipc.invokeCommand).mockImplementation(async (cmd: string) =>
+      cmd === 'get_pending_order' ? [] : undefined);
+    await useDownloadStore.getState().redownload('sample');
+    expect(ipc.invokeCommand).toHaveBeenCalledWith('remove_download', {
+      id: 'sample', deleteAssets: true, redownload: true,
+    });
+    expect(ipc.invokeCommand).toHaveBeenCalledWith('enqueue_download', expect.objectContaining({
+      item: expect.objectContaining({ is_torrent: true, torrent_path: torrentPath }),
+    }));
   });
 
   it('redownloads fallback media without requiring a format selector', async () => {

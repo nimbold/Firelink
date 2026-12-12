@@ -17,7 +17,7 @@ import type { Queue } from '../bindings/Queue';
 import { useSettingsStore } from './useSettingsStore';
 import { useDownloadProgressStore } from './downloadProgressStore';
 import { beginDownloadWork, waitForPendingDownloadWork } from './downloadWorkBarrier';
-import { canonicalizeDownloadFileName, categoryForDownload, categoryForFileName, hasCredentialBearingHeaders, headerNameHasCredentialMaterial, headersWithoutCredentialMaterial, isActiveDownloadStatus, isDirectMediaManifestUrl, isMediaUrl, isTransferActiveStatus, isValidTorrentExcludeTrackerList, isValidTorrentTrackerList, MAX_TORRENT_STOP_TIMEOUT, normalizeSpeedLimitForBackend, normalizeTorrentEncryptionPolicy, normalizeTorrentFileAllocation, normalizeTorrentPrioritizePiece, normalizeTorrentTrackerInterval, normalizeTorrentTrackerTimeout, redactDownloadForPersistence, resolveDownloadConnections } from '../utils/downloads';
+import { isUsenetReference, canonicalizeDownloadFileName, categoryForDownload, categoryForFileName, hasCredentialBearingHeaders, headerNameHasCredentialMaterial, headersWithoutCredentialMaterial, isActiveDownloadStatus, isDirectMediaManifestUrl, isMediaUrl, isTransferActiveStatus, isValidTorrentExcludeTrackerList, isValidTorrentTrackerList, MAX_TORRENT_STOP_TIMEOUT, normalizeSpeedLimitForBackend, normalizeTorrentEncryptionPolicy, normalizeTorrentFileAllocation, normalizeTorrentPrioritizePiece, normalizeTorrentTrackerInterval, normalizeTorrentTrackerTimeout, redactDownloadForPersistence, resolveDownloadConnections } from '../utils/downloads';
 import type { MediaMode } from '../utils/downloads';
 import {
   resolveCategoryDestination
@@ -1399,7 +1399,8 @@ interface DownloadState {
     id: string,
     deleteFile?: boolean,
     preserveResumable?: boolean,
-    assetRemovalPolicy?: DownloadAssetRemovalPolicy
+    assetRemovalPolicy?: DownloadAssetRemovalPolicy,
+    replacement?: { item: DownloadItem; generation: string }
   ) => Promise<void>;
   pauseDownload: (id: string) => Promise<void>;
   redownload: (id: string) => Promise<void>;
@@ -2637,11 +2638,6 @@ export const useDownloadStore = create<DownloadState>()(
   },
   setSelectedPropertiesDownloadId: (id) => set({ selectedPropertiesDownloadId: id }),
   addDownload: async (item, action) => {
-    if (action.type === 'add-to-queue' && !get().queues.some(queue => queue.id === action.queueId)) {
-      // The Add window can outlive a queue deletion in another view. Never
-      // persist an orphaned staged row under a queue ID that no longer exists.
-      throw new Error('Queue no longer exists.');
-    }
     const settings = useSettingsStore.getState();
     const normalizedItem = {
       ...item,
@@ -2658,6 +2654,11 @@ export const useDownloadStore = create<DownloadState>()(
       category: categoryForFileName(item.fileName, item.isTorrent === true)
     };
     const destPath = await effectiveDestinationForItem(normalizedItem, settings);
+    if (action.type === 'add-to-queue' && !get().queues.some(queue => queue.id === action.queueId)) {
+      // The Add window can outlive a queue deletion in another view. Never
+      // persist an orphaned staged row under a queue ID that no longer exists.
+      throw new Error('Queue no longer exists.');
+    }
     const queueId = action.type === 'add-to-queue' ? action.queueId : MAIN_QUEUE_ID;
     const queueItems = get().downloads.filter(download =>
       (download.queueId || MAIN_QUEUE_ID) === queueId
@@ -2845,16 +2846,30 @@ export const useDownloadStore = create<DownloadState>()(
       syncSystemIntegrations();
     }
   },
-  removeDownload: (id, deleteFile = false, preserveResumable = false, assetRemovalPolicy) => runDownloadLifecycleOperation(
+  removeDownload: (id, deleteFile = false, preserveResumable = false, assetRemovalPolicy, replacement) => runDownloadLifecycleOperation(
     id,
-    `remove:${deleteFile}:${preserveResumable}:${assetRemovalPolicy ?? 'default'}`,
+    replacement ? 'remove-for-replacement' : `remove:${deleteFile}:${preserveResumable}:${assetRemovalPolicy ?? 'default'}`,
     async () => {
     await waitForPendingStartupResume();
+    const assertReplacementCurrent = (generation: string) => {
+      if (!replacement) return;
+      const expected = replacement.item;
+      const row = get().downloads.find(candidate => candidate.id === id);
+      if (!row || row.id !== expected.id || generation !== currentDownloadLifecycleGeneration(id)
+        || row.url !== expected.url || row.status !== expected.status
+        || row.destination !== expected.destination || row.fileName !== expected.fileName
+        || row.dateAdded !== expected.dateAdded || row.groupId !== expected.groupId
+        || row.torrentInfoHash !== expected.torrentInfoHash || row.isMedia !== expected.isMedia) {
+        throw new Error(i18n.t($ => $.addDownloads.cannotReplace, { file: expected.fileName }));
+      }
+    };
+    if (replacement) assertReplacementCurrent(replacement.generation);
     clearDownloadControlIntent(id);
-    const { pendingDispatch } = await invalidateDispatch(id);
+    const { generation, pendingDispatch } = await invalidateDispatch(id);
     if (pendingDispatch) {
       await pendingDispatch;
     }
+    assertReplacementCurrent(generation.toString());
     // The native command classifies PermanentIfUnfinished from the durable
     // row. Flush the current UI snapshot only after invalidating and joining
     // any pending dispatch, so a status transition from that dispatch cannot
@@ -2887,6 +2902,7 @@ export const useDownloadStore = create<DownloadState>()(
     }
 
     if (item) {
+      assertReplacementCurrent(generation.toString());
       await invoke('remove_download', {
         id,
         deleteAssets: deleteFile,
@@ -2928,7 +2944,7 @@ export const useDownloadStore = create<DownloadState>()(
     info(`Download ${id} removed`);
     syncSystemIntegrations();
     },
-    true,
+    !replacement,
     preemptDispatch
   ),
   pauseDownload: (id) => runDownloadLifecycleOperation(id, 'pause', async () => {
@@ -3003,7 +3019,7 @@ export const useDownloadStore = create<DownloadState>()(
       await invoke('remove_download', {
         id,
         deleteAssets: true,
-        ...(url.startsWith('firelink-nzb://') ? { resetUsenetJob: true } : {}),
+        ...(targetItem.isTorrent || isUsenetReference(url) ? { redownload: true } : {}),
       });
       get().unregisterBackendIds([id]);
     } catch (e) {

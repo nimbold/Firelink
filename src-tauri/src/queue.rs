@@ -1217,6 +1217,7 @@ pub struct SpawnPayload {
     pub is_media: bool,
     pub is_torrent: bool,
     pub torrent_path: Option<String>,
+    pub torrent_info_hash: Option<String>,
     pub torrent_file_indices: Option<Vec<u32>>,
     pub torrent_seed_time: Option<f64>,
     pub torrent_seed_ratio: Option<f64>,
@@ -3253,7 +3254,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
         let bytes = crate::torrent::read_bounded_torrent_bytes(&path)
             .await
             .map_err(|error| format!("could not read cached Torrent metadata: {error}"))?;
-        crate::torrent::parse_torrent_bytes(&bytes)
+        crate::torrent::parse_for_transfer(&bytes, payload.torrent_info_hash.as_deref())
     }
 
     async fn torrent_files_for_payload(
@@ -4110,7 +4111,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
         let bytes = crate::torrent::read_bounded_torrent_bytes(&torrent_path)
             .await
             .map_err(|_| "live Torrent file progress is unavailable".to_string())?;
-        let metadata = crate::torrent::parse_torrent_bytes(&bytes)?;
+        let metadata = crate::torrent::parse_for_transfer(&bytes, payload.torrent_info_hash.as_deref())?;
         let gid = self
             .aria2_gid_for_download(id)
             .ok_or_else(|| "live Torrent file progress is unavailable".to_string())?;
@@ -10813,11 +10814,14 @@ impl SidecarSpawner for ProductionSpawner {
                     .map_err(|error| format!("could not read cached torrent metadata: {error}"))?;
                 let (sanitized_bytes, embedded_web_seeds) =
                     crate::torrent::sanitize_torrent_bytes_for_aria2(&bytes)?;
+                let metadata = crate::torrent::parse_for_transfer(
+                    &sanitized_bytes,
+                    payload.torrent_info_hash.as_deref(),
+                )?;
                 let embedded_web_seeds =
                     crate::filter_torrent_web_seed_destinations(&embedded_web_seeds).await?;
                 let torrent_details = crate::torrent::torrent_details_from_bytes(&sanitized_bytes)?;
                 validate_torrent_tracker_destinations(&torrent_details.trackers)?;
-                let metadata = crate::torrent::parse_torrent_bytes(&sanitized_bytes)?;
                 options.insert(
                     "index-out".to_string(),
                     serde_json::json!(crate::torrent::aria2_index_outputs(&metadata, &payload.filename)),
@@ -11575,6 +11579,7 @@ impl EnqueueItem {
                 is_media: media,
                 is_torrent: item.is_torrent.unwrap_or(false),
                 torrent_path: item.torrent_path,
+                torrent_info_hash: item.torrent_info_hash,
                 torrent_file_indices: item.torrent_file_indices,
                 torrent_seed_time: item.torrent_seed_remaining.or(item.torrent_seed_time),
                 torrent_seed_ratio: item.torrent_seed_ratio,
@@ -13605,6 +13610,21 @@ mod tests {
             checked_options.get("bt-hash-check-seed"),
             Some(&serde_json::json!("true"))
         );
+    }
+
+    #[test]
+    fn queued_torrent_rejects_different_metadata_at_dispatch() {
+        let original = b"d4:infod6:lengthi5e4:name4:testee";
+        let changed = b"d4:infod6:lengthi6e4:name4:testee";
+        let hash = crate::torrent::parse_torrent_bytes(original).unwrap().info_hash;
+        let task = EnqueueItem {
+            is_torrent: Some(true),
+            torrent_info_hash: Some(hash),
+            ..Default::default()
+        }.into_task();
+        let expected = task.payload.torrent_info_hash.as_deref();
+        assert!(crate::torrent::parse_for_transfer(original, expected).is_ok());
+        assert!(crate::torrent::parse_for_transfer(changed, expected).is_err());
     }
 
     #[test]

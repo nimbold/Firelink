@@ -12,14 +12,15 @@ test('collectRegularFiles returns regular files and honors ignored names', () =>
     fs.writeFileSync(path.join(root, 'engine'), 'binary');
     fs.writeFileSync(path.join(root, 'nested', 'runtime.dat'), 'runtime');
     fs.writeFileSync(path.join(root, 'payload-manifest.json'), '{}');
+    fs.writeFileSync(path.join(root, 'nested', 'payload-manifest.json'), 'runtime metadata');
 
     const files = collectRegularFiles(root, {
       ignoredNames: ['payload-manifest.json'],
     }).map(file => path.relative(root, file).split(path.sep).join('/'));
 
-    assert.deepEqual(files, ['engine', 'nested/runtime.dat']);
+    assert.deepEqual(files, ['engine', 'nested/payload-manifest.json', 'nested/runtime.dat']);
     const digest = treeDigest(path.join(root, 'nested'));
-    assert.equal(digest.files, 1);
+    assert.equal(digest.files, 2);
     assert.match(digest.sha256, /^[a-f0-9]{64}$/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -33,7 +34,7 @@ test('collectRegularFiles rejects symlinks in engine payloads', { skip: process.
     fs.symlinkSync('target', path.join(root, 'link'));
 
     assert.throws(
-      () => collectRegularFiles(root),
+      () => collectRegularFiles(root, { ignoredNames: ['link'] }),
       /Unsupported symlink in engine payload: link/
     );
   } finally {
