@@ -25,17 +25,7 @@
 
 Firelink handles direct files, BitTorrent, media, and playlists. Organize transfers in queues or send them from your browser.
 
-The app bundles its core download and media engines. Usenet is optional and off by default.
-
-In **Settings → Network → Set up Usenet**, choose **Managed by Firelink** to install
-NZBGet separately from a download or a verified ZIP, then enter your Usenet provider
-details. Disable Usenet to remove the engine or clear saved credentials independently.
-Windows Portable keeps the engine in portable data.
-
-If you already run NZBGet, choose **Existing server** to test the connection and
-send an NZB without installing an engine. Use HTTPS for remote servers or HTTP
-on loopback. Firelink shows the accepted job ID. Manage the queue and retrieve
-the files on that server. If a submission times out, check its queue before retrying.
+The app bundles its core download and media engines, so you can start downloading after installation.
 
 ## Features
 
@@ -45,6 +35,7 @@ the files on that server. If a submission times out, check its queue before retr
 - **Multi-mirror downloads** — Split segments across active sources, probe mirrors before starting, and edit mirrors in Properties.
 - **Media and playlists** — Bundled yt-dlp, FFmpeg, and QuickJS-ng for direct manifests, browser-discovered streams, and custom browser cookie profiles.
 - **BitTorrent** — `.torrent` files, magnet links, and browser handoffs with file selection, web seeds, and seeding controls.
+- **Optional Usenet** — Install NZBGet when you need it, or send NZB files to a server you already run.
 
 ### Organization & workflow
 
@@ -60,6 +51,18 @@ the files on that server. If a submission times out, check its queue before retr
 - **Browser handoff** — Capture downloads, media, and Torrents from Firefox, Edge, and Chromium through local pairing and signed requests.
 - **Customizable display** — Sortable and reorderable columns, window styles, multilingual fonts, localized dates, and RTL support.
 - **Desktop controls** — Launch at login, tray management, notifications, sounds, sleep prevention, and secure credential storage.
+
+<details>
+<summary><strong>Optional Usenet setup</strong></summary>
+
+Usenet is off by default. To set it up, open **Settings → Network → Set up Usenet** and choose how you want to use NZBGet.
+
+- **Managed by Firelink** — Install NZBGet on demand, then enter your Usenet provider's server, TLS port, username, password, and connection count. You can also install from a verified ZIP if you already have the package. Firelink runs NZBGet as a separate process and manages its queue for your Firelink downloads. On Windows Portable, its files are stored in portable app data.
+- **Existing server** — Test a connection or choose an NZB file to submit to a server you already run. Use HTTPS for remote servers. HTTP is allowed for loopback addresses. The server owns its queue and saved files, and Firelink does not save the password you enter here.
+
+Disabling Usenet keeps your provider settings and download records. When Usenet is disabled, you can uninstall the managed engine, forget its saved password, or clear the provider settings separately. If sending an NZB to an existing server times out, check that server's queue before trying again because it may already have accepted the job.
+
+</details>
 
 ## Status
 
@@ -209,6 +212,10 @@ Bundled engines:
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp)
 - [FFmpeg](https://ffmpeg.org/)
 - [QuickJS-ng](https://github.com/quickjs-ng/quickjs)
+
+Optional engine:
+
+- [NZBGet](https://github.com/nzbgetcom/nzbget) — GPL-2.0-or-later. Distributed separately and installed on request for Usenet support. See [third-party notices](THIRD_PARTY_NOTICES.md#optional-nzbget-engine) for source and license details.
 
 Font licenses, engine versions, source references, and third-party notices are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
