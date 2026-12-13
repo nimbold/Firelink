@@ -1,4 +1,27 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowUpCircle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Cpu,
+  Download,
+  FolderArchive,
+  Globe,
+  Info,
+  KeyRound,
+  Plug,
+  PowerOff,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  Server,
+  Trash2,
+  Wrench,
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { open } from '@tauri-apps/plugin-dialog';
 import { invokeCommand as invoke, type NzbgetAction, type NzbgetEngine, type UsenetSettings as Configuration } from '../ipc';
@@ -8,7 +31,14 @@ import { isUsenetReference } from '../utils/downloads';
 import { canPauseDownload } from '../utils/downloadActions';
 import { formatDownloadBytes } from '../utils/downloadProgress';
 
-export function UsenetSettings() {
+interface UsenetSettingsProps {
+  refreshToken?: number;
+}
+
+const INPUT_CLASS =
+  'w-full bg-bg-input border border-border-modal rounded-md px-2.5 py-1.5 text-[13px] text-text-primary placeholder:text-text-muted/60 focus:outline-none focus:border-accent transition-colors disabled:opacity-60';
+
+export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
   const { t } = useTranslation();
   const [configuration, setConfiguration] = useState<Configuration>();
   const saved = useRef<(Configuration & { hasCredentials: boolean }) | undefined>(undefined);
@@ -20,35 +50,69 @@ export function UsenetSettings() {
   const [remotePassword, setRemotePassword] = useState('');
   const [engine, setEngine] = useState<NzbgetEngine>();
   const [busy, setBusy] = useState(false);
+  const [activeAction, setActiveAction] = useState<NzbgetAction | 'save' | 'remote' | null>(null);
   const inFlight = useRef(false);
+  const engineMutationSeq = useRef(0);
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [statusError, setStatusError] = useState('');
   const [notice, setNotice] = useState('');
   const [loadError, setLoadError] = useState(false);
 
-  function applySettings(value: Configuration & { hasCredentials: boolean }) {
+  const applySettings = useCallback((value: Configuration & { hasCredentials: boolean }) => {
     saved.current = value;
     const { enabled, host, port, username, connections } = value;
     setConfiguration({ enabled, host, port, username, connections });
-  }
+  }, []);
+
+  const probeEngineStatus = useCallback(() => {
+    if (inFlight.current) return;
+    const seq = ++engineMutationSeq.current;
+    setStatusError('');
+    void invoke('manage_nzbget', { action: 'status' })
+      .then(next => {
+        if (mounted.current && !inFlight.current && engineMutationSeq.current === seq) {
+          setEngine(next);
+          setStatusError('');
+        }
+      })
+      .catch(cause => {
+        if (mounted.current && !inFlight.current && engineMutationSeq.current === seq) {
+          setStatusError(cause instanceof Error ? cause.message : String(cause));
+        }
+      });
+  }, []);
 
   useEffect(() => {
     mounted.current = true;
     let disposed = false;
-    void invoke('get_usenet_settings').then(value => {
-      if (!disposed) applySettings(value);
-    }).catch(() => {
-      if (!disposed) setLoadError(true);
-    });
-    return () => { disposed = true; mounted.current = false; };
-  }, []);
+    setLoadError(false);
 
-  async function run(work: () => Promise<void>) {
+    void invoke('get_usenet_settings')
+      .then(value => {
+        if (!disposed) applySettings(value);
+      })
+      .catch(() => {
+        if (!disposed) setLoadError(true);
+      });
+
+    return () => {
+      disposed = true;
+      mounted.current = false;
+    };
+  }, [applySettings]);
+
+  useEffect(() => {
+    probeEngineStatus();
+  }, [probeEngineStatus, refreshToken]);
+
+  async function run(actionTag: NzbgetAction | 'save' | 'remote', work: () => Promise<void>) {
     if (inFlight.current) return;
     const release = beginDownloadWork();
     if (!release) return;
     inFlight.current = true;
     setBusy(true);
+    setActiveAction(actionTag);
     setError('');
     setNotice('');
     try {
@@ -59,11 +123,12 @@ export function UsenetSettings() {
       release();
       inFlight.current = false;
       setBusy(false);
+      setActiveAction(null);
     }
   }
 
   function manage(action: NzbgetAction) {
-    void run(async () => {
+    void run(action, async () => {
       if (action === 'resetProvider' && !window.confirm(t($ => $.settings.usenet.resetConfirm))) return;
       if (action === 'remove' && !window.confirm(t($ => $.settings.usenet.removeConfirm))) return;
       if (action === 'forgetPassword' && !window.confirm(t($ => $.settings.usenet.forget))) return;
@@ -72,8 +137,11 @@ export function UsenetSettings() {
         : undefined;
       if (!mounted.current || (action === 'offline' && typeof archive !== 'string')) return;
       const clearing = action === 'forgetPassword' || action === 'resetProvider';
+      engineMutationSeq.current += 1;
+      setStatusError('');
       const next = await invoke('manage_nzbget', {
-        action, archive: typeof archive === 'string' ? archive : undefined,
+        action,
+        archive: typeof archive === 'string' ? archive : undefined,
         expected: action === 'update' ? engine?.update?.[0] : engine?.version,
       }).finally(async () => {
         if (clearing) {
@@ -81,6 +149,7 @@ export function UsenetSettings() {
           applySettings(await invoke('get_usenet_settings'));
         }
       });
+      engineMutationSeq.current += 1;
       setEngine(next);
       if (action === 'check' && !next.update) setNotice(t($ => $.settings.usenet.current));
       if (clearing) setNotice(t($ => $.settings.usenet.cleared));
@@ -89,7 +158,7 @@ export function UsenetSettings() {
 
   function save(enabled: boolean) {
     if (!configuration) return;
-    void run(async () => {
+    void run('save', async () => {
       if (!enabled) {
         const store = useDownloadStore.getState();
         for (const item of store.downloads) {
@@ -101,7 +170,12 @@ export function UsenetSettings() {
       const { host, port, username, connections } = enabled ? configuration : saved.current ?? configuration;
       try {
         await invoke('save_usenet_settings', {
-          host, port, username, connections, enabled, ...(enabled && password ? { password } : {}),
+          host,
+          port,
+          username,
+          connections,
+          enabled,
+          ...(enabled && password ? { password } : {}),
         });
       } finally {
         setPassword('');
@@ -121,167 +195,525 @@ export function UsenetSettings() {
   }
 
   function remote(send: boolean) {
-    void run(async () => {
+    void run('remote', async () => {
       const path = send ? await open({ multiple: false, filters: [{ name: 'NZB', extensions: ['nzb'] }] }) : undefined;
       if (!mounted.current || (send && typeof path !== 'string')) return;
       const result = await invoke('external_nzbget', {
-        server, username: remoteUser, password: remotePassword, path: typeof path === 'string' ? path : undefined,
+        server,
+        username: remoteUser,
+        password: remotePassword,
+        path: typeof path === 'string' ? path : undefined,
       });
-      setNotice(send ? t($ => $.settings.usenet.sent, { id: result })
-        : t($ => $.settings.usenet.connected, { version: result }));
+      setNotice(
+        send
+          ? t($ => $.settings.usenet.sent, { id: result })
+          : t($ => $.settings.usenet.connected, { version: result }),
+      );
     });
   }
 
   function toggle() {
     if (saved.current) applySettings(saved.current);
-    setExpanded(!expanded);
+    const nextExpanded = !expanded;
+    setExpanded(nextExpanded);
     setRemotePassword('');
     setPassword('');
     setNotice('');
     setError('');
-    if (!expanded) {
+    if (nextExpanded) {
       setExternal(false);
-      manage('status');
+      if (!engine) {
+        manage('status');
+      } else {
+        probeEngineStatus();
+      }
     }
   }
 
+  const engineStateBadge = (() => {
+    if (!engine) {
+      if (statusError) {
+        return (
+          <span className="inline-flex items-center gap-1 rounded-full border border-red-500/30 bg-red-500/15 px-2 py-0.5 text-[11px] font-medium text-red-400">
+            <AlertCircle size={11} aria-hidden="true" />
+            {t($ => $.settings.common.error)}
+          </span>
+        );
+      }
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full border border-border-modal bg-bg-input px-2 py-0.5 text-[11px] font-medium text-text-muted">
+          {t($ => $.settings.common.checking)}
+        </span>
+      );
+    }
+    if (engine.state === 'ready') {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-500">
+          <CheckCircle2 size={11} aria-hidden="true" />
+          {t($ => $.settings.usenet.ready)}
+        </span>
+      );
+    }
+    if (engine.state === 'damaged') {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-500">
+          <AlertTriangle size={11} aria-hidden="true" />
+          {t($ => $.settings.usenet.damaged)}
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full border border-border-modal bg-bg-input px-2 py-0.5 text-[11px] font-medium text-text-muted">
+        {t($ => $.settings.usenet.missing)}
+      </span>
+    );
+  })();
+
+  const engineStatusText = (() => {
+    if (!engine) {
+      if (statusError) {
+        return <span className="text-red-500 font-medium">{t($ => $.settings.common.error)}</span>;
+      }
+      return <span className="text-text-muted font-medium">{t($ => $.settings.common.checking)}</span>;
+    }
+    if (engine.state === 'ready') {
+      return <span className="text-green-500 font-medium">{t($ => $.settings.usenet.ready)}</span>;
+    }
+    if (engine.state === 'damaged') {
+      return <span className="text-amber-500 font-medium">{t($ => $.settings.usenet.damaged)}</span>;
+    }
+    return <span className="text-text-muted font-medium">{t($ => $.settings.usenet.missing)}</span>;
+  })();
+
+  const isCheckingUpdates = busy && activeAction === 'check';
+  const isInstallingEngine = busy && (activeAction === 'install' || activeAction === 'repair' || activeAction === 'update');
+
   return (
-    <section className="mt-6" aria-labelledby="usenet-settings-title">
-      <h2 id="usenet-settings-title" className="settings-section-title settings-network-section-title">
-        {t($ => $.settings.usenet.title)}
-      </h2>
-      <div className="settings-group">
-        <div className="mac-settings-row settings-network-row">
-          <div className="settings-row-label">
-            <span>{t($ => $.settings.usenet.title)}</span>
-            <small>{t($ => $.settings.usenet.description)}</small>
-          </div>
-          {configuration && (
-            <button type="button" className="app-button" disabled={busy}
-              aria-expanded={expanded} onClick={toggle}
+    <section
+      aria-labelledby="usenet-settings-title"
+      className="border border-border-modal rounded-lg p-4 space-y-3.5 bg-item-hover/5"
+    >
+      {/* Card Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-modal pb-2.5">
+        <div className="min-w-0 space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <h4
+              id="usenet-settings-title"
+              className="text-[13px] font-bold text-text-primary flex items-center gap-2 m-0"
             >
-              {configuration.enabled ? t($ => $.settings.usenet.edit) : t($ => $.settings.usenet.setup)}
+              <Server size={14} className="text-sky-500 shrink-0" aria-hidden="true" />
+              <span>{t($ => $.settings.usenet.title)}</span>
+            </h4>
+            {engineStateBadge}
+          </div>
+          <p className="text-xs text-text-muted">{t($ => $.settings.usenet.description)}</p>
+        </div>
+        {configuration && (
+          <button
+            type="button"
+            className={`app-button px-3 py-1.5 text-xs shrink-0 ${
+              !expanded && !configuration.enabled && engine?.state === 'ready' ? 'app-button-primary' : ''
+            }`}
+            disabled={busy}
+            aria-expanded={expanded}
+            onClick={toggle}
+          >
+            <span>{configuration.enabled ? t($ => $.settings.usenet.edit) : t($ => $.settings.usenet.setup)}</span>
+            {expanded ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+          </button>
+        )}
+      </div>
+
+      {/* Engine Summary (aligned with aria2 / Media Extractors cards) */}
+      <div className="space-y-1.5">
+        <div className="grid grid-cols-[100px_1fr] text-[13px] items-center gap-x-2">
+          <span className="text-text-secondary font-semibold">NZBGet:</span>
+          <span className="font-mono text-xs text-text-muted select-all truncate">
+            {engine ? engine.version : t($ => $.settings.common.checking)}
+          </span>
+        </div>
+        <div className="grid grid-cols-[100px_1fr] text-[13px] items-center gap-x-2">
+          <span className="text-text-secondary">{t($ => $.settings.engine.status)}</span>
+          {engineStatusText}
+        </div>
+        {engine && (
+          <p className="text-xs text-text-muted pt-0.5">
+            {t($ => $.settings.usenet.sizes, {
+              download: formatDownloadBytes(engine.archiveBytes),
+              disk: formatDownloadBytes(engine.installedBytes),
+            })}
+            {engine.portable ? ` · ${t($ => $.settings.usenet.portable)}` : ''}
+          </p>
+        )}
+      </div>
+
+      {/* Engine Install / Maintenance Actions (always accessible on Engine page) */}
+      {engine && (
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          {engine.state !== 'ready' && (
+            <button
+              type="button"
+              disabled={busy}
+              className="app-button app-button-primary px-3 py-1.5 text-xs disabled:opacity-60"
+              onClick={() => manage(engine.state === 'missing' ? 'install' : 'repair')}
+            >
+              {isInstallingEngine ? (
+                <RefreshCw size={13} className="animate-spin" aria-hidden="true" />
+              ) : engine.state === 'missing' ? (
+                <Download size={13} aria-hidden="true" />
+              ) : (
+                <Wrench size={13} aria-hidden="true" />
+              )}
+              <span>{engine.state === 'missing' ? t($ => $.settings.usenet.install) : t($ => $.settings.usenet.repair)}</span>
+            </button>
+          )}
+          {engine.update && (
+            <button
+              type="button"
+              disabled={busy}
+              className="app-button app-button-primary px-3 py-1.5 text-xs disabled:opacity-60"
+              onClick={() => manage('update')}
+            >
+              <ArrowUpCircle size={13} aria-hidden="true" />
+              <span>
+                {t($ => $.settings.usenet.update, {
+                  version: engine.update[0],
+                  size: formatDownloadBytes(engine.update[1]),
+                })}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={busy}
+            className="app-button px-2.5 py-1.5 text-xs disabled:opacity-60"
+            onClick={() => manage('offline')}
+          >
+            <FolderArchive size={13} aria-hidden="true" />
+            <span>{t($ => $.settings.usenet.offline)}</span>
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            className="app-button px-2.5 py-1.5 text-xs disabled:opacity-60"
+            onClick={() => manage('check')}
+          >
+            <RefreshCw size={13} className={isCheckingUpdates ? 'animate-spin' : ''} aria-hidden="true" />
+            <span>{t($ => $.settings.usenet.check)}</span>
+          </button>
+          {configuration && !configuration.enabled && engine.state !== 'missing' && (
+            <button
+              type="button"
+              disabled={busy}
+              className="app-button px-2.5 py-1.5 text-xs text-red-400 hover:border-red-500/40 disabled:opacity-60 ms-auto"
+              onClick={() => manage('remove')}
+            >
+              <Trash2 size={13} aria-hidden="true" />
+              <span>{t($ => $.settings.usenet.remove)}</span>
             </button>
           )}
         </div>
-        {configuration && expanded && (
-          <fieldset disabled={busy} className="min-w-0">
-            <div className="mac-settings-row flex flex-wrap gap-2">
-              <button className="app-button" type="button" aria-pressed={!external}
-                onClick={() => { setExternal(false); setRemotePassword(''); manage('status'); }}>
-                {t($ => $.settings.usenet.local)}
-              </button>
-              <button className="app-button" type="button" aria-pressed={external}
-                onClick={() => { setExternal(true); setPassword(''); setError(''); setNotice(''); }}>
-                {t($ => $.settings.usenet.external)}
-              </button>
-            </div>
-            {external ? <>
-              <p className="settings-group-footer">{t($ => $.settings.usenet.remoteHint)}</p>
-              <label className="mac-settings-row settings-network-row">
-                <span>{t($ => $.settings.usenet.address)}</span>
-                <input className="app-control settings-network-input" dir="ltr" type="url"
-                  value={server} onChange={event => {
-                    setServer(event.target.value); setRemotePassword(''); setNotice('');
-                  }} />
-              </label>
-              <label className="mac-settings-row settings-network-row">
-                <span>{t($ => $.settings.usenet.username)}</span>
-                <input className="app-control settings-network-input" autoComplete="off" value={remoteUser}
-                  onChange={event => { setRemoteUser(event.target.value); setRemotePassword(''); }} />
-              </label>
-              <label className="mac-settings-row settings-network-row">
-                <span>{t($ => $.settings.usenet.password)}</span>
-                <input className="app-control settings-network-input" type="password" autoComplete="new-password"
-                  value={remotePassword} onChange={event => setRemotePassword(event.target.value)} />
-              </label>
-              <div className="mac-settings-row flex flex-wrap gap-2">
-                <button type="button" className="app-button" onClick={() => remote(false)}>{t($ => $.settings.usenet.test)}</button>
-                <button type="button" className="app-button" onClick={() => remote(true)}>{t($ => $.settings.usenet.send)}</button>
+      )}
+
+      {/* Expanded Configuration Panel */}
+      {configuration && expanded && (
+        <fieldset disabled={busy} className="min-w-0 border-t border-border-modal/60 pt-3.5 space-y-4">
+          {/* Segmented Mode Selector */}
+          <div
+            role="group"
+            aria-label={t($ => $.settings.usenet.title)}
+            className="inline-flex rounded-lg border border-border-modal bg-bg-input/80 p-0.5 gap-0.5"
+          >
+            <button
+              type="button"
+              aria-pressed={!external}
+              onClick={() => {
+                if (!external) return;
+                setExternal(false);
+                setRemotePassword('');
+                if (!engine) {
+                  manage('status');
+                } else {
+                  probeEngineStatus();
+                }
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                !external
+                  ? 'bg-accent text-accent-foreground shadow-xs'
+                  : 'text-text-secondary hover:text-text-primary'
+              }`}
+            >
+              <Cpu size={13} aria-hidden="true" />
+              <span>{t($ => $.settings.usenet.local)}</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={external}
+              onClick={() => {
+                setExternal(true);
+                setPassword('');
+                setError('');
+                setNotice('');
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                external
+                  ? 'bg-accent text-accent-foreground shadow-xs'
+                  : 'text-text-secondary hover:text-text-primary'
+              }`}
+            >
+              <Globe size={13} aria-hidden="true" />
+              <span>{t($ => $.settings.usenet.external)}</span>
+            </button>
+          </div>
+
+          {external ? (
+            <div className="rounded-lg border border-border-modal/60 bg-bg-modal/40 p-3.5 space-y-3.5">
+              <div className="rounded-md border border-border-modal/50 bg-bg-input/50 px-3 py-2 text-xs text-text-muted flex items-start gap-2">
+                <Info size={14} className="text-accent shrink-0 mt-0.5" aria-hidden="true" />
+                <span className="leading-snug">{t($ => $.settings.usenet.remoteHint)}</span>
               </div>
-            </> : <>
-              {engine && <>
-                <div className="mac-settings-row settings-network-row">
-                  <div className="settings-row-label">
-                    <span>NZBGet {engine.version} · {engine.state === 'ready' ? t($ => $.settings.usenet.ready)
-                      : engine.state === 'missing' ? t($ => $.settings.usenet.missing) : t($ => $.settings.usenet.damaged)}</span>
-                    <small>{t($ => $.settings.usenet.sizes, {
-                      download: formatDownloadBytes(engine.archiveBytes), disk: formatDownloadBytes(engine.installedBytes),
-                    })} {engine.portable && t($ => $.settings.usenet.portable)}</small>
-                  </div>
-                </div>
-                <div className="mac-settings-row flex flex-wrap gap-2">
-                  {engine.state !== 'ready' && <button type="button" className="app-button"
-                    onClick={() => manage(engine.state === 'missing' ? 'install' : 'repair')}>
-                    {engine.state === 'missing' ? t($ => $.settings.usenet.install) : t($ => $.settings.usenet.repair)}
-                  </button>}
-                  <button type="button" className="app-button" onClick={() => manage('offline')}>{t($ => $.settings.usenet.offline)}</button>
-                  <button type="button" className="app-button" onClick={() => manage('check')}>{t($ => $.settings.usenet.check)}</button>
-                  {engine.update && <button type="button" className="app-button" onClick={() => manage('update')}>
-                    {t($ => $.settings.usenet.update, { version: engine.update[0], size: formatDownloadBytes(engine.update[1]) })}
-                  </button>}
-                  {!configuration.enabled && engine.state !== 'missing' &&
-                    <button type="button" className="app-button" onClick={() => manage('remove')}>{t($ => $.settings.usenet.remove)}</button>}
-                </div>
-              </>}
-              {!configuration.enabled && (saved.current?.host || saved.current?.hasCredentials) && <div className="mac-settings-row flex flex-wrap gap-2">
-                {saved.current?.hasCredentials && <button type="button" className="app-button" onClick={() => manage('forgetPassword')}>{t($ => $.settings.usenet.forget)}</button>}
-                <button type="button" className="app-button" onClick={() => manage('resetProvider')}>{t($ => $.settings.usenet.reset)}</button>
-              </div>}
-              <form onSubmit={submit} aria-busy={busy}>
-                <label className="mac-settings-row settings-network-row">
-                  <span>{t($ => $.settings.usenet.host)}</span>
-                  <input className="app-control settings-network-input" required
-                    autoComplete="off" value={configuration.host}
-                    onChange={event => { setPassword(''); setConfiguration({ ...configuration, host: event.target.value }); }}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="space-y-1 sm:col-span-2">
+                  <span className="block text-xs font-medium text-text-secondary">
+                    {t($ => $.settings.usenet.address)}
+                  </span>
+                  <input
+                    className={INPUT_CLASS}
+                    dir="ltr"
+                    type="url"
+                    value={server}
+                    onChange={event => {
+                      setServer(event.target.value);
+                      setRemotePassword('');
+                      setNotice('');
+                    }}
                   />
                 </label>
-                <label className="mac-settings-row settings-network-row">
-                  <span>{t($ => $.settings.usenet.port)}</span>
-                  <input className="app-control settings-port-input" type="number" min={1} max={65535} required
-                    value={configuration.port || ''}
-                    onChange={event => { setPassword(''); setConfiguration({ ...configuration, port: Number(event.target.value) }); }}
-                  />
-                </label>
-                <label className="mac-settings-row settings-network-row">
-                  <span>{t($ => $.settings.usenet.username)}</span>
-                  <input className="app-control settings-network-input" value={configuration.username}
+
+                <label className="space-y-1">
+                  <span className="block text-xs font-medium text-text-secondary">
+                    {t($ => $.settings.usenet.username)}
+                  </span>
+                  <input
+                    className={INPUT_CLASS}
                     autoComplete="off"
-                    onChange={event => { setPassword(''); setConfiguration({ ...configuration, username: event.target.value }); }}
+                    value={remoteUser}
+                    onChange={event => {
+                      setRemoteUser(event.target.value);
+                      setRemotePassword('');
+                    }}
                   />
                 </label>
-                <label className="mac-settings-row settings-network-row">
-                  <span>{t($ => $.settings.usenet.password)}</span>
-                  <input className="app-control settings-network-input" type="password" autoComplete="new-password"
-                    value={password} onChange={event => setPassword(event.target.value)}
+
+                <label className="space-y-1">
+                  <span className="block text-xs font-medium text-text-secondary">
+                    {t($ => $.settings.usenet.password)}
+                  </span>
+                  <input
+                    className={INPUT_CLASS}
+                    type="password"
+                    autoComplete="new-password"
+                    value={remotePassword}
+                    onChange={event => setRemotePassword(event.target.value)}
                   />
                 </label>
-                <label className="mac-settings-row settings-network-row">
-                  <span>{t($ => $.settings.usenet.connections)}</span>
-                  <input className="app-control settings-port-input" type="number" min={1} max={32} required
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-border-modal/50">
+                <button
+                  type="button"
+                  className="app-button px-3 py-1.5 text-xs"
+                  onClick={() => remote(false)}
+                >
+                  <Plug size={13} aria-hidden="true" />
+                  <span>{t($ => $.settings.usenet.test)}</span>
+                </button>
+                <button
+                  type="button"
+                  className="app-button app-button-primary px-3.5 py-1.5 text-xs"
+                  onClick={() => remote(true)}
+                >
+                  <Send size={13} aria-hidden="true" />
+                  <span>{t($ => $.settings.usenet.send)}</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <form
+              onSubmit={submit}
+              aria-busy={busy}
+              className="rounded-lg border border-border-modal/60 bg-bg-modal/40 p-3.5 space-y-3.5"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-6 gap-3">
+                <label className="space-y-1 sm:col-span-4">
+                  <span className="block text-xs font-medium text-text-secondary">
+                    {t($ => $.settings.usenet.host)}
+                  </span>
+                  <input
+                    className={INPUT_CLASS}
+                    dir="ltr"
+                    required
+                    autoComplete="off"
+                    value={configuration.host}
+                    onChange={event => {
+                      setPassword('');
+                      setConfiguration({ ...configuration, host: event.target.value });
+                    }}
+                  />
+                </label>
+
+                <label className="space-y-1 sm:col-span-2">
+                  <span className="block text-xs font-medium text-text-secondary">
+                    {t($ => $.settings.usenet.port)}
+                  </span>
+                  <input
+                    className={INPUT_CLASS}
+                    dir="ltr"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    required
+                    value={configuration.port || ''}
+                    onChange={event => {
+                      setPassword('');
+                      setConfiguration({ ...configuration, port: Number(event.target.value) });
+                    }}
+                  />
+                </label>
+
+                <label className="space-y-1 sm:col-span-3">
+                  <span className="block text-xs font-medium text-text-secondary">
+                    {t($ => $.settings.usenet.username)}
+                  </span>
+                  <input
+                    className={INPUT_CLASS}
+                    autoComplete="off"
+                    value={configuration.username}
+                    onChange={event => {
+                      setPassword('');
+                      setConfiguration({ ...configuration, username: event.target.value });
+                    }}
+                  />
+                </label>
+
+                <label className="space-y-1 sm:col-span-3">
+                  <span className="block text-xs font-medium text-text-secondary">
+                    {t($ => $.settings.usenet.password)}
+                  </span>
+                  <input
+                    className={INPUT_CLASS}
+                    type="password"
+                    autoComplete="new-password"
+                    value={password}
+                    onChange={event => setPassword(event.target.value)}
+                  />
+                </label>
+
+                <label className="space-y-1 sm:col-span-2">
+                  <span className="block text-xs font-medium text-text-secondary">
+                    {t($ => $.settings.usenet.connections)}
+                  </span>
+                  <input
+                    className={INPUT_CLASS}
+                    dir="ltr"
+                    type="number"
+                    min={1}
+                    max={32}
+                    required
                     value={configuration.connections || ''}
                     onChange={event => setConfiguration({ ...configuration, connections: Number(event.target.value) })}
                   />
                 </label>
-                <div className="mac-settings-row settings-network-row">
-                  {configuration.enabled && (
-                    <button className="app-button" type="button" onClick={() => void save(false)}>
-                      {t($ => $.settings.usenet.disable)}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-border-modal/50">
+                <div className="flex flex-wrap items-center gap-2">
+                  {!configuration.enabled && saved.current?.hasCredentials && (
+                    <button
+                      type="button"
+                      className="app-button px-2.5 py-1.5 text-xs text-text-secondary"
+                      onClick={() => manage('forgetPassword')}
+                    >
+                      <KeyRound size={12} aria-hidden="true" />
+                      <span>{t($ => $.settings.usenet.forget)}</span>
                     </button>
                   )}
-                  <button className="app-button" type="submit" disabled={engine?.state !== 'ready'}>
-                    {t($ => $.settings.usenet.enable)}
+                  {!configuration.enabled && (saved.current?.host || saved.current?.hasCredentials) && (
+                    <button
+                      type="button"
+                      className="app-button px-2.5 py-1.5 text-xs text-text-secondary"
+                      onClick={() => manage('resetProvider')}
+                    >
+                      <RotateCcw size={12} aria-hidden="true" />
+                      <span>{t($ => $.settings.usenet.reset)}</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 ms-auto">
+                  {configuration.enabled && (
+                    <button
+                      className="app-button px-3 py-1.5 text-xs"
+                      type="button"
+                      onClick={() => void save(false)}
+                    >
+                      <PowerOff size={13} aria-hidden="true" />
+                      <span>{t($ => $.settings.usenet.disable)}</span>
+                    </button>
+                  )}
+                  <button
+                    className="app-button app-button-primary px-3.5 py-1.5 text-xs disabled:opacity-50"
+                    type="submit"
+                    disabled={engine?.state !== 'ready'}
+                  >
+                    <Check size={13} aria-hidden="true" />
+                    <span>{t($ => $.settings.usenet.enable)}</span>
                   </button>
                 </div>
-              </form>
-            </>}
-          </fieldset>
-        )}
-        {notice && <p className="settings-group-footer" role="status">{notice}</p>}
-        {busy && <p className="settings-group-footer" role="status">{t($ => $.settings.usenet.saving)}</p>}
-        {error && <p className="settings-group-footer" role="alert">{error}</p>}
-        {loadError && <p className="settings-group-footer" role="alert">{t($ => $.settings.usenet.loadError)}</p>}
-      </div>
+              </div>
+            </form>
+          )}
+        </fieldset>
+      )}
+
+      {/* Feedback Banners */}
+      {busy && (
+        <div
+          role="status"
+          className="rounded-lg border border-accent/30 bg-accent/10 px-3 py-2 text-xs text-text-primary flex items-center gap-2"
+        >
+          <RefreshCw size={13} className="animate-spin text-accent shrink-0" aria-hidden="true" />
+          <span>{t($ => $.settings.usenet.saving)}</span>
+        </div>
+      )}
+      {notice && !busy && (
+        <div
+          role="status"
+          className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-500 flex items-center gap-2"
+        >
+          <CheckCircle2 size={14} className="shrink-0" aria-hidden="true" />
+          <span>{notice}</span>
+        </div>
+      )}
+      {(error || statusError) && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400 flex items-start gap-2"
+        >
+          <AlertCircle size={14} className="shrink-0 mt-0.5" aria-hidden="true" />
+          <span className="leading-snug">{error || statusError}</span>
+        </div>
+      )}
+      {loadError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400 flex items-start gap-2"
+        >
+          <AlertCircle size={14} className="shrink-0 mt-0.5" aria-hidden="true" />
+          <span className="leading-snug">{t($ => $.settings.usenet.loadError)}</span>
+        </div>
+      )}
     </section>
   );
 }

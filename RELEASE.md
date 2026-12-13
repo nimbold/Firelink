@@ -242,7 +242,7 @@ python3 scripts/prepare-nzbget-release.py --packages /path/to/zips \
 ```
 
 Run `python3 scripts/smoke-nzbget.py <native-zip>` on each matching platform.
-In Network settings choose **Set up Usenet → Managed by Firelink → Install from ZIP**
+In Engine settings under **Usenet downloads**, choose **Install from ZIP** (or open **Set up Usenet → Managed by Firelink**)
 to exercise the pinned offline installer. Debug builds also accept an absolute
 `FIRELINK_NZBGET_PACKAGE_DIR` for the Install and Repair buttons. Neither path
 bypasses the embedded file hashes.

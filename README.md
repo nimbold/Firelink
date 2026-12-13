@@ -55,7 +55,7 @@ The app bundles its core download and media engines, so you can start downloadin
 <details>
 <summary><strong>Optional Usenet setup</strong></summary>
 
-Usenet is off by default. To set it up, open **Settings → Network → Set up Usenet** and choose how you want to use NZBGet.
+Usenet is off by default. To set it up, open **Settings → Engine → Usenet downloads** and choose how you want to use NZBGet.
 
 - **Managed by Firelink** — Install NZBGet on demand, then enter your Usenet provider's server, TLS port, username, password, and connection count. You can also install from a verified ZIP if you already have the package. Firelink runs NZBGet as a separate process and manages its queue for your Firelink downloads. On Windows Portable, its files are stored in portable app data.
 - **Existing server** — Test a connection or choose an NZB file to submit to a server you already run. Use HTTPS for remote servers. HTTP is allowed for loopback addresses. The server owns its queue and saved files, and Firelink does not save the password you enter here.

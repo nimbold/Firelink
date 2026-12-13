@@ -354,6 +354,7 @@ export default function SettingsView({ onOpenDonate }: SettingsViewProps = {}) {
 const [engineStatus, setEngineStatus] = useState<EngineStatusItem[] | null>(null);
 const [expandedEngine, setExpandedEngine] = useState<string | null>(null);
 const [isRecheckingEngines, setIsRecheckingEngines] = useState(false);
+const [usenetRefreshToken, setUsenetRefreshToken] = useState(0);
 const engineRunId = useRef(0);
   const [appVersion, setAppVersion] = useState('');
   const [extensionServerPort, setExtensionServerPort] = useState<number | null>(null);
@@ -1582,7 +1583,6 @@ runEngineChecks(false);
                   </div>
                   <p className="settings-group-footer">{t($ => $.settings.network.userAgentOverrides)}</p>
                 </div>
-                {networkSection === 'general' && <UsenetSettings />}
               </div>
 
               <div id="network-settings-panel-discovery" className="settings-network-panel" role="tabpanel" aria-labelledby="network-settings-tab-discovery" hidden={networkSection !== 'discovery'} tabIndex={0}>
@@ -2117,7 +2117,10 @@ runEngineChecks(false);
 </div>
 <button
 type="button"
-onClick={() => runEngineChecks(true)}
+onClick={() => {
+  runEngineChecks(true);
+  setUsenetRefreshToken(current => current + 1);
+}}
 disabled={isRecheckingEngines}
 className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled:opacity-60"
 >
@@ -2264,6 +2267,9 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
                         </div>
                       </div>
                     </div>
+
+                    {/* Optional Usenet (NZBGet) engine card */}
+                    <UsenetSettings refreshToken={usenetRefreshToken} />
                   </div>
                 );
               })()}

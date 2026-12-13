@@ -11,7 +11,7 @@ Update directly in-app from Firelink 1.6.0, organize downloads with reusable des
 
 ### New features
 
-- **Optional Usenet support (NZBGet):** Install and manage a verified NZBGet engine directly from Network settings or hand off to an existing NZBGet server.
+- **Optional Usenet support (NZBGet):** Install and manage a verified NZBGet engine directly from Engine settings or hand off to an existing NZBGet server.
 - **Reusable download groups:** Save named download groups with destination folders and apply them when adding downloads.
 
 ### Improvements
