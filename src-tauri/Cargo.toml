@@ -19,12 +19,12 @@ name = "firelink_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2.8.0", features = [] }
+tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
-tauri = { version = "2.13.0", features = ["tray-icon", "image-png"] }
+tauri = { version = "2.13.1", features = ["tray-icon", "image-png"] }
 tauri-plugin-updater = "2.14.1"
-minisign-verify = "0.3.0"
+minisign-verify = "0.3.2"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 tauri-plugin-opener = "2.7.3"
 tauri-plugin-dialog = "2.9.0"
@@ -39,7 +39,7 @@ httparse = "1"
 hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "tokio"] }
 percent-encoding = "2"
 tower-service = "0.3"
-rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 ts-rs = { version = "12", features = ["serde-compat", "uuid-impl"] }
 tauri-plugin-notification = "2.8.1"
@@ -62,7 +62,7 @@ tokio-tungstenite = "0.30.0"
 futures-util = { version = "0.3.34", features = ["sink"] }
 jiff = "1.1"
 url = "2"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 log = "0.4.35"
 tauri-plugin-log = "2.10.2"
 trash = "5"
@@ -92,7 +92,7 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Secu
 zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
 
 [dev-dependencies]
-tauri = { version = "2.13.0", features = ["test"] }
+tauri = { version = "2.13.1", features = ["test"] }
 
 [profile.release]
 opt-level = "z"
