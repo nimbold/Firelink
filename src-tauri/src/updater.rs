@@ -409,12 +409,26 @@ fn parse_linux_os_release_package_kind(os_release: &str) -> Option<UpdatePackage
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn is_dpkg_status_installed(status_output: &str) -> bool {
+    status_output.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        matches!(
+            (fields.next(), fields.next(), fields.next(), fields.next()),
+            (Some("install" | "hold"), Some("ok"), Some("installed"), None)
+        )
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn detect_linux_package_kind() -> Option<UpdatePackageKind> {
     if std::process::Command::new("dpkg-query")
         .args(["-W", "-f=${Status}", "firelink"])
         .output()
-        .is_ok_and(|out| out.status.success())
+        .is_ok_and(|out| {
+            out.status.success()
+                && is_dpkg_status_installed(&String::from_utf8_lossy(&out.stdout))
+        })
     {
         return Some(UpdatePackageKind::LinuxDeb);
     }
@@ -1813,6 +1827,11 @@ mod tests {
             parse_linux_os_release_package_kind("ID=fedora\n"),
             Some(UpdatePackageKind::LinuxRpm)
         );
+        assert!(is_dpkg_status_installed("install ok installed"));
+        assert!(is_dpkg_status_installed("hold ok installed\n"));
+        assert!(!is_dpkg_status_installed("deinstall ok config-files\n"));
+        assert!(!is_dpkg_status_installed("install ok unpacked\n"));
+        assert!(!is_dpkg_status_installed(""));
     }
 
     #[test]

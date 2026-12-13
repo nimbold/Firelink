@@ -5,6 +5,31 @@ All notable changes to Firelink will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1] - 2026-12-13
+
+Update directly in-app from Firelink 1.6.0, organize downloads with reusable destination groups, set up optional managed Usenet support with NZBGet, and enjoy smaller bundles and steadier Torrent transfers.
+
+### New features
+
+- **Optional Usenet support (NZBGet):** Install and manage a verified NZBGet engine directly from Network settings or hand off to an existing NZBGet server.
+- **Reusable download groups:** Save named download groups with destination folders and apply them when adding downloads.
+
+### Improvements
+
+- Reduce packaged application size by switching the bundled JS runtime from Deno to QuickJS and omitting debug data from shipped Aria2 builds.
+- Optimize Torrent throughput and reduce SSD write amplification while hardening move and relocation recovery.
+- Refresh npm and Cargo dependencies and verify macOS, Windows, and Linux release packages end-to-end.
+
+### Fixes
+
+- Eliminate the first-draw theme flash on the Main and Properties windows and defer Properties reveal until the first snapshot paints.
+- Preserve resume state, managed sources, and transfer cleanup fencing across scheduled shutdowns, retries, and Torrent relocations.
+- Harden Linux `.deb` installation detection in the in-app updater so uninstalled package config remnants are not mistaken for an active `.deb` install.
+
+### Compatibility
+
+- Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension). Firelink 1.6.1 pairs with [Companion 2.2.7](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.7).
+
 ## [1.6.0] - 2026-12-07
 
 Update Firelink directly inside the app across macOS, Windows, and Linux, enjoy steadier segmented downloads with dynamic segment stealing, and start or quit from the tray faster.
