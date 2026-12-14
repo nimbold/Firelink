@@ -891,6 +891,8 @@ pub struct AvailableReleaseUpdate {
     pub tag_name: String,
     pub title: String,
     pub release_notes: String,
+    #[serde(default)]
+    pub release_history: Vec<(String, String)>,
     pub release_url: String,
     pub published_at: Option<String>,
     pub can_install_in_app: bool,
@@ -916,7 +918,6 @@ struct GitHubRelease {
     tag_name: String,
     name: Option<String>,
     body: Option<String>,
-    html_url: String,
     draft: bool,
     prerelease: bool,
     published_at: Option<String>,
@@ -955,12 +956,12 @@ pub async fn check_for_updates(
                         version: latest_version.clone(),
                         tag_name: tag_name.clone(),
                         title: format!("Firelink {tag_name}"),
-                        release_notes: update
-                            .release_notes
-                            .filter(|notes| !notes.trim().is_empty())
-                            .unwrap_or_else(|| {
-                                "No release notes were provided for this version.".to_string()
-                            }),
+                        release_notes: update.release_notes.unwrap_or_default(),
+                        release_history: skipped_releases(
+                            &current_version,
+                            &latest_version,
+                            update.history,
+                        ),
                         release_url: format!(
                             "https://github.com/nimbold/Firelink/releases/tag/{tag_name}"
                         ),
@@ -986,7 +987,7 @@ pub async fn check_for_updates(
     )
     .await?;
 
-    let latest_stable = releases
+    let stable: Vec<_> = releases
         .into_iter()
         .filter(|r| {
             !r.draft
@@ -996,6 +997,9 @@ pub async fn check_for_updates(
                     .and_then(|version| semver::Version::parse(version).ok())
                     .is_some_and(|version| version.pre.is_empty() && version.build.is_empty())
         })
+        .collect();
+    let latest_stable = stable
+        .iter()
         .max_by(|a, b| cmp_versions(&a.tag_name, &b.tag_name));
 
     let release = match latest_stable {
@@ -1007,10 +1011,8 @@ pub async fn check_for_updates(
 
     if cmp_versions(&latest_version, &current_version) == std::cmp::Ordering::Greater {
         let has_verified_package = |package_kind| {
-            let filename = crate::updater::release_asset_filename_for_package(
-                &latest_version,
-                package_kind,
-            );
+            let filename =
+                crate::updater::release_asset_filename_for_package(&latest_version, package_kind);
             [filename.as_str(), "SHA256SUMS", "SHA256SUMS.sig"]
                 .iter()
                 .all(|name| {
@@ -1033,12 +1035,22 @@ pub async fn check_for_updates(
             update: AvailableReleaseUpdate {
                 version: latest_version.clone(),
                 tag_name: release.tag_name.clone(),
-                title: release.name.unwrap_or(release.tag_name),
-                release_notes: release.body.unwrap_or_else(|| {
-                    "No release notes were provided for this version.".to_string()
-                }),
-                release_url: release.html_url,
-                published_at: release.published_at,
+                title: release
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| release.tag_name.clone()),
+                release_notes: release.body.clone().unwrap_or_default(),
+                release_history: skipped_releases(
+                    &current_version,
+                    &latest_version,
+                    stable
+                        .iter()
+                        .filter_map(|r| Some((r.tag_name[1..].to_owned(), r.body.clone()?))),
+                ),
+                release_url: format!(
+                    "https://github.com/nimbold/Firelink/releases/tag/v{latest_version}"
+                ),
+                published_at: release.published_at.clone(),
                 can_install_in_app,
                 can_download_package,
                 install_capability,
@@ -1050,6 +1062,62 @@ pub async fn check_for_updates(
             local_version: current_version,
         })
     }
+}
+
+fn skipped_releases(
+    current: &str,
+    target: &str,
+    history: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    let (Ok(current), Ok(target)) = (
+        semver::Version::parse(current),
+        semver::Version::parse(target),
+    ) else {
+        return Vec::new();
+    };
+    let mut notes = std::collections::BTreeMap::new();
+    for (tag, body) in history {
+        let Ok(version) = semver::Version::parse(&tag) else {
+            continue;
+        };
+        if version.pre.is_empty()
+            && version.build.is_empty()
+            && !body.trim().is_empty()
+            && version.cmp_precedence(&current).is_gt()
+            && version.cmp_precedence(&target).is_lt()
+        {
+            notes.insert(version, (tag, body));
+        }
+    }
+    notes.into_values().rev().take(29).collect()
+}
+
+#[test]
+fn skipped_releases_exclude_installed_target_and_preview_versions() {
+    let versions = [
+        "1.7.2",
+        "1.6.7",
+        "1.6.0",
+        "1.6.10",
+        "1.6.7",
+        "1.7.0-beta",
+        "1.7.0",
+        "1.7.1",
+        "invalid",
+    ];
+    let between = |current| {
+        skipped_releases(
+            current,
+            "1.7.1",
+            versions.map(|v| (v.to_string(), v.to_string())),
+        )
+        .into_iter()
+        .map(|(v, _)| v)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(between("1.6.0"), ["1.7.0", "1.6.10", "1.6.7"]);
+    assert_eq!(between("1.6.7"), ["1.7.0", "1.6.10"]);
+    assert!(between("1.7.0").is_empty());
 }
 
 fn cmp_versions(a: &str, b: &str) -> std::cmp::Ordering {

@@ -1,11 +1,12 @@
-import { listen } from '@tauri-apps/api/event';
+import { Channel } from '@tauri-apps/api/core';
+import i18n from '../i18n';
 import { create } from 'zustand';
 import type { AppUpdateProgressEvent } from '../bindings/AppUpdateProgressEvent';
 import type { AvailableReleaseUpdate } from '../bindings/AvailableReleaseUpdate';
 import type { DownloadStatus } from '../bindings/DownloadStatus';
 import type { ManualUpdateStatus } from '../components/settings/AboutSettingsTab';
 import { invokeCommand as invoke } from '../ipc';
-import { flushDownloadPersistence, getProxyArgs, useDownloadStore } from './useDownloadStore';
+import { flushDownloadPersistence, getProxyArgs, hasPendingTransferOperations, useDownloadStore } from './useDownloadStore';
 import { flushSettingsPersistence, useSettingsStore } from './useSettingsStore';
 import { isTrustedFirelinkReleaseUrl } from '../utils/releaseUrls';
 
@@ -42,6 +43,9 @@ export function isUpdateInstallBusy(status: ManualUpdateStatus): boolean {
 
 async function pauseActiveTransfersAndFlushDb(): Promise<void> {
   const { downloads, pauseDownload } = useDownloadStore.getState();
+  if (hasPendingTransferOperations() || downloads.some(item => item.status === 'moving')) {
+    throw new Error(i18n.t($ => $.downloadTable.pauseFailed));
+  }
   const activeIds = downloads
     .filter(item => PAUSABLE_STATUSES.has(item.status))
     .map(item => item.id);
@@ -109,7 +113,7 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
   },
 
   checkForUpdates: async (messages, automatic = false) => {
-    const { isChecking, isOpeningPackage, status } = get();
+    const { isChecking, isOpeningPackage, status, lastUpdate } = get();
     if (isChecking || isOpeningPackage || isUpdateInstallBusy(status) || (automatic && status.type !== 'idle')) {
       return;
     }
@@ -134,13 +138,24 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
         if (!isTrustedFirelinkReleaseUrl(result.update.release_url)) {
           throw new Error(messages.untrustedReleaseUrl);
         }
-        get().setAvailableUpdate(result.update);
+        const capability = result.update.install_capability;
+        if (status.type === 'package-ready' && status.version === result.update.version &&
+            result.update.can_download_package && capability.type === 'PackageDownload' &&
+            capability.package_kind === status.packageKind) {
+          set({ lastUpdate: result.update, status, packageActionError: null });
+        } else {
+          get().setAvailableUpdate(result.update);
+        }
         return result.update;
       } else {
         throw new Error(messages.unexpectedResponse);
       }
     } catch (error) {
       if (automatic) throw error;
+      if (status.type === 'package-ready') {
+        set({ status, lastUpdate, packageActionError: messages.checkFailed(String(error)) });
+        return;
+      }
       set({
         status: {
           type: 'error',
@@ -163,7 +178,8 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
       (status.type === 'error' && Boolean(lastUpdate?.can_install_in_app));
     const usePackageDownload =
       (status.type === 'update-available' && Boolean(status.canDownloadPackage)) ||
-      (status.type === 'error' && Boolean(lastUpdate?.can_download_package));
+      ((status.type === 'error' || (status.type === 'package-ready' && !!get().packageActionError)) &&
+        Boolean(lastUpdate?.can_download_package));
 
     if (!useInAppInstall && !usePackageDownload) {
       return;
@@ -188,59 +204,44 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
       },
     });
 
+    // Channels are scoped to one invocation, including the native shutdown phase.
+    // A previous attempt may still have queued messages after its promise settles.
     let listening = true;
-    let unlisten: (() => void) | undefined;
     try {
-      unlisten = await listen<AppUpdateProgressEvent>(
-        'app-update-progress',
-        (event) => {
-          if (!listening) return;
-          const payload = event.payload;
-          if (payload.stage === 'Downloading') {
-            set({
-              status: {
-                type: 'downloading',
-                version: targetVersion,
-                downloadedBytes: Number(payload.downloaded_bytes),
-                totalBytes: payload.total_bytes === null ? null : Number(payload.total_bytes),
-              },
-            });
-          } else if (payload.stage === 'Verifying') {
-            set({
-              status: {
-                type: 'installing',
-                version: targetVersion,
-                stage: 'verifying',
-              },
-            });
-          } else if (payload.stage === 'PreparingRestart') {
-            set({
-              status: {
-                type: 'installing',
-                version: targetVersion,
-                stage: 'preparing',
-              },
-            });
-          } else if (payload.stage === 'Installing') {
-            set({
-              status: {
-                type: 'installing',
-                version: targetVersion,
-                stage: 'installing',
-              },
-            });
-          }
-        },
-      );
-
       const proxy = await getProxyArgs(useSettingsStore.getState());
+      const onProgress = new Channel<AppUpdateProgressEvent>(payload => {
+        if (!listening) return;
+        const current = get().status;
+        if (current.type !== 'downloading' && current.type !== 'installing') return;
+        if (payload.stage === 'Downloading') {
+          if (current.type !== 'downloading') return;
+          const downloadedBytes = Number(payload.downloaded_bytes);
+          const totalBytes = payload.total_bytes === null ? current.totalBytes : Number(payload.total_bytes);
+          if (!Number.isSafeInteger(downloadedBytes) || downloadedBytes < current.downloadedBytes ||
+              (totalBytes !== null && (!Number.isSafeInteger(totalBytes) || totalBytes < downloadedBytes ||
+                (current.totalBytes !== null && current.totalBytes !== totalBytes)))) return;
+          set({ status: { ...current, downloadedBytes, totalBytes } });
+          return;
+        }
+        if (usePackageDownload && payload.stage !== 'Verifying') return;
+        if (current.type === 'installing') {
+          if (current.stage === 'installing' || payload.stage === 'Verifying') return;
+          if (current.stage === 'preparing' && payload.stage !== 'Installing') return;
+        }
+        const stage = {
+          Verifying: 'verifying', PreparingRestart: 'preparing', Installing: 'installing',
+        } as const;
+        set({ status: { type: 'installing', version: targetVersion, stage: stage[payload.stage] } });
+      });
+      const args = { version: targetVersion, proxy, onProgress };
       if (useInAppInstall) {
-        await invoke('install_app_update', { version: targetVersion, proxy });
+        await invoke('install_app_update', args);
       } else {
-        const downloaded = await invoke('download_package_update', {
-          version: targetVersion,
-          proxy,
-        });
+        const downloaded = await invoke('download_package_update', args);
+        if (downloaded.version !== targetVersion || lastUpdate?.install_capability.type !== 'PackageDownload' ||
+            downloaded.package_kind !== lastUpdate.install_capability.package_kind) {
+          throw new Error(i18n.t($ => $.settings.common.updateUnexpectedResponse));
+        }
         set({
           packageActionError: null,
           status: {
@@ -252,15 +253,12 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
         });
       }
     } catch (error) {
-      set({
-        status: {
-          type: 'error',
-          message: messages.installFailed(String(error)),
-        },
-      });
+      const message = messages.installFailed(String(error));
+      // The native cache replaces a verified package only after a successful download.
+      if (status.type === 'package-ready') set({ status, packageActionError: message });
+      else set({ status: { type: 'error', message } });
     } finally {
       listening = false;
-      unlisten?.();
     }
   },
 
@@ -274,6 +272,11 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
     try {
       if (!revealOnly && (status.packageKind === 'LinuxDeb' || status.packageKind === 'LinuxRpm')) {
         await pauseActiveTransfersAndFlushDb();
+        // A fulfilled pause can mean that completion or a newer lifecycle won.
+        // Check the live state immediately before invoking the package manager.
+        if (hasPendingTransferOperations() || countActiveTransfersForUpdate(useDownloadStore.getState().downloads)) {
+          throw new Error(i18n.t($ => $.downloadTable.pauseFailed));
+        }
       }
       await invoke('open_downloaded_update_package', { version: status.version, revealOnly });
     } catch (error) {

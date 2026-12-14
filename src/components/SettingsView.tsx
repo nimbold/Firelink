@@ -546,7 +546,7 @@ const engineRunId = useRef(0);
   const isCheckingForUpdates = useUpdateStore(state => state.isChecking);
   const manualUpdateStatus = useUpdateStore(state => state.status);
   const checkForUpdatesAction = useUpdateStore(state => state.checkForUpdates);
-  const installUpdateAction = useUpdateStore(state => state.installUpdate);
+  const reviewUpdate = useUpdateStore(state => state.openModal);
 
 useEffect(() => {
 getVersion().then(setAppVersion).catch(() => undefined);
@@ -700,12 +700,6 @@ runEngineChecks(false);
       untrustedReleaseUrl: t($ => $.settings.common.updateUntrustedReleaseUrl),
       unexpectedResponse: t($ => $.settings.common.updateUnexpectedResponse),
       checkFailed: detail => t($ => $.settings.common.updateFailed, { detail }),
-      installFailed: detail => t($ => $.settings.common.updateInstallFailed, { detail }),
-    });
-  };
-
-  const handleInstallUpdate = async () => {
-    await installUpdateAction({
       installFailed: detail => t($ => $.settings.common.updateInstallFailed, { detail }),
     });
   };
@@ -2421,7 +2415,7 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
               manualUpdateStatus={manualUpdateStatus}
               isCheckingForUpdates={isCheckingForUpdates}
               onCheckForUpdates={handleCheckForUpdates}
-              onInstallUpdate={handleInstallUpdate}
+              onReviewUpdate={reviewUpdate}
               openExternalUrl={openExternalUrl}
               onOpenDonate={onOpenDonate}
             />

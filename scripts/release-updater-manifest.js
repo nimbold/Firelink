@@ -245,10 +245,28 @@ export function platformArtifactsForVersion(version) {
   };
 }
 
+// Keep notes compatible with older clients. History is optional display data.
+export function releaseHistory(changelog, version) {
+  const sections = changelog.split(/^## \[([^\]]+)\][^\n]*$/m);
+  const history = {};
+  let found = false;
+  for (let i = 1; i < sections.length; i += 2) {
+    const tag = sections[i];
+    if (tag === version) {
+      found = true;
+    } else if (found && /^\d+\.\d+\.\d+$/.test(tag) && sections[i + 1].trim()) {
+      history[tag] = sections[i + 1].trim();
+      if (Object.keys(history).length === 29) break;
+    }
+  }
+  return history;
+}
+
 export function generateUpdaterManifest({
   version,
   assetsDir,
   notesFile,
+  changelogFile,
   outputPath,
   pubkey,
   pubDate = new Date().toISOString(),
@@ -304,11 +322,20 @@ export function generateUpdaterManifest({
   const manifest = {
     version: cleanVersion,
     notes,
+    ...(changelogFile && {
+      history: releaseHistory(fs.readFileSync(changelogFile, 'utf8'), cleanVersion),
+    }),
     pub_date: pubDate,
     platforms,
   };
 
-  const json = `${JSON.stringify(manifest, null, 2)}\n`;
+  let json = `${JSON.stringify(manifest, null, 2)}\n`;
+  // Optional notes must never prevent publication of a valid update.
+  const previous = Object.keys(manifest.history ?? {});
+  while (previous.length && Buffer.byteLength(json, 'utf8') > 2 * 1024 * 1024) {
+    delete manifest.history[previous.pop()];
+    json = `${JSON.stringify(manifest, null, 2)}\n`;
+  }
   if (Buffer.byteLength(json, 'utf8') > 2 * 1024 * 1024) {
     throw new Error('Update manifest exceeds the client size limit.');
   }
@@ -370,6 +397,7 @@ function main() {
       version,
       assetsDir,
       notesFile,
+      changelogFile: notesFile ? path.join(repoRoot, 'CHANGELOG.md') : undefined,
       outputPath,
       pubkey,
       pubDate,

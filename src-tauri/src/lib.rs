@@ -25110,7 +25110,7 @@ pub(crate) fn request_app_shutdown(
         return;
     };
     if let Some(update) = &update_at_exit {
-        update.preparing_restart(app_handle);
+        update.preparing_restart();
     }
     let shutdown_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     app_handle

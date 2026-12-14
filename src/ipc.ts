@@ -1,6 +1,7 @@
 import type { DownloadRemovalJob } from "./bindings/DownloadRemovalJob";
 import type { DownloadGroup } from './utils/downloadGroups';
-import { invoke as tauriInvoke } from '@tauri-apps/api/core';
+import type { AppUpdateProgressEvent } from './bindings/AppUpdateProgressEvent';
+import { invoke as tauriInvoke, type Channel } from '@tauri-apps/api/core';
 import { error as logError } from './utils/logger';
 import { listen as tauriListen, type Event, type EventCallback, type UnlistenFn } from '@tauri-apps/api/event';
 import type { DownloadCategory } from './bindings/DownloadCategory';
@@ -238,9 +239,9 @@ type CommandMap = {
   get_system_proxy: { args: undefined; result: string | null };
   get_file_category: { args: { filename: string }; result: DownloadCategory };
   check_for_updates: { args: { proxy?: string | null } | undefined; result: ReleaseCheckOutcome };
-  install_app_update: { args: { version: string; proxy?: string | null }; result: void };
+  install_app_update: { args: { onProgress: Channel<AppUpdateProgressEvent>; version: string; proxy?: string | null }; result: void };
   download_package_update: {
-    args: { version: string; proxy?: string | null };
+    args: { onProgress: Channel<AppUpdateProgressEvent>; version: string; proxy?: string | null };
     result: DownloadedUpdatePackage;
   };
   open_downloaded_update_package: {

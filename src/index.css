@@ -1626,19 +1626,13 @@ html[data-list-density="relaxed"] {
   }
 
   .update-modal {
-    max-width: 540px;
+    max-width: 600px;
     max-height: min(660px, 100%);
   }
 
-  .update-progress-shimmer {
-    background-image: linear-gradient(
-      90deg,
-      transparent 0%,
-      hsl(0 0% 100% / 0.28) 50%,
-      transparent 100%
-    );
-    background-size: 200% 100%;
-    animation: update-progress-shimmer 1.6s linear infinite;
+  .update-progress-indeterminate {
+    width: 35%;
+    animation: allocation-progress-indeterminate 1.2s ease-in-out infinite;
   }
 
   .update-step-check-pop {
@@ -1647,6 +1641,20 @@ html[data-list-density="relaxed"] {
 
   .update-step-active-ring {
     animation: update-step-pulse 1.8s ease-in-out infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .update-progress-indeterminate {
+      width: 100%;
+      background: repeating-linear-gradient(120deg, hsl(var(--accent-color)) 0 6px, transparent 6px 12px);
+      animation: none;
+    }
+
+    .update-modal .animate-spin,
+    .update-step-active-ring,
+    .update-step-check-pop {
+      animation: none;
+    }
   }
 
   /* Add Download window */
@@ -4975,11 +4983,6 @@ html[dir="rtl"] .download-context-menu-chevron {
   0% { box-shadow: inset 0 0 0 0 hsl(var(--accent-color) / 0); }
   40% { box-shadow: inset 0 0 0 1px hsl(var(--accent-color) / 0.65); }
   100% { box-shadow: inset 0 0 0 0 hsl(var(--accent-color) / 0); }
-}
-
-@keyframes update-progress-shimmer {
-  0% { background-position: 200% 0; }
-  100% { background-position: -200% 0; }
 }
 
 @keyframes update-check-pop {

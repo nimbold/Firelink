@@ -5,11 +5,12 @@ import {
   Inbox, Zap, CheckCircle2, CircleDashed,
   Film, Music, FileText, Box, Image as ImageIcon, Archive, FileQuestion, Magnet,
   List, CalendarClock, Gauge, Bug, Settings, Plus, Play, Pause, Edit2, Trash2, PanelLeft,
-  ChevronDown,
+  ChevronDown, ArrowUpCircle,
   type LucideIcon
 } from 'lucide-react';
 import { useDownloadStore, type DownloadCategory, type Queue } from '../store/useDownloadStore';
 import { ActiveView, useSettingsStore } from '../store/useSettingsStore';
+import { useUpdateStore } from '../store/useUpdateStore';
 import { WindowDragRegion } from './WindowDragRegion';
 import { useToast } from '../contexts/ToastContext';
 import { isTransferActiveStatus } from '../utils/downloads';
@@ -221,6 +222,7 @@ const ToolItem = React.memo(function ToolItem({ icon: Icon, label, view }: ToolI
 });
 
 export const Sidebar = React.memo(function Sidebar(props: SidebarProps) {
+  const updateVersion = useUpdateStore(state => state.lastUpdate?.version);
   const { selectedFilter, onToggleSidebar, onSelectFilter, toggleButtonRef } = props;
   const {
     queues,
@@ -647,6 +649,14 @@ export const Sidebar = React.memo(function Sidebar(props: SidebarProps) {
       </div>
 
       <div className="sidebar-footer">
+        {updateVersion && (
+          <button type="button" onClick={() => useUpdateStore.getState().openModal()}
+            title={t($ => $.app.updateAvailable, { version: updateVersion })}
+            className="sidebar-nav-item flex w-full items-center text-start text-xs font-medium">
+            <ArrowUpCircle size={18} className="me-3 shrink-0 text-accent" aria-hidden="true" />
+            <span className="sidebar-nav-label truncate">{t($ => $.settings.about.reviewUpdate)}</span>
+          </button>
+        )}
         <button
           type="button"
           data-active={activeView === 'settings'}

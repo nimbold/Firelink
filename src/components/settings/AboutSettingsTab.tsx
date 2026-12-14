@@ -1,8 +1,9 @@
-import { AlertCircle, BadgeCheck, Code, Download, ExternalLink, HeartHandshake, Info, RefreshCw } from 'lucide-react';
+import { AlertCircle, BadgeCheck, Code, ArrowUpCircle, ExternalLink, HeartHandshake, Info, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { UpdateInstallCapability } from '../../bindings/UpdateInstallCapability';
 import type { UpdateManualReason } from '../../bindings/UpdateManualReason';
 import type { UpdatePackageKind } from '../../bindings/UpdatePackageKind';
+import { UpdateProgress } from '../UpdateProgress';
 import appIcon from '../../assets/app-icon.png';
 import { useSettingsStore } from '../../store/useSettingsStore';
 
@@ -47,19 +48,17 @@ interface AboutSettingsTabProps {
   manualUpdateStatus: ManualUpdateStatus;
   isCheckingForUpdates: boolean;
   onCheckForUpdates: () => void;
-  onInstallUpdate?: () => void;
+  onReviewUpdate?: () => void;
   openExternalUrl: (url: string, label: string) => Promise<void>;
   onOpenDonate?: () => void;
 }
-
-const formatMegabytes = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1);
 
 export const AboutSettingsTab = ({
   appVersion,
   manualUpdateStatus,
   isCheckingForUpdates,
   onCheckForUpdates,
-  onInstallUpdate,
+  onReviewUpdate,
   openExternalUrl,
   onOpenDonate,
 }: AboutSettingsTabProps) => {
@@ -88,13 +87,6 @@ export const AboutSettingsTab = ({
     isCheckingForUpdates ||
     manualUpdateStatus.type === 'downloading' ||
     manualUpdateStatus.type === 'installing';
-
-  const downloadPercent =
-    manualUpdateStatus.type === 'downloading' &&
-    manualUpdateStatus.totalBytes &&
-    manualUpdateStatus.totalBytes > 0
-      ? Math.min(100, Math.round((manualUpdateStatus.downloadedBytes / manualUpdateStatus.totalBytes) * 100))
-      : null;
 
   return (
     <div className="settings-pane space-y-6 max-w-[760px]">
@@ -137,73 +129,48 @@ export const AboutSettingsTab = ({
               ? 'bg-green-500/10 border-green-500/20 text-green-500'
               : manualUpdateStatus.type === 'error'
                 ? 'bg-red-500/10 border-red-500/20 text-red-400'
-                : 'bg-blue-500/10 border-blue-500/20 text-blue-400'
+                : 'bg-accent/10 border-accent/20 text-text-primary'
           }`}
         >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2 min-w-0">
-              {manualUpdateStatus.type === 'up-to-date' ? (
-                <BadgeCheck size={16} className="shrink-0" />
-              ) : manualUpdateStatus.type === 'error' ? (
-                <AlertCircle size={16} className="shrink-0" />
-              ) : manualUpdateStatus.type === 'downloading' || manualUpdateStatus.type === 'installing' ? (
-                <RefreshCw size={16} className="shrink-0 animate-spin" />
-              ) : (
-                <Info size={16} className="shrink-0" />
-              )}
-              <span className="font-medium">
-                {manualUpdateStatus.type === 'up-to-date' &&
-                  t($ => $.settings.about.upToDate, { version: manualUpdateStatus.latestVersion })}
-                {manualUpdateStatus.type === 'update-available' &&
-                  t($ => $.settings.about.updateAvailable, { version: manualUpdateStatus.version })}
-                {manualUpdateStatus.type === 'downloading' &&
-                  (manualUpdateStatus.totalBytes && downloadPercent !== null
-                    ? t($ => $.settings.about.downloadingUpdateProgress, {
-                        version: manualUpdateStatus.version,
-                        percent: downloadPercent,
-                        downloaded: formatMegabytes(manualUpdateStatus.downloadedBytes),
-                        total: formatMegabytes(manualUpdateStatus.totalBytes),
-                      })
-                    : t($ => $.settings.about.downloadingUpdate, {
-                        version: manualUpdateStatus.version,
-                        downloaded: formatMegabytes(manualUpdateStatus.downloadedBytes),
-                      }))}
-                {manualUpdateStatus.type === 'installing' &&
-                  (manualUpdateStatus.stage === 'verifying'
-                    ? t($ => $.settings.about.verifyingUpdate)
-                    : manualUpdateStatus.stage === 'preparing'
-                      ? t($ => $.settings.about.preparingUpdateRestart)
-                      : t($ => $.settings.about.installingUpdate))}
-                {manualUpdateStatus.type === 'package-ready' &&
-                  t($ => $.settings.about.packageReadyMessage, { fileName: manualUpdateStatus.fileName })}
-                {manualUpdateStatus.type === 'error' && manualUpdateStatus.message}
-              </span>
-            </div>
-            {manualUpdateStatus.type === 'update-available' && (
-              <div className="flex items-center gap-2 shrink-0">
-                {(manualUpdateStatus.canInstallInApp || manualUpdateStatus.canDownloadPackage) && onInstallUpdate && (
-                  <button
-                    type="button"
-                    onClick={onInstallUpdate}
-                    className="app-button app-button-primary px-3 py-1 text-xs shrink-0 flex items-center gap-1.5"
-                  >
-                    <Download size={12} />
-                    {manualUpdateStatus.canInstallInApp
-                      ? t($ => $.settings.about.downloadAndInstall)
-                      : t($ => $.settings.about.downloadPackage)}
-                  </button>
+          {manualUpdateStatus.type === 'downloading' ? (
+            <UpdateProgress status={manualUpdateStatus} />
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                {manualUpdateStatus.type === 'up-to-date' ? (
+                  <BadgeCheck size={16} className="shrink-0" />
+                ) : manualUpdateStatus.type === 'error' ? (
+                  <AlertCircle size={16} className="shrink-0" />
+                ) : manualUpdateStatus.type === 'installing' ? (
+                  <RefreshCw size={16} className="shrink-0 animate-spin" />
+                ) : (
+                  <Info size={16} className="shrink-0" />
                 )}
-                <button
-                  type="button"
-                  onClick={() => void openExternalUrl(manualUpdateStatus.releaseUrl, t($ => $.settings.about.viewRelease))}
-                  className="app-button px-3 py-1 text-xs text-text-primary shrink-0 flex items-center gap-1.5"
-                >
-                  {t($ => $.settings.about.viewRelease)}
-                  <ExternalLink size={12} />
-                </button>
+                <span className="font-medium">
+                  {manualUpdateStatus.type === 'up-to-date' &&
+                    t($ => $.settings.about.upToDate, { version: manualUpdateStatus.latestVersion })}
+                  {manualUpdateStatus.type === 'update-available' &&
+                    t($ => $.settings.about.updateAvailable, { version: manualUpdateStatus.version })}
+                  {manualUpdateStatus.type === 'installing' &&
+                    (manualUpdateStatus.stage === 'verifying'
+                      ? t($ => $.settings.about.verifyingUpdate)
+                      : manualUpdateStatus.stage === 'preparing'
+                        ? t($ => $.settings.about.preparingUpdateRestart)
+                        : t($ => $.settings.about.installingUpdate))}
+                  {manualUpdateStatus.type === 'package-ready' &&
+                    t($ => $.settings.about.packageReadyMessage, { fileName: manualUpdateStatus.fileName })}
+                  {manualUpdateStatus.type === 'error' && manualUpdateStatus.message}
+                </span>
               </div>
-            )}
-          </div>
+              {(manualUpdateStatus.type === 'update-available' || manualUpdateStatus.type === 'package-ready') && onReviewUpdate && (
+                <button type="button" onClick={onReviewUpdate}
+                  className="app-button app-button-primary px-3 py-1.5 text-xs flex items-center gap-1.5">
+                  <ArrowUpCircle size={14} aria-hidden="true" />
+                  {t($ => $.settings.about.reviewUpdate)}
+                </button>
+              )}
+            </div>
+          )}
 
           {manualUpdateStatus.type === 'update-available' &&
             !manualUpdateStatus.canInstallInApp &&
@@ -213,14 +180,6 @@ export const AboutSettingsTab = ({
               </p>
             )}
 
-          {manualUpdateStatus.type === 'downloading' && downloadPercent !== null && (
-            <div className="w-full h-1.5 rounded-full bg-blue-500/20 overflow-hidden">
-              <div
-                className="h-full bg-blue-400 transition-all duration-150"
-                style={{ width: `${downloadPercent}%` }}
-              />
-            </div>
-          )}
         </div>
       )}
 

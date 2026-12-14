@@ -26,7 +26,7 @@ vi.mock('react-i18next', async (importOriginal) => {
 import { AboutSettingsTab } from './AboutSettingsTab';
 
 describe('AboutSettingsTab update states', () => {
-  it('renders Download & Install and View release when in-app install is supported', () => {
+  it('requires review before starting installation', () => {
     const markup = renderToStaticMarkup(
       <AboutSettingsTab
         appVersion="1.5.3"
@@ -39,13 +39,13 @@ describe('AboutSettingsTab update states', () => {
         }}
         isCheckingForUpdates={false}
         onCheckForUpdates={() => undefined}
-        onInstallUpdate={() => undefined}
+        onReviewUpdate={() => undefined}
         openExternalUrl={async () => undefined}
       />,
     );
 
-    expect(markup).toContain('Download &amp; Install');
-    expect(markup).toContain(enCatalog.settings.about.viewRelease);
+    expect(markup).not.toContain('Download &amp; Install');
+    expect(markup).toContain(enCatalog.settings.about.reviewUpdate);
     expect(markup).not.toContain(enCatalog.settings.about.manualReasonPortable);
   });
 
@@ -62,14 +62,31 @@ describe('AboutSettingsTab update states', () => {
         }}
         isCheckingForUpdates={false}
         onCheckForUpdates={() => undefined}
-        onInstallUpdate={() => undefined}
+        onReviewUpdate={() => undefined}
         openExternalUrl={async () => undefined}
       />,
     );
 
     expect(markup).not.toContain(enCatalog.settings.about.downloadAndInstall);
-    expect(markup).toContain(enCatalog.settings.about.viewRelease);
+    expect(markup).toContain(enCatalog.settings.about.reviewUpdate);
     expect(markup).toContain(enCatalog.settings.about.manualReasonPortable);
+  });
+
+  it('can reopen a verified package without downloading again', () => {
+    const markup = renderToStaticMarkup(
+      <AboutSettingsTab
+        appVersion="1.6.0"
+        manualUpdateStatus={{
+          type: 'package-ready', version: '1.7.1', packageKind: 'LinuxDeb', fileName: 'Firelink.deb',
+        }}
+        isCheckingForUpdates={false}
+        onCheckForUpdates={() => undefined}
+        onReviewUpdate={() => undefined}
+        openExternalUrl={async () => undefined}
+      />,
+    );
+    expect(markup).toContain(enCatalog.settings.about.reviewUpdate);
+    expect(markup).toContain('Firelink.deb');
   });
 
   it('renders download progress percentage and disables Check Now while downloading', () => {

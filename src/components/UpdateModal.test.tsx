@@ -104,6 +104,7 @@ const sampleUpdate: AvailableReleaseUpdate = {
   version: '1.6.0',
   tag_name: 'v1.6.0',
   title: 'Firelink v1.6.0',
+  release_history: [],
   release_notes: 'Added animated in-app updater.',
   release_url: 'https://github.com/nimbold/Firelink/releases/tag/v1.6.0',
   published_at: null,
@@ -151,7 +152,7 @@ describe('UpdateModal', () => {
     expect(markup).toContain('Download &amp; Install');
   });
 
-  it('renders animated 4-step pipeline and shimmer progress bar during download', () => {
+  it('shows accessible progress and four steps while downloading', () => {
     mocks.updateState.isModalOpen = true;
     mocks.updateState.lastUpdate = sampleUpdate;
     mocks.updateState.status = {
@@ -162,10 +163,44 @@ describe('UpdateModal', () => {
     };
 
     const markup = renderToStaticMarkup(<UpdateModal appVersion="1.5.3" />);
-    expect(markup).toContain(enCatalog.settings.about.preparingUpdateRestart);
+    expect(markup).toContain('Pause &amp; save active transfers');
     expect(markup).toContain(enCatalog.settings.about.stepDownloadPayload);
-    expect(markup).toContain('update-progress-shimmer');
+    expect(markup).toContain('aria-valuenow="50"');
+    expect(markup).toContain('aria-current="step"');
+    expect(markup).not.toContain(sampleUpdate.release_notes);
+    mocks.updateState.status.totalBytes = null;
+    const unknown = renderToStaticMarkup(<UpdateModal appVersion="1.5.3" />);
+    expect(unknown).toContain('role="progressbar"');
+    expect(unknown).not.toContain('aria-valuenow');
+    expect(unknown).not.toContain('45%');
     expect(markup).toContain('50%');
+  });
+
+  it('formats changelog sections and keeps skipped versions collapsed and inert', () => {
+    mocks.updateState.isModalOpen = true;
+    mocks.updateState.lastUpdate = {
+      ...sampleUpdate,
+      release_history: [['1.5.5', 'Earlier fix']],
+    };
+    mocks.updateState.status = {
+      type: 'update-available', version: sampleUpdate.version, releaseUrl: sampleUpdate.release_url,
+      canInstallInApp: false, installCapability: { type: 'SelfUpdate' },
+      releaseNotes: '### Improvements\n- **Faster** <script>alert(1)</script>',
+    };
+    const markup = renderToStaticMarkup(<UpdateModal appVersion="1.5.3" />);
+    expect(markup).toContain('<strong');
+    expect(markup).toContain('<li>');
+    expect(markup).not.toContain('###');
+    expect(markup).not.toContain('<script>');
+    expect(markup).toContain('<details class=');
+    expect(markup).toContain('v1.5.5');
+    expect(markup).not.toContain('Earlier fix');
+    mocks.updateState.status.releaseNotes = '- note\n'.repeat(50_000);
+    const long = renderToStaticMarkup(<UpdateModal appVersion="1.5.3" />);
+    expect(long.match(/<li>/g)).toHaveLength(256);
+    expect(long).toContain('…');
+    expect(markup).toContain(enCatalog.settings.about.manualDownload);
+    expect(markup).not.toContain('Download &amp; Install');
   });
 
   it('renders Retry button on error when in-app install is supported', () => {
@@ -176,6 +211,19 @@ describe('UpdateModal', () => {
     const markup = renderToStaticMarkup(<UpdateModal appVersion="1.5.3" />);
     expect(markup).toContain('Connection reset');
     expect(markup).toContain(enCatalog.settings.about.retryUpdate);
+  });
+
+  it.each([
+    ['MacOsDmg', enCatalog.settings.about.openDiskImage],
+    ['LinuxRpm', enCatalog.settings.about.installPackage],
+    ['WindowsPortableZip', enCatalog.settings.about.showInFolder],
+  ] as const)('offers the appropriate handoff for %s', (packageKind, action) => {
+    mocks.updateState.isModalOpen = true;
+    mocks.updateState.status = { type: 'package-ready', version: '1.6.0', packageKind, fileName: 'verified' };
+    const markup = renderToStaticMarkup(<UpdateModal appVersion="1.5.3" />);
+    expect(markup).toContain(action);
+    expect(markup).not.toContain('Download &amp; Install');
+    if (packageKind !== 'LinuxRpm') expect(markup).not.toContain(enCatalog.settings.about.installPackage);
   });
 
   it('renders Install Package and Show in Folder when Linux .deb package is ready', () => {
@@ -206,6 +254,6 @@ describe('UpdateModal', () => {
     expect(retryMarkup).toContain('SQLite backup failed');
     expect(retryMarkup).toContain(enCatalog.settings.about.installPackage);
     expect(retryMarkup).toContain(enCatalog.settings.about.showInFolder);
-    expect(retryMarkup.match(/<button[^>]+disabled=""/g)).toHaveLength(4);
+    expect(retryMarkup.match(/<button[^>]+disabled=""/g)).toHaveLength(3);
   });
 });

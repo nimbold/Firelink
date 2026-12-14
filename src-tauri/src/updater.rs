@@ -15,12 +15,12 @@ use base64::Engine;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{Emitter, Manager};
+use tauri::{ipc::Channel, Manager};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
 use ts_rs::TS;
 
-pub const APP_UPDATE_PROGRESS_EVENT: &str = "app-update-progress";
+type UpdateProgress = Channel<AppUpdateProgressEvent>;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
 #[ts(export, export_to = "../../src/bindings/")]
@@ -76,6 +76,7 @@ pub enum AppUpdateProgressEvent {
 pub(crate) struct AvailableUpdaterRelease {
     pub version: String,
     pub release_notes: Option<String>,
+    pub history: Vec<(String, String)>,
     pub published_at: Option<String>,
 }
 
@@ -128,6 +129,7 @@ enum UpdateAtExitPayload {
 
 pub(crate) struct UpdateAtExit {
     payload: Option<UpdateAtExitPayload>,
+    progress: UpdateProgress,
     restart_after_apply: bool,
     result: tokio::sync::oneshot::Sender<Result<(), String>>,
     _operation: InstallInProgressGuard,
@@ -144,14 +146,12 @@ impl UpdateAtExit {
         self.restart_after_apply
     }
 
-    pub(crate) fn preparing_restart(&self, app: &tauri::AppHandle) {
-        let _ = app.emit(
-            APP_UPDATE_PROGRESS_EVENT,
-            AppUpdateProgressEvent::PreparingRestart,
-        );
+    pub(crate) fn preparing_restart(&self) {
+        let _ = self.progress.send(AppUpdateProgressEvent::PreparingRestart);
     }
 
     pub(crate) async fn apply(&mut self, app: &tauri::AppHandle) -> Result<(), String> {
+        let progress = self.progress.clone();
         let payload = self.payload.take().expect("update applied once");
         let app = app.clone();
         tokio::task::spawn_blocking(move || {
@@ -161,10 +161,7 @@ impl UpdateAtExit {
                     format!("Could not back up the database before updating: {error}")
                 })?;
 
-            let _ = app.emit(
-                APP_UPDATE_PROGRESS_EVENT,
-                AppUpdateProgressEvent::Installing,
-            );
+            let _ = progress.send(AppUpdateProgressEvent::Installing);
             match payload {
                 UpdateAtExitPayload::TauriUpdate(update, bytes) => {
                     #[cfg(target_os = "linux")]
@@ -564,6 +561,14 @@ pub(crate) async fn check_updater_endpoint(
     Ok(Some(AvailableUpdaterRelease {
         version: update.version,
         release_notes: update.body,
+        history: update
+            .raw_json
+            .get("history")
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(v, body)| Some((v.clone(), body.as_str()?.to_owned())))
+            .collect(),
         published_at: update.date.map(|date| date.to_string()),
     }))
 }
@@ -734,20 +739,17 @@ async fn download_release_bytes(
     Ok(())
 }
 
-fn update_progress(app: &tauri::AppHandle) -> impl FnMut(u64, Option<u64>) + '_ {
+fn update_progress(channel: &UpdateProgress) -> impl FnMut(u64, Option<u64>) + '_ {
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     move |downloaded_bytes, total_bytes| {
         if last_emit.elapsed() >= Duration::from_millis(100)
             || total_bytes == Some(downloaded_bytes)
         {
             last_emit = Instant::now();
-            let _ = app.emit(
-                APP_UPDATE_PROGRESS_EVENT,
-                AppUpdateProgressEvent::Downloading {
-                    downloaded_bytes,
-                    total_bytes,
-                },
-            );
+            let _ = channel.send(AppUpdateProgressEvent::Downloading {
+                downloaded_bytes,
+                total_bytes,
+            });
         }
     }
 }
@@ -757,6 +759,7 @@ async fn download_verified_release_asset(
     version: &str,
     name: &str,
     destination: &Path,
+    channel: &UpdateProgress,
     proxy: Option<&str>,
 ) -> Result<(String, File), String> {
     let pubkey = read_updater_pubkey(app)
@@ -801,7 +804,7 @@ async fn download_verified_release_asset(
     let mut file =
         tempfile.map_err(|error| format!("Failed to create temporary update file: {error}"))?;
     let mut hash = Sha256::new();
-    let mut progress = update_progress(app);
+    let mut progress = update_progress(channel);
     let client = update_http_client(proxy, Duration::from_secs(30 * 60))?;
     download_release_bytes(
         &client,
@@ -817,7 +820,7 @@ async fn download_verified_release_asset(
     )
     .await?;
 
-    let _ = app.emit(APP_UPDATE_PROGRESS_EVENT, AppUpdateProgressEvent::Verifying);
+    let _ = channel.send(AppUpdateProgressEvent::Verifying);
     if sha256_hex(hash) != expected {
         return Err(format!("Downloaded update checksum mismatch for '{name}'."));
     }
@@ -1387,6 +1390,7 @@ fn launch_portable_swap_helper(
 pub async fn install_app_update(
     caller: tauri::WebviewWindow,
     app_handle: tauri::AppHandle,
+    on_progress: UpdateProgress,
     version: String,
     proxy: Option<String>,
 ) -> Result<(), String> {
@@ -1409,7 +1413,7 @@ pub async fn install_app_update(
             }
 
             let mut bytes = Vec::new();
-            let mut progress = update_progress(&app_handle);
+            let mut progress = update_progress(&on_progress);
             let client = update_http_client(proxy.as_deref(), Duration::from_secs(30 * 60))?;
             download_release_bytes(
                 &client,
@@ -1425,7 +1429,8 @@ pub async fn install_app_update(
                 },
             )
             .await?;
-            let _ = app_handle.emit(APP_UPDATE_PROGRESS_EVENT, AppUpdateProgressEvent::Verifying);
+            drop(progress);
+            let _ = on_progress.send(AppUpdateProgressEvent::Verifying);
             let (update, bytes) = tokio::task::spawn_blocking(move || {
                 update
                     .verify(&bytes)
@@ -1440,6 +1445,7 @@ pub async fn install_app_update(
                 &app_handle,
                 None,
                 Some(UpdateAtExit {
+                    progress: on_progress,
                     payload: Some(UpdateAtExitPayload::TauriUpdate(update, bytes)),
                     restart_after_apply: true,
                     result,
@@ -1476,11 +1482,11 @@ pub async fn install_app_update(
                 &clean_version,
                 &file_name,
                 &zip_path,
+                &on_progress,
                 proxy.as_deref(),
             )
             .await?;
 
-            let _ = app_handle.emit(APP_UPDATE_PROGRESS_EVENT, AppUpdateProgressEvent::Verifying);
             let payload_dir = stage_temp.path().join("payload");
             let install_dir_for_extract = install_dir.clone();
             let payload_dir_for_extract = payload_dir.clone();
@@ -1513,6 +1519,7 @@ pub async fn install_app_update(
                 &app_handle,
                 None,
                 Some(UpdateAtExit {
+                    progress: on_progress,
                     payload: Some(UpdateAtExitPayload::WindowsPortable {
                         install_dir,
                         stage_dir,
@@ -1537,6 +1544,7 @@ pub async fn install_app_update(
 pub async fn download_package_update(
     caller: tauri::WebviewWindow,
     app_handle: tauri::AppHandle,
+    on_progress: UpdateProgress,
     version: String,
     proxy: Option<String>,
 ) -> Result<DownloadedUpdatePackage, String> {
@@ -1579,6 +1587,7 @@ pub async fn download_package_update(
         &clean_version,
         &file_name,
         &path,
+        &on_progress,
         proxy.as_deref(),
     )
     .await?;

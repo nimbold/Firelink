@@ -26,6 +26,8 @@ import {
   useUpdateStore,
 } from '../store/useUpdateStore';
 import { isTrustedFirelinkReleaseUrl } from '../utils/releaseUrls';
+import { UpdateNotes } from './UpdateNotes';
+import { UpdateProgress } from './UpdateProgress';
 import type { ManualUpdateStatus } from './settings/AboutSettingsTab';
 
 export interface UpdateModalProps {
@@ -33,8 +35,6 @@ export interface UpdateModalProps {
 }
 
 type PipelineStepId = 'download' | 'verify' | 'save' | 'install';
-
-const formatMegabytes = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1);
 
 function activePipelineStepIndex(status: ManualUpdateStatus): number {
   switch (status.type) {
@@ -146,9 +146,18 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
     }
   };
 
+  const [releaseError, setReleaseError] = useState<{ url: string; message: string }>();
   const handleOpenRelease = () => {
     if (!releaseUrl || !isTrustedFirelinkReleaseUrl(releaseUrl)) return;
-    void openUrl(releaseUrl);
+    setReleaseError(undefined);
+    void openUrl(releaseUrl).catch(error => {
+      setReleaseError({
+        url: releaseUrl,
+        message: t($ => $.settings.common.externalOpenFailed, {
+          label: t($ => $.settings.about.viewRelease), detail: String(error),
+        }),
+      });
+    });
   };
 
   const handleCheckForUpdates = () => {
@@ -172,19 +181,12 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
     });
   };
 
-  const downloadPercent =
-    status.type === 'downloading' &&
-    status.totalBytes &&
-    status.totalBytes > 0
-      ? Math.min(100, Math.round((status.downloadedBytes / status.totalBytes) * 100))
-      : null;
-
   const currentStepIndex = activePipelineStepIndex(status);
   const pipelineSteps: ReadonlyArray<{ id: PipelineStepId; label: string }> = [
     { id: 'download', label: t($ => $.settings.about.stepDownloadPayload) },
     { id: 'verify', label: t($ => $.settings.about.stepVerifySignature) },
     ...(canInstallInApp ? [
-      { id: 'save' as const, label: t($ => $.settings.about.preparingUpdateRestart) },
+      { id: 'save' as const, label: t($ => $.settings.about.stepPauseAndSave) },
       { id: 'install' as const, label: t($ => $.settings.about.stepInstallRestart) },
     ] : []),
   ];
@@ -220,10 +222,10 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
         ref={modalRef}
         tabIndex={-1}
         data-modal-surface="true"
-        className="app-modal update-modal flex w-full max-w-[540px] flex-col overflow-hidden text-sm"
+        className="app-modal update-modal flex w-full max-w-[600px] flex-col overflow-hidden text-sm"
         onClick={event => event.stopPropagation()}
       >
-        <div className="px-5 py-4 border-b border-border-modal flex items-start justify-between gap-3">
+        <div className="shrink-0 px-5 py-4 border-b border-border-modal flex items-start justify-between gap-3">
           <div className="flex items-start gap-3 min-w-0">
             <div className="p-2 rounded-lg bg-accent/15 text-accent shrink-0 flex items-center justify-center">
               {isBusy ? (
@@ -235,10 +237,12 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
             <div className="min-w-0 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 id={titleId} className="text-[15px] font-semibold text-text-primary leading-tight m-0">
-                  {t($ => $.settings.about.updateModalTitle)}
+                  {status.type === 'update-available'
+                    ? t($ => $.settings.about.updateModalTitle)
+                    : t($ => $.settings.about.updates)}
                 </h2>
                 {targetVersion && (
-                  <span className="inline-flex items-center gap-1 rounded-full border border-border-modal bg-bg-input px-2 py-0.5 text-[11px] font-mono text-text-secondary">
+                  <span dir="ltr" className="inline-flex items-center gap-1 rounded-full border border-border-modal bg-bg-input px-2 py-0.5 text-[11px] font-mono text-text-secondary">
                     <span>{resolvedAppVersion ? `v${resolvedAppVersion}` : t($ => $.settings.about.unknown)}</span>
                     <ArrowRight size={10} className="text-text-muted" aria-hidden="true" />
                     <span className="text-accent font-semibold">v{targetVersion}</span>
@@ -263,8 +267,8 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
           </button>
         </div>
 
-        <div className="p-5 overflow-y-auto space-y-4">
-          {showSafetyNotice && <div
+        <div key={status.type} tabIndex={0} className="min-h-0 p-5 overflow-y-auto space-y-4 [overflow-wrap:anywhere]">
+          {showSafetyNotice && !isBusy && <div
             className={`rounded-lg border px-3.5 py-2.5 flex items-start gap-2.5 text-[12px] ${
               activeTransfers > 0
                 ? 'border-amber-500/30 bg-amber-500/10 text-text-primary'
@@ -278,18 +282,20 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
             )}
             <span className="leading-snug text-text-secondary">
               {activeTransfers > 0
-                ? t($ => $.settings.about.activeDownloadsPauseNotice, { count: activeTransfers })
+                ? canInstallInApp
+                  ? t($ => $.settings.about.activeDownloadsPauseNotice, { count: activeTransfers })
+                  : t($ => $.settings.about.packagePauseNotice, { count: activeTransfers })
                 : t($ => $.settings.about.databaseIntactNotice)}
             </span>
           </div>}
           {isUpdateInstallBusy(status) && (
-            <div className="rounded-lg border border-border-modal/60 bg-bg-modal/70 p-4 space-y-3">
+            <div className="space-y-4">
               <ol className="space-y-2.5">
                 {pipelineSteps.map((step, index) => {
                   const isDone = index < currentStepIndex;
                   const isCurrent = index === currentStepIndex;
                   return (
-                    <li key={step.id} className="flex items-center gap-3 text-[12px]">
+                    <li aria-current={isCurrent ? 'step' : undefined} key={step.id} className="flex items-center gap-3 text-[12px]">
                       <span
                         className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[10px] font-semibold transition-colors duration-200 ${
                           isDone
@@ -308,7 +314,7 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
                       <span
                         className={
                           isDone
-                            ? 'text-text-secondary line-through decoration-text-muted/50'
+                            ? 'text-text-secondary'
                             : isCurrent
                               ? 'font-semibold text-text-primary'
                               : 'text-text-muted'
@@ -321,36 +327,10 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
                 })}
               </ol>
 
-              {status.type === 'downloading' && (
-                <div className="space-y-1.5 pt-1">
-                  <div className="flex items-center justify-between text-[11px] text-text-secondary">
-                    <span>
-                      {status.totalBytes && downloadPercent !== null
-                        ? t($ => $.settings.about.downloadingUpdateProgress, {
-                            version: status.version,
-                            percent: downloadPercent,
-                            downloaded: formatMegabytes(status.downloadedBytes),
-                            total: formatMegabytes(status.totalBytes),
-                          })
-                        : t($ => $.settings.about.downloadingUpdate, {
-                            version: status.version,
-                            downloaded: formatMegabytes(status.downloadedBytes),
-                          })}
-                    </span>
-                  </div>
-                  <div className="w-full h-2 rounded-full bg-bg-input border border-border-modal/50 overflow-hidden">
-                    <div
-                      className="h-full bg-accent update-progress-shimmer transition-all duration-150"
-                      style={{
-                        width: downloadPercent !== null ? `${downloadPercent}%` : '45%',
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
+              {status.type === 'downloading' && <UpdateProgress status={status} />}
 
               {status.type === 'installing' && (
-                <p className="text-[11px] text-text-secondary">
+                <p role="status" className="text-xs text-text-secondary">
                   {status.stage === 'verifying'
                     ? t($ => $.settings.about.verifyingUpdate)
                     : status.stage === 'preparing'
@@ -363,7 +343,7 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
 
           {/* Package ready card (Linux .deb/.rpm & macOS .dmg fallback) */}
           {status.type === 'package-ready' && (
-            <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-3 space-y-1.5 text-[12px]">
+            <div role="status" className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-3 space-y-1.5 text-[12px]">
               <div className="flex items-center gap-2 font-semibold text-emerald-500">
                 <ShieldCheck size={16} className="shrink-0" aria-hidden="true" />
                 <span>{t($ => $.settings.about.packageReadyTitle)}</span>
@@ -379,9 +359,15 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
             <p role="status">{t($ => $.settings.about.upToDate, { version: status.latestVersion })}</p>
           )}
 
+          {releaseError?.url === releaseUrl && !isBusy && (
+            <p role="alert" className="text-xs text-text-secondary select-text">
+              {releaseError.message} <bdi>{releaseUrl}</bdi>
+            </p>
+          )}
+
           {/* Error banner */}
           {status.type === 'error' && (
-            <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 flex items-start gap-2.5 text-[12px] text-red-400">
+            <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 flex items-start gap-2.5 text-[12px] text-red-400">
               <AlertCircle size={16} className="shrink-0 mt-0.5" aria-hidden="true" />
               <span className="leading-snug">{status.message}</span>
             </div>
@@ -406,27 +392,25 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
             </div>
           )}
 
-          {/* Release notes */}
-          {releaseNotes && (
-            <div className="space-y-1.5">
-              <h3 className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
-                {t($ => $.settings.about.releaseNotesLabel)}
-              </h3>
-              <div className="max-h-44 overflow-y-auto rounded-lg border border-border-modal/60 bg-bg-input/60 p-3 text-[12px] text-text-secondary whitespace-pre-wrap leading-relaxed">
-                {releaseNotes}
-              </div>
-            </div>
+          {status.type === 'update-available' && !canInstallInApp && !canDownloadPackage &&
+            installCapability?.type !== 'ManualOnly' && (
+              <p className="text-text-secondary">{t($ => $.settings.about.manualDownload)}</p>
+            )}
+
+          {!isUpdateInstallBusy(status) && (
+            <UpdateNotes key={targetVersion} version={targetVersion} notes={releaseNotes}
+              history={lastUpdate?.release_history} />
           )}
         </div>
 
-        <div className="px-5 py-3.5 border-t border-border-modal flex flex-wrap items-center justify-between gap-2 bg-bg-modal/40">
-          {isVerified && (
+        {(!isBusy || isVerified) && <div className="shrink-0 px-5 py-3.5 border-t border-border-modal flex flex-wrap items-center justify-between gap-2 bg-bg-modal/40">
+          {isVerified && status.type !== 'package-ready' && (
             <div className="flex items-center gap-1.5 text-[11px] text-text-muted">
               <ShieldCheck size={13} className="text-emerald-500 shrink-0" aria-hidden="true" />
               <span>{t($ => $.settings.about.ed25519VerifiedBadge)}</span>
             </div>
           )}
-          <div className="ms-auto flex flex-wrap items-center gap-2">
+          <div className="ms-auto flex flex-wrap justify-end items-center gap-2">
             {!isBusy && (
               <button
                 type="button"
@@ -441,15 +425,23 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
                 {t($ => $.settings.about.checkNow)}
               </button>
             )}
-            {releaseUrl && (
+            {releaseUrl && status.type !== 'package-ready' && !isUpdateInstallBusy(status) && (
               <button
                 type="button"
                 onClick={handleOpenRelease}
                 disabled={isBusy}
-                className="app-button px-3 py-1.5 text-xs flex items-center gap-1.5 disabled:opacity-50"
+                className={`app-button px-3 py-1.5 text-xs flex items-center gap-1.5 disabled:opacity-50 ${
+                  !canInstallInApp && !canDownloadPackage ? 'app-button-primary' : ''
+                }`}
               >
                 {t($ => $.settings.about.viewRelease)}
                 <ExternalLink size={12} aria-hidden="true" />
+              </button>
+            )}
+            {status.type === 'package-ready' && packageActionError && canDownloadPackage && !isOpeningPackage && (
+              <button type="button" onClick={handleInstall} disabled={isOpeningPackage}
+                className="app-button px-3 py-1.5 text-xs">
+                {t($ => $.settings.about.downloadPackage)}
               </button>
             )}
             {status.type === 'package-ready' ? (
@@ -458,7 +450,9 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
                   type="button"
                   disabled={isOpeningPackage}
                   onClick={() => handleOpenPackage(true)}
-                  className="app-button px-3 py-1.5 text-xs flex items-center gap-1.5"
+                  className={`app-button px-3 py-1.5 text-xs flex items-center gap-1.5 ${
+                    status.packageKind === 'WindowsPortableZip' ? 'app-button-primary' : ''
+                  }`}
                 >
                   <FolderOpen size={12} aria-hidden="true" />
                   {t($ => $.settings.about.showInFolder)}
@@ -499,7 +493,7 @@ function UpdateModalSurface({ appVersion }: UpdateModalProps) {
               </button>
             )}
           </div>
-        </div>
+        </div>}
       </div>
     </div>
   );

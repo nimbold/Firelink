@@ -179,6 +179,12 @@ const waitForPendingStartupResume = async (): Promise<void> => {
   if (pending) await pending.catch(() => undefined);
 };
 
+// Package handoff leaves Firelink running. Refuse to launch while a pending
+// start could turn an apparently idle row into a transfer during the flush.
+export const hasPendingTransferOperations = (): boolean =>
+  pendingStartupResume !== null || backendDispatchPromises.size > 0 ||
+  downloadLifecycleOperations.size > 0 || queueStartPromises.size > 0;
+
 export const waitForDownloadLifecycleWork = async (): Promise<void> => {
   // Add-window preflight can await destination inspection or Torrent metadata
   // before it creates a row, so it cannot be inferred from queue/lifecycle

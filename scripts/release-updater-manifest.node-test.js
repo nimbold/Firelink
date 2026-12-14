@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import {
   generateUpdaterManifest,
+  releaseHistory,
   parseMinisignPublicKey,
   parseMinisignSignature,
   platformArtifactsForVersion,
@@ -105,7 +106,10 @@ test('generateUpdaterManifest writes valid Tauri v2 latest.json for all 3 self-u
     }
 
     const outputPath = path.join(assetsDir, 'latest.json');
+    const changelogFile = path.join(tempDir, 'CHANGELOG.md');
+    fs.writeFileSync(changelogFile, '## [1.5.4]\nLatest\n## [1.5.3]\nFix\n## [1.5.2]\n' + 'x'.repeat(2 * 1024 * 1024));
     const manifest = generateUpdaterManifest({
+      changelogFile,
       version: 'v1.5.4',
       assetsDir,
       notesFile: notesPath,
@@ -115,6 +119,7 @@ test('generateUpdaterManifest writes valid Tauri v2 latest.json for all 3 self-u
     });
 
     assert.equal(manifest.version, '1.5.4');
+    assert.deepEqual(manifest.history, { '1.5.3': 'Fix' });
     assert.equal(manifest.notes, 'Release notes for 1.5.4');
     assert.equal(manifest.pub_date, '2026-12-06T00:00:00Z');
     assert.deepEqual(Object.keys(manifest.platforms).sort(), [
@@ -193,4 +198,14 @@ test('generateUpdaterManifest writes valid Tauri v2 latest.json for all 3 self-u
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test('history starts below the requested release and skips preview sections', () => {
+  const log = ['Unreleased', '1.8.0', '1.7.1', '1.7.0', '1.7.0-beta', '1.6.7']
+    .map(tag => '## [' + tag + '] - date\r\n### Changes\r\n- ' + tag).join('\r\n');
+  assert.deepEqual(releaseHistory(log, '1.7.1'), {
+    '1.7.0': '### Changes\r\n- 1.7.0',
+    '1.6.7': '### Changes\r\n- 1.6.7',
+  });
+  assert.deepEqual(releaseHistory(log, '1.9.0'), {});
 });

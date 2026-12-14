@@ -33,7 +33,6 @@ import { PropertiesWindowBridgeHost } from "./components/PropertiesWindowBridgeH
 import { useToast } from "./contexts/ToastContext";
 import { setLogStreamActive } from './utils/logger';
 import { updateDockBadge } from './utils/dockBadge';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import { getPlatformInfo, shouldUseCustomWindowControls, usePlatformInfo } from './utils/platform';
 import { getWindowControlRevealOffset, resolveWindowControlStyle } from './utils/windowControlStyle';
 import {
@@ -365,6 +364,14 @@ function App() {
     | { type: 'deep-link'; payload: string }
   >>([]);
   const { addToast, removeToast } = useToast();
+  const updateToast = useRef<string | null>(null);
+  const availableUpdate = useUpdateStore(state => state.lastUpdate);
+  useEffect(() => {
+    if (updateToast.current && (isUpdateModalOpen || !availableUpdate)) {
+      removeToast(updateToast.current);
+      updateToast.current = null;
+    }
+  }, [availableUpdate, isUpdateModalOpen, removeToast]);
   const showTrayUnavailableNotice = useCallback(() => {
     if (trayUnavailableNoticeShown.current) return;
     trayUnavailableNoticeShown.current = true;
@@ -1260,33 +1267,22 @@ function App() {
       }, true)
         .then(update => {
           if (!update) return;
-          addToast({
+          updateToast.current = addToast({
             variant: 'info',
             isActionable: true,
             message: (
               <div className="flex items-center gap-3">
                 <span>{t($ => $.app.updateAvailable, { version: update.version })}</span>
-                {update.can_install_in_app || update.can_download_package ? (
-                  <button
-                    type="button"
-                    className="app-button app-button-primary px-2 py-1"
-                    onClick={() => {
-                      useUpdateStore.getState().openModal();
-                    }}
-                  >
-                    {t($ => $.app.updateNow)}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="app-button px-2 py-1"
-                    onClick={() => {
-                      void openUrl(update.release_url);
-                    }}
-                  >
-                    {t($ => $.app.viewRelease)}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className="app-button app-button-primary px-2 py-1"
+                  onClick={() => {
+                    const state = useUpdateStore.getState();
+                    if (state.lastUpdate === update) state.openModal();
+                  }}
+                >
+                  {t($ => $.settings.about.reviewUpdate)}
+                </button>
               </div>
             )
           });
