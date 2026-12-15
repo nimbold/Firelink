@@ -3142,12 +3142,367 @@ fn metadata_error_code(error: &str) -> &'static str {
 const MEDIA_METADATA_CACHE_TTL: Duration = Duration::from_secs(60);
 const MEDIA_METADATA_TIMEOUT: Duration = Duration::from_secs(55);
 const MEDIA_METADATA_CACHE_MAX_ENTRIES: usize = 128;
+const MAX_CACHED_MEDIA_INFO_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TOTAL_CACHED_MEDIA_INFO_JSON_BYTES: usize = 16 * 1024 * 1024;
 const FILE_METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_SHELL_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 // yt-dlp 2026.10.26's `default` alias includes tv_samsung, visionos, and web.
 // Keep web_embedded alongside that upstream set because it exposes additional
 // usable formats on public multi-quality videos.
 const YTDLP_YOUTUBE_PLAYER_CLIENTS: &str = "youtube:player_client=default,web_embedded";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemJsRuntimeKind {
+    Deno,
+    Bun,
+    Node,
+}
+
+impl SystemJsRuntimeKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Deno => "deno",
+            Self::Bun => "bun",
+            Self::Node => "node",
+        }
+    }
+
+    fn binary_name(self) -> &'static str {
+        #[cfg(target_os = "windows")]
+        {
+            match self {
+                Self::Deno => "deno.exe",
+                Self::Bun => "bun.exe",
+                Self::Node => "node.exe",
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.as_str()
+        }
+    }
+
+    fn min_version(self) -> (u32, u32, u32) {
+        match self {
+            Self::Deno => (2, 0, 0),
+            Self::Bun => (1, 0, 31),
+            Self::Node => (20, 0, 0),
+        }
+    }
+}
+
+fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
+    let token = raw.split_whitespace().find_map(|part| {
+        let trimmed = part.trim_start_matches('v');
+        trimmed
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_digit())
+            .then_some(trimmed)
+    })?;
+    let mut parts = token.split(['.', '-', '+']);
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts
+        .next()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+fn system_js_runtime_version_supported(kind: SystemJsRuntimeKind, version_output: &str) -> bool {
+    let first_line = version_output
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("");
+    let matches_runtime = match kind {
+        SystemJsRuntimeKind::Deno => first_line.to_ascii_lowercase().starts_with("deno "),
+        SystemJsRuntimeKind::Node => {
+            first_line.starts_with('v')
+                && first_line.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+                && !first_line.contains(char::is_whitespace)
+        }
+        SystemJsRuntimeKind::Bun => {
+            first_line.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && !first_line.contains(char::is_whitespace)
+        }
+    };
+    if !matches_runtime {
+        return false;
+    }
+    let Some(version) = parse_semver_triple(first_line) else {
+        return false;
+    };
+    version >= kind.min_version()
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+fn is_disallowed_runtime_dir(dir: &std::path::Path) -> bool {
+    if !dir.is_absolute() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let text = dir.to_string_lossy();
+        if text == "/tmp"
+            || text.starts_with("/tmp/")
+            || text == "/var/tmp"
+            || text.starts_with("/var/tmp/")
+            || text == "/private/tmp"
+            || text.starts_with("/private/tmp/")
+        {
+            return true;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for var in ["TEMP", "TMP"] {
+            if let Some(temp_dir) = std::env::var_os(var) {
+                if crate::platform::path_is_within(dir, std::path::Path::new(&temp_dir)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("USERPROFILE").map(PathBuf::from)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
+
+fn system_js_runtime_search_dirs(kind: SystemJsRuntimeKind) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_dir = |dir: PathBuf| {
+        if !is_disallowed_runtime_dir(&dir) && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+            push_dir(PathBuf::from(dir));
+        }
+        if let Some(home) = user_home_dir() {
+            match kind {
+                SystemJsRuntimeKind::Deno => push_dir(home.join(".deno").join("bin")),
+                SystemJsRuntimeKind::Bun => push_dir(home.join(".bun").join("bin")),
+                SystemJsRuntimeKind::Node => {
+                    push_dir(home.join(".volta").join("bin"));
+                    push_dir(home.join(".fnm").join("aliases").join("default").join("bin"));
+                    if let Ok(entries) = std::fs::read_dir(home.join(".nvm").join("versions").join("node")) {
+                        let mut versions: Vec<(Option<(u32, u32, u32)>, PathBuf)> = entries
+                            .flatten()
+                            .map(|entry| {
+                                let name = entry.file_name().to_string_lossy().into_owned();
+                                (parse_semver_triple(&name), entry.path().join("bin"))
+                            })
+                            .collect();
+                        versions.sort_by(|a, b| b.0.cmp(&a.0));
+                        for (_, bin_dir) in versions.into_iter().take(4) {
+                            push_dir(bin_dir);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for dir in [
+            "/usr/bin",
+            "/usr/local/bin",
+            "/snap/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+        ] {
+            push_dir(PathBuf::from(dir));
+        }
+        if let Some(home) = user_home_dir() {
+            match kind {
+                SystemJsRuntimeKind::Deno => push_dir(home.join(".deno").join("bin")),
+                SystemJsRuntimeKind::Bun => push_dir(home.join(".bun").join("bin")),
+                SystemJsRuntimeKind::Node => {
+                    push_dir(home.join(".volta").join("bin"));
+                    push_dir(home.join(".fnm").join("aliases").join("default").join("bin"));
+                    if let Ok(entries) = std::fs::read_dir(home.join(".nvm").join("versions").join("node")) {
+                        let mut versions: Vec<(Option<(u32, u32, u32)>, PathBuf)> = entries
+                            .flatten()
+                            .map(|entry| {
+                                let name = entry.file_name().to_string_lossy().into_owned();
+                                (parse_semver_triple(&name), entry.path().join("bin"))
+                            })
+                            .collect();
+                        versions.sort_by(|a, b| b.0.cmp(&a.0));
+                        for (_, bin_dir) in versions.into_iter().take(4) {
+                            push_dir(bin_dir);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(root) = std::env::var_os(var) {
+                let root = PathBuf::from(root);
+                match kind {
+                    SystemJsRuntimeKind::Deno => push_dir(root.join("deno")),
+                    SystemJsRuntimeKind::Bun => push_dir(root.join("bun")),
+                    SystemJsRuntimeKind::Node => push_dir(root.join("nodejs")),
+                }
+            }
+        }
+        if let Some(home) = user_home_dir() {
+            match kind {
+                SystemJsRuntimeKind::Deno => push_dir(home.join(".deno").join("bin")),
+                SystemJsRuntimeKind::Bun => push_dir(home.join(".bun").join("bin")),
+                SystemJsRuntimeKind::Node => {
+                    push_dir(home.join("AppData").join("Local").join("Programs").join("nodejs"));
+                }
+            }
+        }
+        if kind == SystemJsRuntimeKind::Node {
+            if let Some(volta) = std::env::var_os("VOLTA_HOME") {
+                push_dir(PathBuf::from(volta).join("bin"));
+            }
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for entry in std::env::split_paths(&path_var) {
+            push_dir(entry);
+        }
+    }
+
+    dirs
+}
+
+async fn probe_system_js_runtime() -> Option<(SystemJsRuntimeKind, PathBuf)> {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+    for kind in [
+        SystemJsRuntimeKind::Deno,
+        SystemJsRuntimeKind::Bun,
+        SystemJsRuntimeKind::Node,
+    ] {
+        let binary_name = kind.binary_name();
+        let mut seen_canonical = Vec::new();
+        for dir in system_js_runtime_search_dirs(kind) {
+            let candidate = dir.join(binary_name);
+            let Ok(meta) = std::fs::metadata(&candidate) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 == 0
+                    || meta.permissions().mode() & 0o002 != 0
+                {
+                    continue;
+                }
+            }
+            let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+                continue;
+            };
+            let canonical = strip_windows_verbatim_prefix(canonical);
+            let Some(canonical_parent) = canonical.parent() else {
+                continue;
+            };
+            if is_disallowed_runtime_dir(canonical_parent) {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if std::fs::metadata(canonical_parent)
+                    .is_ok_and(|parent_meta| parent_meta.permissions().mode() & 0o002 != 0)
+                {
+                    continue;
+                }
+            }
+            if seen_canonical.contains(&canonical) {
+                continue;
+            }
+            seen_canonical.push(canonical.clone());
+
+            let mut cmd = tokio::process::Command::new(&canonical);
+            cmd.arg("--version")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            crate::platform::hide_tokio_child_console(&mut cmd);
+            let Ok(Ok(output)) = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await else {
+                continue;
+            };
+            if !output.status.success() {
+                continue;
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if system_js_runtime_version_supported(kind, &stdout) {
+                log::info!(
+                    "Detected supported system {} runtime for yt-dlp JS challenges (bundled QuickJS remains fallback)",
+                    kind.as_str()
+                );
+                return Some((kind, canonical));
+            }
+        }
+    }
+    log::info!("No supported system JIT JS runtime detected; using bundled QuickJS");
+    None
+}
+
+static SYSTEM_JS_RUNTIME: tokio::sync::OnceCell<Option<(SystemJsRuntimeKind, PathBuf)>> =
+    tokio::sync::OnceCell::const_new();
+
+fn build_ytdlp_js_runtime_args(
+    system_runtime: Option<&(SystemJsRuntimeKind, PathBuf)>,
+    quickjs_path: &std::path::Path,
+) -> Vec<String> {
+    let mut args = vec!["--no-js-runtimes".to_string()];
+    if let Some((kind, path)) = system_runtime {
+        args.push("--js-runtimes".to_string());
+        args.push(format!("{}:{}", kind.as_str(), path.to_string_lossy()));
+    }
+    args.push("--js-runtimes".to_string());
+    args.push(format!("quickjs:{}", quickjs_path.to_string_lossy()));
+    args
+}
+
+async fn ytdlp_js_runtime_args(quickjs_path: &std::path::Path) -> Vec<String> {
+    let system_runtime = SYSTEM_JS_RUNTIME
+        .get_or_init(probe_system_js_runtime)
+        .await
+        .as_ref();
+    build_ytdlp_js_runtime_args(system_runtime, quickjs_path)
+}
 
 fn ytdlp_youtube_extractor_args() -> [&'static str; 2] {
     ["--extractor-args", YTDLP_YOUTUBE_PLAYER_CLIENTS]
@@ -3420,7 +3775,91 @@ async fn shell_command_output_with_timeout(
     }
 }
 
-static MEDIA_METADATA_CACHE: OnceLock<tokio::sync::Mutex<HashMap<u64, (Instant, MediaMetadata)>>> =
+#[derive(Clone)]
+struct CachedMediaMetadata {
+    metadata: MediaMetadata,
+    info_json: Option<std::sync::Arc<Vec<u8>>>,
+}
+
+fn cacheable_media_info_json(
+    raw: &[u8],
+    value: &serde_json::Value,
+) -> Option<std::sync::Arc<Vec<u8>>> {
+    if raw.is_empty() || raw.len() > MAX_CACHED_MEDIA_INFO_JSON_BYTES {
+        return None;
+    }
+    if value.get("_type").and_then(|v| v.as_str()) == Some("playlist")
+        || value.get("entries").is_some()
+    {
+        return None;
+    }
+    Some(std::sync::Arc::new(raw.to_vec()))
+}
+
+async fn lookup_cached_media_info_json(cache_key: u64) -> Option<std::sync::Arc<Vec<u8>>> {
+    let cache = MEDIA_METADATA_CACHE.get()?;
+    let mut cache_guard = cache.lock().await;
+    cache_guard.retain(|_, (cached_at, _)| cached_at.elapsed() <= MEDIA_METADATA_CACHE_TTL);
+    cache_guard
+        .get(&cache_key)
+        .and_then(|(_, cached)| cached.info_json.clone())
+}
+
+fn is_youtube_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtu.be"
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com")
+}
+
+fn should_retry_youtube_client_fallback(url: &str, failure_reason: &str) -> bool {
+    let lower = failure_reason.to_ascii_lowercase();
+    if !is_youtube_url(url) && !lower.contains("[youtube") {
+        return false;
+    }
+    let permanent_markers = [
+        "video unavailable",
+        "private video",
+        "this video has been removed",
+        "this video is no longer available",
+        "account associated with this video has been terminated",
+        "members-only",
+        "join this channel",
+        "copyright claim",
+        "premiere",
+        "live event will begin",
+        "not available in your country",
+        "uploader has not made this video available",
+    ];
+    if permanent_markers.iter().any(|marker| lower.contains(marker)) {
+        return false;
+    }
+    let retryable_markers = [
+        "sign in to confirm",
+        "confirm you're not a bot",
+        "confirm you’re not a bot",
+        "http error 403",
+        "sabr",
+        "po token",
+        "player response",
+        "requested format is not available",
+        "format is not available",
+        "nsig",
+        "signature",
+        "unable to extract",
+    ];
+    retryable_markers.iter().any(|marker| lower.contains(marker))
+}
+
+static MEDIA_METADATA_CACHE: OnceLock<tokio::sync::Mutex<HashMap<u64, (Instant, CachedMediaMetadata)>>> =
     OnceLock::new();
 static MEDIA_METADATA_LOCKS: OnceLock<
     tokio::sync::Mutex<HashMap<u64, std::sync::Arc<tokio::sync::Mutex<()>>>>,
@@ -3634,8 +4073,8 @@ async fn fetch_media_metadata(
     let cache = MEDIA_METADATA_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
     let mut cache_guard = cache.lock().await;
     cache_guard.retain(|_, (cached_at, _)| cached_at.elapsed() <= MEDIA_METADATA_CACHE_TTL);
-    if let Some((_, metadata)) = cache_guard.get(&cache_key).cloned() {
-        return Ok(metadata);
+    if let Some((_, cached)) = cache_guard.get(&cache_key).cloned() {
+        return Ok(cached.metadata);
     }
     drop(cache_guard);
 
@@ -3652,11 +4091,11 @@ async fn fetch_media_metadata(
 
     let mut cache_guard = cache.lock().await;
     cache_guard.retain(|_, (cached_at, _)| cached_at.elapsed() <= MEDIA_METADATA_CACHE_TTL);
-    if let Some((_, metadata)) = cache_guard.get(&cache_key).cloned() {
+    if let Some((_, cached)) = cache_guard.get(&cache_key).cloned() {
         drop(cache_guard);
         drop(request_guard);
         release_media_metadata_lock(cache_key, &request_lock).await;
-        return Ok(metadata);
+        return Ok(cached.metadata);
     }
     drop(cache_guard);
 
@@ -3827,10 +4266,10 @@ async fn fetch_media_metadata(
     };
 
     let result = match result {
-        Ok(metadata) if metadata.formats.is_empty() => {
+        Ok(cached) if cached.metadata.formats.is_empty() => {
             Err("yt-dlp returned no usable media formats for this URL".to_string())
         }
-        Ok(metadata) => {
+        Ok(cached) => {
             let mut cache_guard = cache.lock().await;
             if cache_guard.len() >= MEDIA_METADATA_CACHE_MAX_ENTRIES
                 && !cache_guard.contains_key(&result_cache_key)
@@ -3843,8 +4282,27 @@ async fn fetch_media_metadata(
                     cache_guard.remove(&oldest_key);
                 }
             }
-            cache_guard.insert(result_cache_key, (Instant::now(), metadata.clone()));
-            Ok(metadata)
+            cache_guard.insert(result_cache_key, (Instant::now(), cached.clone()));
+            let mut total_info_bytes: usize = cache_guard
+                .values()
+                .filter_map(|(_, entry)| entry.info_json.as_ref().map(|b| b.len()))
+                .sum();
+            while total_info_bytes > MAX_TOTAL_CACHED_MEDIA_INFO_JSON_BYTES {
+                let oldest_with_info = cache_guard
+                    .iter()
+                    .filter(|(key, (_, entry))| **key != result_cache_key && entry.info_json.is_some())
+                    .min_by_key(|(_, (cached_at, _))| *cached_at)
+                    .map(|(key, _)| *key);
+                let Some(key_to_trim) = oldest_with_info else {
+                    break;
+                };
+                if let Some((_, entry)) = cache_guard.get_mut(&key_to_trim) {
+                    if let Some(removed) = entry.info_json.take() {
+                        total_info_bytes = total_info_bytes.saturating_sub(removed.len());
+                    }
+                }
+            }
+            Ok(cached.metadata)
         }
         Err(error) => Err(error),
     };
@@ -4019,7 +4477,7 @@ async fn fetch_media_playlist_metadata_uncached(
         .map_err(|e| format!("failed to find bundled quickjs: {e}"))?;
     let ffmpeg_path = resolve_bundled_binary_path(&app_handle, "ffmpeg")
         .map_err(|e| format!("failed to find bundled ffmpeg: {e}"))?;
-    let quickjs_runtime = format!("quickjs:{}", quickjs_path.to_string_lossy());
+    let js_runtime_args = ytdlp_js_runtime_args(&quickjs_path).await;
     let trusted_path = crate::platform::trusted_system_path()?;
 
     let (ytdlp_path, _) = resolve_metadata_ytdlp_path(&app_handle)?;
@@ -4031,9 +4489,7 @@ async fn fetch_media_playlist_metadata_uncached(
         .env("PATH", trusted_path)
         .arg("--ffmpeg-location")
         .arg(&ffmpeg_path)
-        .arg("--no-js-runtimes")
-        .arg("--js-runtimes")
-        .arg(&quickjs_runtime)
+        .args(&js_runtime_args)
         .arg("--no-warnings")
         .arg("--ignore-errors")
         .arg("--flat-playlist")
@@ -4128,14 +4584,14 @@ async fn fetch_media_metadata_uncached(
     headers: Option<String>,
     cookies: Option<String>,
     proxy: Option<String>,
-) -> Result<MediaMetadata, String> {
+) -> Result<CachedMediaMetadata, String> {
     // Pass bundled tools by absolute path so extraction never depends on
     // system Python, a user-managed PATH, or auto-detection heuristics.
     let quickjs_path = resolve_bundled_binary_path(&app_handle, "quickjs")
         .map_err(|e| format!("failed to find bundled quickjs: {e}"))?;
     let ffmpeg_path = resolve_bundled_binary_path(&app_handle, "ffmpeg")
         .map_err(|e| format!("failed to find bundled ffmpeg: {e}"))?;
-    let quickjs_runtime = format!("quickjs:{}", quickjs_path.to_string_lossy());
+    let js_runtime_args = ytdlp_js_runtime_args(&quickjs_path).await;
     let trusted_path = crate::platform::trusted_system_path()?;
 
     let (ytdlp_path, _) = resolve_metadata_ytdlp_path(&app_handle)?;
@@ -4147,9 +4603,7 @@ async fn fetch_media_metadata_uncached(
         .env("PATH", trusted_path)
         .arg("--ffmpeg-location")
         .arg(&ffmpeg_path)
-        .arg("--no-js-runtimes")
-        .arg("--js-runtimes")
-        .arg(&quickjs_runtime)
+        .args(&js_runtime_args)
         .arg("--no-warnings")
         .arg("--no-playlist")
         .arg("--skip-download")
@@ -4162,8 +4616,7 @@ async fn fetch_media_metadata_uncached(
         .arg("--compat-options")
         .arg("no-youtube-unavailable-videos")
         .args(ytdlp_youtube_extractor_args())
-        .arg("--print")
-        .arg("%(.{title,duration,thumbnail,formats})j");
+        .arg("--dump-single-json");
 
     cmd = cmd.args(ytdlp_cookie_args(
         cookie_file.as_deref(),
@@ -4233,11 +4686,15 @@ async fn fetch_media_metadata_uncached(
             .map(|formats_arr| build_media_format_options(formats_arr, duration_seconds))
             .unwrap_or_default();
 
-        Ok(MediaMetadata {
-            title,
-            duration,
-            thumbnail,
-            formats,
+        let info_json = cacheable_media_info_json(&output.stdout, &value);
+        Ok(CachedMediaMetadata {
+            metadata: MediaMetadata {
+                title,
+                duration,
+                thumbnail,
+                formats,
+            },
+            info_json,
         })
     } else {
         let err = redact_log_line(String::from_utf8_lossy(&output.stderr).trim());
@@ -7270,6 +7727,7 @@ pub(crate) async fn start_media_download_internal(
     // Resolve absolute paths to bundled binaries
     let ffmpeg_path = resolve_bundled_binary_path(&app_handle, "ffmpeg")?;
     let quickjs_path = resolve_bundled_binary_path(&app_handle, "quickjs")?;
+    let js_runtime_args = ytdlp_js_runtime_args(&quickjs_path).await;
     log::info!("Using bundled FFmpeg engine");
     log::info!("Using bundled QuickJS engine");
 
@@ -7301,18 +7759,92 @@ pub(crate) async fn start_media_download_internal(
     };
     let mut browser_cookie_fallback_used = false;
     let mut file_cookie_fallback_used = effective_cookie_file.is_some();
+    let mut info_json_fallback_used = false;
     let mut effective_format_selector = format_selector.clone();
     let mut format_fallback_used = false;
     let mut effective_concurrent_fragments = concurrent_fragments;
     let mut use_ffmpeg_downloader = false;
     let mut youtube_client_fallback_idx = 0_u8;
-    let route = crate::network::NetworkRoute::from_proxy(proxy.as_deref());
+    let normalized_user_agent = user_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let normalized_username = username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let normalized_password = password.as_deref().filter(|s| !s.is_empty()).map(str::to_string);
+    let normalized_headers = headers
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let normalized_cookies = cookies
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let normalized_proxy = proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let route = crate::network::NetworkRoute::from_proxy(normalized_proxy.as_deref());
 
     while strike <= max_retries {
         if *cancel_rx.borrow() {
             return Err(crate::queue::MEDIA_RUN_CANCELLED.to_string());
         }
         let mut processing_started = false;
+        let can_use_cached_info_json = strike == 0
+            && !info_json_fallback_used
+            && !format_fallback_used
+            && !use_ffmpeg_downloader
+            && youtube_client_fallback_idx == 0
+            && !browser_cookie_fallback_used;
+        let cached_info_json_path = if can_use_cached_info_json {
+            let (cache_cookie_file, cache_cookie_browser, cache_cookie_browser_profile) =
+                media_cookie_cache_identity(
+                    &effective_cookie_file,
+                    &effective_cookie_source,
+                    &effective_cookie_browser_profile,
+                );
+            let cache_key = media_metadata_cache_key(
+                &url,
+                &cache_cookie_file,
+                &cache_cookie_browser,
+                &cache_cookie_browser_profile,
+                &normalized_user_agent,
+                &normalized_username,
+                &normalized_password,
+                &normalized_headers,
+                &normalized_cookies,
+                &normalized_proxy,
+            );
+            if let Some(info_bytes) = lookup_cached_media_info_json(cache_key).await {
+                match tempfile::Builder::new()
+                    .prefix("ytdlp-info-")
+                    .suffix(".json")
+                    .tempfile()
+                {
+                    Ok(mut file) => {
+                        if file.write_all(&info_bytes).is_ok() && file.flush().is_ok() {
+                            Some(file.into_temp_path())
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let used_cached_info_json = cached_info_json_path.is_some();
         let ytdlp_path = resolve_bundled_binary_path(&app_handle, "yt-dlp")?;
         let mut cmd = ytdlp_shell_command(&app_handle, &ytdlp_path);
         for arg in media_progress_args() {
@@ -7333,9 +7865,7 @@ pub(crate) async fn start_media_download_internal(
             .arg("3")
             .arg("--ffmpeg-location")
             .arg(&ffmpeg_path)
-            .arg("--no-js-runtimes")
-            .arg("--js-runtimes")
-            .arg(format!("quickjs:{}", quickjs_path.to_string_lossy()))
+            .args(&js_runtime_args)
             .arg("--concurrent-fragments")
             .arg(effective_concurrent_fragments.to_string())
             .arg("--no-warnings")
@@ -7395,7 +7925,12 @@ pub(crate) async fn start_media_download_internal(
             }
         }
 
-        cmd = cmd.arg("--").arg(&url);
+        if let Some(info_path) = cached_info_json_path.as_ref() {
+            cmd = cmd.arg("--load-info-json").arg(info_path);
+        } else {
+            cmd = cmd.arg("--").arg(&url);
+        }
+        let _info_json_keep_alive = cached_info_json_path;
 
         if *cancel_rx.borrow() {
             return Err(crate::queue::MEDIA_RUN_CANCELLED.to_string());
@@ -7743,6 +8278,15 @@ pub(crate) async fn start_media_download_internal(
                     }
         };
 
+        if used_cached_info_json {
+            info_json_fallback_used = true;
+            progress_state.speed_sampler.reset();
+            log::warn!(
+                "yt-dlp cached info-json startup failed for {}; falling back to live extraction",
+                id
+            );
+            continue;
+        }
         let transient = is_transient_network_error(&failure_reason);
         let strikes_left = strike < max_retries;
         if should_fallback_from_browser_cookies(
@@ -7824,9 +8368,7 @@ pub(crate) async fn start_media_download_internal(
             continue;
         }
         if youtube_client_fallback_idx < 2
-            && (lower_failure.contains("youtube")
-                || lower_failure.contains("sign in to confirm")
-                || lower_failure.contains("http error 403"))
+            && should_retry_youtube_client_fallback(&url, &failure_reason)
         {
             youtube_client_fallback_idx += 1;
             log::warn!(
@@ -24234,6 +24776,119 @@ mod tests {
                 format!("opera:{profile}")
             ]
         );
+    }
+
+    #[test]
+    fn system_js_runtime_version_checks_enforce_ytdlp_minimums() {
+        assert!(super::system_js_runtime_version_supported(
+            super::SystemJsRuntimeKind::Deno,
+            "deno 2.1.4 (stable, release, aarch64-apple-darwin)\n"
+        ));
+        assert!(!super::system_js_runtime_version_supported(
+            super::SystemJsRuntimeKind::Deno,
+            "deno 1.46.3\n"
+        ));
+        assert!(super::system_js_runtime_version_supported(
+            super::SystemJsRuntimeKind::Bun,
+            "1.2.0\n"
+        ));
+        assert!(!super::system_js_runtime_version_supported(
+            super::SystemJsRuntimeKind::Bun,
+            "1.0.30\n"
+        ));
+        assert!(super::system_js_runtime_version_supported(
+            super::SystemJsRuntimeKind::Node,
+            "v24.22.3\n"
+        ));
+        assert!(!super::system_js_runtime_version_supported(
+            super::SystemJsRuntimeKind::Node,
+            "v18.20.4\n"
+        ));
+        assert!(!super::system_js_runtime_version_supported(
+            super::SystemJsRuntimeKind::Node,
+            "usage: node-wrapper 24.0.0\n"
+        ));
+        assert!(!super::system_js_runtime_version_supported(
+            super::SystemJsRuntimeKind::Deno,
+            "something-else 2.1.4\n"
+        ));
+    }
+
+    #[test]
+    fn build_ytdlp_js_runtime_args_always_keeps_bundled_quickjs_fallback() {
+        let qjs = std::path::PathBuf::from("/app/quickjs");
+        assert_eq!(
+            super::build_ytdlp_js_runtime_args(None, &qjs),
+            vec!["--no-js-runtimes", "--js-runtimes", "quickjs:/app/quickjs"]
+        );
+        let node = (
+            super::SystemJsRuntimeKind::Node,
+            std::path::PathBuf::from("/opt/homebrew/bin/node"),
+        );
+        assert_eq!(
+            super::build_ytdlp_js_runtime_args(Some(&node), &qjs),
+            vec![
+                "--no-js-runtimes",
+                "--js-runtimes",
+                "node:/opt/homebrew/bin/node",
+                "--js-runtimes",
+                "quickjs:/app/quickjs"
+            ]
+        );
+    }
+
+    #[test]
+    fn cacheable_media_info_json_accepts_single_video_and_rejects_playlists_or_oversized() {
+        let video = serde_json::json!({ "id": "abc", "title": "Demo", "formats": [] });
+        let raw = serde_json::to_vec(&video).unwrap();
+        assert!(super::cacheable_media_info_json(&raw, &video).is_some());
+        assert!(super::cacheable_media_info_json(&[], &video).is_none());
+
+        let playlist = serde_json::json!({ "_type": "playlist", "entries": [] });
+        let playlist_raw = serde_json::to_vec(&playlist).unwrap();
+        assert!(super::cacheable_media_info_json(&playlist_raw, &playlist).is_none());
+
+        let oversized = vec![b' '; super::MAX_CACHED_MEDIA_INFO_JSON_BYTES + 1];
+        assert!(super::cacheable_media_info_json(&oversized, &video).is_none());
+    }
+
+    #[test]
+    fn should_retry_youtube_client_fallback_skips_permanent_errors_and_retries_client_errors() {
+        let yt = "https://www.youtube.com/watch?v=abc123";
+        let vimeo = "https://vimeo.com/123456";
+        assert!(!super::should_retry_youtube_client_fallback(
+            yt,
+            "ERROR: [youtube] abc123: Video unavailable"
+        ));
+        assert!(!super::should_retry_youtube_client_fallback(
+            yt,
+            "ERROR: [youtube] abc123: Private video. Sign in if you've been granted access"
+        ));
+        assert!(!super::should_retry_youtube_client_fallback(
+            yt,
+            "ERROR: [youtube] abc123: This video has been removed by the uploader"
+        ));
+        assert!(!super::should_retry_youtube_client_fallback(
+            yt,
+            "ERROR: [youtube] abc123: Join this channel to get access to members-only content"
+        ));
+        assert!(!super::should_retry_youtube_client_fallback(
+            vimeo,
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        ));
+
+        assert!(super::should_retry_youtube_client_fallback(
+            yt,
+            "ERROR: [youtube] abc123: Sign in to confirm you're not a bot"
+        ));
+        assert!(super::should_retry_youtube_client_fallback(
+            yt,
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        ));
+        assert!(super::should_retry_youtube_client_fallback(
+            yt,
+            "ERROR: [youtube] abc123: Failed to extract player response"
+        ));
     }
 
     #[test]
