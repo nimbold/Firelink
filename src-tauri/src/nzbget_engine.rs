@@ -147,20 +147,40 @@ fn active(app: &tauri::AppHandle<Wry>, target: &str) -> Result<Manifest, String>
     }
 }
 
-async fn channel(app: &tauri::AppHandle<Wry>) -> Result<(Manifest, Vec<u8>), String> {
+fn nzbget_http_client(
+    proxy: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<reqwest::Client, String> {
+    crate::ensure_reqwest_crypto_provider();
+    crate::network::NetworkRoute::from_proxy(proxy)
+        .configure_reqwest(
+            reqwest::Client::builder()
+                .user_agent("Firelink")
+                .https_only(true)
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .read_timeout(std::time::Duration::from_secs(30))
+                .timeout(timeout),
+        )?
+        .build()
+        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))
+}
+
+async fn channel(
+    app: &tauri::AppHandle<Wry>,
+    proxy: Option<&str>,
+) -> Result<(Manifest, Vec<u8>), String> {
     // Stable discovery asset. A separate signature covers the version, target,
     // inventory and download size. Never trust an asset-provided executable URL.
-    let mut response = reqwest::Client::builder()
-        .https_only(true)
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?
+    let mut response = nzbget_http_client(proxy, std::time::Duration::from_secs(20))?
         .get(format!("{RELEASES}nzbget-v26.3/nzbget-channel.json"))
         .send()
         .await
         .map_err(|_| "Could not check for NZBGet updates.")?;
     if !response.status().is_success() {
-        return Err("NZBGet update service unavailable.".into());
+        return Err(format!(
+            "NZBGet update service unavailable ({}).",
+            response.status().as_u16()
+        ));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response
@@ -187,7 +207,7 @@ pub(crate) async fn installed_engine(app: &tauri::AppHandle<Wry>) -> Result<Path
     let files = manifest.payload(&target)?.clone();
     tokio::task::spawn_blocking(move || {
         verify_directory(&dir, &files)
-            .map_err(|_| "Install or repair NZBGet in Network settings.".to_owned())?;
+            .map_err(|_| "Install or repair NZBGet in Engine settings.".to_owned())?;
         Ok(dir)
     })
     .await
@@ -236,6 +256,7 @@ pub(crate) async fn manage(
     action: &str,
     archive: Option<PathBuf>,
     expected: Option<String>,
+    proxy: Option<&str>,
 ) -> Result<EngineStatus, String> {
     let target = crate::platform::target_triple();
     // A damaged record must never authorize execution. Offer the pinned
@@ -248,7 +269,7 @@ pub(crate) async fn manage(
     let mut update = None;
     let mut signed = None;
     if matches!(action, "check" | "update") {
-        let (candidate, bytes) = channel(app).await?;
+        let (candidate, bytes) = channel(app, proxy).await?;
         if version_number(&candidate.version)? > version_number(&manifest.version)? {
             update = Some((candidate.version.clone(), candidate.archive_bytes[&target]));
             if action == "update" {
@@ -274,7 +295,7 @@ pub(crate) async fn manage(
             {
                 return Err("Review the selected NZBGet version again.".into());
             }
-            install(app, &dir, &target, &manifest, archive).await?;
+            install(app, &dir, &target, &manifest, archive, proxy).await?;
             if recovering {
                 let record = root(app).join(format!("{target}.json"));
                 if crate::path_has_symlink_component(&record)
@@ -325,6 +346,7 @@ async fn install(
     target: &str,
     manifest: &Manifest,
     offline: Option<PathBuf>,
+    proxy: Option<&str>,
 ) -> Result<(), String> {
     let payload = manifest.payload(target)?.clone();
     let dir = dir.to_owned();
@@ -376,6 +398,7 @@ async fn install(
         fetch_archive(
             &format!("{RELEASES}nzbget-v{}/{asset}", manifest.version),
             &archive,
+            proxy,
         )
         .await?;
     }
@@ -391,12 +414,12 @@ async fn install(
     .map_err(|error| format!("Unable to install the NZBGet engine: {error}"))
 }
 
-async fn fetch_archive(url: &str, destination: &Path) -> Result<(), String> {
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .timeout(std::time::Duration::from_secs(90))
-        .build()
-        .map_err(|_| "Unable to create the NZBGet download client.")?;
+async fn fetch_archive(
+    url: &str,
+    destination: &Path,
+    proxy: Option<&str>,
+) -> Result<(), String> {
+    let client = nzbget_http_client(proxy, std::time::Duration::from_secs(90))?;
     let mut response = client
         .get(url)
         .send()
@@ -545,6 +568,16 @@ fn promote_directory(staged: &Path, target: &Path, files: &Payload) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_client_respects_direct_and_configured_proxies() {
+        let timeout = std::time::Duration::from_secs(5);
+        assert!(nzbget_http_client(None, timeout).is_ok());
+        assert!(nzbget_http_client(Some("none"), timeout).is_ok());
+        assert!(nzbget_http_client(Some("http://127.0.0.1:8080"), timeout).is_ok());
+        assert!(nzbget_http_client(Some("socks5://127.0.0.1:1080"), timeout).is_ok());
+        assert!(nzbget_http_client(Some("not-a-valid-proxy://["), timeout).is_err());
+    }
 
     #[test]
     fn versions_are_numeric_and_never_filesystem_paths() {

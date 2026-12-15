@@ -151,6 +151,65 @@ def verify_package(archive, files):
                 raise ValueError(f"{archive.name}: invalid SHA-256 for {name}")
 
 
+def parse_version(value):
+    if not isinstance(value, str):
+        raise ValueError("nzbget-channel.json version must be a string")
+    parts = value.split(".")
+    if not (2 <= len(parts) <= 3) or any(
+        not part or not part.isdigit() or (len(part) > 1 and part.startswith("0"))
+        for part in parts
+    ):
+        raise ValueError(f"nzbget-channel.json has an invalid numeric version: {value!r}")
+    return tuple(int(part) for part in parts) + ((0,) if len(parts) == 2 else ())
+
+
+def verify_channel(lock, base):
+    channel_base = re.sub(r"/nzbget-v[^/]+$", "/nzbget-v26.3", base.rstrip("/"))
+    channel_url = channel_base + "/nzbget-channel.json"
+    with urllib.request.urlopen(channel_url, timeout=30) as source:
+        raw = source.read(65537)
+    if len(raw) > 65536:
+        raise ValueError("optional engine update channel exceeds its size limit")
+    signed = json.loads(raw.decode("utf-8"))
+    manifest_text = signed.get("manifest")
+    signature = signed.get("signature")
+    if not isinstance(manifest_text, str) or not isinstance(signature, str) or not signature.strip():
+        raise ValueError("nzbget-channel.json is missing manifest or signature")
+    manifest = json.loads(manifest_text)
+    if manifest.get("kind") != "firelink-nzbget-v1":
+        raise ValueError("nzbget-channel.json has an unexpected channel kind")
+    if parse_version(manifest.get("version")) < parse_version(lock["version"]):
+        raise ValueError("nzbget-channel.json version is older than nzbget-engine.lock.json")
+    targets = manifest.get("targets")
+    archive_bytes = manifest.get("archiveBytes")
+    if not isinstance(targets, dict) or set(targets) != set(lock["targets"]):
+        raise ValueError("nzbget-channel.json does not cover all locked targets")
+    if not isinstance(archive_bytes, dict):
+        raise ValueError("nzbget-channel.json is missing archiveBytes")
+    max_bytes = 32 * 1024 * 1024
+    for target, baseline in lock["targets"].items():
+        size = archive_bytes.get(target)
+        if not isinstance(size, int) or isinstance(size, bool) or not (1 <= size <= max_bytes):
+            raise ValueError(f"nzbget-channel.json has invalid archiveBytes for {target}")
+        files = targets.get(target)
+        if not isinstance(files, dict) or set(files) != set(baseline):
+            raise ValueError(f"nzbget-channel.json has unexpected inventory for {target}")
+        for name, entry in files.items():
+            entry_bytes = entry.get("bytes") if isinstance(entry, dict) else None
+            entry_sha = entry.get("sha256") if isinstance(entry, dict) else None
+            if (
+                not isinstance(entry_bytes, int)
+                or isinstance(entry_bytes, bool)
+                or not (1 <= entry_bytes <= max_bytes)
+                or not isinstance(entry_sha, str)
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", entry_sha)
+            ):
+                raise ValueError(f"nzbget-channel.json has invalid file metadata for {target}/{name}")
+    if manifest.get("version") == lock["version"] and targets != lock["targets"]:
+        raise ValueError("nzbget-channel.json target hashes do not match nzbget-engine.lock.json")
+    print(f"Verified published nzbget-channel.json (version {manifest.get('version')})")
+
+
 def verify_published(lock, base):
     with tempfile.TemporaryDirectory(prefix="nzbget-release-") as temp:
         for target, files in lock["targets"].items():
@@ -166,6 +225,7 @@ def verify_published(lock, base):
                         destination.write(block)
             verify_package(archive, files)
             print(f"Verified published {name}")
+    verify_channel(lock, base)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

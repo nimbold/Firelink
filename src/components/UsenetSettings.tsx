@@ -25,7 +25,8 @@ import {
 import { useTranslation } from 'react-i18next';
 import { open } from '@tauri-apps/plugin-dialog';
 import { invokeCommand as invoke, type NzbgetAction, type NzbgetEngine, type UsenetSettings as Configuration } from '../ipc';
-import { useDownloadStore } from '../store/useDownloadStore';
+import { getProxyArgs, useDownloadStore } from '../store/useDownloadStore';
+import { useSettingsStore } from '../store/useSettingsStore';
 import { beginDownloadWork } from '../store/downloadWorkBarrier';
 import { isUsenetReference } from '../utils/downloads';
 import { canPauseDownload } from '../utils/downloadActions';
@@ -118,12 +119,16 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
     try {
       await work();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (mounted.current) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
     } finally {
       release();
       inFlight.current = false;
-      setBusy(false);
-      setActiveAction(null);
+      if (mounted.current) {
+        setBusy(false);
+        setActiveAction(null);
+      }
     }
   }
 
@@ -137,18 +142,23 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
         : undefined;
       if (!mounted.current || (action === 'offline' && typeof archive !== 'string')) return;
       const clearing = action === 'forgetPassword' || action === 'resetProvider';
+      const needsNetwork = action === 'check' || action === 'install' || action === 'repair' || action === 'update';
+      const proxy = needsNetwork ? await getProxyArgs(useSettingsStore.getState()) : undefined;
+      if (!mounted.current) return;
       engineMutationSeq.current += 1;
       setStatusError('');
       const next = await invoke('manage_nzbget', {
         action,
         archive: typeof archive === 'string' ? archive : undefined,
         expected: action === 'update' ? engine?.update?.[0] : engine?.version,
+        ...(needsNetwork ? { proxy } : {}),
       }).finally(async () => {
-        if (clearing) {
+        if (clearing && mounted.current) {
           setPassword('');
           applySettings(await invoke('get_usenet_settings'));
         }
       });
+      if (!mounted.current) return;
       engineMutationSeq.current += 1;
       setEngine(next);
       if (action === 'check' && !next.update) setNotice(t($ => $.settings.usenet.current));

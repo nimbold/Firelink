@@ -72,7 +72,7 @@ export type NzbgetAction = 'status' | 'check' | 'install' | 'repair' | 'update' 
   | 'remove' | 'forgetPassword' | 'resetProvider';
 
 type CommandMap = {
-  manage_nzbget: { args: { action: NzbgetAction; archive?: string; expected?: string }; result: NzbgetEngine };
+  manage_nzbget: { args: { action: NzbgetAction; archive?: string; expected?: string; proxy?: string | null }; result: NzbgetEngine };
   external_nzbget: { args: { server: string; username: string; password: string; path?: string }; result: string };
   get_usenet_settings: { args: undefined; result: UsenetSettings & { hasCredentials: boolean } };
   save_usenet_settings: { args: UsenetSettings & { password?: string }; result: void };

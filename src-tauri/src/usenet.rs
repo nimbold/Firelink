@@ -214,11 +214,12 @@ pub(crate) async fn manage_nzbget(
     action: String,
     archive: Option<PathBuf>,
     expected: Option<String>,
+    proxy: Option<String>,
 ) -> Result<crate::nzbget_engine::EngineStatus, String> {
     crate::properties_window::ensure_main_window(&caller)?;
     if matches!(action.as_str(), "status" | "check") {
         let _guard = CONFIG_GATE.read().await;
-        return crate::nzbget_engine::manage(&app, &action, None, None).await;
+        return crate::nzbget_engine::manage(&app, &action, None, None, proxy.as_deref()).await;
     }
     let _guard = CONFIG_GATE
         .try_write()
@@ -248,10 +249,10 @@ pub(crate) async fn manage_nzbget(
             settings.pending_deletion = pending_deletion;
             write_settings(&app, &settings).await?;
             finish_credential_cleanup(&app, &mut settings).await?;
-            return crate::nzbget_engine::manage(&app, "status", None, None).await;
+            return crate::nzbget_engine::manage(&app, "status", None, None, None).await;
         }
     }
-    crate::nzbget_engine::manage(&app, &action, archive, expected).await
+    crate::nzbget_engine::manage(&app, &action, archive, expected, proxy.as_deref()).await
 }
 
 fn validate_key(id: &str) -> Result<(), String> {

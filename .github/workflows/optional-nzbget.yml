@@ -2,6 +2,11 @@ name: Package optional NZBGet engine
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Sign nzbget-channel.json and publish the non-latest nzbget-v<version> GitHub release'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,3 +45,98 @@ jobs:
           name: nzbget-${{ matrix.target }}
           path: optional-engine/*.zip
           if-no-files-found: error
+
+  publish:
+    name: Sign and publish optional NZBGet release
+    if: inputs.publish_release
+    needs: package
+    concurrency:
+      group: optional-nzbget-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 24.22.3
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: nzbget-*
+          path: optional-packages
+          merge-multiple: true
+      - name: Prepare, sign, and verify NZBGet release assets
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is required to sign nzbget-channel.json."
+            exit 1
+          fi
+          KEY_FILE="$RUNNER_TEMP/firelink-nzbget-signing.key"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s' "$TAURI_SIGNING_PRIVATE_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          export TAURI_SIGNING_PRIVATE_KEY_PATH="$KEY_FILE"
+          unset TAURI_SIGNING_PRIVATE_KEY
+          VERSION="$(node -p 'require("./nzbget-engine.lock.json").version')"
+          DIR="build/nzbget-v${VERSION}"
+          python3 scripts/prepare-nzbget-release.py \
+            --packages optional-packages \
+            --cache build/nzbget-sources \
+            --output "$DIR" \
+            --sign
+          (cd "$DIR" && sha256sum -c SHA256SUMS)
+          node scripts/release-updater-manifest.js --verify-file "$DIR/nzbget-manifest.json"
+          python3 - "$DIR" <<'PY'
+          import json, pathlib, sys
+          d = pathlib.Path(sys.argv[1])
+          ch = json.loads((d / "nzbget-channel.json").read_text(encoding="utf-8"))
+          assert ch["manifest"] == (d / "nzbget-manifest.json").read_text(encoding="utf-8"), "channel manifest mismatch"
+          assert ch["signature"] == (d / "nzbget-manifest.json.sig").read_text(encoding="utf-8").strip(), "channel signature mismatch"
+          PY
+      - name: Publish non-latest NZBGet GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p 'require("./nzbget-engine.lock.json").version')"
+          TAG="nzbget-v${VERSION}"
+          DIR="build/${TAG}"
+          PAYLOAD_ASSETS=()
+          for file in "$DIR"/*; do
+            if [ "$(basename "$file")" != "nzbget-channel.json" ]; then
+              PAYLOAD_ASSETS+=("$file")
+            fi
+          done
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${PAYLOAD_ASSETS[@]}" --clobber
+            gh release upload "$TAG" "$DIR/nzbget-channel.json" --clobber
+          else
+            gh release create "$TAG" "${PAYLOAD_ASSETS[@]}" \
+              --latest=false \
+              --title "Optional NZBGet Engine v${VERSION}" \
+              --notes "Verified optional NZBGet ${VERSION} engine packages, corresponding sources, and signed update channel for Firelink."
+            gh release upload "$TAG" "$DIR/nzbget-channel.json" --clobber
+          fi
+          if [ "$TAG" != "nzbget-v26.3" ]; then
+            gh release upload nzbget-v26.3 "$DIR/nzbget-channel.json" --clobber
+          fi
+      - name: Verify published NZBGet ZIPs and signed update channel
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p 'require("./nzbget-engine.lock.json").version')"
+          python3 scripts/package-nzbget.py --check-lock nzbget-engine.lock.json \
+            --verify-release "https://github.com/${GITHUB_REPOSITORY}/releases/download/nzbget-v${VERSION}"

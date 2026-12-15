@@ -12,11 +12,18 @@ vi.mock('../ipc', () => ({
 }));
 
 vi.mock('../store/useDownloadStore', () => ({
+  getProxyArgs: vi.fn(async () => null),
   useDownloadStore: {
     getState: () => ({
       downloads: [],
       pauseDownload: vi.fn(async () => undefined),
     }),
+  },
+}));
+
+vi.mock('../store/useSettingsStore', () => ({
+  useSettingsStore: {
+    getState: () => ({}),
   },
 }));
 

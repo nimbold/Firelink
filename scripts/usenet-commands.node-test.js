@@ -20,3 +20,13 @@ test('optional engine sizes are available offline for every target', () => {
   assert.deepEqual(Object.keys(lock.archiveBytes).sort(), Object.keys(lock.targets).sort());
   for (const size of Object.values(lock.archiveBytes)) assert.ok(size > 0 && size <= 32 * 1024 * 1024);
 });
+
+test('optional NZBGet publish workflow verifies signatures and publishes non-latest releases', () => {
+  const workflow = fs.readFileSync(new URL('../.github/workflows/optional-nzbget.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /publish_release:/);
+  assert.match(workflow, /concurrency:\s*\n\s*group:\s*optional-nzbget-publish/);
+  assert.match(workflow, /TAURI_SIGNING_PRIVATE_KEY_PATH=/);
+  assert.match(workflow, /node scripts\/release-updater-manifest\.js --verify-file/);
+  assert.match(workflow, /--latest=false/);
+  assert.match(workflow, /--verify-release/);
+});
