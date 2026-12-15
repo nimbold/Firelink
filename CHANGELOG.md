@@ -5,30 +5,48 @@ All notable changes to Firelink will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.6.1] - 2026-12-13
+## [1.6.1] - 2026-12-15
 
-Update directly in-app from Firelink 1.6.0, organize downloads with reusable destination groups, set up optional managed Usenet support with NZBGet, and enjoy smaller bundles and steadier Torrent transfers.
+Update directly in-app from Firelink 1.6.0. This release brings optional Usenet (NZBGet) support, reusable download groups, macOS Safari extension preview support, much smaller app packages, and faster media and Torrent transfers.
 
 ### New features
 
-- **Optional Usenet support (NZBGet):** Install and manage a verified NZBGet engine directly from Engine settings or hand off to an existing NZBGet server.
-- **Reusable download groups:** Save named download groups with destination folders and apply them when adding downloads.
+- **Optional Usenet support with NZBGet** *(from Reddit community requests)*
+  - Install and manage a verified NZBGet engine on demand directly from **Settings → Engine → Usenet downloads**, or install from a verified local ZIP.
+  - Connect to an existing NZBGet server you already run and send `.nzb` files from Firelink.
+  - Queue, pause, resume, redownload, and cancel multi-file Usenet jobs alongside your regular downloads.
+  - Route engine downloads and updates through your configured proxy, with independent options to uninstall, forget saved passwords, or clear settings.
+- **Reusable download groups** *(from Reddit community requests)*
+  - Create named download groups with their own default destination folder in the Add window.
+  - Assign existing downloads to a group from the download list while keeping each transfer in its own queue.
+  - Reuse saved groups for future batches without affecting existing files or schedules.
+- **Safari extension preview support (macOS)** *(from Reddit community requests)*
+  - Pair with the new macOS Safari preview of [Firelink Companion](https://github.com/nimbold/Firelink-Extension#safari-installation-macos-preview) over signed local handoffs.
+  - Send direct download links, media pages, selected links, magnets, and `.torrent` links straight to Firelink's Add window.
+- **Start seeding completed torrents**
+  - Resume seeding any completed torrent from the download list context menu or the Properties window without redownloading files.
+  - Automatically apply your configured seeding ratio and time targets while keeping downloaded files and metadata intact.
 
 ### Improvements
 
-- Reduce packaged application size by switching the bundled JS runtime from Deno to QuickJS and omitting debug data from shipped Aria2 builds.
-- Optimize Torrent throughput and reduce SSD write amplification while hardening move and relocation recovery.
-- Refresh bundled `yt-dlp` (`2026.12.12`), npm, and Cargo dependencies and verify macOS, Windows, and Linux release packages end-to-end.
+- **Much smaller app packages (under 50 MB):** Switched the bundled JS runtime from Deno to QuickJS-ng, slimmed down bundled FFmpeg and macOS Python runtimes, removed debug data from shipped Aria2 builds, and used native CJK fonts.
+- **Faster media downloads and better site support:** Reuse cached video metadata when starting a download, use an installed system JS runtime (Deno, Bun, or Node) when available with bundled QuickJS-ng as fallback, and improved handling for Zoom, RedGIFs, Vimeo, and authenticated Google Drive downloads *(from Reddit community requests)*.
+- **Faster, gentler BitTorrent transfers:** Raised default peer and cache limits for higher speeds, reduced SSD wear by skipping unnecessary preallocation and redundant hash checks, and auto-restarted Aria2 if it exits unexpectedly.
+- **Clearer in-app update review:** Unified update notices across startup, Settings, and the sidebar, and now show release notes for every skipped version between your installed version and the latest release.
+- **SOCKS5 proxy routing for direct downloads:** Route direct downloads through SOCKS5 proxies while preserving explicitly configured proxy endpoints *(from Reddit community requests)*.
+- **macOS window shortcut:** `Cmd+W` now closes only the focused window while `Cmd+Q` quits Firelink *(from Reddit community requests)*.
+- **Updated engines and dependencies:** Refreshed bundled `yt-dlp` (`2026.12.12`), Tauri, SQLite, and application dependencies, and strengthened cross-platform macOS, Windows, and Linux package verification.
 
 ### Fixes
 
-- Eliminate the first-draw theme flash on the Main and Properties windows and defer Properties reveal until the first snapshot paints.
-- Preserve resume state, managed sources, and transfer cleanup fencing across scheduled shutdowns, retries, and Torrent relocations.
-- Harden Linux `.deb` installation detection in the in-app updater so uninstalled package config remnants are not mistaken for an active `.deb` install.
+- **No more window theme flash:** Eliminated the brief light/dark flash when opening the Main and Properties windows, waited until the first Properties frame is ready before showing it, and fixed a crash when opening Properties.
+- **More reliable Torrent startup and file moves:** Prevented first-run magnet link collisions while Aria2 is starting or probing metadata, preserved file selections and `.aria2` control files when relocating torrent data, and prevented moved files from overwriting unrelated files.
+- **Safer resume, cleanup, and scheduled shutdowns:** Preserved checkpoint piece sizes when resuming normal transfers, kept cleanup and replacement actions scoped to the right transfer, and made scheduled shutdowns and macOS tray exits more reliable.
+- **Linux `.deb` updater detection:** Fixed the in-app updater mistakenly treating leftover config files from an uninstalled `.deb` package as an active `.deb` installation.
 
 ### Compatibility
 
-- Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension). Firelink 1.6.1 pairs with [Companion 2.2.7](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.7).
+- Use the [latest Firelink Companion (`2.2.8`)](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension) with Firelink `1.6.1`.
 
 ## [1.6.0] - 2026-12-07
 

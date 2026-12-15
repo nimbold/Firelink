@@ -23,34 +23,34 @@
 
 ## What is Firelink?
 
-Firelink handles direct files, BitTorrent, media, and playlists. Organize transfers in queues or send them from your browser.
+Firelink handles direct files, BitTorrent, media, playlists, and optional Usenet. Organize transfers in queues and groups or send them from your browser.
 
-The app bundles its core download and media engines, so you can start downloading after installation.
+The app bundles its core download and media engines, so you can start downloading right after installation.
 
 ## Features
 
 ### Transfers & media
 
-- **Segmented downloads** — HTTP/HTTPS acceleration with dynamic segment stealing, retries, speed limits, and live connection controls.
-- **Multi-mirror downloads** — Split segments across active sources, probe mirrors before starting, and edit mirrors in Properties.
-- **Media and playlists** — Bundled yt-dlp, FFmpeg, and QuickJS-ng for direct manifests, browser-discovered streams, and custom browser cookie profiles.
-- **BitTorrent** — `.torrent` files, magnet links, and browser handoffs with file selection, web seeds, and seeding controls.
-- **Optional Usenet** — Install NZBGet when you need it, or send NZB files to a server you already run.
+- ⚡ **Segmented downloads** — HTTP/HTTPS acceleration with dynamic segment stealing, retries, speed limits, and live connection controls.
+- 🌐 **Multi-mirror downloads** — Split segments across active sources, probe mirrors before starting, and edit mirrors in Properties.
+- 🎬 **Media and playlists** — Bundled yt-dlp, FFmpeg, and QuickJS-ng for direct manifests, browser-discovered streams, and custom browser cookie profiles.
+- 🧲 **BitTorrent** — `.torrent` files, magnet links, and browser handoffs with file selection, web seeds, and seeding controls.
+- 📰 **Optional Usenet** — Install NZBGet when you need it, or send NZB files to a server you already run.
 
 ### Organization & workflow
 
-- **Add window** — Preview metadata, handle duplicates, choose destinations, or drop links, text, and `.torrent` files directly into Firelink.
-- **Persistent queues** — Pause, resume, retry, redownload, and schedule transfers with categories and custom save locations.
-- **Reusable download groups** — Name a batch in the Add window, choose its folder, or assign existing downloads from the list. A group’s default folder applies to future additions and each download keeps its own queue.
-- **Search and bulk actions** — Jump to search in downloads or logs with **Cmd/Ctrl+F**, or multi-select transfers to resume, pause, or remove them together.
-- **Download and Torrent Properties** — Live transfer details, allocation and resume status, Torrent diagnostics, and data relocation.
+- ➕ **Add window** — Preview metadata, handle duplicates, choose destinations, or drop links, text, and `.torrent` files directly into Firelink.
+- 📋 **Persistent queues** — Pause, resume, retry, redownload, and schedule transfers with categories and custom save locations.
+- 📁 **Reusable download groups** — Name a batch in the Add window, choose its folder, or assign existing downloads from the list.
+- 🔍 **Search and bulk actions** — Jump to search in downloads or logs with **Cmd/Ctrl+F**, or multi-select transfers to resume, pause, or remove them together.
+- 📊 **Download and Torrent Properties** — Live transfer details, allocation and resume status, Torrent diagnostics, and data relocation.
 
 ### Desktop & integration
 
-- **In-app updates** — Ed25519-verified updates with automatic transfer pausing and database backups before installation.
-- **Browser handoff** — Capture downloads, media, and Torrents from Firefox, Edge, and Chromium through local pairing and signed requests.
-- **Customizable display** — Sortable and reorderable columns, window styles, multilingual fonts, localized dates, and RTL support.
-- **Desktop controls** — Launch at login, tray management, notifications, sounds, sleep prevention, and secure credential storage.
+- 🔄 **In-app updates** — Ed25519-verified updates with skipped-release notes, automatic transfer pausing, and database backups.
+- 🧩 **Browser handoff** — Capture downloads, media, and Torrents from Firefox, Edge, Chromium, and Safari (macOS preview) through local pairing.
+- 🎨 **Customizable display** — Sortable and reorderable columns, window styles, multilingual fonts, localized dates, and RTL support.
+- 🖥️ **Desktop controls** — Launch at login, tray management, notifications, sounds, sleep prevention, SOCKS5/HTTP proxies, and secure credential storage.
 
 <details>
 <summary><strong>Optional Usenet setup</strong></summary>
@@ -66,14 +66,14 @@ Disabling Usenet keeps your provider settings and download records. When Usenet 
 
 ## Status
 
-Firelink `1.6.0` introduces an Ed25519-verified in-app auto-updater, faster HTTP segment stealing, and smoother startup and tray shutdown.
+Firelink `1.6.1` adds optional Usenet (NZBGet) support, reusable download groups, macOS Safari Companion preview support, faster media solving, and smaller packages under 50 MB.
 
-Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.6.0 pairs with [Companion 2.2.7](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.7).
+Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.6.1 pairs with [Companion 2.2.8](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.8).
 
 Current stack and engine baseline:
 
 - **Desktop**: Tauri 2.13, Rust, React 19, TypeScript, Zustand, and SQLite.
-- **Bundled engines**: `aria2 1.37.0` (Firelink native-async DNS and network target policy patch set), `yt-dlp 2026.12.06`, `QuickJS-ng 0.18.0`, and `FFmpeg 9.1`.
+- **Bundled engines**: `aria2 1.37.0` (Firelink native-async DNS and network target policy patch set), `yt-dlp 2026.12.12`, `QuickJS-ng 0.18.0`, and `FFmpeg 9.1`.
 - **Platforms & CI**: Maintained for macOS Apple silicon, Windows 10 22H2+ x64, and Linux x64, with frontend checks on Node 22, 24, and 26.
 
 See the [changelog](CHANGELOG.md) for release history.
@@ -93,7 +93,7 @@ Download the [latest Firelink release](https://github.com/nimbold/Firelink/relea
 
 All packages include aria2, yt-dlp, FFmpeg, QuickJS-ng, and SQLite support. No separate engine installation is required.
 
-In-app updates are supported for macOS `.app` (in writable locations such as `Applications`), Windows NSIS installs, Windows portable ZIP installs (manifest-scoped in-place swap keeping `data/` intact), and Linux AppImage builds using Ed25519-verified GitHub Release payloads. Linux `.deb`/`.rpm`, read-only portable folders, and read-only/translocated macOS launches download verified packages in the background and open your installer or folder cleanly.
+In-app updates work on writable macOS `.app` installs, Windows NSIS and portable ZIP installs (keeping `data/` intact), and Linux AppImages using Ed25519-verified GitHub releases. Linux `.deb`/`.rpm` and read-only installs download the verified package and open your installer or folder cleanly.
 
 <details>
 <summary><strong>macOS security warning and first launch</strong></summary>
@@ -127,7 +127,7 @@ Only use these steps for Firelink downloaded from the [official GitHub release p
 
 ## Browser integration
 
-Firelink Companion sends browser downloads, links, detected media, magnets, and Torrent files to Firelink. Get the [latest Companion release](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension).
+Firelink Companion sends browser downloads, links, detected media, magnets, and Torrent files to Firelink across Firefox, Edge, Chromium, and Safari (macOS preview). Get the [latest Companion release](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension).
 
 Captured links open Firelink's Add window for review before they are started or queued.
 
@@ -137,7 +137,8 @@ Clear or non-DRM encrypted HLS (such as AES-128) is supported when accessible; D
 <p>
   <a href="https://microsoftedge.microsoft.com/addons/detail/firelink-companion/kflenjkpdoamjkalhfcllhflgahledbc"><img src="https://img.shields.io/badge/Install%20from-Microsoft%20Edge%20Add--ons-0078D7?style=for-the-badge&logo=microsoftedge&logoColor=white" alt="Install from Microsoft Edge Add-ons" height="24" /></a>&nbsp;&nbsp;
   <a href="https://addons.mozilla.org/en-US/firefox/addon/firelink-companion/"><img src="https://img.shields.io/badge/Install%20from-Firefox%20Add--ons-FF7139?style=for-the-badge&logo=firefox-browser&logoColor=white" alt="Install from Firefox Add-ons" height="24" /></a>&nbsp;&nbsp;
-  <a href="https://github.com/nimbold/Firelink-Extension#manual-chromium-installation"><img src="https://img.shields.io/badge/Manual%20install-Chromium-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Manual install for Chromium browsers" height="24" /></a>
+  <a href="https://github.com/nimbold/Firelink-Extension#manual-chromium-installation"><img src="https://img.shields.io/badge/Manual%20install-Chromium-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Manual install for Chromium browsers" height="24" /></a>&nbsp;&nbsp;
+  <a href="https://github.com/nimbold/Firelink-Extension#safari-installation-macos-preview"><img src="https://img.shields.io/badge/Preview%20install-Safari-006CFF?style=for-the-badge&logo=safari&logoColor=white" alt="Preview install for Safari" height="24" /></a>
 </p>
 
 See the [Companion README](https://github.com/nimbold/Firelink-Extension#readme) for browser installation, pairing, and privacy details.
