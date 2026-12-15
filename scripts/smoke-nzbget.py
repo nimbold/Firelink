@@ -43,7 +43,7 @@ def smoke(archive):
             "QueueDir=${MainDir}/queue\nTempDir=${MainDir}/temp\n"
             "LockFile=${MainDir}/process.lock\n"
             "ScriptDir=\nExtensions=\nWebDir=\nNzbDir=${MainDir}/incoming\n"
-            "NzbDirInterval=0\nNzbDirArchiveScan=no\nWriteLog=none\n"
+            "NzbDirInterval=0\nNzbDirArchiveScan=no\nOutputMode=loggable\nWriteLog=none\nFormAuth=no\n"
             f"ControlIP=127.0.0.1\nControlPort={port}\nControlUsername=firelink\nControlPassword={token}\n",
             encoding="utf-8",
         )
