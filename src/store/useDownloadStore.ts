@@ -1342,6 +1342,10 @@ interface DownloadState {
     id: string,
     assertCurrent?: () => Promise<void>
   ) => Promise<void>;
+  startSeedingTorrent: (
+    id: string,
+    assertCurrent?: () => Promise<void>
+  ) => Promise<boolean>;
   moveInQueue: (ids: string | string[], direction: 'up' | 'down') => Promise<void>;
   moveManyInQueueToPosition: (
     ids: string | string[],
@@ -2804,6 +2808,83 @@ export const useDownloadStore = create<DownloadState>()(
       }
     },
     false,
+    preemptDispatch
+  ),
+  startSeedingTorrent: (id, assertCurrent) => runDownloadLifecycleOperation(
+    id,
+    'resume',
+    async () => {
+      if (assertCurrent) await assertCurrent();
+      const item = get().downloads.find(download => download.id === id);
+      if (!item || item.isTorrent !== true || item.status !== 'completed') {
+        throw new Error('Only completed Torrent downloads can start seeding');
+      }
+      const hasSeedTime = typeof item.torrentSeedTime === 'number' && Number.isFinite(item.torrentSeedTime) && item.torrentSeedTime > 0;
+      const hasSeedRatio = typeof item.torrentSeedRatio === 'number' && Number.isFinite(item.torrentSeedRatio) && item.torrentSeedRatio > 0;
+      const nextSeedTime = hasSeedTime ? item.torrentSeedTime : (hasSeedRatio ? undefined : 60);
+      const nextSeedRatio = hasSeedRatio ? item.torrentSeedRatio : (hasSeedTime ? undefined : 1.0);
+      const nextSeedRemaining = nextSeedTime;
+      const previous = {
+        status: item.status,
+        hasBeenDispatched: item.hasBeenDispatched,
+        lastError: item.lastError,
+        lastErrorKind: item.lastErrorKind,
+        torrentSeedTime: item.torrentSeedTime,
+        torrentSeedRatio: item.torrentSeedRatio,
+        torrentSeedRemaining: item.torrentSeedRemaining,
+        torrentSeededSeconds: item.torrentSeededSeconds,
+        torrentVerifyOnly: item.torrentVerifyOnly,
+        torrentVerifyRestoreStatus: item.torrentVerifyRestoreStatus,
+      };
+      const lifecycleGeneration = advanceDownloadLifecycle(id);
+      get().updateDownload(id, {
+        status: 'ready',
+        lastError: undefined,
+        lastErrorKind: undefined,
+        torrentSeedTime: nextSeedTime,
+        torrentSeedRatio: nextSeedRatio,
+        torrentSeedRemaining: nextSeedRemaining,
+        torrentSeededSeconds: 0,
+        torrentVerifyOnly: undefined,
+        torrentVerifyRestoreStatus: undefined,
+      });
+      await commitDownloadState();
+      try {
+        const accepted = await dispatchItemInternal(id);
+        if (!accepted) {
+          const current = get().downloads.find(download => download.id === id);
+          const dispatchError = current?.lastError;
+          if (
+            current
+            && ['ready', 'failed'].includes(current.status)
+            && isCurrentDownloadLifecycle(id, lifecycleGeneration)
+          ) {
+            get().updateDownload(id, previous);
+            await commitDownloadState();
+          }
+          if (dispatchError) {
+            throw new Error(dispatchError);
+          }
+          return false;
+        }
+        if (isCurrentDownloadLifecycle(id, lifecycleGeneration)) {
+          get().updateDownload(id, { hasBeenDispatched: true });
+        }
+        return true;
+      } catch (error) {
+        const current = get().downloads.find(download => download.id === id);
+        if (
+          current
+          && ['ready', 'failed'].includes(current.status)
+          && isCurrentDownloadLifecycle(id, lifecycleGeneration)
+        ) {
+          get().updateDownload(id, previous);
+          await commitDownloadState();
+        }
+        throw error;
+      }
+    },
+    true,
     preemptDispatch
   ),
   updateDownload: (id, updates) => {

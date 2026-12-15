@@ -258,6 +258,7 @@ export type PropertiesAction =
   | 'set-torrent-file-selection'
   | 'pause-resume'
   | 'verify-torrent'
+  | 'start-seeding'
   | 'set-download-limit'
   | 'set-torrent-upload-limit'
   | 'set-torrent-peer-options';

@@ -4742,6 +4742,69 @@ describe('useDownloadStore', () => {
     }));
   });
 
+  it('starts seeding a completed torrent without deleting files and applies default seed target', async () => {
+    const torrentPath = '/managed/seed-me.torrent';
+    useDownloadStore.setState({
+      downloads: [{
+        id: 'seed-me',
+        url: 'torrent:0123456789abcdef0123456789abcdef01234567',
+        fileName: 'ubuntu.iso',
+        destination: '/tmp',
+        status: 'completed',
+        category: 'Torrents',
+        dateAdded: '',
+        isTorrent: true,
+        torrentPath,
+        torrentInfoHash: '0123456789abcdef0123456789abcdef01234567',
+      }]
+    });
+    vi.mocked(ipc.invokeCommand).mockImplementation(async (cmd: string) =>
+      cmd === 'get_pending_order' ? [] : undefined);
+
+    const started = await useDownloadStore.getState().startSeedingTorrent('seed-me');
+    expect(started).toBe(true);
+    expect(ipc.invokeCommand).not.toHaveBeenCalledWith('remove_download', expect.anything());
+    expect(ipc.invokeCommand).toHaveBeenCalledWith('enqueue_download', expect.objectContaining({
+      item: expect.objectContaining({
+        id: 'seed-me',
+        is_torrent: true,
+        torrent_path: torrentPath,
+        torrent_seed_time: 60,
+        torrent_seed_ratio: 1.0,
+        torrent_seed_remaining: 60,
+      }),
+    }));
+  });
+
+  it('restores completed status and surfaces error if startSeedingTorrent dispatch fails', async () => {
+    const torrentPath = '/managed/seed-fail.torrent';
+    useDownloadStore.setState({
+      downloads: [{
+        id: 'seed-fail',
+        url: 'torrent:0123456789abcdef0123456789abcdef01234567',
+        fileName: 'ubuntu.iso',
+        destination: '/tmp',
+        status: 'completed',
+        category: 'Torrents',
+        dateAdded: '',
+        isTorrent: true,
+        torrentPath,
+        torrentInfoHash: '0123456789abcdef0123456789abcdef01234567',
+      }]
+    });
+    vi.mocked(ipc.invokeCommand).mockImplementation(async (cmd: string) => {
+      if (cmd === 'enqueue_download') throw new Error('cached torrent metadata missing');
+      return cmd === 'get_pending_order' ? [] : undefined;
+    });
+
+    await expect(useDownloadStore.getState().startSeedingTorrent('seed-fail'))
+      .rejects.toThrow('cached torrent metadata missing');
+    const restored = useDownloadStore.getState().downloads.find(d => d.id === 'seed-fail');
+    expect(restored?.status).toBe('completed');
+    expect(restored?.torrentSeedTime).toBeUndefined();
+    expect(restored?.torrentSeedRatio).toBeUndefined();
+  });
+
   it('redownloads fallback media without requiring a format selector', async () => {
     useDownloadStore.setState({
       downloads: [{

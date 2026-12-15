@@ -579,6 +579,16 @@ export const PropertiesWindowBridgeHost = () => {
             );
             break;
           }
+          case 'start-seeding': {
+            const started = await store.startSeedingTorrent(
+              request.downloadId,
+              () => assertCurrentAction(request),
+            );
+            if (!started) {
+              throw new Error('Could not start seeding this Torrent');
+            }
+            break;
+          }
           case 'set-download-limit':
             await assertCurrentAction(request);
             await store.setDownloadSpeedLimit(request.downloadId, request.payload && 'limit' in request.payload ? request.payload.limit : null);

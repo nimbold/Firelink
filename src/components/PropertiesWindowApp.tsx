@@ -1134,12 +1134,17 @@ export const PropertiesWindowApp = () => {
     await closeCurrentWindow();
   };
 
-  const performTorrentAction = async (action: 'magnet' | 'export' | 'move' | 'verify') => {
+  const performTorrentAction = async (action: 'magnet' | 'export' | 'move' | 'verify' | 'seed') => {
     if (!downloadId) return;
     if (action === 'move' && !['paused', 'completed', 'failed'].includes(snapshot?.status ?? '')) return;
     if (action === 'verify') {
       if (pendingTorrentCommand !== null || snapshot?.status === 'moving') return;
       await requestAction('verify-torrent');
+      return;
+    }
+    if (action === 'seed') {
+      if (pendingTorrentCommand !== null || snapshot?.status !== 'completed') return;
+      await requestAction('start-seeding');
       return;
     }
     if (pendingTorrentCommand !== null || snapshot?.status === 'moving') return;
@@ -1537,7 +1542,10 @@ export const PropertiesWindowApp = () => {
             <span className="text-text-muted">{t($ => $.properties.torrentDetailsCreator)}</span><span>{details.creator || '—'}</span>
             <span className="text-text-muted">{t($ => $.properties.torrentDetailsComment)}</span><span className="break-words">{details.comment || '—'}</span>
           </div>}
-          {isTorrent && <div className="flex flex-wrap gap-2"><button type="button" className="app-button px-3 text-xs" disabled={pendingAction !== null || pendingTorrentCommand !== null || snapshot.status === 'moving' || !['paused', 'completed', 'failed'].includes(snapshot.status)} onClick={() => void performTorrentAction('verify')}><RefreshCw size={14} />{t($ => $.properties.torrentVerifyNow)}</button></div>}
+          {isTorrent && <div className="flex flex-wrap gap-2">
+            {snapshot.status === 'completed' && <button type="button" className="app-button app-button-primary px-3 text-xs" disabled={pendingAction !== null || pendingTorrentCommand !== null} onClick={() => void performTorrentAction('seed')}><Play size={14} />{t($ => $.properties.torrentStartSeeding)}</button>}
+            <button type="button" className="app-button px-3 text-xs" disabled={pendingAction !== null || pendingTorrentCommand !== null || snapshot.status === 'moving' || !['paused', 'completed', 'failed'].includes(snapshot.status)} onClick={() => void performTorrentAction('verify')}><RefreshCw size={14} />{t($ => $.properties.torrentVerifyNow)}</button>
+          </div>}
         </div>}
 
         {activeTab === 'files' && isTorrent && <div className="space-y-3">

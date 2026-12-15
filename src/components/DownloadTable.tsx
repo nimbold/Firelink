@@ -3017,6 +3017,28 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
                 </button>
               )}
 
+              {!isFailedRemoval && contextItem.isTorrent && contextItem.status === 'completed' && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={async () => {
+                    setContextMenu(null);
+                    try {
+                      const started = await useDownloadStore.getState().startSeedingTorrent(contextItem.id);
+                      if (!started) {
+                        const latest = useDownloadStore.getState().downloads.find(d => d.id === contextItem.id);
+                        showInteractionError(t($ => $.downloadTable.startSeedingFailed), latest?.lastError);
+                      }
+                    } catch (error) {
+                      showInteractionError(t($ => $.downloadTable.startSeedingFailed), error);
+                    }
+                  }}
+                  className="w-full text-left px-3 py-2 hover:bg-item-hover transition-colors"
+                >
+                  {t($ => $.downloadTable.startSeeding)}
+                </button>
+              )}
+
               {!isFailedRemoval && canRedownload(contextItem.status) && (
                 <button
                   type="button"

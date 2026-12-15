@@ -12643,6 +12643,46 @@ async fn validate_torrent_enqueue(
     let legacy_web_seeds = queue::normalize_torrent_mirror_uris(item.mirrors.as_deref())?;
     validate_torrent_web_seed_destinations(&legacy_web_seeds).await?;
     item.mirrors = (!legacy_web_seeds.is_empty()).then_some(legacy_web_seeds.join("\n"));
+    if item.torrent_path.is_none()
+        && url::Url::parse(&item.url).is_ok_and(|parsed| parsed.scheme() == "magnet")
+        && crate::torrent::magnet_allows_cached_metadata(&item.url)
+    {
+        if let Ok(magnet_meta) = crate::torrent::inspect_source(&item.url) {
+            if crate::torrent::validate_info_hash(
+                item.torrent_info_hash.as_deref(),
+                &magnet_meta.info_hash,
+            )
+            .is_ok()
+            {
+                if let Ok(Some(bytes)) = crate::torrent::read_cached_torrent_by_info_hash(
+                    app_handle,
+                    &magnet_meta.info_hash,
+                )
+                .await
+                {
+                    if validate_torrent_metadata_network_policy(&bytes).is_ok() {
+                        if let Ok(parsed) = crate::torrent::parse_torrent_bytes(&bytes) {
+                            if crate::torrent::validate_info_hash(
+                                Some(&magnet_meta.info_hash),
+                                &parsed.info_hash,
+                            )
+                            .is_ok()
+                            {
+                                if let Ok(cached_path) = crate::torrent::cache_torrent_bytes(
+                                    app_handle, &item.id, &bytes,
+                                )
+                                .await
+                                {
+                                    item.torrent_path = Some(cached_path);
+                                    item.torrent_info_hash = Some(parsed.info_hash);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(path) = item.torrent_path.as_deref() {
         let path = crate::torrent::validate_managed_torrent_path(app_handle, &item.id, path)?;
         let bytes = crate::torrent::read_bounded_torrent_bytes_sync(&path)
@@ -13707,6 +13747,167 @@ const MAGNET_TRACKERLESS_PRIMARY_ATTEMPT: Duration = Duration::from_secs(12);
 const MAGNET_FALLBACK_RESOLVER_ATTEMPT: Duration = Duration::from_secs(25);
 const MAGNET_PROBE_CLEANUP_RESERVE: Duration = Duration::from_secs(5);
 
+struct ActiveMagnetProbeEntry {
+    token: u64,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    done: std::sync::Arc<tokio::sync::Notify>,
+}
+
+static NEXT_MAGNET_PROBE_TOKEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+static ACTIVE_MAGNET_PROBES: OnceLock<
+    tokio::sync::Mutex<HashMap<String, Vec<ActiveMagnetProbeEntry>>>,
+> = OnceLock::new();
+
+struct ActiveMagnetProbeGuard {
+    info_hash: String,
+    token: u64,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    done: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl ActiveMagnetProbeGuard {
+    async fn register(
+        info_hash: &str,
+    ) -> (Self, tokio::sync::watch::Receiver<bool>) {
+        let key = info_hash.to_ascii_lowercase();
+        let token = NEXT_MAGNET_PROBE_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = std::sync::Arc::new(tokio::sync::Notify::new());
+        let map = ACTIVE_MAGNET_PROBES.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+        map.lock()
+            .await
+            .entry(key.clone())
+            .or_default()
+            .push(ActiveMagnetProbeEntry {
+                token,
+                cancel_tx,
+                finished: std::sync::Arc::clone(&finished),
+                done: std::sync::Arc::clone(&done),
+            });
+        (
+            Self {
+                info_hash: key,
+                token,
+                finished,
+                done,
+            },
+            cancel_rx,
+        )
+    }
+
+    async fn finish(self) {
+        self.finished.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(map) = ACTIVE_MAGNET_PROBES.get() {
+            let mut guard = map.lock().await;
+            if let Some(entries) = guard.get_mut(&self.info_hash) {
+                entries.retain(|entry| entry.token != self.token);
+                if entries.is_empty() {
+                    guard.remove(&self.info_hash);
+                }
+            }
+        }
+        self.done.notify_waiters();
+    }
+}
+
+impl Drop for ActiveMagnetProbeGuard {
+    fn drop(&mut self) {
+        if !self.finished.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let info_hash = self.info_hash.clone();
+            let token = self.token;
+            let done = std::sync::Arc::clone(&self.done);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Some(map) = ACTIVE_MAGNET_PROBES.get() {
+                        let mut guard = map.lock().await;
+                        if let Some(entries) = guard.get_mut(&info_hash) {
+                            entries.retain(|entry| entry.token != token);
+                            if entries.is_empty() {
+                                guard.remove(&info_hash);
+                            }
+                        }
+                    }
+                    done.notify_waiters();
+                });
+            } else {
+                done.notify_waiters();
+            }
+        }
+    }
+}
+
+async fn cancel_active_magnet_probes_for_info_hash(info_hash: &str) {
+    let key = info_hash.to_ascii_lowercase();
+    let waiters: Vec<(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<tokio::sync::Notify>,
+    )> = {
+        let Some(map) = ACTIVE_MAGNET_PROBES.get() else {
+            return;
+        };
+        let guard = map.lock().await;
+        match guard.get(&key) {
+            Some(entries) => entries
+                .iter()
+                .map(|entry| {
+                    let _ = entry.cancel_tx.send(true);
+                    (
+                        std::sync::Arc::clone(&entry.finished),
+                        std::sync::Arc::clone(&entry.done),
+                    )
+                })
+                .collect(),
+            None => Vec::new(),
+        }
+    };
+    if waiters.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for (finished, done) in waiters {
+        if finished.load(std::sync::atomic::Ordering::Acquire) {
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let notified = done.notified();
+        if finished.load(std::sync::atomic::Ordering::Acquire) {
+            continue;
+        }
+        let _ = tokio::time::timeout(remaining, notified).await;
+    }
+}
+
+async fn wait_for_aria2_port(
+    app_handle: &tauri::AppHandle,
+    state: &AppState,
+    deadline: Instant,
+) -> Result<u16, String> {
+    loop {
+        let port = state
+            .aria2_port
+            .load(std::sync::atomic::Ordering::Acquire);
+        if port != 0 {
+            return Ok(port);
+        }
+        if let Some(error) = app_handle
+            .state::<Aria2DaemonGuard>()
+            .startup_error_message()
+        {
+            return Err(error);
+        }
+        if Instant::now() >= deadline {
+            return Err("aria2 daemon did not become ready in time".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 fn magnet_probe_schedule(total_timeout: Duration) -> crate::torrent_probe::MetadataProbeSchedule {
     crate::torrent_probe::MetadataProbeSchedule {
         total_timeout,
@@ -13764,15 +13965,16 @@ async fn resolve_magnet_metadata(
         .parent()
         .ok_or_else(|| "torrent storage has no parent directory".to_string())?;
     let operation_deadline = Instant::now() + MAGNET_METADATA_TOTAL_TIMEOUT;
+    let aria2_ready_deadline =
+        operation_deadline.min(Instant::now() + Duration::from_secs(15));
+    let port = wait_for_aria2_port(app_handle, state, aria2_ready_deadline).await?;
+    let (probe_guard, mut cancel_rx) = ActiveMagnetProbeGuard::register(&expected.info_hash).await;
     let probe_dir = storage_root.join(format!(".probe-{}", uuid::Uuid::new_v4().simple()));
     let _probe_artifact_lease = crate::torrent::protect_torrent_session_artifact(&probe_dir);
     tokio::fs::create_dir_all(&probe_dir)
         .await
         .map_err(|error| format!("could not create torrent metadata probe: {error}"))?;
 
-    let port = state
-        .aria2_port
-        .load(std::sync::atomic::Ordering::Relaxed);
     let secret = state.aria2_secret.clone();
     let metadata_path = probe_dir.join(format!("{}.torrent", expected.info_hash));
     let mut base_options = serde_json::Map::new();
@@ -13829,15 +14031,27 @@ async fn resolve_magnet_metadata(
     } else {
         MAGNET_PRIMARY_RESOLVER_ATTEMPT
     };
-    let first_result = crate::torrent_probe::run_bounded_metadata_probe(
-        client,
-        &sanitized_source,
-        primary_options,
-        &metadata_path,
-        if route_contract_available { "route" } else { "stock" },
-        magnet_probe_schedule(primary_attempt_timeout),
-    )
-    .await;
+    let first_result = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => {
+            Err(crate::torrent_probe::ProbeFailure::Metadata(
+                "magnet metadata probe canceled for download start".to_string(),
+            ))
+        }
+        result = crate::torrent_probe::run_bounded_metadata_probe(
+            client,
+            &sanitized_source,
+            primary_options,
+            &metadata_path,
+            if route_contract_available { "route" } else { "stock" },
+            magnet_probe_schedule(primary_attempt_timeout),
+        ) => result,
+    };
+    if *cancel_rx.borrow() {
+        let _ = remove_magnet_metadata_probe_dir(&probe_dir).await;
+        probe_guard.finish().await;
+        return Err("magnet metadata probe canceled for download start".to_string());
+    }
     let metadata_result = match first_result {
         Err(crate::torrent_probe::ProbeFailure::Metadata(ref error))
             if (direct_route
@@ -13901,20 +14115,34 @@ async fn resolve_magnet_metadata(
                     serde_json::json!(PUBLIC_FALLBACK_TRACKERS),
                 );
             }
-            crate::torrent_probe::run_bounded_metadata_probe(
-                std::sync::Arc::new(Aria2RpcClient {
-                    port: state
-                        .aria2_port
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                    secret: state.aria2_secret.clone(),
-                }),
-                &sanitized_source,
-                fallback_options,
-                &metadata_path,
-                if use_system_resolver { "system" } else { "tracker-fallback" },
-                magnet_probe_schedule(fallback_budget),
-            )
-            .await
+            let fallback_port = state
+                .aria2_port
+                .load(std::sync::atomic::Ordering::Acquire);
+            let fallback_result = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    Err(crate::torrent_probe::ProbeFailure::Metadata(
+                        "magnet metadata probe canceled for download start".to_string(),
+                    ))
+                }
+                result = crate::torrent_probe::run_bounded_metadata_probe(
+                    std::sync::Arc::new(Aria2RpcClient {
+                        port: if fallback_port != 0 { fallback_port } else { port },
+                        secret: state.aria2_secret.clone(),
+                    }),
+                    &sanitized_source,
+                    fallback_options,
+                    &metadata_path,
+                    if use_system_resolver { "system" } else { "tracker-fallback" },
+                    magnet_probe_schedule(fallback_budget),
+                ) => result,
+            };
+            if *cancel_rx.borrow() {
+                let _ = remove_magnet_metadata_probe_dir(&probe_dir).await;
+                probe_guard.finish().await;
+                return Err("magnet metadata probe canceled for download start".to_string());
+            }
+            fallback_result
         }
         other => other,
     };
@@ -14103,6 +14331,18 @@ async fn enqueue_download_locked(
             .await
             .map_err(AppError::Internal)?;
     } else if item.is_torrent.unwrap_or(false) {
+        if let Some(info_hash) = item
+            .torrent_info_hash
+            .as_deref()
+            .and_then(crate::torrent::canonical_info_hash)
+            .or_else(|| {
+                crate::torrent::inspect_source(&item.url)
+                    .ok()
+                    .map(|parsed| parsed.info_hash)
+            })
+        {
+            cancel_active_magnet_probes_for_info_hash(&info_hash).await;
+        }
         validate_torrent_enqueue(app_handle, &mut item)
             .await
             .map_err(AppError::Internal)?;
@@ -24776,6 +25016,19 @@ mod tests {
                 format!("opera:{profile}")
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_active_magnet_probes_signals_and_waits_for_matching_info_hash() {
+        let info_hash = "0123456789abcdef0123456789abcdef01234567";
+        let (guard, mut cancel_rx) = super::ActiveMagnetProbeGuard::register(info_hash).await;
+        let probe_task = tokio::spawn(async move {
+            cancel_rx.changed().await.unwrap();
+            assert!(*cancel_rx.borrow());
+            guard.finish().await;
+        });
+        super::cancel_active_magnet_probes_for_info_hash(&info_hash.to_ascii_uppercase()).await;
+        probe_task.await.unwrap();
     }
 
     #[test]
