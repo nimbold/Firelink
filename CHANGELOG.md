@@ -18,7 +18,7 @@ Update directly in-app from Firelink 1.6.0, organize downloads with reusable des
 
 - Reduce packaged application size by switching the bundled JS runtime from Deno to QuickJS and omitting debug data from shipped Aria2 builds.
 - Optimize Torrent throughput and reduce SSD write amplification while hardening move and relocation recovery.
-- Refresh npm and Cargo dependencies and verify macOS, Windows, and Linux release packages end-to-end.
+- Refresh bundled `yt-dlp` (`2026.12.12`), npm, and Cargo dependencies and verify macOS, Windows, and Linux release packages end-to-end.
 
 ### Fixes
 

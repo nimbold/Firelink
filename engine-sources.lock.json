@@ -3,9 +3,9 @@
   "targets": {
     "x86_64-pc-windows-msvc": {
       "yt-dlp": {
-        "version": "2026.12.06",
-        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_win.zip",
-        "sha256": "f5b1b60670e58b85079603c2c86e4a55ca71f50247061322ed7eec193dd65ea5"
+        "version": "2026.12.12",
+        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_win.zip",
+        "sha256": "838224680e56894d2873fad6441c29a6f52641d96f7ecfd03dd3c799be53a9d7"
       },
       "quickjs": {
         "version": "0.18.0",
@@ -36,9 +36,9 @@
     },
     "x86_64-unknown-linux-gnu": {
       "yt-dlp": {
-        "version": "2026.12.06",
-        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_linux.zip",
-        "sha256": "a8ecb0d968723bfadfe7df1f68153ac9e95f61beec5382b0f5059081b66969f3"
+        "version": "2026.12.12",
+        "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux.zip",
+        "sha256": "37490532c844b62736f0625b355ef7af7f9006ffc7a7fcb51a4a0edd07294367"
       },
       "quickjs": {
         "version": "0.18.0",
