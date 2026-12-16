@@ -2,22 +2,55 @@
 // mounted document independently of hydration, network access and frame timers.
 use crate::Aria2DaemonGuard;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tokio::sync::{oneshot, Semaphore};
 
-pub struct Language(pub String);
+const MAX_PENDING_PROBES: usize = 8;
+
+pub struct Language(RwLock<String>);
+
+impl Language {
+    pub fn new(language: String) -> Self {
+        Self(RwLock::new(language))
+    }
+
+    pub fn get(&self) -> String {
+        self.0
+            .read()
+            .map(|value| value.clone())
+            .unwrap_or_else(|_| "system".into())
+    }
+
+    pub fn set(&self, language: String) {
+        if let Ok(mut guard) = self.0.write() {
+            *guard = language;
+        }
+    }
+}
+
+fn catalog() -> &'static serde_json::Value {
+    static CATALOG: OnceLock<serde_json::Value> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!("../../src/i18n/nativeRecovery.json")).unwrap()
+    })
+}
 
 fn message(language: &str, key: &str) -> String {
-    let catalog: serde_json::Value =
-        serde_json::from_str(include_str!("../../src/i18n/nativeRecovery.json")).unwrap();
-    let language = match language.split(['-', '_', '.']).next() {
-        Some("zh") => "zh-CN",
-        Some("iw") => "he",
-        Some(lang) => lang,
-        None => "en",
+    let catalog = catalog();
+    let primary = language
+        .trim()
+        .split(['-', '_', '.'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let language = match primary.as_str() {
+        "zh" => "zh-CN",
+        "iw" => "he",
+        "" => "en",
+        lang => lang,
     };
     catalog[language][key]
         .as_str()
@@ -26,15 +59,18 @@ fn message(language: &str, key: &str) -> String {
 }
 
 async fn confirm(app: &AppHandle, key: &str) -> bool {
-    let saved = app.state::<Language>();
-    let language = if saved.0 == "system" {
+    let saved = app
+        .try_state::<Language>()
+        .map(|language| language.get())
+        .unwrap_or_else(|| "system".into());
+    let language = if saved.trim().eq_ignore_ascii_case("system") {
         ["LC_ALL", "LC_MESSAGES", "LANG"]
             .iter()
             .filter_map(|key| std::env::var(key).ok())
             .find(|value| !value.is_empty())
             .unwrap_or_default()
     } else {
-        saved.0.clone()
+        saved
     };
     let (tx, rx) = oneshot::channel();
     app.dialog()
@@ -47,15 +83,29 @@ async fn confirm(app: &AppHandle, key: &str) -> bool {
     rx.await.unwrap_or(false)
 }
 
-// A timeout drops our receiver but WebKit can retain its callback indefinitely.
-// Reserve enough slots for two misses and a fresh check after confirmation.
-fn probe_slots() -> Arc<Semaphore> {
-    Arc::new(Semaphore::new(3))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Healthy,
+    Unhealthy,
+    Saturated,
 }
 
-async fn mounted(window: &WebviewWindow, slots: &Arc<Semaphore>) -> Option<bool> {
+// A timeout drops our receiver but WebKit can retain its callback indefinitely.
+// Bound retained callbacks while leaving headroom across hide/restore cycles
+// and post-confirmation rechecks.
+fn probe_slots() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(MAX_PENDING_PROBES))
+}
+
+fn should_abort_confirmed_recovery(probe: Probe) -> bool {
+    probe == Probe::Healthy
+}
+
+async fn mounted(window: &WebviewWindow, slots: &Arc<Semaphore>) -> Probe {
     // Saturation is not evidence that a replacement document is broken.
-    let permit = slots.clone().try_acquire_owned().ok()?;
+    let Ok(permit) = slots.clone().try_acquire_owned() else {
+        return Probe::Saturated;
+    };
     let (tx, rx) = oneshot::channel();
     // Each reply belongs to one probe. A late callback cannot satisfy the next.
     let tx = std::sync::Mutex::new(Some((tx, permit)));
@@ -63,19 +113,23 @@ async fn mounted(window: &WebviewWindow, slots: &Arc<Semaphore>) -> Option<bool>
         .eval_with_callback(
             "Boolean(document.querySelector('#root > *'))",
             move |result| {
-                if let Some((tx, _permit)) = tx.lock().unwrap().take() {
+                if let Some((tx, _permit)) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     let _ = tx.send(result == "true");
                 }
             },
         )
         .is_err()
     {
-        return Some(false);
+        return Probe::Unhealthy;
     }
-    Some(matches!(
+    if matches!(
         tokio::time::timeout(Duration::from_secs(5), rx).await,
         Ok(Ok(true))
-    ))
+    ) {
+        Probe::Healthy
+    } else {
+        Probe::Unhealthy
+    }
 }
 
 #[derive(Default)]
@@ -160,8 +214,10 @@ pub fn monitor(window: &WebviewWindow) {
             let Some(expected) = previous.as_ref() else {
                 continue;
             };
-            let Some(healthy) = mounted(&window, &slots).await else {
-                continue;
+            let healthy = match mounted(&window, &slots).await {
+                Probe::Healthy => true,
+                Probe::Unhealthy => false,
+                Probe::Saturated => continue,
             };
             if owner(&window).as_ref() != Some(expected) || !health.should_prompt(healthy) {
                 continue;
@@ -181,7 +237,7 @@ pub fn monitor(window: &WebviewWindow) {
             if !confirm(&app, kind).await || owner(&window).as_ref() != Some(expected) {
                 continue;
             }
-            if mounted(&window, &slots).await != Some(false) {
+            if should_abort_confirmed_recovery(mounted(&window, &slots).await) {
                 health = Health::default();
                 continue;
             }
@@ -235,9 +291,16 @@ mod tests {
         let pending: Vec<_> = (0..1000)
             .filter_map(|_| slots.clone().try_acquire_owned().ok())
             .collect();
-        assert_eq!(pending.len(), 3);
+        assert_eq!(pending.len(), MAX_PENDING_PROBES);
         drop(pending);
-        assert_eq!(slots.available_permits(), 3);
+        assert_eq!(slots.available_permits(), MAX_PENDING_PROBES);
+    }
+
+    #[test]
+    fn confirmed_recovery_only_aborts_when_recheck_proves_healthy() {
+        assert!(should_abort_confirmed_recovery(Probe::Healthy));
+        assert!(!should_abort_confirmed_recovery(Probe::Unhealthy));
+        assert!(!should_abort_confirmed_recovery(Probe::Saturated));
     }
 
     #[test]
@@ -261,9 +324,27 @@ mod tests {
     fn recovery_messages_are_available_before_webview_initialization() {
         for key in ["main", "child", "exit"] {
             assert_eq!(message("unknown", key), message("en", key));
-            for locale in ["zh_CN.UTF-8", "he", "fa", "uk", "ru"] {
+            for locale in [
+                "zh_CN.UTF-8",
+                "ZH_CN.UTF-8",
+                "he",
+                "IW_IL.UTF-8",
+                "fa",
+                " FA_IR ",
+                "uk",
+                "ru",
+                "RU_RU.UTF-8",
+            ] {
                 assert_ne!(message(locale, key), message("en", key));
             }
         }
+    }
+
+    #[test]
+    fn language_state_tracks_runtime_updates() {
+        let language = Language::new("system".into());
+        assert_eq!(language.get(), "system");
+        language.set("fa".into());
+        assert_eq!(language.get(), "fa");
     }
 }

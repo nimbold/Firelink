@@ -17880,6 +17880,9 @@ fn db_save_settings(
     if let Ok(mut cached) = app_state.scheduler_settings.write() {
         *cached = Some(decoded.clone());
     }
+    if let Some(language) = caller.app_handle().try_state::<renderer::Language>() {
+        language.set(decoded.language.clone());
+    }
     app_state.queue_manager.configure_seed_capacity(
         decoded.torrent_separate_seed_slots,
         decoded.torrent_max_concurrent_seeds,
@@ -26778,8 +26781,12 @@ pub fn run() {
                     None
                 }
             };
-            app.manage(renderer::Language(persisted_settings.as_ref()
-                .map(|s| s.language.clone()).unwrap_or_else(|| "system".into())));
+            app.manage(renderer::Language::new(
+                persisted_settings
+                    .as_ref()
+                    .map(|s| s.language.clone())
+                    .unwrap_or_else(|| "system".into()),
+            ));
             log_startup_phase("settings_load", settings_started, app_startup_started_at);
 
             let tray_requested = should_create_main_tray(
