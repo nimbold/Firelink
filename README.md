@@ -96,6 +96,23 @@ All packages include aria2, yt-dlp, FFmpeg, QuickJS-ng, and SQLite support. No s
 In-app updates work on writable macOS `.app` installs, Windows NSIS and portable ZIP installs (keeping `data/` intact), and Linux AppImages using Ed25519-verified GitHub releases. Linux `.deb`/`.rpm` and read-only installs download the verified package and open your installer or folder cleanly.
 
 <details>
+<summary><strong>Linux graphics and blank windows</strong></summary>
+
+Run Firelink as your normal desktop user. Firelink leaves the display backend
+to GTK and defaults to disabling WebKitGTK's DMA-BUF renderer to avoid blank
+windows on affected drivers. This can increase CPU use. If you explicitly set
+`WEBKIT_DISABLE_DMABUF_RENDERER` or `WEBKIT_DISABLE_COMPOSITING_MODE`, Firelink
+respects your setting. To compare with WebKit's auto-selection, quit Firelink
+completely and run `WEBKIT_DISABLE_DMABUF_RENDERER=0 firelink` from a terminal.
+For an AppImage, substitute its executable path for `firelink`.
+
+If the window still appears blank, include the Firelink package and version,
+desktop session (Wayland or X11), WebKitGTK version, GPU and driver in your
+report. Remove private paths and download URLs from terminal output.
+
+</details>
+
+<details>
 <summary><strong>macOS security warning and first launch</strong></summary>
 
 Firelink's macOS release is ad-hoc signed but not notarized by Apple. A paid Apple Developer Program account is required for Apple's Developer ID signing and notarization, so macOS may warn that it cannot verify Firelink or check that it is free of malware. This warning does not by itself mean that the app contains malware.

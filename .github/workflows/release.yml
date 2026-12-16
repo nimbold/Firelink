@@ -108,6 +108,7 @@ jobs:
             patchelf \
             libdbus-1-dev \
             pkg-config \
+            weston imagemagick dbus-x11 \
             xvfb \
             libtinfo5 \
             rpm \
@@ -447,7 +448,7 @@ jobs:
           test -n "$ARIA2"
           node scripts/smoke-ffmpeg-media.js --root "$(dirname "$ARIA2")"
           node scripts/smoke-aria2-transfers.js --binary "$ARIA2"
-          xvfb-run -a node scripts/smoke-packaged-app.js --executable "$RUNNER_TEMP/squashfs-root/AppRun"
+          xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- bash scripts/smoke-linux-rendering.sh "$RUNNER_TEMP/squashfs-root/AppRun"
           APP_VERSION="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
           node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$APP_VERSION" "$APPIMAGE"
           test -s "${APPIMAGE}.sig"

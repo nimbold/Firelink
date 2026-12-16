@@ -68,3 +68,24 @@ export const createSidebarResizeSession = ({
 
   return cleanup;
 };
+
+type StorageHost = { localStorage: Pick<Storage, 'getItem' | 'setItem'> };
+const widthKey = 'firelink-sidebar-width';
+
+export function readSidebarWidth(host: StorageHost = window): number {
+  try {
+    const width = Number(host.localStorage.getItem(widthKey));
+    if (width >= 190 && width <= 260) return width;
+  } catch {
+    // Even accessing the WebKit storage object can throw.
+  }
+  return 220;
+}
+
+export function saveSidebarWidth(width: number, host: StorageHost = window): void {
+  try {
+    host.localStorage.setItem(widthKey, String(width));
+  } catch {
+    // The current session can still resize without persistent storage.
+  }
+}

@@ -1,5 +1,6 @@
 #![allow(unexpected_cfgs)]
 mod removal_jobs;
+mod renderer;
 mod aria2_recovery;
 use aria2_recovery::*;
 mod tray_actions;
@@ -5328,8 +5329,16 @@ impl Aria2DaemonGuard {
         }
     }
 
+    #[cfg(test)]
     fn begin_shutdown(&self) -> Option<u64> {
+        self.begin_shutdown_after(None)
+    }
+
+    fn begin_shutdown_after(&self, expected: Option<u64>) -> Option<u64> {
         let _admission = self.lock_enqueue_admission();
+        if expected.is_some_and(|previous| previous != self.shutdown_generation.load(Ordering::SeqCst)) {
+            return None;
+        }
         if self.shutdown_state.load(Ordering::SeqCst) != 0 {
             return None;
         }
@@ -6252,6 +6261,7 @@ struct MainWindowRestoreState {
     startup_complete: AtomicBool,
     hide_main_window_at_startup: AtomicBool,
     tray_startup_warning: AtomicBool,
+    recovery_dialog: tokio::sync::Mutex<()>,
     pending_opened_torrent_paths: std::sync::Mutex<PendingOpenedTorrentPaths>,
 }
 
@@ -20969,6 +20979,44 @@ mod tests {
     }
 
     #[test]
+    fn missing_flush_requires_consent_and_never_overrides_a_reply_or_update() {
+        use super::{resolve_missing_flush, FlushDecision::*};
+        let flush = FrontendExitFlush::new();
+        for hidden in [false, true] {
+            for confirmed in [false, true] {
+                for update in [false, true] {
+                    let request = flush.request();
+                    let expected = if update { Reject } else if hidden || confirmed {
+                        ProceedWithoutRenderer
+                    } else { OfferRetry };
+                    assert_eq!(resolve_missing_flush(&flush, request, update, hidden, confirmed), expected);
+                    assert!(!flush.finish(request, true));
+                    for reply in [false, true] {
+                        let current = flush.request();
+                        assert!(flush.finish(current, reply));
+                        assert_eq!(resolve_missing_flush(&flush, current, update, hidden, confirmed),
+                            if reply { Acknowledged } else { Reject });
+                        assert_eq!(resolve_missing_flush(&flush, request, update, hidden, confirmed), Reject);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stale_renderer_prompt_cannot_authorize_a_later_shutdown() {
+        let guard = Aria2DaemonGuard::new();
+        let initial = guard.begin_shutdown().unwrap();
+        assert!(guard.begin_shutdown_recovery(initial));
+        assert!(guard.finish_shutdown_recovery(initial));
+        let second = guard.begin_shutdown_after(Some(initial)).unwrap();
+        assert!(guard.begin_shutdown_recovery(second));
+        assert!(guard.finish_shutdown_recovery(second));
+        assert!(guard.begin_shutdown_after(Some(initial)).is_none());
+        assert!(guard.begin_shutdown_after(Some(second)).is_some());
+    }
+
+    #[test]
     fn shutdown_completion_journal_failure_needs_a_successful_final_frontend_flush() {
         assert!(super::shutdown_finalization_allowed(false, false, false, false));
         assert!(!super::shutdown_finalization_allowed(true, false, true, false));
@@ -26005,13 +26053,56 @@ fn finish_app_exit(app: &tauri::AppHandle, code: i32) {
     app.exit(code);
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FlushDecision {
+    Acknowledged,
+    ProceedWithoutRenderer,
+    OfferRetry,
+    Reject,
+}
+
+// Resolve timeout and delivery failures against the same lock as the IPC
+// acknowledgement. Consent only applies when no reply won that race.
+fn resolve_missing_flush(
+    flush: &FrontendExitFlush,
+    request: u64,
+    is_update: bool,
+    hidden: bool,
+    confirmed: bool,
+) -> FlushDecision {
+    if !flush.finish(request, false) {
+        let current = flush.current();
+        return if current.request == request && current.succeeded == Some(true) {
+            FlushDecision::Acknowledged
+        } else {
+            FlushDecision::Reject
+        };
+    }
+    if is_update {
+        FlushDecision::Reject
+    } else if hidden || confirmed {
+        FlushDecision::ProceedWithoutRenderer
+    } else {
+        FlushDecision::OfferRetry
+    }
+}
+
 pub(crate) fn request_app_shutdown(
     app_handle: &tauri::AppHandle,
     code: Option<i32>,
+    update_at_exit: Option<updater::UpdateAtExit>,
+) {
+    request_app_shutdown_with_recovery(app_handle, code, update_at_exit, None);
+}
+
+fn request_app_shutdown_with_recovery(
+    app_handle: &tauri::AppHandle,
+    code: Option<i32>,
     mut update_at_exit: Option<updater::UpdateAtExit>,
+    confirmed_generation: Option<u64>,
 ) {
     let guard = app_handle.state::<Aria2DaemonGuard>();
-    let Some(shutdown_generation) = guard.begin_shutdown() else {
+    let Some(shutdown_generation) = guard.begin_shutdown_after(confirmed_generation) else {
         if let Some(update) = update_at_exit {
             update.complete(Err("Firelink is already shutting down.".to_string()));
         }
@@ -26032,16 +26123,17 @@ pub(crate) fn request_app_shutdown(
         app.state::<PendingTrayActionQueue>().close_for_exit();
         let app_state = app.state::<AppState>();
         let frontend_exit_flush = app_state.frontend_exit_flush.clone();
-        let frontend_listener_ready = app_state
-            .frontend_exit_listener_ready
-            .load(Ordering::Acquire);
-        let window_hidden = app
-            .get_webview_window("main")
-            .is_some_and(|window| !window.is_visible().unwrap_or(true));
+        // A mounted app may have pending writes even if registering an
+        // exit listener failed. Require its acknowledgement or recovery.
+        let frontend_mounted = app_state.frontend_exit_listener_ready.load(Ordering::Acquire)
+            || app_state.frontend_core_ready_logged.load(Ordering::Acquire);
+        let is_hidden = || app.get_webview_window("main")
+            .is_some_and(|window| matches!(window.is_visible(), Ok(false)));
+        let started_hidden = is_hidden();
         let extension_server_shutdown = app_state.extension_server_shutdown.clone();
         let request = frontend_exit_flush.request();
-        let mut frontend_unresponsive = !frontend_listener_ready;
-        if !frontend_listener_ready {
+        let mut frontend_unresponsive = !frontend_mounted;
+        if !frontend_mounted {
             // The renderer never mounted or registered exit listeners (for
             // example, hidden login launch before WebView hydration). There
             // is no unsaved frontend state to flush, so skip Phase 1 & 2.
@@ -26049,82 +26141,56 @@ pub(crate) fn request_app_shutdown(
             log::info!("app_shutdown_phase=frontend_flush outcome=skipped_unmounted");
         } else {
             let mut completed = frontend_exit_flush.completed.subscribe();
-            if let Err(error) = app.emit_to(
+            let flush_started = Instant::now();
+            let missing = |reason| {
+                let decision = resolve_missing_flush(
+                    &frontend_exit_flush, request, is_update, started_hidden && is_hidden(),
+                    confirmed_generation.is_some(),
+                );
+                (decision, reason)
+            };
+            let (decision, reason) = if let Err(error) = app.emit_to(
                 "main",
                 "app-exit-requested",
-                serde_json::json!({
-                    "requestId": request.to_string()
-                }),
+                serde_json::json!({ "requestId": request.to_string() }),
             ) {
                 log::warn!("app_shutdown_phase=frontend_flush signal failed: {error}");
-                frontend_exit_flush.finish(request, false);
-                if window_hidden {
-                    frontend_unresponsive = true;
-                } else {
-                    reject_app_exit_request(&app, request, shutdown_generation, "signal-failed", &[]).await;
-                    log::info!(
-                        "app_shutdown_phase=total outcome=cancelled elapsed_ms={}",
-                        exit_started.elapsed().as_millis()
-                    );
-                    return;
-                }
+                missing("signal-failed")
             } else {
                 let flush_wait = async move {
                     loop {
                         let status = *completed.borrow_and_update();
-                        if status.request == request {
-                            if let Some(succeeded) = status.succeeded {
-                                break succeeded;
-                            }
+                        if status.request != request {
+                            break false;
+                        }
+                        if let Some(succeeded) = status.succeeded {
+                            break succeeded;
                         }
                         if completed.changed().await.is_err() {
                             break false;
                         }
                     }
                 };
-                let flush_started = Instant::now();
                 let phase1_deadline =
                     (tokio::time::Instant::now() + Duration::from_millis(2500)).min(shutdown_deadline);
-                let flush_result = tokio::time::timeout_at(phase1_deadline, flush_wait).await;
-                let timed_out = flush_result.is_err();
-                let mut flush_succeeded = matches!(&flush_result, Ok(true));
-                if timed_out && !flush_succeeded {
-                    let timeout_won = frontend_exit_flush.finish(request, false);
-                    if !timeout_won {
-                        let current = frontend_exit_flush.current();
-                        flush_succeeded = current.request == request && current.succeeded == Some(true);
+                match tokio::time::timeout_at(phase1_deadline, flush_wait).await {
+                    Ok(true) => (FlushDecision::Acknowledged, "complete"),
+                    Ok(false) => (FlushDecision::Reject, "rejected"),
+                    Err(_) => missing("timeout"),
+                }
+            };
+            log::info!(
+                "app_shutdown_phase=frontend_flush outcome={reason} decision={decision:?} elapsed_ms={}",
+                flush_started.elapsed().as_millis()
+            );
+            match decision {
+                FlushDecision::Acknowledged => {}
+                FlushDecision::ProceedWithoutRenderer => frontend_unresponsive = true,
+                FlushDecision::Reject | FlushDecision::OfferRetry => {
+                    reject_app_exit_request(&app, request, shutdown_generation, reason, &[]).await;
+                    if decision == FlushDecision::OfferRetry {
+                        renderer::offer_exit_retry(app.clone(), shutdown_generation);
                     }
-                }
-                if flush_succeeded {
-                    log::info!(
-                        "app_shutdown_phase=frontend_flush outcome=complete elapsed_ms={}",
-                        flush_started.elapsed().as_millis()
-                    );
-                } else if timed_out && window_hidden {
-                    // Hidden WebViews (macOS App Nap / Windows WebView2 occlusion)
-                    // can throttle JS timers; since Firelink persists mutations
-                    // directly to SQLite, proceed with native teardown rather than
-                    // stalling quit or popping open a hidden window.
-                    log::warn!(
-                        "app_shutdown_phase=frontend_flush outcome=timeout_hidden_proceeding elapsed_ms={}",
-                        flush_started.elapsed().as_millis()
-                    );
-                    frontend_unresponsive = true;
-                    flush_succeeded = true;
-                } else if timed_out {
-                    log::warn!(
-                        "app_shutdown_phase=frontend_flush outcome=timeout elapsed_ms={}",
-                        flush_started.elapsed().as_millis()
-                    );
-                } else {
-                    log::warn!(
-                        "app_shutdown_phase=frontend_flush outcome=rejected elapsed_ms={}",
-                        flush_started.elapsed().as_millis()
-                    );
-                }
-                if !flush_succeeded {
-                    let cancel_reason = if timed_out { "timeout" } else { "rejected" };
-                    reject_app_exit_request(&app, request, shutdown_generation, cancel_reason, &[]).await;
                     log::info!(
                         "app_shutdown_phase=total outcome=cancelled elapsed_ms={}",
                         exit_started.elapsed().as_millis()
@@ -26284,7 +26350,7 @@ pub(crate) fn request_app_shutdown(
         );
 
         let final_flush_started = Instant::now();
-        let mut final_flush_succeeded = frontend_unresponsive && !is_update;
+        let mut final_flush_succeeded = false;
         if !frontend_unresponsive {
             let mut final_completed = frontend_exit_flush.completed.subscribe();
             let final_flush_emitted = app.emit_to(
@@ -26297,9 +26363,6 @@ pub(crate) fn request_app_shutdown(
             );
             if let Err(error) = final_flush_emitted {
                 log::warn!("app_shutdown_phase=final_flush signal failed: {error}");
-                if window_hidden && !is_update {
-                    final_flush_succeeded = true;
-                }
             } else {
                 let final_flush_wait = async move {
                     loop {
@@ -26333,9 +26396,6 @@ pub(crate) fn request_app_shutdown(
                             "app_shutdown_phase=final_flush outcome=timeout elapsed_ms={}",
                             final_flush_started.elapsed().as_millis()
                         );
-                        if window_hidden && !is_update {
-                            final_flush_succeeded = true;
-                        }
                     }
                 }
             }
@@ -26718,6 +26778,8 @@ pub fn run() {
                     None
                 }
             };
+            app.manage(renderer::Language(persisted_settings.as_ref()
+                .map(|s| s.language.clone()).unwrap_or_else(|| "system".into())));
             log_startup_phase("settings_load", settings_started, app_startup_started_at);
 
             let tray_requested = should_create_main_tray(
@@ -26979,9 +27041,10 @@ pub fn run() {
                     .focusable(false);
             }
             let window_build_started = Instant::now();
-            main_window_builder
+            let main_window = main_window_builder
                 .build()
                 .map_err(|error| format!("failed to create main window: {error}"))?;
+            renderer::monitor(&main_window);
             log_startup_phase("main_window_build", window_build_started, app_startup_started_at);
             restore_pending_main_window(app.handle());
 
@@ -28632,14 +28695,17 @@ pub fn run() {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
+                    // Closing a recovered window must retain the user's normal
+                    // tray behavior. Only the native prompt can authorize recovery.
+                    let state = window.state::<MainWindowRestoreState>();
+                    if state.recovery_dialog.try_lock().is_err() {
+                        return;
+                    }
                     if should_hide_main_window_on_close(
                         window.app_handle().tray_by_id("main").is_some(),
                     ) {
                         let _ = window.hide();
                     } else {
-                        // Without a tray icon there is no guaranteed route
-                        // back to a hidden window on Windows or Linux. Close
-                        // through the durable app-exit pipeline instead.
                         window.app_handle().exit(0);
                     }
                 }

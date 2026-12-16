@@ -203,6 +203,21 @@ GitHub Actions builds all targets on native runners, verifies engines inside
 final package contents, performs packaged launch smoke where supported, and
 publishes the GitHub Release after the build matrix passes.
 
+Linux release checks run each extracted DEB, RPM and AppImage on X11 and
+nested Wayland. The runner needs Xvfb, D-Bus, Weston with its kiosk shell and
+ImageMagick. The display check samples pixels in memory on a private Xvfb
+display. Run it only on a disposable test display. For example, from the
+repository root with an extracted AppImage in `squashfs-root`, run
+
+```sh
+xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- bash scripts/smoke-linux-rendering.sh "$PWD/squashfs-root/AppRun"
+```
+
+These checks cannot qualify a physical GPU or a specific Fedora driver. For
+issue #49, also verify the installed RPM as a regular user on Fedora 45,
+including first launch, Properties, tray restore and quit. Record the session
+type, driver and WebKitGTK version.
+
 The Windows hosted runner smoke does not qualify the declared Windows 10
 22H2 minimum. Before claiming that minimum as verified for a release, run the
 NSIS-installed app and extracted portable package on a clean Windows 10 22H2

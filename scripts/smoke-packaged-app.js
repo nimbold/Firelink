@@ -3,6 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { assertLinuxPaint } from './linux-paint.js';
 
 function argValue(name) {
   const index = process.argv.indexOf(name);
@@ -36,8 +37,6 @@ const child = spawn(executable, [], {
     ...process.env,
     FIRELINK_SMOKE_TEST: '1',
     FIRELINK_SMOKE_STORAGE_ROOT: smokeStorageRoot || '',
-    WEBKIT_DISABLE_COMPOSITING_MODE: '1',
-    GDK_BACKEND: 'x11',
   },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
@@ -61,7 +60,7 @@ child.on('exit', (code, signal) => {
 });
 
 child.stderr.on('data', data => {
-  stderr += data.toString();
+  stderr = (stderr + data.toString()).slice(-64 * 1024);
 });
 child.stdout.on('data', data => {
   startupLogTail = `${startupLogTail}${data.toString()}`.slice(-64 * 1024);
@@ -439,6 +438,10 @@ try {
     );
   }
   await assertStableReady();
+  if (process.argv.includes('--assert-linux-paint')) {
+    assertLinuxPaint();
+    if (!await checkReadyPort()) throw new Error('Firelink exited during the display check.');
+  }
 
   console.log(
     `Packaged Firelink smoke passed on 127.0.0.1:${readyPort} with ${stabilityMs}ms stability; ` +

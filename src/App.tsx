@@ -49,7 +49,8 @@ import { useTranslation } from 'react-i18next';
 import { formatDownloadBytes } from './utils/downloadProgress';
 import { synchronizeDocumentAppearance } from './utils/documentAppearance';
 import { createMainWindowSizePersistence } from './utils/mainWindowState';
-import { createSidebarResizeSession } from './utils/sidebarResize';
+import { createSidebarResizeSession, readSidebarWidth, saveSidebarWidth } from './utils/sidebarResize';
+import { retainExitListener } from './utils/exitListener';
 import { MediaExitRecoveryQueue } from './utils/mediaExitRecovery';
 import {
   resolveFallbackFilter,
@@ -220,10 +221,7 @@ function App() {
     return () => i18n.off('languageChanged', handleLanguageChanged);
   }, [i18n]);
 
-  const [sidebarWidth, setSidebarWidth] = useState(() => {
-    const stored = Number(window.localStorage.getItem('firelink-sidebar-width'));
-    return Number.isFinite(stored) && stored >= 190 && stored <= 260 ? stored : 220;
-  });
+  const [sidebarWidth, setSidebarWidth] = useState(() => readSidebarWidth());
   const sidebarResizeCleanupRef = useRef<(() => void) | null>(null);
   const sidebarRevealRef = useRef<HTMLButtonElement>(null);
   const sidebarToggleRef = useRef<HTMLButtonElement>(null);
@@ -655,8 +653,11 @@ function App() {
   }, [clearPendingPostActionTimer]);
 
   useEffect(() => {
-    initMediaDomains();
-    window.localStorage.setItem('firelink-sidebar-width', String(sidebarWidth));
+    void initMediaDomains();
+  }, []);
+
+  useEffect(() => {
+    saveSidebarWidth(sidebarWidth);
   }, [sidebarWidth]);
 
   useEffect(() => {
@@ -719,7 +720,8 @@ function App() {
       }
     };
     const exitListener = listen('app-exit-requested', async (event) => {
-      if (exitRequested || exiting) return;
+      if (!active || exitRequested || exiting) return;
+      const isCurrentExit = () => active && activeExitRequestId === event.payload.requestId;
       activeExitRequestId = event.payload.requestId;
       exitRequested = true;
       frontendExitPreparing = true;
@@ -733,23 +735,29 @@ function App() {
       clearPendingPostActionTimer();
       try {
         await queueFrontendReadyUpdate(false);
-        if (activeExitRequestId !== event.payload.requestId) return;
+        if (!isCurrentExit()) return;
         await mainWindowSizePersistence.flush();
-        if (activeExitRequestId !== event.payload.requestId) return;
-        unlistenExitDownload ??= await initDownloadListener();
+        if (!isCurrentExit()) return;
+        if (!unlistenExitDownload) {
+          await retainExitListener(initDownloadListener(), isCurrentExit, release => {
+            unlistenExitDownload = release;
+          });
+          if (!isCurrentExit()) return;
+        }
         await initializeDownloadState();
-        if (activeExitRequestId !== event.payload.requestId) return;
+        if (!isCurrentExit()) return;
         disposePersistence ??= initializeDownloadPersistence('main');
         await flushPendingTrayActionsForExit();
-        if (activeExitRequestId !== event.payload.requestId) return;
+        if (!isCurrentExit()) return;
         await Promise.race([
           waitForDownloadLifecycleWork(),
           new Promise<void>(resolve => setTimeout(resolve, 1500))
         ]);
-        if (activeExitRequestId !== event.payload.requestId) return;
+        if (!isCurrentExit()) return;
         await flushSettingsPersistence();
+        if (!isCurrentExit()) return;
         await flushDownloadPersistence();
-        if (activeExitRequestId !== event.payload.requestId) return;
+        if (!isCurrentExit()) return;
         // Keep persistence subscribed during Aria2 shutdown because the daemon
         // can emit its final completion state after this first flush. Native
         // asks for a final flush once the daemon process has stopped.
@@ -757,6 +765,7 @@ function App() {
         latestSizeBeforeHydration = null;
         await invoke('ack_frontend_exit', { requestId: event.payload.requestId });
       } catch (error) {
+        if (!isCurrentExit()) return;
         console.error('Failed to flush durable state before exit:', error);
         restoreExitAttempt(event.payload.requestId, false);
         addToast({
@@ -865,7 +874,7 @@ function App() {
     }).catch(error => {
       console.error('Failed to listen for final frontend exit flush:', error);
     });
-    void Promise.all([exitListener, exitFinalFlushListener])
+    void Promise.all([exitListener, exitCancelledListener, exitFinalFlushListener])
       .then(() => {
         if (active) {
           void invoke('mark_frontend_exit_ready', {}).catch(() => undefined);

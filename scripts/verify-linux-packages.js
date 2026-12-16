@@ -232,9 +232,9 @@ function verifyExtractedPackage(packageType, packageFile, target, root) {
   const executable = findExecutable(root);
   run('xvfb-run', [
     '-a',
-    process.execPath,
-    path.join(repoRoot, 'scripts', 'smoke-packaged-app.js'),
-    '--executable',
+    '-s', '-screen 0 1280x800x24',
+    'dbus-run-session', '--', 'bash',
+    path.join(repoRoot, 'scripts', 'smoke-linux-rendering.sh'),
     executable,
   ], { env: { APPDIR: root } });
 }

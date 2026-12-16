@@ -263,24 +263,19 @@ impl PropertiesWindowRegistry {
         mutation()
     }
 
-    #[cfg(test)]
-    pub fn is_ready(&self, label: &str) -> Result<bool, String> {
-        Ok(self
-            .state
-            .lock()
-            .map_err(|_| "Properties window registry is unavailable".to_string())?
-            .ready_windows
-            .contains(label))
+    pub fn awaiting_reveal(&self, label: &str) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state.by_window.contains_key(label) && !state.ready_windows.contains(label)
+        })
     }
 
-    pub fn clear_ready(&self, label: &str) -> Result<(), String> {
-        self.state
-            .lock()
-            .map_err(|_| "Properties window registry is unavailable".to_string())?
-            .ready_windows
-            .remove(label);
-        Ok(())
+    // None means retired, Some(None) means registered but still booting.
+    pub fn recovery_session(&self, label: &str) -> Option<Option<String>> {
+        let state = self.state.lock().ok()?;
+        state.by_window.contains_key(label)
+            .then(|| state.sessions_by_window.get(label).cloned())
     }
+
 }
 
 pub fn is_properties_window_label(label: &str) -> bool {
@@ -424,21 +419,18 @@ pub async fn open_download_properties_window(
     // so a duplicate request cannot remove the registry entry of the request
     // that successfully created the window.
     let _window_creation_guard = registry.lock_window_creation().await;
-    let label = registry.allocate(&id)?;
-    if let Some(window) = app.get_webview_window(&label) {
-        // Visibility belongs to the native window owner, not to the renderer
-        // handshake. A delayed or lost snapshot must leave a usable loading
-        // window on screen instead of making the open request appear to do
-        // nothing.
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        return Ok(label);
+    if let Some(previous) = registry.window_for_download(&id)? {
+        if let Some(window) = app.get_webview_window(&previous) {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            return Ok(previous);
+        }
+        // A delayed Destroyed event or probe for a lost window must never
+        // address the replacement, even for the same download.
+        registry.remove_window(&previous)?;
     }
-
-    // If the native window disappeared without delivering Destroyed, discard
-    // the old readiness bit before constructing a fresh hidden webview.
-    registry.clear_ready(&label)?;
+    let label = registry.allocate(&id)?;
     let (initial_width, initial_height) = registry
         .remembered_size()?
         .unwrap_or((PROPERTIES_DEFAULT_WIDTH, PROPERTIES_DEFAULT_HEIGHT));
@@ -468,21 +460,24 @@ pub async fn open_download_properties_window(
     let builder = builder.transparent(false).shadow(false);
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     let builder = builder.decorations(false);
-    let build_result = builder.build();
-    if let Err(error) = build_result {
-        // The native builder can report an error after registering a window.
-        // Prefer that registered native owner over discarding its registry
-        // entry and leaving the child inaccessible.
-        if let Some(window) = app.get_webview_window(&label) {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
-            return Ok(label);
+    let window = match builder.build() {
+        Ok(window) => window,
+        Err(error) => {
+            // The native builder can report an error after registering a window.
+            // Prefer that registered native owner over discarding its registry
+            // entry and leaving the child inaccessible.
+            if let Some(window) = app.get_webview_window(&label) {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+                crate::renderer::monitor(&window);
+                return Ok(label);
+            }
+            let _ = registry.remove_window(&label);
+            return Err(format!("Could not open Properties window: {error}"));
         }
-        let _ = registry.remove_window(&label);
-        return Err(format!("Could not open Properties window: {error}"));
-    }
-
+    };
+    crate::renderer::monitor(&window);
     Ok(label)
 }
 
@@ -685,18 +680,28 @@ mod tests {
     fn registry_reuses_one_label_per_download_and_cleans_both_indexes() {
         let registry = PropertiesWindowRegistry::default();
         let first = registry.allocate("download-a").unwrap();
-        assert!(!registry.is_ready(&first).unwrap());
+        assert!(registry.awaiting_reveal(&first));
         registry.mark_ready(&first).unwrap();
-        assert!(registry.is_ready(&first).unwrap());
-        registry.clear_ready(&first).unwrap();
-        assert!(!registry.is_ready(&first).unwrap());
-        registry.mark_ready(&first).unwrap();
+        assert!(!registry.awaiting_reveal(&first));
+        assert_eq!(registry.recovery_session(&first), Some(None));
+        registry.register_session(&first, "old").unwrap();
+        let before_reload = registry.recovery_session(&first);
+        registry.register_session(&first, "new").unwrap();
+        assert_ne!(registry.recovery_session(&first), before_reload);
         assert_eq!(registry.allocate("download-a").unwrap(), first);
         assert_eq!(registry.download_for_window(&first).unwrap(), Some("download-a".to_string()));
         assert_eq!(registry.remove_window(&first).unwrap(), Some("download-a".to_string()));
         assert_eq!(registry.download_for_window(&first).unwrap(), None);
-        assert!(!registry.is_ready(&first).unwrap());
-        assert_ne!(registry.allocate("download-a").unwrap(), first);
+        assert!(!registry.awaiting_reveal(&first));
+        let replacement = registry.allocate("download-a").unwrap();
+        assert_ne!(replacement, first);
+        registry.remove_window(&first).unwrap();
+        assert_eq!(registry.recovery_session(&first), None);
+        assert_eq!(registry.window_for_download("download-a").unwrap(), Some(replacement.clone()));
+        assert!(registry.awaiting_reveal(&replacement));
+        assert!(!registry.awaiting_reveal(&first));
+        registry.remove_download("download-a").unwrap();
+        assert!(!registry.awaiting_reveal(&replacement));
     }
 
     #[tokio::test]

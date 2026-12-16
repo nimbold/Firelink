@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createSidebarResizeSession } from './sidebarResize';
+import { createSidebarResizeSession, readSidebarWidth, saveSidebarWidth } from './sidebarResize';
 
 const createEventTarget = () => {
   const listeners = new Map<string, Set<EventListener>>();
@@ -72,5 +72,28 @@ describe('sidebar resize session', () => {
     expect(eventTarget.target.removeEventListener).toHaveBeenCalledTimes(5);
     cleanup();
     expect(eventTarget.target.removeEventListener).toHaveBeenCalledTimes(5);
+  });
+});
+
+describe('sidebar preference storage', () => {
+  it('continues when WebKit denies access to the storage object', () => {
+    const restricted = { get localStorage(): Storage { throw new Error('denied'); } };
+    expect(readSidebarWidth(restricted)).toBe(220);
+    expect(() => saveSidebarWidth(240, restricted)).not.toThrow();
+  });
+
+  it('handles malformed widths, failed reads and exhausted quota', () => {
+    const getItem = vi.fn(() => '260');
+    const setItem = vi.fn(() => { throw new Error('quota'); });
+    const host = { localStorage: { getItem, setItem } };
+    expect(readSidebarWidth(host)).toBe(260);
+    for (const value of ['NaN', '189', '261', 'Infinity', '']) {
+      getItem.mockReturnValue(value);
+      expect(readSidebarWidth(host)).toBe(220);
+    }
+    getItem.mockImplementation(() => { throw new Error('read'); });
+    expect(readSidebarWidth(host)).toBe(220);
+    saveSidebarWidth(240, host);
+    expect(setItem).toHaveBeenCalledWith('firelink-sidebar-width', '240');
   });
 });
