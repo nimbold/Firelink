@@ -45,8 +45,17 @@ let stderr = '';
 let spawnError = null;
 let readyPort = null;
 let childExit = null;
+const requireLinuxPaint = process.argv.includes('--assert-linux-paint');
+let gtkFrameVisible = false;
 let frontendCoreReadyMs = null;
 let startupLogTail = '';
+
+// A read can end halfway through a line. Only count a complete native
+// milestone from this startup, after the frontend has reported readiness.
+function hasPaintedFrame(log) {
+  const ready = log.lastIndexOf('app_startup_milestone=frontend_core_ready total_elapsed_ms=');
+  return ready >= 0 && /\n(?:\[\d{4}-\d{2}-\d{2}\]\[\d{2}:\d{2}:\d{2}\]\[INFO\]\[firelink_lib::renderer\] )?app_startup_milestone=gtk_frame_visible\r?\n/.test(log.slice(ready));
+}
 
 child.on('error', error => {
   spawnError = error;
@@ -64,6 +73,7 @@ child.stderr.on('data', data => {
 });
 child.stdout.on('data', data => {
   startupLogTail = `${startupLogTail}${data.toString()}`.slice(-64 * 1024);
+  gtkFrameVisible ||= hasPaintedFrame(startupLogTail);
   const match = startupLogTail.match(
     /app_startup_milestone=frontend_core_ready total_elapsed_ms=(\d+)/,
   );
@@ -290,6 +300,7 @@ function readFrontendReadyElapsedMs() {
     let latest = null;
     for (const logFile of logFiles) {
       const contents = fs.readFileSync(logFile, 'utf8');
+      gtkFrameVisible ||= hasPaintedFrame(contents);
       const matches = contents.matchAll(
         /app_startup_milestone=frontend_core_ready total_elapsed_ms=(\d+)/g,
       );
@@ -428,17 +439,22 @@ try {
   // The native extension listener can respond while the webview is still
   // booting. Start the stability window after both parts are ready.
   const frontendDeadline = Date.now() + FRONTEND_READY_TIMEOUT_MS;
-  while (frontendCoreReadyMs === null && !childExit && Date.now() < frontendDeadline) {
-    frontendCoreReadyMs ??= readFrontendReadyElapsedMs();
-    if (frontendCoreReadyMs === null) await sleep(250);
+  const waitingForFrontend = () => frontendCoreReadyMs === null || (requireLinuxPaint && !gtkFrameVisible);
+  while (waitingForFrontend() && !childExit && Date.now() < frontendDeadline) {
+    const loggedReadyMs = readFrontendReadyElapsedMs();
+    frontendCoreReadyMs ??= loggedReadyMs;
+    if (waitingForFrontend()) await sleep(250);
   }
   if (frontendCoreReadyMs === null) {
     throw new Error(
       `Packaged Firelink did not report frontend core readiness.\n${startupLogTail.slice(-8000)}\n${stderr.slice(-2000)}`,
     );
   }
+  if (requireLinuxPaint && !gtkFrameVisible) {
+    throw new Error('The frontend reported readiness but GTK never confirmed a painted WebView.');
+  }
   await assertStableReady();
-  if (process.argv.includes('--assert-linux-paint')) {
+  if (requireLinuxPaint) {
     assertLinuxPaint();
     if (!await checkReadyPort()) throw new Error('Firelink exited during the display check.');
   }

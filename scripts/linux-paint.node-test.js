@@ -66,18 +66,31 @@ function listen(port) {
       'x-firelink-smoke-process-id': String(process.pid),
     });
     response.end();
+    if (process.env.FIRELINK_TEST_NO_FRAME) setTimeout(() => process.exit(0), 500);
   }).once('error', () => listen(port + 1)).listen(port, '127.0.0.1', () => {
+    if (process.env.FIRELINK_TEST_NO_FRAME === 'invalid') {
+      console.log('app_startup_milestone=gtk_frame_visible');
+      console.log('app_startup_milestone=frontend_core_ready total_elapsed_ms=123');
+      process.stdout.write('app_startup_milestone=gtk_frame_visible');
+      setTimeout(() => console.log('_failed'), 100);
+      return;
+    }
     console.log('app_startup_milestone=frontend_core_ready total_elapsed_ms=123');
+    if (process.env.FIRELINK_TEST_NO_FRAME) return;
+    console.log('[2026-12-01][12:34:56][INFO][firelink_lib::renderer] app_startup_milestone=gtk_frame_visible');
   });
 }
 listen(6412);
 `, { mode: 0o700 });
     const harness = fileURLToPath(new URL('./smoke-packaged-app.js', import.meta.url));
-    await assert.rejects(promisify(execFile)(process.execPath, [
+    const run = (extra = {}) => promisify(execFile)(process.execPath, [
       harness, '--executable', executable, '--assert-linux-paint', '--stability-ms', '0',
     ], {
-      env: { ...process.env, PATH: dir + ':' + process.env.PATH },
-    }), /isolated display has no visible application content/);
+      env: { ...process.env, PATH: dir + ':' + process.env.PATH, ...extra },
+    });
+    await assert.rejects(run({ FIRELINK_TEST_NO_FRAME: '1' }), /GTK never confirmed a painted WebView/);
+    await assert.rejects(run({ FIRELINK_TEST_NO_FRAME: 'invalid' }), /GTK never confirmed a painted WebView/);
+    await assert.rejects(run(), /isolated display has no visible application content/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

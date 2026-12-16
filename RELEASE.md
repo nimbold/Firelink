@@ -205,9 +205,14 @@ publishes the GitHub Release after the build matrix passes.
 
 Linux release checks run each extracted DEB, RPM and AppImage on X11 and
 nested Wayland. The runner needs Xvfb, D-Bus, Weston with its kiosk shell and
-ImageMagick. The display check samples pixels in memory on a private Xvfb
-display. Run it only on a disposable test display. For example, from the
-repository root with an extracted AppImage in `squashfs-root`, run
+ImageMagick. The launch check requires both frontend readiness and a nonblank
+frame from the GTK WebView monitor. A separate display check samples pixels
+in memory on a private Xvfb display. The two checks cover different failures.
+GTK can draw the application correctly and still lose the frame downstream
+in the display compositor.
+
+Run the display check only on a disposable test display. For example, from
+the repository root with an extracted AppImage in `squashfs-root`, run
 
 ```sh
 xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- bash scripts/smoke-linux-rendering.sh "$PWD/squashfs-root/AppRun"

@@ -6262,6 +6262,8 @@ struct MainWindowRestoreState {
     hide_main_window_at_startup: AtomicBool,
     tray_startup_warning: AtomicBool,
     recovery_dialog: tokio::sync::Mutex<()>,
+    #[cfg(target_os = "linux")]
+    frame_requested: tokio::sync::Notify,
     pending_opened_torrent_paths: std::sync::Mutex<PendingOpenedTorrentPaths>,
 }
 
@@ -6643,6 +6645,8 @@ pub(crate) fn restore_main_window(app_handle: &tauri::AppHandle) {
         log::warn!("Could not make the main window focusable: {error}");
     }
     let _ = window.show();
+    #[cfg(target_os = "linux")]
+    window.state::<MainWindowRestoreState>().frame_requested.notify_one();
     let _ = window.set_focus();
     #[cfg(target_os = "macos")]
     {
@@ -18904,6 +18908,8 @@ fn mark_frontend_core_ready(
             "app_startup_milestone=frontend_core_ready total_elapsed_ms={}",
             state.startup_started_at.elapsed().as_millis()
         );
+        #[cfg(target_os = "linux")]
+        caller.state::<MainWindowRestoreState>().frame_requested.notify_one();
     }
     Ok(())
 }
@@ -26102,10 +26108,11 @@ fn request_app_shutdown_with_recovery(
     app_handle: &tauri::AppHandle,
     code: Option<i32>,
     mut update_at_exit: Option<updater::UpdateAtExit>,
-    confirmed_generation: Option<u64>,
+    recovery: Option<renderer::Recovery>,
 ) {
     let guard = app_handle.state::<Aria2DaemonGuard>();
-    let Some(shutdown_generation) = guard.begin_shutdown_after(confirmed_generation) else {
+    let expected = recovery.map(|r| r.generation);
+    let Some(shutdown_generation) = guard.begin_shutdown_after(expected) else {
         if let Some(update) = update_at_exit {
             update.complete(Err("Firelink is already shutting down.".to_string()));
         }
@@ -26128,7 +26135,9 @@ fn request_app_shutdown_with_recovery(
         let frontend_exit_flush = app_state.frontend_exit_flush.clone();
         // A mounted app may have pending writes even if registering an
         // exit listener failed. Require its acknowledgement or recovery.
-        let frontend_mounted = app_state.frontend_exit_listener_ready.load(Ordering::Acquire)
+        let responsive_blank = recovery.is_some_and(|r| !r.allow_missing_flush);
+        let frontend_mounted = responsive_blank
+            || app_state.frontend_exit_listener_ready.load(Ordering::Acquire)
             || app_state.frontend_core_ready_logged.load(Ordering::Acquire);
         let is_hidden = || app.get_webview_window("main")
             .is_some_and(|window| matches!(window.is_visible(), Ok(false)));
@@ -26147,8 +26156,11 @@ fn request_app_shutdown_with_recovery(
             let flush_started = Instant::now();
             let missing = |reason| {
                 let decision = resolve_missing_flush(
-                    &frontend_exit_flush, request, is_update, started_hidden && is_hidden(),
-                    confirmed_generation.is_some(),
+                    &frontend_exit_flush,
+                    request,
+                    is_update,
+                    !responsive_blank && started_hidden && is_hidden(),
+                    recovery.is_some_and(|r| r.allow_missing_flush),
                 );
                 (decision, reason)
             };

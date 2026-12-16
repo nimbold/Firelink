@@ -8,6 +8,9 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tokio::sync::{oneshot, Semaphore};
 
+#[cfg(target_os = "linux")]
+mod gtk_frame;
+
 const MAX_PENDING_PROBES: usize = 8;
 
 pub struct Language(RwLock<String>);
@@ -87,6 +90,9 @@ async fn confirm(app: &AppHandle, key: &str) -> bool {
 enum Probe {
     Healthy,
     Unhealthy,
+    Blank,
+    #[cfg(any(target_os = "linux", test))]
+    Inconclusive,
     Saturated,
 }
 
@@ -97,8 +103,55 @@ fn probe_slots() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(MAX_PENDING_PROBES))
 }
 
-fn should_abort_confirmed_recovery(probe: Probe) -> bool {
-    probe == Probe::Healthy
+#[cfg(any(target_os = "linux", test))]
+const SAMPLE_WIDTH: i32 = 192;
+#[cfg(any(target_os = "linux", test))]
+const SAMPLE_HEIGHT: i32 = 128;
+
+// Firelink's Linux windows are opaque. Only a complete, essentially uniform
+// frame is positive evidence. Never infer failure from a particular theme,
+// amount of text, download count, or an unreadable/transparent GL surface.
+#[cfg(any(target_os = "linux", test))]
+fn classify_pixels(pixels: &[u8]) -> Probe {
+    if pixels.len() != (SAMPLE_WIDTH * SAMPLE_HEIGHT * 4) as usize {
+        return Probe::Inconclusive;
+    }
+    let mut min = [255u8; 3];
+    let mut max = [0u8; 3];
+    for pixel in pixels.chunks_exact(4) {
+        let [alpha, r, g, b] =
+            u32::from_ne_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]).to_be_bytes();
+        if alpha != 255 {
+            return Probe::Inconclusive;
+        }
+        for (i, channel) in [r, g, b].into_iter().enumerate() {
+            min[i] = min[i].min(channel);
+            max[i] = max[i].max(channel);
+        }
+    }
+    if (0..3).any(|i| max[i] - min[i] > 3) {
+        Probe::Healthy
+    } else {
+        Probe::Blank
+    }
+}
+
+fn should_abort_confirmed_recovery(original: Probe, recheck: Probe) -> bool {
+    // A responsive document needs fresh positive evidence of a blank frame.
+    // Keep the existing saturation policy for a genuinely hung renderer.
+    !matches!(
+        (original, recheck),
+        (Probe::Blank, Probe::Blank) | (Probe::Unhealthy, Probe::Unhealthy | Probe::Saturated)
+    )
+}
+
+async fn probe(window: &WebviewWindow, slots: &Arc<Semaphore>) -> Probe {
+    let dom = mounted(window, slots).await;
+    #[cfg(target_os = "linux")]
+    if dom == Probe::Healthy {
+        return gtk_frame::observe(window).await;
+    }
+    dom
 }
 
 async fn mounted(window: &WebviewWindow, slots: &Arc<Semaphore>) -> Probe {
@@ -134,30 +187,87 @@ async fn mounted(window: &WebviewWindow, slots: &Arc<Semaphore>) -> Probe {
 
 #[derive(Default)]
 struct Health {
-    missed: bool,
-    notified: bool,
+    missed: Option<Probe>,
+    notified_blank: bool,
+    notified_hung: bool,
 }
 
 impl Health {
-    fn should_prompt(&mut self, healthy: bool) -> bool {
-        if healthy {
+    fn update_owner(&mut self, previous: &mut Option<Owner>, current: Option<Owner>) {
+        if *previous != current {
             *self = Self::default();
-            return false;
+            *previous = current;
         }
-        let prompt = self.missed && !self.notified;
-        self.missed = true;
-        self.notified |= prompt;
+    }
+
+    fn should_prompt(&mut self, sample: Probe) -> bool {
+        let previous = self.missed.take();
+        let notified = match sample {
+            Probe::Healthy => {
+                *self = Self::default();
+                return false;
+            }
+            Probe::Saturated => return false,
+            #[cfg(any(target_os = "linux", test))]
+            Probe::Inconclusive => return false,
+            Probe::Blank => &mut self.notified_blank,
+            Probe::Unhealthy => &mut self.notified_hung,
+        };
+        self.missed = Some(sample);
+        let prompt = previous == Some(sample) && !*notified;
+        *notified |= prompt;
         prompt
+    }
+
+    fn needs_retry(&self) -> bool {
+        match self.missed {
+            Some(Probe::Blank) => !self.notified_blank,
+            Some(Probe::Unhealthy) => !self.notified_hung,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Recovery {
+    pub generation: u64,
+    pub allow_missing_flush: bool,
+}
+
+impl Recovery {
+    fn confirmed(generation: u64, reason: Probe) -> Self {
+        Self {
+            generation,
+            allow_missing_flush: reason == Probe::Unhealthy,
+        }
+    }
+}
+
+// Visibility and dimensions can return to their original values while a
+// probe or native dialog is pending. Keep a revision across those transitions.
+#[derive(Clone, Default)]
+struct SurfaceRevision(Arc<std::sync::atomic::AtomicU64>);
+
+impl SurfaceRevision {
+    fn current(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn invalidate(&self) {
+        self.0.fetch_add(1, Ordering::Release);
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Owner {
+    revision: u64,
     generation: u64,
     session: Option<String>,
 }
 
-fn owner(window: &WebviewWindow) -> Option<Owner> {
+fn owner(window: &WebviewWindow, surface: &SurfaceRevision) -> Option<Owner> {
+    let revision = surface.current();
     let guard = window.state::<Aria2DaemonGuard>();
     let generation = guard.shutdown_generation.load(Ordering::SeqCst);
     if guard.is_shutting_down() || !window.is_visible().ok()? || window.is_minimized().ok()? {
@@ -170,7 +280,8 @@ fn owner(window: &WebviewWindow) -> Option<Owner> {
             .state::<crate::properties_window::PropertiesWindowRegistry>()
             .recovery_session(window.label())?
     };
-    Some(Owner {
+    (surface.current() == revision).then_some(Owner {
+        revision,
         generation,
         session,
     })
@@ -180,19 +291,36 @@ pub fn monitor(window: &WebviewWindow) {
     let app = window.app_handle().clone();
     let label = window.label().to_owned();
     let child = label != "main";
+    let surface = SurfaceRevision::default();
+    #[cfg(target_os = "linux")]
+    gtk_frame::track(window, surface.clone());
     tauri::async_runtime::spawn(async move {
         let slots = probe_slots();
         let mut previous = None;
         let mut health = Health::default();
+        #[cfg(target_os = "linux")]
+        let mut first_paint = true;
         loop {
-            tokio::time::sleep(Duration::from_secs(if health.missed && !health.notified {
+            let delay = if health.needs_retry() {
                 5
             } else if child {
                 10
             } else {
                 20
-            }))
-            .await;
+            };
+            let timer = tokio::time::sleep(Duration::from_secs(delay));
+            #[cfg(target_os = "linux")]
+            {
+                let state = app.state::<crate::MainWindowRestoreState>();
+                // Wake promptly on initial mount and restore. Coalesce repeated
+                // requests and keep the debounce interval between failures.
+                tokio::select! {
+                    _ = timer => {},
+                    _ = state.frame_requested.notified(), if !child && !health.needs_retry() => {},
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            timer.await;
             let Some(window) = app.get_webview_window(&label) else {
                 break;
             };
@@ -206,20 +334,29 @@ pub fn monitor(window: &WebviewWindow) {
                 // JS may have stalled before installing its own reveal timer.
                 let _ = window.show();
             }
-            let current = owner(&window);
-            if current != previous {
-                health = Health::default();
-                previous = current;
-            }
+            let current = owner(&window, &surface);
+            health.update_owner(&mut previous, current);
             let Some(expected) = previous.as_ref() else {
                 continue;
             };
-            let healthy = match mounted(&window, &slots).await {
-                Probe::Healthy => true,
-                Probe::Unhealthy => false,
-                Probe::Saturated => continue,
-            };
-            if owner(&window).as_ref() != Some(expected) || !health.should_prompt(healthy) {
+            #[cfg(target_os = "linux")]
+            let check_startup = first_paint
+                && !child
+                && app
+                    .state::<crate::AppState>()
+                    .frontend_core_ready_logged
+                    .load(Ordering::Acquire);
+            let result = probe(&window, &slots).await;
+            if owner(&window, &surface).as_ref() != Some(expected) {
+                health = Health::default();
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if check_startup && result == Probe::Healthy {
+                first_paint = false;
+                log::info!("app_startup_milestone=gtk_frame_visible");
+            }
+            if !health.should_prompt(result) {
                 continue;
             }
             let kind = if child { "child" } else { "main" };
@@ -227,40 +364,47 @@ pub fn monitor(window: &WebviewWindow) {
             let _dialog = if child {
                 None
             } else {
-                let lease = state.recovery_dialog.lock().await;
-                if owner(&window).as_ref() != Some(expected) {
+                // Never queue an old diagnosis behind an exit retry dialog.
+                let Ok(lease) = state.recovery_dialog.try_lock() else {
+                    health = Health::default();
                     continue;
-                }
+                };
                 Some(lease)
             };
-            log::warn!("renderer_unresponsive window={kind}");
-            if !confirm(&app, kind).await || owner(&window).as_ref() != Some(expected) {
+            if result == Probe::Blank {
+                log::warn!("renderer_blank_frame window={kind}");
+            } else {
+                log::warn!("renderer_unresponsive window={kind}");
+            }
+            if !confirm(&app, kind).await || owner(&window, &surface).as_ref() != Some(expected) {
                 continue;
             }
-            if should_abort_confirmed_recovery(mounted(&window, &slots).await) {
+            if should_abort_confirmed_recovery(result, probe(&window, &slots).await) {
                 health = Health::default();
                 continue;
             }
-            if owner(&window).as_ref() != Some(expected) {
+            if owner(&window, &surface).as_ref() != Some(expected) {
                 continue;
             }
-            if child {
-                // Revalidate on the UI thread immediately before destroying
-                // the child. A reload can start while the dialog is visible.
-                let expected = expected.clone();
-                let _ = app.run_on_main_thread(move || {
-                    if owner(&window) == Some(expected) {
-                        let _ = window.destroy();
-                    }
-                });
-            } else {
-                crate::request_app_shutdown_with_recovery(
-                    &app,
-                    None,
-                    None,
-                    Some(expected.generation),
-                );
-            }
+            // Serialize the final check and action with GTK reloads, unmaps
+            // and resizes, including ones queued during the last probe.
+            let expected = expected.clone();
+            let surface = surface.clone();
+            let _ = app.run_on_main_thread(move || {
+                if owner(&window, &surface).as_ref() != Some(&expected) {
+                    return;
+                }
+                if child {
+                    let _ = window.destroy();
+                } else {
+                    crate::request_app_shutdown_with_recovery(
+                        window.app_handle(),
+                        None,
+                        None,
+                        Some(Recovery::confirmed(expected.generation, result)),
+                    );
+                }
+            });
         }
     });
 }
@@ -276,7 +420,15 @@ pub fn offer_exit_retry(app: AppHandle, generation: u64) {
             .is_shutdown_recovery_current(generation)
             && confirm(&app, "exit").await
         {
-            crate::request_app_shutdown_with_recovery(&app, None, None, Some(generation));
+            crate::request_app_shutdown_with_recovery(
+                &app,
+                None,
+                None,
+                Some(Recovery {
+                    generation,
+                    allow_missing_flush: true,
+                }),
+            );
         }
     });
 }
@@ -284,6 +436,93 @@ pub fn offer_exit_retry(app: AppHandle, generation: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_surface_changes_invalidate_pending_evidence_and_consent() {
+        let surface = SurfaceRevision::default();
+        let snapshot = || Owner {
+            generation: 5,
+            session: None,
+            revision: surface.current(),
+        };
+        let mut health = Health::default();
+        let before = snapshot();
+        let mut previous = Some(before.clone());
+        assert!(!health.should_prompt(Probe::Blank));
+        let observer = surface.clone();
+        observer.invalidate();
+        observer.invalidate();
+        health.update_owner(&mut previous, Some(snapshot()));
+        assert_ne!(previous, Some(before));
+        assert!(!health.should_prompt(Probe::Blank));
+        health.update_owner(&mut previous, Some(snapshot()));
+        assert!(health.should_prompt(Probe::Blank));
+    }
+
+    #[test]
+    fn a_declined_prompt_only_suppresses_that_failure_until_recovery() {
+        use Probe::*;
+        for (first, second) in [(Blank, Unhealthy), (Unhealthy, Blank)] {
+            let mut health = Health::default();
+            for reason in [first, second] {
+                assert!(!health.should_prompt(reason));
+                assert!(health.needs_retry());
+                assert!(health.should_prompt(reason));
+                assert!(!health.needs_retry());
+                assert!(!health.should_prompt(Inconclusive));
+            }
+            for sample in [first, first, second, second, Healthy, first] {
+                assert!(!health.should_prompt(sample));
+            }
+            assert!(health.should_prompt(first));
+        }
+    }
+
+    #[test]
+    fn a_responsive_dom_needs_a_real_frame_and_a_fresh_blank_after_consent() {
+        use Probe::*;
+        let mut health = Health::default();
+        for sample in [
+            Healthy,
+            Blank,
+            Inconclusive,
+            Blank,
+            Saturated,
+            Blank,
+            Unhealthy,
+            Blank,
+        ] {
+            assert!(!health.should_prompt(sample));
+        }
+        assert!(health.should_prompt(Blank));
+        assert!(!health.should_prompt(Blank));
+        for sample in [Healthy, Inconclusive, Saturated, Unhealthy] {
+            assert!(should_abort_confirmed_recovery(Blank, sample));
+        }
+        assert!(!should_abort_confirmed_recovery(Blank, Blank));
+        assert!(!Recovery::confirmed(1, Blank).allow_missing_flush);
+        assert!(Recovery::confirmed(1, Unhealthy).allow_missing_flush);
+        assert!(!health.should_prompt(Healthy));
+        assert!(!health.should_prompt(Blank));
+        assert!(health.should_prompt(Blank));
+    }
+
+    #[test]
+    fn opaque_blanks_do_not_depend_on_theme_and_sparse_content_is_enough() {
+        let count = (SAMPLE_WIDTH * SAMPLE_HEIGHT) as usize;
+        for color in [0xff000000_u32, 0xffffffff, 0xfff6f5f4, 0xff112244] {
+            let mut pixels = color.to_ne_bytes().repeat(count);
+            assert_eq!(classify_pixels(&pixels), Probe::Blank);
+            pixels[..4].copy_from_slice(&(color ^ 0x00010101).to_ne_bytes());
+            assert_eq!(classify_pixels(&pixels), Probe::Blank);
+            pixels[4..8].copy_from_slice(&(color ^ 0x00800000).to_ne_bytes());
+            assert_eq!(classify_pixels(&pixels), Probe::Healthy);
+            pixels[8..12].fill(0);
+            assert_eq!(classify_pixels(&pixels), Probe::Inconclusive);
+            assert_eq!(classify_pixels(&pixels[4..]), Probe::Inconclusive);
+        }
+        assert_eq!(classify_pixels(&[]), Probe::Inconclusive);
+    }
 
     #[test]
     fn timed_out_callbacks_cannot_accumulate_without_bound() {
@@ -297,10 +536,19 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_recovery_only_aborts_when_recheck_proves_healthy() {
-        assert!(should_abort_confirmed_recovery(Probe::Healthy));
-        assert!(!should_abort_confirmed_recovery(Probe::Unhealthy));
-        assert!(!should_abort_confirmed_recovery(Probe::Saturated));
+    fn hung_recovery_accepts_another_stall_or_exhausted_callback_slots() {
+        assert!(should_abort_confirmed_recovery(
+            Probe::Unhealthy,
+            Probe::Healthy
+        ));
+        assert!(!should_abort_confirmed_recovery(
+            Probe::Unhealthy,
+            Probe::Unhealthy
+        ));
+        assert!(!should_abort_confirmed_recovery(
+            Probe::Unhealthy,
+            Probe::Saturated
+        ));
     }
 
     #[test]
@@ -316,7 +564,10 @@ mod tests {
             (false, false),
             (false, true),
         ] {
-            assert_eq!(health.should_prompt(ok), prompt);
+            assert_eq!(
+                health.should_prompt(if ok { Probe::Healthy } else { Probe::Unhealthy }),
+                prompt
+            );
         }
     }
 
