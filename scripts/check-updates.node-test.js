@@ -6,6 +6,9 @@ import { test } from 'node:test';
 
 import {
   checkRows,
+  aria2Source,
+  engineLockRows,
+  quickjsSource,
   diffCargoMetadata,
   fetchJson,
   fetchText,
@@ -890,4 +893,145 @@ test('reports packages added to or removed from the resolved Cargo graph', () =>
       },
     ],
   );
+});
+
+test('macOS QuickJS never compares a source archive with the prebuilt binary', () => {
+  const { urlsByTargetEngine } = providerAssetHashes({
+    quickjs: {
+      tag_name: 'v0.18.0',
+      assets: [{
+        name: 'qjs-darwin-arm64',
+        browser_download_url: 'https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-darwin-arm64',
+      }],
+    },
+  });
+  assert.equal(urlsByTargetEngine['aarch64-apple-darwin:quickjs'], undefined);
+});
+
+test('QuickJS resolves the exact release tag and hashes its commit archive', async () => {
+  const sha = 'a'.repeat(40);
+  const tag = 'v0.18.0';
+  const requests = [];
+  const source = await withMockFetch(async url => {
+    requests.push(url);
+    return requests.length === 1
+      ? Response.json({ ref: `refs/tags/${tag}`, object: { type: 'commit', sha } })
+      : new Response('abc');
+  }, () => quickjsSource({ tag_name: tag }));
+  const archive = `https://codeload.github.com/quickjs-ng/quickjs/tar.gz/${sha}`;
+  assert.deepEqual(requests, [
+    `https://api.github.com/repos/quickjs-ng/quickjs/git/ref/tags/${tag}`,
+    archive,
+  ]);
+  assert.equal(source.url, archive);
+  assert.equal(source.sha256, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+});
+
+test('QuickJS rejects stale or malformed tag responses before downloading', async () => {
+  for (const ref of [
+    { ref: 'refs/tags/v0.17.0', object: { type: 'commit', sha: 'a'.repeat(40) } },
+    { ref: 'refs/tags/v0.18.0', object: { type: 'commit', sha: '../main' } },
+  ]) {
+    await withMockFetch(async () => Response.json(ref), () =>
+      assert.rejects(quickjsSource({ tag_name: 'v0.18.0' }), /source commit/));
+  }
+});
+
+test('aria2 hashes only a unique canonical archive when the provider lacks a digest', async () => {
+  const url = 'https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.xz';
+  const asset = { name: 'aria2-1.37.0.tar.xz', browser_download_url: url, digest: null, size: 3 };
+  const source = (...assets) => aria2Source({ tag_name: 'release-1.37.0', assets });
+  const requests = [];
+  await withMockFetch(async request => {
+    requests.push(request);
+    return new Response('abc');
+  }, async () => {
+    await assert.rejects(source(asset, asset), /ambiguous/);
+    await assert.rejects(source({ ...asset, browser_download_url: url + '?other' }), /ambiguous/);
+    await assert.rejects(source({ ...asset, digest: 'bad' }), /Invalid/);
+    const digest = 'b'.repeat(64);
+    assert.equal((await source({ ...asset, digest: `sha256:${digest}` })).sha256, digest);
+    assert.deepEqual(requests, []);
+    assert.deepEqual(await source(asset), {
+      url, sha256: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    });
+    assert.deepEqual(requests, [url]);
+  });
+  await withMockFetch(async () => new Response('abc', { status: 206 }), () =>
+    assert.rejects(source(asset), /complete source archive/));
+});
+
+test('QuickJS rejects a non-string commit even if it coerces to a valid SHA', async () => {
+  const ref = { ref: 'refs/tags/v0.18.0', object: { type: 'commit', sha: ['a'.repeat(40)] } };
+  await withMockFetch(async () => Response.json(ref), () =>
+    assert.rejects(quickjsSource({ tag_name: 'v0.18.0' }), /source commit/));
+});
+
+test('aria2 rejects non-string digests and truncated 200 responses', async () => {
+  const asset = {
+    name: 'aria2-1.37.0.tar.xz',
+    browser_download_url: 'https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.xz',
+    size: 4,
+  };
+  const source = digest => aria2Source({ tag_name: 'release-1.37.0', assets: [{ ...asset, digest }] });
+  await withMockFetch(async () => new Response('abc'), async () => {
+    await assert.rejects(source([`sha256:${'a'.repeat(64)}`]), /Invalid/);
+    await assert.rejects(source(null), /size/);
+  });
+});
+
+test('a packaged executable digest cannot substitute for missing source provenance', () => {
+  const target = 'aarch64-apple-darwin';
+  const key = `${target}:quickjs`;
+  const url = 'https://codeload.github.com/quickjs-ng/quickjs/tar.gz/' + 'a'.repeat(40);
+  const sha256 = 'b'.repeat(64);
+  const report = checkRows(
+    [{ target, engine: 'quickjs', version: '0.18.0', url, sourceSha256: undefined, sha256 }],
+    { quickjs: '0.18.0' }, {}, { [key]: url }, new Set(), { [key]: sha256 },
+  );
+  assert.notEqual(report.rows[0].status, 'current');
+});
+
+test('archive retries start from the original URL with a fresh digest and timeout', async () => {
+  const url = 'https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.xz';
+  const release = {
+    tag_name: 'release-1.37.0',
+    assets: [{ name: 'aria2-1.37.0.tar.xz', browser_download_url: url, size: 3 }],
+  };
+  const cdn = 'https://release-assets.githubusercontent.com/file';
+  const requests = [];
+  const result = await withMockFetch(async (request, options) => {
+    requests.push([request, options.signal]);
+    if (request === url) return Response.redirect(cdn, 302);
+    return new Response(requests.length === 2 ? 'ab' : 'abc');
+  }, () => aria2Source(release));
+  assert.deepEqual(requests.map(([request]) => request), [url, cdn, url, cdn]);
+  assert.equal(requests[0][1], requests[1][1]);
+  assert.notEqual(requests[0][1], requests[2][1]);
+  assert.equal(result.sha256, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+
+  const destinations = new Set();
+  await withMockFetch(async request => {
+    destinations.add(request);
+    return Response.redirect('https://release-assets.githubusercontent.com.example.org/file?token=secret', 302);
+  }, () => assert.rejects(aria2Source(release), error =>
+    /Unexpected source archive redirect/.test(error.message) && !error.message.includes('secret')));
+  assert.deepEqual([...destinations], [url]);
+});
+
+test('missing targets and engine entries cannot silently reduce update coverage', () => {
+  for (const [file, packaged, count] of [
+    ['engines.lock.json', true, 4],
+    ['engine-sources.lock.json', false, 8],
+  ]) {
+    const lock = JSON.parse(fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8'));
+    const rows = engineLockRows(lock, packaged);
+    assert.equal(rows.length, count);
+    assert.ok(rows.every(row => Object.hasOwn(row, 'sourceSha256') === packaged));
+    const entry = lock.targets[rows[0].target];
+    delete (packaged ? entry.engines : entry).quickjs;
+    assert.throws(() => engineLockRows(lock, packaged), /quickjs/);
+    delete lock.targets[rows[0].target];
+    assert.throws(() => engineLockRows(lock, packaged), /Missing/);
+  }
 });

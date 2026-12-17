@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync, execSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -44,15 +45,16 @@ function compareVersions(left, right) {
 }
 
 function parseSha256Digest(value) {
-  const match = /^sha256:([0-9a-f]{64})$/i.exec(String(value || ''));
+  if (typeof value !== 'string') return undefined;
+  const match = /^sha256:([0-9a-f]{64})$/i.exec(value);
   return match?.[1].toLowerCase();
 }
 
 function releaseAssetHashes(release) {
   return Object.fromEntries(
-    (release?.assets || [])
+    (Array.isArray(release?.assets) ? release.assets : [])
       .map(asset => {
-        const digest = parseSha256Digest(asset.digest);
+        const digest = parseSha256Digest(asset?.digest);
         return digest && typeof asset.browser_download_url === 'string'
           ? [asset.browser_download_url, digest]
           : undefined;
@@ -77,10 +79,6 @@ const targetGithubAssets = {
     },
   },
   quickjs: {
-    'aarch64-apple-darwin': {
-      repository: 'quickjs-ng/quickjs',
-      name: 'qjs-darwin-arm64',
-    },
     'x86_64-pc-windows-msvc': {
       repository: 'quickjs-ng/quickjs',
       name: 'qjs-windows-x86_64.exe',
@@ -101,14 +99,8 @@ function isCanonicalGithubReleaseAsset(release, asset, repository) {
     return false;
   }
 
-  try {
-    const url = new URL(asset.browser_download_url);
-    return url.protocol === 'https:'
-      && url.hostname === 'github.com'
-      && url.pathname === `/${repository}/releases/download/${release.tag_name}/${asset.name}`;
-  } catch {
-    return false;
-  }
+  return asset.browser_download_url ===
+    `https://github.com/${repository}/releases/download/${release.tag_name}/${asset.name}`;
 }
 
 function releaseTargetAsset(release, { repository, name }) {
@@ -121,6 +113,8 @@ function releaseTargetAsset(release, { repository, name }) {
   return {
     url: matches[0].browser_download_url,
     sha256: parseSha256Digest(matches[0].digest),
+    digestProvided: matches[0].digest != null,
+    size: matches[0].size,
   };
 }
 
@@ -142,6 +136,73 @@ function providerAssetHashes({ ytDlp, quickjs, aria2 }) {
     urlsByTargetEngine,
     hashesByUrl: releaseAssetHashes(aria2),
   };
+}
+
+// Source builds must compare the upstream archive, never a release executable.
+// Older GitHub releases and codeload archives have no published asset digest.
+async function fetchArchive(url, options) {
+  // Only GitHub release assets need a signed CDN redirect. Keep the original
+  // timeout across both requests and never include the signed URL in errors.
+  const response = await fetch(url, { ...options, redirect: 'manual' });
+  if (response.status !== 302 || new URL(url).origin !== 'https://github.com') return response;
+  await response.body?.cancel();
+  const location = URL.parse(response.headers.get('location'));
+  if (location?.origin !== 'https://release-assets.githubusercontent.com'
+      || location.username || location.password) {
+    throw new Error('Unexpected source archive redirect');
+  }
+  return fetch(location.href, { ...options, redirect: 'error' });
+}
+
+async function archiveSha256(url, expectedSize) {
+  const maxBytes = 32 * 1024 * 1024;
+  if (expectedSize !== undefined &&
+      (!Number.isSafeInteger(expectedSize) || expectedSize < 1 || expectedSize > maxBytes)) {
+    throw new Error('Invalid source archive size');
+  }
+  return fetchWithContext(url, async response => {
+    const hash = createHash('sha256');
+    let bytes = 0;
+    if (response.status !== 200 || response.headers.has('content-range')) {
+      await response.body?.cancel();
+      throw new Error('Expected a complete source archive');
+    }
+    for await (const chunk of response.body) {
+      bytes += chunk.length;
+      if (bytes > (expectedSize ?? maxBytes)) throw new Error('Source archive exceeds expected size');
+      hash.update(chunk);
+    }
+    if (!bytes || (expectedSize !== undefined && bytes !== expectedSize)) {
+      throw new Error('Source archive size mismatch');
+    }
+    return hash.digest('hex');
+  }, fetchArchive);
+}
+
+async function quickjsSource(release) {
+  const tag = release.tag_name;
+  if (typeof tag !== 'string' || !/^v\d+\.\d+\.\d+$/.test(tag)) throw new Error('Invalid QuickJS release tag');
+  const ref = await fetchJson(`https://api.github.com/repos/quickjs-ng/quickjs/git/ref/tags/${tag}`);
+  if (ref?.ref !== `refs/tags/${tag}` || ref.object?.type !== 'commit'
+      || typeof ref.object.sha !== 'string' || !/^[a-f0-9]{40}$/.test(ref.object.sha)) {
+    throw new Error('QuickJS tag does not identify a source commit');
+  }
+  const url = `https://codeload.github.com/quickjs-ng/quickjs/tar.gz/${ref.object.sha}`;
+  return { url, sha256: await archiveSha256(url) };
+}
+
+async function aria2Source(release) {
+  if (typeof release.tag_name !== 'string') throw new Error('Invalid aria2 release tag');
+  const version = /^release-(\d+\.\d+\.\d+)$/.exec(release.tag_name)?.[1];
+  if (!version) throw new Error('Invalid aria2 release tag');
+  const name = `aria2-${version}.tar.xz`;
+  const asset = releaseTargetAsset(release, { repository: 'aria2/aria2', name });
+  if (!asset) throw new Error('Missing or ambiguous aria2 source archive');
+  if (asset.digestProvided && !asset.sha256) {
+    throw new Error('Invalid aria2 source digest');
+  }
+  if (!asset.sha256 && asset.size === undefined) throw new Error('Missing aria2 source size');
+  return { url: asset.url, sha256: asset.sha256 ?? await archiveSha256(asset.url, asset.size) };
 }
 
 function npmExecutable(platform = process.platform) {
@@ -190,12 +251,12 @@ async function fetchText(url) {
   return fetchWithContext(url, response => response.text());
 }
 
-async function fetchWithContext(url, readResponse) {
+async function fetchWithContext(url, readResponse, request = fetch) {
   let lastError;
   for (let attempt = 0; attempt <= fetchRetryDelaysMs.length; attempt += 1) {
     let response;
     try {
-      response = await fetch(url, {
+      response = await request(url, {
         headers: { 'User-Agent': userAgent },
         signal: AbortSignal.timeout(fetchTimeoutMs),
       });
@@ -631,34 +692,26 @@ function printNpmReport(label, outdated, cwd) {
   return rows.length;
 }
 
-function sourceEngineVersions(sourceLock) {
-  const rows = [];
-  for (const [target, engines] of Object.entries(sourceLock.targets || {})) {
-    for (const [engine, meta] of Object.entries(engines)) {
-      rows.push({
-        target,
-        engine,
-        version: meta.version,
-        url: meta.url,
-        sha256: meta.sha256,
-        sourceSha256: meta.sourceSha256,
-      });
-    }
-  }
-  return rows;
-}
+const packagedTargets = ['aarch64-apple-darwin'];
+const sourceTargets = ['x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu'];
+const desktopTargets = [...packagedTargets, ...sourceTargets];
 
-function packagedEngineVersions(engineLock) {
+function engineLockRows(lock, packaged) {
   const rows = [];
-  for (const [target, targetLock] of Object.entries(engineLock.targets || {})) {
-    for (const [engine, meta] of Object.entries(targetLock.engines || {})) {
+  const requiredTargets = packaged ? packagedTargets : sourceTargets;
+  const requiredEngines = ['yt-dlp', 'quickjs', 'ffmpeg', 'aria2c'];
+  for (const target of new Set([...requiredTargets, ...Object.keys(lock.targets ?? {})])) {
+    const entry = lock.targets?.[target];
+    const engines = packaged ? entry?.engines : entry;
+    for (const engine of new Set([...requiredEngines, ...Object.keys(engines ?? {})])) {
+      const meta = engines?.[engine];
+      if (!meta || typeof meta.version !== 'string' || !meta.version.trim()
+          || typeof meta.url !== 'string' || !meta.url.trim()) {
+        throw new Error(`Missing or incomplete engine lock entry: ${target} ${engine}`);
+      }
       rows.push({
-        target,
-        engine,
-        version: meta.version,
-        url: meta.url,
-        sha256: meta.sha256,
-        sourceSha256: meta.sourceSha256,
+        target, engine, version: meta.version, url: meta.url, sha256: meta.sha256,
+        ...(packaged ? { sourceSha256: meta.sourceSha256 } : {}),
       });
     }
   }
@@ -745,32 +798,28 @@ function checkRows(
     const wanted = normalizeVersion(latest);
     const latestUrl = latestUrlsByTargetEngine[targetKey];
     const versionOutdated = compareVersions(current, wanted) < 0;
-    const sourceOutdated = Boolean(latestUrl && row.url && row.url !== latestUrl);
+    const sourceOutdated = Boolean(latestUrl && row.url !== latestUrl);
     const latestHash = latestHashesByTargetEngine[targetKey]
       || (['yt-dlp', 'quickjs', 'ffmpeg'].includes(row.engine)
         ? undefined
         : latestHashesByUrl[row.url]);
-    const checkedHash = row.sourceSha256 || row.sha256;
+    // A packaged engine has two distinct identities. Only the source archive
+    // is comparable to the provider, even when its lock field is missing.
+    const checkedHash = Object.hasOwn(row, 'sourceSha256') ? row.sourceSha256 : row.sha256;
     const currentHash = typeof checkedHash === 'string' ? checkedHash.toLowerCase() : '';
     const hashMismatch = Boolean(latestHash && currentHash !== latestHash);
     const isOfficialFfmpegTarball = row.engine === 'ffmpeg'
       && typeof row.url === 'string'
       && row.url.startsWith('https://ffmpeg.org/releases/')
       && (!latestUrl || row.url === latestUrl);
-    const hashRequired =
-      !isOfficialFfmpegTarball
-      && (Object.hasOwn(row, 'sha256') || Object.hasOwn(row, 'sourceSha256'))
-      && (typeof row.sourceSha256 === 'string' || typeof row.url === 'string');
-    const hashUnavailable = Boolean(hashRequired && !latestHash);
-    const status = versionOutdated
+    const hasLockHash = Object.hasOwn(row, 'sha256') || Object.hasOwn(row, 'sourceSha256');
+    const invalidLockHash = hasLockHash && !/^[a-f0-9]{64}$/.test(currentHash);
+    const hashUnavailable = invalidLockHash || (hasLockHash && !isOfficialFfmpegTarball && !latestHash);
+    const status = versionOutdated || sourceOutdated
       ? 'outdated'
-      : sourceOutdated
-        ? 'outdated'
-        : hashMismatch
-          ? 'hash-mismatch'
-          : hashUnavailable
-            ? 'unverified'
-            : 'current';
+      : hashMismatch
+        ? 'hash-mismatch'
+        : hashUnavailable ? 'unverified' : 'current';
 
     const rowResult = {
       ...row,
@@ -781,7 +830,9 @@ function checkRows(
       hash: hashMismatch || hashUnavailable
         ? { current: checkedHash, latest: latestHash }
         : undefined,
-      reason: hashUnavailable ? 'provider did not supply a verifiable SHA-256 digest' : undefined,
+      reason: invalidLockHash
+        ? 'lock has no valid source SHA-256 digest'
+        : hashUnavailable ? 'provider did not supply a verifiable SHA-256 digest' : undefined,
     };
     report.rows.push(rowResult);
     report.counts[status] += 1;
@@ -878,13 +929,30 @@ async function main() {
     ffmpeg: providerStatus(providerOutcomes[3]),
   };
   const providerStatusesByTargetEngine = {};
+  async function checkSource(engine, release, resolveSource, targets) {
+    if (!release) return;
+    try {
+      const source = await resolveSource(release);
+      for (const target of targets) {
+        const key = `${target}:${engine}`;
+        latestUrlsByTargetEngine[key] = source.url;
+        latestHashesByTargetEngine[key] = source.sha256;
+      }
+    } catch (error) {
+      for (const target of targets) {
+        providerStatusesByTargetEngine[`${target}:${engine}`] = {
+          status: 'unverified', detail: error.message,
+        };
+      }
+    }
+  }
+  await Promise.all([
+    checkSource('quickjs', quickjs, quickjsSource, packagedTargets),
+    checkSource('aria2c', aria2, aria2Source, desktopTargets),
+  ]);
   if (ffmpeg) {
     const ffmpegSourceUrl = `https://ffmpeg.org/releases/ffmpeg-${normalizeVersion(ffmpeg)}.tar.xz`;
-    for (const target of [
-      'aarch64-apple-darwin',
-      'x86_64-pc-windows-msvc',
-      'x86_64-unknown-linux-gnu',
-    ]) {
+    for (const target of desktopTargets) {
       latestByTargetEngine[`${target}:ffmpeg`] = ffmpeg;
       latestUrlsByTargetEngine[`${target}:ffmpeg`] = ffmpegSourceUrl;
     }
@@ -917,13 +985,13 @@ async function main() {
   console.log('\nengine source lock:');
   runEngineCheck(
     'engine source lock',
-    sourceEngineVersions(parseJsonFile('engine-sources.lock.json')),
+    engineLockRows(parseJsonFile('engine-sources.lock.json'), false),
   );
 
   console.log('\npackaged engine lock:');
   runEngineCheck(
     'packaged engine lock',
-    packagedEngineVersions(parseJsonFile('engines.lock.json')),
+    engineLockRows(parseJsonFile('engines.lock.json'), true),
   );
 
   const engineCounts = engineReports.reduce((totals, report) => {
@@ -964,6 +1032,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
 }
 
 export {
+  engineLockRows,
+  aria2Source,
+  quickjsSource,
   checkRows,
   diffCargoMetadata,
   fetchJson,
