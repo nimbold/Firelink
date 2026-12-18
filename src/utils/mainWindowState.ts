@@ -2,8 +2,6 @@ import type { MainWindowSize } from '../bindings/MainWindowSize';
 
 export type { MainWindowSize } from '../bindings/MainWindowSize';
 
-export const MAIN_WINDOW_DEFAULT_WIDTH = 1280;
-export const MAIN_WINDOW_DEFAULT_HEIGHT = 800;
 export const MAIN_WINDOW_MIN_WIDTH = 960;
 export const MAIN_WINDOW_MIN_HEIGHT = 640;
 export const MAIN_WINDOW_MAX_WIDTH = 16_384;

@@ -131,16 +131,6 @@ impl DownloadCoordinator {
         rejected
     }
 
-    pub async fn pause_media(&self, id: String, lifecycle_generation: u64) -> Result<(), String> {
-        self.media_tx
-            .send(MediaCmd::Pause {
-                id,
-                lifecycle_generation,
-            })
-            .await
-            .map_err(|_| "download coordinator is unavailable".to_string())
-    }
-
     pub async fn pause_media_with_ack(
         &self,
         id: String,
@@ -213,10 +203,6 @@ enum MediaCmd {
         id: String,
         lifecycle_generation: u64,
         cancel_tx: watch::Sender<bool>,
-    },
-    Pause {
-        id: String,
-        lifecycle_generation: u64,
     },
     PauseWithAck {
         id: String,
@@ -307,18 +293,6 @@ async fn run_coordinator(
                             if pending_cancel == Some(lifecycle_generation) {
                                 cancelled_media_generations.remove(&id);
                             }
-                        }
-                    }
-                    MediaCmd::Pause { id, lifecycle_generation } => {
-                        if active_media.get(&id).is_some_and(|(generation, _)| *generation == lifecycle_generation) {
-                            if let Some((_, cancel_tx)) = active_media.remove(&id) {
-                                let _ = cancel_tx.send(true);
-                            }
-                        } else {
-                            cancelled_media_generations
-                                .entry(id)
-                                .and_modify(|generation| *generation = (*generation).max(lifecycle_generation))
-                                .or_insert(lifecycle_generation);
                         }
                     }
                     MediaCmd::PauseWithAck { id, lifecycle_generation, ack } => {

@@ -1633,15 +1633,6 @@ pub fn validate_managed_torrent_path<R: tauri::Runtime>(
     validate_managed_torrent_path_against_expected(&expected, path)
 }
 
-pub fn validate_managed_torrent_info_hash_path<R: tauri::Runtime>(
-    app_handle: &tauri::AppHandle<R>,
-    info_hash: &str,
-    path: &str,
-) -> Result<PathBuf, String> {
-    let expected = managed_torrent_info_hash_path(app_handle, info_hash)?;
-    validate_managed_torrent_path_against_expected(&expected, path)
-}
-
 fn validate_managed_torrent_path_against_expected(
     expected: &Path,
     path: &str,

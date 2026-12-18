@@ -3,7 +3,7 @@ import type { DownloadGroup } from './utils/downloadGroups';
 import type { AppUpdateProgressEvent } from './bindings/AppUpdateProgressEvent';
 import { invoke as tauriInvoke, type Channel } from '@tauri-apps/api/core';
 import { error as logError } from './utils/logger';
-import { listen as tauriListen, type Event, type EventCallback, type UnlistenFn } from '@tauri-apps/api/event';
+import { listen as tauriListen, type EventCallback, type UnlistenFn } from '@tauri-apps/api/event';
 import type { DownloadCategory } from './bindings/DownloadCategory';
 import type { DownloadProgressEvent } from './bindings/DownloadProgressEvent';
 import type { DownloadStateEvent } from './bindings/DownloadStateEvent';
@@ -356,5 +356,3 @@ export function listenEvent<K extends keyof EventMap>(
 ): Promise<UnlistenFn> {
   return tauriListen<EventMap[K]>(event, handler);
 }
-
-export type IpcEvent<K extends keyof EventMap> = Event<EventMap[K]>;

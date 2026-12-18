@@ -34,8 +34,6 @@ export const setLogStreamActive = (active: boolean): Promise<void> => {
     return transition;
 };
 
-export const getLogPaused = () => isPaused;
-
 export const info = async (message: string) => {
     if (!isPaused) return tauriInfo(message);
 };

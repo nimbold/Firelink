@@ -1688,10 +1688,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
         self.app_handle.clone()
     }
 
-    pub fn activate_power_management(&self) -> Result<(), String> {
-        self.power_manager.activate()
-    }
-
     pub fn set_power_preferences(
         &self,
         prevent_system_sleep: bool,
@@ -1699,10 +1695,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
     ) -> Result<(), String> {
         self.power_manager
             .set_preferences(prevent_system_sleep, prevent_display_sleep)
-    }
-
-    pub fn set_system_sleep_prevention(&self, enabled: bool) -> Result<(), String> {
-        self.power_manager.set_system_prevention(enabled)
     }
 
     /// Apply the persisted seed policy to the live queue manager. Existing
@@ -3294,15 +3286,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
         Ok((gid, mapping))
     }
 
-    pub async fn get_aria2_torrent_web_seeds(
-        &self,
-        id: &str,
-    ) -> Result<Vec<crate::ipc::TorrentWebSeed>, String> {
-        let control_guard = self.acquire_aria2_control(id).await;
-        self.get_aria2_torrent_web_seeds_locked(id, &control_guard)
-            .await
-    }
-
     pub async fn get_aria2_torrent_web_seeds_locked(
         &self,
         id: &str,
@@ -3345,16 +3328,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 })
             })
             .collect())
-    }
-
-    pub async fn normalize_aria2_torrent_web_seeds(
-        &self,
-        id: &str,
-        seeds: &[crate::ipc::TorrentWebSeed],
-    ) -> Result<Vec<crate::ipc::TorrentWebSeed>, String> {
-        let control_guard = self.acquire_aria2_control(id).await;
-        self.normalize_aria2_torrent_web_seeds_locked(id, seeds, &control_guard)
-            .await
     }
 
     pub async fn normalize_aria2_torrent_web_seeds_locked(
@@ -3420,25 +3393,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 payload.torrent_web_seeds = old_payload.torrent_web_seeds.clone();
             }
         }
-    }
-
-    pub async fn set_aria2_torrent_web_seeds(
-        &self,
-        id: &str,
-        seeds: Vec<crate::ipc::TorrentWebSeed>,
-    ) -> Result<
-        (
-            Vec<crate::ipc::TorrentWebSeed>,
-            Vec<crate::ipc::TorrentWebSeed>,
-        ),
-        String,
-    > {
-        let Some(_handoff_guard) = self.try_begin_aria2_handoff() else {
-            return Err("Firelink is preparing to exit".to_string());
-        };
-        let control_guard = self.acquire_aria2_control(id).await;
-        self.set_aria2_torrent_web_seeds_locked(id, seeds, &control_guard)
-            .await
     }
 
     pub async fn set_aria2_torrent_web_seeds_locked(
@@ -7876,19 +7830,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
     pub async fn handle_aria2_event(self: &Arc<Self>, gid: &str, outcome: PendingOutcome) {
         self.handle_aria2_pending_event(gid, PendingAria2Outcome::new(outcome))
             .await;
-    }
-
-    pub async fn handle_aria2_event_with_progress(
-        self: &Arc<Self>,
-        gid: &str,
-        outcome: PendingOutcome,
-        progress: Option<DownloadStateProgress>,
-    ) {
-        self.handle_aria2_pending_event(
-            gid,
-            PendingAria2Outcome { outcome, progress },
-        )
-        .await;
     }
 
     pub(crate) async fn handle_aria2_event_with_progress_under_terminal_lease(

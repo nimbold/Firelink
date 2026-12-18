@@ -6098,7 +6098,6 @@ pub mod download;
 pub mod download_ownership;
 mod engines;
 pub mod error;
-#[allow(dead_code)]
 pub mod ipc;
 mod network;
 mod nzbget_engine;
@@ -6122,13 +6121,6 @@ mod settings;
 mod storage;
 mod window_geometry;
 pub use error::AppError;
-
-// Retained only for compatibility with the optional aria2 diagnostic monitor.
-// Active downloads are owned by DownloadCoordinator.
-#[non_exhaustive]
-pub enum TaskHandle {
-    Aria2(String),
-}
 
 pub struct AppState {
     pub download_coordinator: download::DownloadCoordinator,
