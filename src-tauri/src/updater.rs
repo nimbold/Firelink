@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 #[cfg(any(target_os = "windows", test))]
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(target_os = "linux", test))]
+use std::ffi::OsString;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -131,6 +133,8 @@ pub(crate) struct UpdateAtExit {
     payload: Option<UpdateAtExitPayload>,
     progress: UpdateProgress,
     restart_after_apply: bool,
+    #[cfg(target_os = "linux")]
+    replaced_appimage: Option<PathBuf>,
     result: tokio::sync::oneshot::Sender<Result<(), String>>,
     _operation: InstallInProgressGuard,
 }
@@ -146,6 +150,11 @@ impl UpdateAtExit {
         self.restart_after_apply
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_replaced_appimage(&mut self) -> Option<PathBuf> {
+        self.replaced_appimage.take()
+    }
+
     pub(crate) fn preparing_restart(&self) {
         let _ = self.progress.send(AppUpdateProgressEvent::PreparingRestart);
     }
@@ -154,7 +163,7 @@ impl UpdateAtExit {
         let progress = self.progress.clone();
         let payload = self.payload.take().expect("update applied once");
         let app = app.clone();
-        tokio::task::spawn_blocking(move || {
+        let applied = tokio::task::spawn_blocking(move || {
             let db = app.state::<crate::db::DbState>();
             db.create_pre_update_backup(&app.package_info().version.to_string())
                 .map_err(|error| {
@@ -165,10 +174,11 @@ impl UpdateAtExit {
             match payload {
                 UpdateAtExitPayload::TauriUpdate(update, bytes) => {
                     #[cfg(target_os = "linux")]
-                    return replace_appimage(&update, &bytes);
+                    return replace_appimage(&update, &bytes).map(Some);
                     #[cfg(not(target_os = "linux"))]
                     update
                         .install(bytes)
+                        .map(|()| None::<PathBuf>)
                         .map_err(|error| crate::redact_sensitive_text(&error.to_string()))
                 }
                 #[cfg(target_os = "windows")]
@@ -187,12 +197,19 @@ impl UpdateAtExit {
                         swap,
                     )?;
                     stage_dir.disarm();
-                    Ok(())
+                    Ok(None::<PathBuf>)
                 }
             }
         })
         .await
-        .map_err(|error| format!("Update installer task failed: {error}"))?
+        .map_err(|error| format!("Update installer task failed: {error}"))??;
+        #[cfg(target_os = "linux")]
+        {
+            self.replaced_appimage = applied;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = applied;
+        Ok(())
     }
 
     pub(crate) fn complete(self, result: Result<(), String>) {
@@ -445,13 +462,24 @@ fn detect_linux_package_kind() -> Option<UpdatePackageKind> {
 #[cfg(any(target_os = "linux", test))]
 fn detect_linux_capability_for_appimage(
     appimage_env: Option<&OsStr>,
+    in_appdir: bool,
     fallback_package_kind: Option<UpdatePackageKind>,
 ) -> UpdateInstallCapability {
-    let system_fallback = || match fallback_package_kind {
-        Some(package_kind) => UpdateInstallCapability::PackageDownload { package_kind },
-        None => UpdateInstallCapability::ManualOnly {
-            reason: UpdateManualReason::LinuxSystemPackage,
-        },
+    let system_fallback = || {
+        if in_appdir {
+            // Running from an extracted AppImage tree (or an AppImage whose
+            // file was moved/removed while running) — do not offer a .deb/.rpm
+            // download over an AppImage install.
+            return UpdateInstallCapability::ManualOnly {
+                reason: UpdateManualReason::ReadOnlyInstallLocation,
+            };
+        }
+        match fallback_package_kind {
+            Some(package_kind) => UpdateInstallCapability::PackageDownload { package_kind },
+            None => UpdateInstallCapability::ManualOnly {
+                reason: UpdateManualReason::LinuxSystemPackage,
+            },
+        }
     };
 
     let Some(raw) = appimage_env else {
@@ -511,9 +539,16 @@ pub(crate) fn detect_install_capability(app_handle: &tauri::AppHandle) -> Update
     #[cfg(target_os = "linux")]
     {
         let appimage_env = running_appimage();
+        let in_appdir = appimage_env.is_some() || is_running_inside_appdir();
+        let fallback_package_kind = if in_appdir {
+            None
+        } else {
+            detect_linux_package_kind()
+        };
         return detect_linux_capability_for_appimage(
             appimage_env.as_deref().map(Path::as_os_str),
-            detect_linux_package_kind(),
+            in_appdir,
+            fallback_package_kind,
         );
     }
 
@@ -834,14 +869,15 @@ async fn download_verified_release_asset(
 }
 
 #[cfg(target_os = "linux")]
-fn replace_appimage(update: &Update, bytes: &[u8]) -> Result<(), String> {
+fn replace_appimage(update: &Update, bytes: &[u8]) -> Result<PathBuf, String> {
     let path = running_appimage()
         .ok_or_else(|| "The running AppImage is no longer available.".to_string())?;
     update
         .verify(bytes)
         .map_err(|error| format!("AppImage signature verification failed: {error}"))?;
     replace_appimage_file(&path, bytes)
-        .map_err(|error| format!("Could not replace the running AppImage: {error}"))
+        .map_err(|error| format!("Could not replace the running AppImage: {error}"))?;
+    Ok(path)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -855,14 +891,30 @@ fn replace_appimage_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     staged.write_all(bytes)?;
-    staged
-        .as_file()
-        .set_permissions(path.metadata()?.permissions())?;
+    let target_meta = fs::symlink_metadata(path)?;
+    if !target_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Target AppImage is not a regular file",
+        ));
+    }
+    #[allow(unused_mut)]
+    let mut permissions = target_meta.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Ensure the replacement remains executable by its owner even if mode
+        // bits were cleared while the AppImage was running.
+        permissions.set_mode(permissions.mode() | 0o100);
+    }
+    staged.as_file().set_permissions(permissions)?;
     staged.as_file().sync_all()?;
     // The running image remains available until the fully written replacement is renamed over it.
     staged.persist(path).map_err(|error| error.error)?;
     #[cfg(unix)]
-    File::open(parent)?.sync_all()?;
+    if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
+        log::warn!("Could not fsync AppImage parent directory after update: {error}");
+    }
     Ok(())
 }
 
@@ -871,11 +923,159 @@ fn has_appimage_header(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x7fELF") && bytes.get(8..11) == Some(b"AI\x02")
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn is_exe_inside_appdir(appdir: Option<&OsStr>, exe: &Path) -> bool {
+    let Some(raw) = appdir.filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let Ok(canonical) = fs::canonicalize(raw) else {
+        return false;
+    };
+    if canonical.parent().is_none() || !canonical.join("AppRun").is_file() {
+        return false;
+    }
+    let exe = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    exe.starts_with(&canonical)
+}
+
+#[cfg(target_os = "linux")]
+fn is_running_inside_appdir() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    is_exe_inside_appdir(std::env::var_os("APPDIR").as_deref(), &exe)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn sanitize_appimage_restart_env(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    appdirs: &[&Path],
+) -> Vec<(OsString, OsString)> {
+    const ALWAYS_REMOVE: &[&str] = &["APPDIR", "APPIMAGE", "ARGV0", "OWD"];
+    const PATH_LIST_VARS: &[&str] = &[
+        "LD_LIBRARY_PATH",
+        "PATH",
+        "XDG_DATA_DIRS",
+        "XDG_CONFIG_DIRS",
+        "GSETTINGS_SCHEMA_DIR",
+        "GI_TYPELIB_PATH",
+        "GIO_EXTRA_MODULES",
+        "GTK_PATH",
+        "GST_PLUGIN_PATH",
+        "GST_PLUGIN_SYSTEM_PATH",
+        "PERLLIB",
+        "PYTHONPATH",
+        "GCONV_PATH",
+        "QT_PLUGIN_PATH",
+    ];
+    const SINGLE_PATH_VARS: &[&str] = &[
+        "GDK_PIXBUF_MODULE_FILE",
+        "GDK_PIXBUF_MODULEDIR",
+        "GTK_DATA_PREFIX",
+        "GTK_EXE_PREFIX",
+        "GTK_IM_MODULE_FILE",
+        "GIO_MODULE_DIR",
+        "GST_PLUGIN_SCANNER",
+        "WEBKIT_EXEC_PATH",
+        "WEBKIT_INJECTED_BUNDLE_PATH",
+        "PYTHONHOME",
+    ];
+
+    let inside_appdir = |candidate: &Path| {
+        appdirs
+            .iter()
+            .any(|dir| dir.is_absolute() && dir.parent().is_some() && candidate.starts_with(dir))
+    };
+
+    let mut sanitized = Vec::new();
+    for (key, value) in vars {
+        let Some(name) = key.to_str() else {
+            sanitized.push((key, value));
+            continue;
+        };
+        if ALWAYS_REMOVE.contains(&name) {
+            continue;
+        }
+        if SINGLE_PATH_VARS.contains(&name) && inside_appdir(Path::new(&value)) {
+            continue;
+        }
+        if PATH_LIST_VARS.contains(&name) {
+            let kept: Vec<PathBuf> = std::env::split_paths(&value)
+                .filter(|entry| !inside_appdir(entry))
+                .collect();
+            if kept.iter().all(|entry| entry.as_os_str().is_empty()) {
+                continue;
+            }
+            if let Ok(joined) = std::env::join_paths(kept) {
+                sanitized.push((key, joined));
+            } else {
+                sanitized.push((key, value));
+            }
+            continue;
+        }
+        sanitized.push((key, value));
+    }
+    sanitized
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn restart_updated_appimage(app: &tauri::AppHandle, appimage_path: PathBuf) {
+    let cleanup = app.clone();
+    if app
+        .run_on_main_thread(move || {
+            let env = cleanup.env();
+            let args: Vec<OsString> = env.args_os.iter().skip(1).cloned().collect();
+            let mut appdir_roots = Vec::new();
+            for candidate in [std::env::var_os("APPDIR"), env.appdir]
+                .into_iter()
+                .flatten()
+            {
+                if candidate.is_empty() {
+                    continue;
+                }
+                let raw = PathBuf::from(candidate);
+                if let Ok(canonical) = fs::canonicalize(&raw) {
+                    if canonical.parent().is_some()
+                        && canonical != raw
+                        && !appdir_roots.contains(&canonical)
+                    {
+                        appdir_roots.push(canonical);
+                    }
+                }
+                if raw.is_absolute() && raw.parent().is_some() && !appdir_roots.contains(&raw) {
+                    appdir_roots.push(raw);
+                }
+            }
+
+            let appdir_refs: Vec<&Path> = appdir_roots.iter().map(PathBuf::as_path).collect();
+            let sanitized_env = sanitize_appimage_restart_env(std::env::vars_os(), &appdir_refs);
+
+            // Release Tauri resources (including the single-instance D-Bus lock)
+            // before spawning the updated AppImage so it starts as primary.
+            cleanup.cleanup_before_exit();
+
+            if let Err(error) = std::process::Command::new(&appimage_path)
+                .args(&args)
+                .env_clear()
+                .envs(sanitized_env)
+                .spawn()
+            {
+                log::error!("failed to restart updated AppImage: {error}");
+            }
+            std::process::exit(0);
+        })
+        .is_err()
+    {
+        app.request_restart();
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn running_appimage() -> Option<PathBuf> {
     let path = PathBuf::from(std::env::var_os("APPIMAGE")?);
     let appdir = fs::canonicalize(std::env::var_os("APPDIR")?).ok()?;
-    if !std::env::current_exe().ok()?.starts_with(appdir)
+    if appdir.parent().is_none()
+        || !std::env::current_exe().ok()?.starts_with(appdir)
         || !path.is_absolute()
         || !fs::symlink_metadata(&path).ok()?.file_type().is_file()
     {
@@ -1448,6 +1648,8 @@ pub async fn install_app_update(
                     progress: on_progress,
                     payload: Some(UpdateAtExitPayload::TauriUpdate(update, bytes)),
                     restart_after_apply: true,
+                    #[cfg(target_os = "linux")]
+                    replaced_appimage: None,
                     result,
                     _operation: operation,
                 }),
@@ -1805,15 +2007,21 @@ mod tests {
     #[test]
     fn linux_capability_distinguishes_appimage_from_deb_rpm_packages() {
         assert_eq!(
-            detect_linux_capability_for_appimage(None, Some(UpdatePackageKind::LinuxDeb)),
+            detect_linux_capability_for_appimage(None, false, Some(UpdatePackageKind::LinuxDeb)),
             UpdateInstallCapability::PackageDownload {
                 package_kind: UpdatePackageKind::LinuxDeb
             }
         );
         assert_eq!(
-            detect_linux_capability_for_appimage(None, None),
+            detect_linux_capability_for_appimage(None, false, None),
             UpdateInstallCapability::ManualOnly {
                 reason: UpdateManualReason::LinuxSystemPackage
+            }
+        );
+        assert_eq!(
+            detect_linux_capability_for_appimage(None, true, Some(UpdatePackageKind::LinuxDeb)),
+            UpdateInstallCapability::ManualOnly {
+                reason: UpdateManualReason::ReadOnlyInstallLocation
             }
         );
 
@@ -1823,6 +2031,7 @@ mod tests {
         assert_eq!(
             detect_linux_capability_for_appimage(
                 Some(appimage.as_os_str()),
+                true,
                 Some(UpdatePackageKind::LinuxDeb),
             ),
             UpdateInstallCapability::SelfUpdate
@@ -1906,6 +2115,130 @@ mod tests {
         replace_appimage_file(&path, replacement).unwrap();
         assert_eq!(fs::read(&path).unwrap(), replacement);
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            // Owner-execute bit is restored even if cleared while running.
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            replace_appimage_file(&path, original).unwrap();
+            assert_eq!(fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777, 0o740);
+
+            // Reject a target swapped for a symlink instead of copying 0o777 symlink mode.
+            let target = directory.path().join("target.AppImage");
+            fs::write(&target, b"keep").unwrap();
+            let link = directory.path().join("link.AppImage");
+            symlink(&target, &link).unwrap();
+            assert!(replace_appimage_file(&link, replacement).is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
+    fn appdir_detection_requires_non_root_dir_with_apprun() {
+        let root = tempfile::tempdir().unwrap();
+        let appdir = root.path().join("Firelink.AppDir");
+        let exe = appdir.join("usr/bin/firelink");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"bin").unwrap();
+
+        assert!(!is_exe_inside_appdir(None, &exe));
+        assert!(!is_exe_inside_appdir(Some(OsStr::new("/")), &exe));
+        assert!(!is_exe_inside_appdir(Some(appdir.as_os_str()), &exe));
+
+        fs::write(appdir.join("AppRun"), b"#!/bin/sh\n").unwrap();
+        assert!(is_exe_inside_appdir(Some(appdir.as_os_str()), &exe));
+    }
+
+    #[test]
+    fn appimage_restart_env_strips_old_appdir_entries_and_preserves_user_env() {
+        let appdir = Path::new("/tmp/.mount_FireliOLD");
+        let vars: Vec<(OsString, OsString)> = vec![
+            ("APPDIR".into(), "/tmp/.mount_FireliOLD".into()),
+            ("APPIMAGE".into(), "/home/user/Firelink.AppImage".into()),
+            ("ARGV0".into(), "Firelink.AppImage".into()),
+            ("OWD".into(), "/home/user".into()),
+            ("APPIMAGE_EXTRACT_AND_RUN".into(), "1".into()),
+            ("LD_LIBRARY_PATH".into(), "/tmp/.mount_FireliOLD/usr/lib:".into()),
+            (
+                "PATH".into(),
+                std::env::join_paths([
+                    "/tmp/.mount_FireliOLD/usr/bin",
+                    "/tmp/.mount_FireliOLD2/usr/bin",
+                    "/usr/bin",
+                ])
+                .unwrap(),
+            ),
+            (
+                "XDG_DATA_DIRS".into(),
+                std::env::join_paths([
+                    "/tmp/.mount_FireliOLD/usr/share",
+                    "/usr/local/share",
+                    "/usr/share",
+                ])
+                .unwrap(),
+            ),
+            (
+                "GDK_PIXBUF_MODULE_FILE".into(),
+                "/tmp/.mount_FireliOLD/usr/lib/gdk-pixbuf-2.0/loaders.cache".into(),
+            ),
+            (
+                "GI_TYPELIB_PATH".into(),
+                "/tmp/.mount_FireliOLD/usr/lib/girepository-1.0".into(),
+            ),
+            (
+                "GST_PLUGIN_SCANNER".into(),
+                "/tmp/.mount_FireliOLD/usr/libexec/gst-plugin-scanner".into(),
+            ),
+            (
+                "GIO_MODULE_DIR".into(),
+                "/usr/lib/x86_64-linux-gnu/gio/modules".into(),
+            ),
+            ("HOME".into(), "/home/user".into()),
+        ];
+
+        // A bogus "/" entry must never strip unrelated absolute paths.
+        let sanitized: HashMap<String, OsString> =
+            sanitize_appimage_restart_env(vars, &[Path::new("/"), appdir])
+                .into_iter()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v))
+                .collect();
+
+        for removed in [
+            "APPDIR",
+            "APPIMAGE",
+            "ARGV0",
+            "OWD",
+            "LD_LIBRARY_PATH",
+            "GDK_PIXBUF_MODULE_FILE",
+            "GI_TYPELIB_PATH",
+            "GST_PLUGIN_SCANNER",
+        ] {
+            assert!(!sanitized.contains_key(removed), "{removed} should be removed");
+        }
+        assert_eq!(
+            sanitized.get("APPIMAGE_EXTRACT_AND_RUN").map(OsString::as_os_str),
+            Some(OsStr::new("1"))
+        );
+        assert_eq!(
+            sanitized.get("HOME").map(OsString::as_os_str),
+            Some(OsStr::new("/home/user"))
+        );
+        assert_eq!(
+            sanitized.get("GIO_MODULE_DIR").map(OsString::as_os_str),
+            Some(OsStr::new("/usr/lib/x86_64-linux-gnu/gio/modules"))
+        );
+        assert_eq!(
+            std::env::split_paths(sanitized.get("PATH").unwrap()).collect::<Vec<_>>(),
+            vec![
+                PathBuf::from("/tmp/.mount_FireliOLD2/usr/bin"),
+                PathBuf::from("/usr/bin"),
+            ]
+        );
+        assert_eq!(
+            std::env::split_paths(sanitized.get("XDG_DATA_DIRS").unwrap()).collect::<Vec<_>>(),
+            vec![PathBuf::from("/usr/local/share"), PathBuf::from("/usr/share")]
+        );
     }
 
     #[test]

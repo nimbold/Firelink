@@ -26529,10 +26529,19 @@ fn request_app_shutdown_with_recovery(
             "app_shutdown_phase=total elapsed_ms={}",
             exit_started.elapsed().as_millis()
         );
-        if let Some(update) = update_at_exit {
+        if let Some(mut update) = update_at_exit {
             let should_restart = update.should_restart_after_apply();
+            #[cfg(target_os = "linux")]
+            let replaced_appimage = update.take_replaced_appimage();
+            #[cfg(not(target_os = "linux"))]
+            let _ = &mut update;
             update.complete(Ok(()));
             if should_restart {
+                #[cfg(target_os = "linux")]
+                if let Some(appimage_path) = replaced_appimage {
+                    updater::restart_updated_appimage(&app, appimage_path);
+                    return;
+                }
                 app.request_restart();
             } else {
                 finish_app_exit(&app, 0);

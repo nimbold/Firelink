@@ -115,6 +115,7 @@ jobs:
             cpio \
             libarchive-tools \
             squashfs-tools \
+            zsync \
             desktop-file-utils \
             xdg-utils \
             autoconf \
@@ -499,6 +500,13 @@ jobs:
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: Firelink-Linux-x64-updater-zsync
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage.zsync
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v7.0.2
         if: runner.os == 'Windows'
         with:
           name: Firelink-Windows-x64-portable
@@ -544,13 +552,13 @@ jobs:
           while IFS= read -r -d '' file; do
             files+=("$file")
           done < <(find release-assets -maxdepth 1 -type f -print0)
-          if (( ${#files[@]} != 10 )); then
-            echo "::error::Expected ten release artifacts after download, found ${#files[@]}"
+          if (( ${#files[@]} != 11 )); then
+            echo "::error::Expected eleven release artifacts after download, found ${#files[@]}"
             find release-assets -maxdepth 1 -type f -print
             exit 1
           fi
 
-          for pattern in '*.dmg' '*.app.tar.gz' '*.app.tar.gz.sig' '*.exe' '*.exe.sig' '*.zip' '*.AppImage' '*.AppImage.sig' '*.deb' '*.rpm'; do
+          for pattern in '*.dmg' '*.app.tar.gz' '*.app.tar.gz.sig' '*.exe' '*.exe.sig' '*.zip' '*.AppImage' '*.AppImage.sig' '*.AppImage.zsync' '*.deb' '*.rpm'; do
             matches=()
             while IFS= read -r -d '' file; do
               matches+=("$file")
@@ -570,6 +578,10 @@ jobs:
           cp release-assets/*.exe.sig "normalized-updater-test/Firelink_${VERSION}_Windows-x64-setup.exe.sig"
           cp release-assets/*.AppImage "normalized-updater-test/Firelink-${VERSION}-x86_64.AppImage"
           cp release-assets/*.AppImage.sig "normalized-updater-test/Firelink-${VERSION}-x86_64.AppImage.sig"
+          cp release-assets/*.AppImage.zsync "normalized-updater-test/Firelink-${VERSION}-x86_64.AppImage.zsync"
+          node --input-type=module -e "import { verifyZsyncFile } from './scripts/appimage-metadata.js'; verifyZsyncFile(process.argv[1], process.argv[2]);" \
+            "normalized-updater-test/Firelink-${VERSION}-x86_64.AppImage.zsync" \
+            "normalized-updater-test/Firelink-${VERSION}-x86_64.AppImage"
           node scripts/release-updater-manifest.js --generate \
             --version "$VERSION" \
             --assets-dir normalized-updater-test \
@@ -638,6 +650,10 @@ jobs:
           rename_asset '*.app.tar.gz.sig' "Firelink_${VERSION}_macOS-ARM64.app.tar.gz.sig"
           rename_asset '*.AppImage' "Firelink-${VERSION}-x86_64.AppImage"
           rename_asset '*.AppImage.sig' "Firelink-${VERSION}-x86_64.AppImage.sig"
+          rename_asset '*.AppImage.zsync' "Firelink-${VERSION}-x86_64.AppImage.zsync"
+          node --input-type=module -e "import { verifyZsyncFile } from './scripts/appimage-metadata.js'; verifyZsyncFile(process.argv[1], process.argv[2]);" \
+            "release-assets/Firelink-${VERSION}-x86_64.AppImage.zsync" \
+            "release-assets/Firelink-${VERSION}-x86_64.AppImage"
           rename_asset '*.deb' "Firelink_${VERSION}_Linux-x64.deb"
           rename_asset '*.rpm' "Firelink_${VERSION}_Linux-x64.rpm"
           rename_asset '*.exe' "Firelink_${VERSION}_Windows-x64-setup.exe"

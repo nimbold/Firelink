@@ -104,6 +104,11 @@ test('release workflow configures Ed25519 updater signing and verifies macOS/Win
   assert.match(releaseWorkflow, /rename_asset '\*\.app\.tar\.gz\.sig' "Firelink_\$\{VERSION\}_macOS-ARM64\.app\.tar\.gz\.sig"/);
   assert.match(releaseWorkflow, /rename_asset '\*\.exe\.sig' "Firelink_\$\{VERSION\}_Windows-x64-setup\.exe\.sig"/);
   assert.match(releaseWorkflow, /rename_asset '\*\.AppImage\.sig' "Firelink-\$\{VERSION\}-x86_64\.AppImage\.sig"/);
+  assert.match(releaseWorkflow, /rename_asset '\*\.AppImage\.zsync' "Firelink-\$\{VERSION\}-x86_64\.AppImage\.zsync"/);
+  assert.match(releaseWorkflow, /zsync \\/);
+  assert.match(releaseWorkflow, /name: Firelink-Linux-x64-updater-zsync/);
+  assert.match(releaseWorkflow, /Expected eleven release artifacts/);
+  assert.match(releaseWorkflow, /verifyZsyncFile/);
   assert.match(releaseWorkflow, /node scripts\/release-updater-manifest\.js --generate/);
 
   const repackIndex = releaseWorkflow.indexOf('node scripts/repack-linux-appimage-engines.js');

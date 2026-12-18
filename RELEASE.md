@@ -38,7 +38,7 @@ Before cutting the next `v*` release tag:
 1. Ensure `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` and `TAURI_SIGNING_PRIVATE_KEY` (plus `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if used) in GitHub Secrets are populated.
 2. Promote `## [Unreleased]` in `CHANGELOG.md` to the new `## [<version>] - YYYY-MM-DD` section (the `publish` job extracts release notes directly from that heading).
 3. Bump and align all 6 version manifests (`package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`) and verify with `node scripts/verify-release-version.js --allow-untagged`.
-4. Optionally run a non-publishing `workflow_dispatch` (`publish_release=false`) to verify all 10 artifacts (`.dmg`, `.app.tar.gz`, `.app.tar.gz.sig`, `-setup.exe`, `-setup.exe.sig`, `-portable.zip`, `.AppImage`, `.AppImage.sig`, `.deb`, `.rpm`) and `latest.json` generation end-to-end.
+4. Optionally run a non-publishing `workflow_dispatch` (`publish_release=false`) to verify all 11 artifacts (`.dmg`, `.app.tar.gz`, `.app.tar.gz.sig`, `-setup.exe`, `-setup.exe.sig`, `-portable.zip`, `.AppImage`, `.AppImage.sig`, `.AppImage.zsync`, `.deb`, `.rpm`) and `latest.json` generation end-to-end.
 
 ## Engine supply chain
 
@@ -75,7 +75,7 @@ Use the [Aria2 baseline comparison](scripts/aria2/README.md) before changing
 the engine source or patch. It records native build provenance and checks
 both candidates independently of the shipping engine locks.
 
-Linux `.deb` and `.rpm` packages are built with the complete verified engine payload. The AppImage is bundled separately with the engine resource excluded from the initial Linux packaging pass, then repacked from the verified payload because the AppImage tooling can rewrite bundled native binaries.
+Linux `.deb` and `.rpm` packages are built with the complete verified engine payload. The AppImage is bundled separately with the engine resource excluded from the initial Linux packaging pass, then repacked from the verified payload because the AppImage tooling can rewrite bundled native binaries. During repacking, `scripts/repack-linux-appimage-engines.js` also embeds the `X-AppImage-*` desktop entry metadata (including the build version) and `gh-releases-zsync` update information under the canonical `Firelink-<version>-x86_64.AppImage` filename, and generates and verifies the matching `.AppImage.zsync` file before Ed25519 signing.
 
 yt-dlp must remain its official PyInstaller **onedir** distribution: launcher plus adjacent `_internal` runtime. Onefile builds are rejected because repeated extraction caused roughly 17-second startup latency.
 

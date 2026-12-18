@@ -10,6 +10,16 @@ import {
   normalizeAppRunPermissions,
   verifySquashfsAppRunPermissions,
 } from './appimage-launcher-permissions.js';
+import {
+  APPIMAGE_REPOSITORY,
+  appImageArchForTarget,
+  appImageUpdateInformation,
+  canonicalAppImageFilename,
+  injectAppDirDesktopMetadata,
+  validateAppImageVersion,
+  verifyAppDirDesktopMetadata,
+  verifyZsyncFile,
+} from './appimage-metadata.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -109,18 +119,40 @@ function run(command, args, options = {}) {
   return options.stdio === 'pipe' ? result.stdout : undefined;
 }
 
+function resolveReleaseVersion() {
+  const explicit = argValue('--version');
+  if (explicit !== undefined) {
+    return validateAppImageVersion(explicit);
+  }
+  const packageJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  const tauriConf = JSON.parse(fs.readFileSync(path.join(repoRoot, 'src-tauri', 'tauri.conf.json'), 'utf8'));
+  const version = validateAppImageVersion(packageJson.version);
+  const tauriVersion = validateAppImageVersion(tauriConf.version);
+  if (version !== tauriVersion) {
+    fail(`Version mismatch between package.json (${version}) and src-tauri/tauri.conf.json (${tauriVersion}).`);
+  }
+  return version;
+}
+
 function main() {
   const target = argValue('--target') || process.env.FIRELINK_TARGET_TRIPLE || process.env.TAURI_ENV_TARGET_TRIPLE;
   if (!target) {
     fail('Pass --target <triple>.');
   }
-  if (target !== 'x86_64-unknown-linux-gnu') {
-    fail(`Unsupported AppImage target: ${target}. Expected x86_64-unknown-linux-gnu.`);
-  }
+  const arch = appImageArchForTarget(target);
+  const version = resolveReleaseVersion();
+  const repository = argValue('--repository') || APPIMAGE_REPOSITORY;
+  const homepage = `https://github.com/${repository}`;
+  const updateInfo = appImageUpdateInformation({ repository, arch });
 
   const bundleDirectory = path.join(repoRoot, 'src-tauri', 'target', target, 'release', 'bundle', 'appimage');
   const appDir = path.resolve(argValue('--appdir') || path.join(bundleDirectory, 'Firelink.AppDir'));
-  const appImage = path.resolve(argValue('--appimage') || findSingleAppImage(bundleDirectory));
+  const explicitAppImage = argValue('--appimage');
+  const sourceAppImage = path.resolve(explicitAppImage || findSingleAppImage(bundleDirectory));
+  const appImage = explicitAppImage
+    ? sourceAppImage
+    : path.join(bundleDirectory, canonicalAppImageFilename(version, arch));
+  const zsyncFile = `${appImage}.zsync`;
   const appImageTool = path.resolve(argValue('--appimagetool') || process.env.APPIMAGETOOL || 'appimagetool');
   const runtimeFileArg = argValue('--runtime-file') || process.env.APPIMAGETOOL_RUNTIME_FILE;
   const runtimeFile = runtimeFileArg ? path.resolve(runtimeFileArg) : null;
@@ -129,7 +161,7 @@ function main() {
 
   mustBeDirectory(appDir, 'Firelink.AppDir');
   mustBeDirectory(source, 'Provisioned engine payload');
-  mustBeFile(appImage, 'AppImage');
+  mustBeFile(sourceAppImage, 'AppImage');
   mustBeFile(appImageTool, 'appimagetool');
   if (runtimeFile) {
     mustBeFile(runtimeFile, 'AppImage runtime');
@@ -146,26 +178,62 @@ function main() {
   });
   validatePayloadManifest(destination, target, 'AppDir engine');
 
+  // Inject AppImage desktop metadata before appimagetool runs desktop-file-validate
+  // and packs the SquashFS, so AppImage managers (e.g. AppManager) read the exact
+  // release version and repository even when Firelink updates itself in place.
+  injectAppDirDesktopMetadata(appDir, version, { arch, homepage, updateUrl: homepage });
+
   // AppImage tooling maps ownership to root in the final SquashFS. Normalize
   // every path needed by AppRun so its root-owned read-only mount remains usable
   // by ordinary users. Reject unknown launcher layouts instead of skipping checks.
   normalizeAppRunPermissions(appDir, 'AppDir');
 
+  // Remove any stale zsync file so a skipped zsyncmake cannot go unnoticed.
+  fs.rmSync(zsyncFile, { force: true });
+  if (sourceAppImage !== appImage) {
+    fs.rmSync(appImage, { force: true });
+    fs.rmSync(`${sourceAppImage}.zsync`, { force: true });
+  }
+
   fs.chmodSync(appImageTool, 0o755);
-  const appImageToolArgs = runtimeFile
-    ? ['--runtime-file', runtimeFile, appDir, appImage]
-    : [appDir, appImage];
+  // appimagetool invokes `zsyncmake -u <basename> <destination>` without `-o`,
+  // writing `<basename>.zsync` into the current working directory. Running with
+  // cwd set to the output directory and writing the canonical release filename
+  // keeps both the .zsync location and its Filename/URL headers exact.
+  const appImageToolArgs = [
+    ...(runtimeFile ? ['--runtime-file', runtimeFile] : []),
+    '--updateinformation',
+    updateInfo,
+    appDir,
+    appImage,
+  ];
   run(appImageTool, appImageToolArgs, {
+    cwd: path.dirname(appImage),
     env: {
       APPIMAGE_EXTRACT_AND_RUN: '1',
-      ARCH: 'x86_64',
+      ARCH: arch,
     },
   });
+
+  if (sourceAppImage !== appImage) {
+    fs.rmSync(sourceAppImage, { force: true });
+  }
 
   // The AppImage runtime's --appimage-extract creates directories as 0700 and
   // does not restore their SquashFS modes. Inspect the image metadata directly
   // so this check reflects the mounted AppImage rather than extraction policy.
   fs.chmodSync(appImage, 0o755);
+  const embeddedUpdateInfo = run(appImage, ['--appimage-updateinformation'], { stdio: 'pipe' }).trim();
+  if (embeddedUpdateInfo !== updateInfo) {
+    fail(
+      `Embedded AppImage update information mismatch: expected ${JSON.stringify(updateInfo)}, got ${JSON.stringify(embeddedUpdateInfo)}.`,
+    );
+  }
+  if (!fs.existsSync(zsyncFile)) {
+    fail(`Missing ${path.basename(zsyncFile)}. Install the zsync package so appimagetool can generate delta update metadata.`);
+  }
+  verifyZsyncFile(zsyncFile, appImage);
+
   const squashfsOffset = parseAppImageOffset(run(appImage, ['--appimage-offset'], { stdio: 'pipe' }));
   const squashfsListing = run('unsquashfs', ['-offset', squashfsOffset, '-lln', appImage], { stdio: 'pipe' });
   verifySquashfsAppRunPermissions(squashfsListing, 'Repacked AppImage');
@@ -182,11 +250,14 @@ function main() {
     const extractedPayload = path.join(squashfsRoot, 'usr', 'lib', 'Firelink', 'engine-dist', target);
     mustBeDirectory(extractedPayload, 'Extracted AppImage engine payload');
     validatePayloadManifest(extractedPayload, target, 'Extracted AppImage engine');
+    verifyAppDirDesktopMetadata(squashfsRoot, version, { arch, homepage, updateUrl: homepage });
   } finally {
     fs.rmSync(extractRoot, { recursive: true, force: true });
   }
 
-  console.log(`Repacked and verified AppImage launcher permissions and engine payload for ${target}.`);
+  console.log(
+    `Repacked and verified ${path.basename(appImage)} (update metadata, zsync, launcher permissions, and engine payload) for ${target}.`,
+  );
 }
 
 try {
