@@ -224,23 +224,31 @@ function npmOutdated(cwd, {
     maxBuffer: 16 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'pipe'],
   };
+  let output;
+  let nonzero = false;
   try {
     if (platform === 'win32') {
       // npm.cmd is a command shim, not a native executable. Keep the command
       // fixed here (no user-controlled arguments) and let cmd.exe run it.
-      runShell(`${npmExecutable(platform)} ${args.join(' ')}`, options);
+      output = runShell(`${npmExecutable(platform)} ${args.join(' ')}`, options);
     } else {
-      runFile(npmExecutable(platform), args, options);
+      output = runFile(npmExecutable(platform), args, options);
     }
-    return {};
   } catch (error) {
     if (error.status !== 1) {
       const details = error.stderr?.toString().trim();
       throw new Error(details || `npm outdated failed in ${cwd}`);
     }
-    const output = error.stdout?.toString() || '{}';
-    return JSON.parse(output || '{}');
+    // npm uses exit 1 for available updates as well as operational errors.
+    nonzero = true;
+    output = error.stdout;
   }
+  const result = JSON.parse(output?.toString().trim() || 'null');
+  if (!result || typeof result !== 'object' || Array.isArray(result)
+      || (nonzero && !Object.keys(result).length) || result.error?.code) {
+    throw new Error(`npm outdated returned no valid package report in ${cwd}`);
+  }
+  return result;
 }
 
 async function fetchJson(url) {
@@ -526,14 +534,20 @@ function npmUpdateRows(outdated, { cwd = process.cwd(), lockfilePackages = {} } 
     const suffix = `/node_modules/${name}`;
     return Object.entries(lockfilePackages)
       .filter(([lockfilePath]) => lockfilePath === `node_modules/${name}` || lockfilePath.endsWith(suffix))
-      .map(([, entry]) => ({ version: normalizeVersion(entry?.version), bundled: entry?.inBundle === true }))
+      .map(([, entry]) => ({ entry, version: normalizeVersion(entry?.version), bundled: entry?.inBundle === true }))
       .filter(entry => entry.version);
   };
 
   const rows = new Map();
   for (const [name, value] of Object.entries(outdated)) {
     const entriesForName = lockfileEntriesForName(name);
+    const root = lockfilePackages[''];
+    const rootEntry = lockfilePackages[`node_modules/${name}`];
+    const range = root?.dependencies?.[name] ?? root?.devDependencies?.[name]
+      ?? root?.optionalDependencies?.[name];
+    const directRange = typeof range === 'string' && semver.validRange(range);
     const records = Array.isArray(value) ? value : [value];
+    if (!records.length) throw new Error(`npm outdated returned an empty record list for ${name}`);
     const normalizedRecords = records.map(info => {
       if (!info || typeof info !== 'object' || Array.isArray(info)) {
         throw new Error(`npm outdated response for ${name} was not a package record`);
@@ -544,10 +558,14 @@ function npmUpdateRows(outdated, { cwd = process.cwd(), lockfilePackages = {} } 
       const matchingEntries = installedVersion
         ? entriesForName.filter(entry => entry.version === installedVersion)
         : entriesForName;
-      // Without a location, mixed bundled and non-bundled copies cannot be
-      // distinguished safely, even if version matching suggests a pairing.
+      const couldBeDirect = directRange && !locatedEntry
+        && matchingEntries.some(candidate => candidate.entry === rootEntry);
+      if (couldBeDirect && matchingEntries.length > 1) {
+        throw new Error(`npm outdated reported an ambiguous direct dependency for ${name}`);
+      }
       return {
         info,
+        direct: Boolean(directRange && rootEntry && (locatedEntry === rootEntry || couldBeDirect)),
         installedVersion,
         locatedVersion,
         bundled: (locatedEntry?.inBundle === true && (!installedVersion || installedVersion === locatedVersion))
@@ -560,6 +578,10 @@ function npmUpdateRows(outdated, { cwd = process.cwd(), lockfilePackages = {} } 
     for (const record of normalizedRecords) {
       if (!record.wanted || !record.latest) {
         throw new Error(`npm outdated response for ${name} omitted wanted or latest version`);
+      }
+      if (!semver.valid(record.wanted) || !semver.valid(record.latest)
+          || (record.info.current != null && !semver.valid(record.installedVersion))) {
+        throw new Error(`npm outdated reported an invalid version for ${name}`);
       }
     }
 
@@ -606,6 +628,12 @@ function npmUpdateRows(outdated, { cwd = process.cwd(), lockfilePackages = {} } 
       });
     }
 
+    // npm --all may report different "wanted" versions for the same physical
+    // package. A peer's wider range cannot relax Firelink's own constraint.
+    const directWanted = semver.maxSatisfying(
+      normalizedRecords.filter(row => row.direct).map(row => row.wanted),
+      directRange || '*',
+    );
     for (const [index, record] of normalizedRecords.entries()) {
       const currentVersions = record.installedVersion
         ? [record.installedVersion]
@@ -620,15 +648,19 @@ function npmUpdateRows(outdated, { cwd = process.cwd(), lockfilePackages = {} } 
       // by physical location or the matching npm `wanted` version.
       if (!currentVersions.length) continue;
 
-      if (!semver.valid(record.wanted) || !semver.valid(record.latest)) continue;
       for (const current of currentVersions) {
-        if (!semver.valid(current) || semver.gte(current, record.wanted)) continue;
+        if (!semver.valid(current)) throw new Error(`Invalid lockfile version for ${name}`);
+        const wanted = record.direct ? directWanted ?? current : record.wanted;
+        const requiresRangeChange = record.direct && semver.gte(current, wanted)
+          && semver.gt(record.latest, current) && !semver.satisfies(record.latest, directRange);
+        if (!requiresRangeChange && semver.gte(current, wanted)) continue;
 
-        const key = `${name}\0${current}\0${record.wanted}\0${record.latest}\0${record.bundled}`;
+        const key = `${name}\0${current}\0${wanted}\0${record.latest}\0${record.bundled}`;
         const row = rows.get(key) || {
           name,
           current,
-          wanted: record.wanted,
+          wanted,
+          ...(requiresRangeChange ? { requiresRangeChange: true } : {}),
           latest: record.latest,
           lockfileOnly: !record.installedVersion,
           dependents: new Set(),
@@ -677,14 +709,17 @@ function printNpmReport(label, outdated, cwd) {
     console.log(`${label}: current`);
     return 0;
   }
-  const actionable = rows.filter(row => !row.bundled);
+  const actionable = rows.filter(row => !row.bundled && !row.requiresRangeChange);
   const bundled = rows.filter(row => row.bundled);
   console.log(`${label}: ${actionable.length} compatible package update(s)`);
   for (const row of rows) {
     const dependents = row.dependents.length ? ` via ${row.dependents.join(', ')}` : '';
     const source = row.lockfileOnly ? ' (from lockfile)' : '';
     const bundleNote = row.bundled ? ' [bundled; update via containing package]' : '';
-    console.log(`  ${row.name}: ${row.current}${source} -> ${row.wanted} (latest ${row.latest})${dependents}${bundleNote}`);
+    const update = row.requiresRangeChange
+      ? `${row.latest} [outside declared range]`
+      : `${row.wanted} (latest ${row.latest})`;
+    console.log(`  ${row.name}: ${row.current}${source} -> ${update}${dependents}${bundleNote}`);
   }
   if (bundled.length) console.log(`  ${bundled.length} bundled dependency update(s) require a new containing package`);
   // Bundled dependencies cannot be updated independently, but they are still

@@ -30,7 +30,7 @@
   "scripts": {
     "dev": "vite",
     "bindings": "cd src-tauri && cargo test export_bindings --lib",
-    "build": "tsc && vite build",
+    "build": "tsc -b && vite build",
     "check:i18n": "vitest run src/i18n/resources.test.ts",
     "check:updates": "node scripts/check-updates.js",
     "smoke:torrent": "node scripts/smoke-torrent.js",
@@ -57,7 +57,7 @@
     "@tauri-apps/plugin-log": "^2.10.2",
     "@tauri-apps/plugin-notification": "^2.8.1",
     "@tauri-apps/plugin-opener": "^2.7.3",
-    "i18next": "^27.2.13",
+    "i18next": "^27.2.15",
     "lucide-react": "^1.94.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -66,12 +66,13 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "~2.13.1",
+    "@types/node": "^22.20.8",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "semver": "^7.8.6",
     "tailwindcss": "^4.3.5",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "vite": "^8.4.4",
     "vitest": "^5.1.2"
   }

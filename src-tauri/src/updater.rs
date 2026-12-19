@@ -1117,6 +1117,21 @@ struct PortableSwap {
 }
 
 #[cfg(any(target_os = "windows", test))]
+async fn prepare_portable_stage(
+    stage: tempfile::TempDir,
+    prepare: impl FnOnce(&Path) -> Result<PortableSwap, String> + Send + 'static,
+) -> Result<(tempfile::TempDir, PortableSwap), String> {
+    // A cancelled caller must not delete the directory under an active
+    // extractor. Return ownership only after all files have been closed.
+    tokio::task::spawn_blocking(move || {
+        let swap = prepare(&stage.path().join("payload"))?;
+        Ok((stage, swap))
+    })
+    .await
+    .map_err(|error| format!("Portable update extraction failed: {error}"))?
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn portable_path_key(path: &str) -> Option<String> {
     let key = path.to_ascii_lowercase();
     let top = key.split('/').next()?;
@@ -1151,6 +1166,37 @@ fn portable_path_key(path: &str) -> Option<String> {
     Some(key)
 }
 
+/// ZipArchive allocates an index from the directory count and coalesces
+/// duplicate names. Check the raw inventory first on the same open file.
+pub(crate) fn open_update_zip(
+    mut file: File,
+    entries: std::ops::RangeInclusive<usize>,
+    max_uncompressed: u64,
+) -> std::io::Result<zip::ZipArchive<File>> {
+    let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    let mut directory = zip::unstable::read::ZipIterable::try_new(&mut file, Default::default())?;
+    let count = directory.len();
+    if !entries.contains(&count) {
+        return Err(invalid("Invalid update ZIP entry count"));
+    }
+    let mut remaining = max_uncompressed;
+    for entry in directory.files()? {
+        let entry = entry?;
+        if entry.is_dir() && entry.size() != 0 {
+            return Err(invalid("Unexpected content in update ZIP directory"));
+        }
+        remaining = remaining
+            .checked_sub(entry.size())
+            .ok_or_else(|| invalid("Update ZIP exceeds the extracted size limit"))?;
+    }
+    let mut archive = zip::ZipArchive::new(file)?;
+    if archive.len() != count {
+        return Err(invalid("Duplicate or inconsistent update ZIP entries"));
+    }
+    archive.validate_header_consistency()?;
+    Ok(archive)
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn extract_portable_zip_safely(
     file: File,
@@ -1160,11 +1206,12 @@ fn extract_portable_zip_safely(
     if file.metadata().map_err(|error| error.to_string())?.len() > MAX_UPDATE_BYTES {
         return Err("Portable update ZIP exceeds its size limit.".to_string());
     }
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|error| format!("Invalid portable update ZIP archive: {error}"))?;
-    if archive.is_empty() || archive.len() > MAX_PORTABLE_ZIP_ENTRIES {
-        return Err("Portable update archive entry count is invalid.".to_string());
-    }
+    let mut archive = open_update_zip(
+        file,
+        1..=MAX_PORTABLE_ZIP_ENTRIES,
+        MAX_PORTABLE_UNCOMPRESSED_BYTES,
+    )
+    .map_err(|error| format!("Invalid portable update ZIP archive: {error}"))?;
 
     fs::create_dir(extract_dir)
         .map_err(|error| format!("Failed to create portable staging directory: {error}"))?;
@@ -1186,6 +1233,9 @@ fn extract_portable_zip_safely(
             .name()
             .map_err(|error| format!("Invalid portable archive entry name: {error}"))?
             .into_owned();
+        if entry.name_raw() != raw_name.as_bytes() {
+            return Err("Portable update archive contains conflicting entry names.".to_string());
+        }
         let name = raw_name
             .strip_suffix('/')
             .filter(|_| is_dir)
@@ -1205,8 +1255,10 @@ fn extract_portable_zip_safely(
                 .take(MAX_PORTABLE_MANIFEST_BYTES + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|error| format!("Failed to read portable archive manifest: {error}"))?;
-            if bytes.len() as u64 > MAX_PORTABLE_MANIFEST_BYTES {
-                return Err("Portable archive manifest exceeds its size limit.".to_string());
+            if bytes.len() as u64 > MAX_PORTABLE_MANIFEST_BYTES
+                || bytes.len() as u64 != entry.size()
+            {
+                return Err("Invalid portable archive manifest size.".to_string());
             }
             total_uncompressed += bytes.len() as u64;
             if total_uncompressed > MAX_PORTABLE_UNCOMPRESSED_BYTES {
@@ -1257,6 +1309,7 @@ fn extract_portable_zip_safely(
             .map_err(|error| format!("Failed creating portable update file: {error}"))?;
         let mut hash = Sha256::new();
         let mut buffer = [0u8; 64 * 1024];
+        let mut remaining = entry.size();
         loop {
             let count = entry
                 .read(&mut buffer)
@@ -1264,6 +1317,9 @@ fn extract_portable_zip_safely(
             if count == 0 {
                 break;
             }
+            remaining = remaining
+                .checked_sub(count as u64)
+                .ok_or("Portable update file exceeds its declared size.")?;
             total_uncompressed += count as u64;
             if total_uncompressed > MAX_PORTABLE_UNCOMPRESSED_BYTES {
                 return Err(
@@ -1273,6 +1329,9 @@ fn extract_portable_zip_safely(
             hash.update(&buffer[..count]);
             out.write_all(&buffer[..count])
                 .map_err(|error| format!("Failed writing portable update file: {error}"))?;
+        }
+        if remaining != 0 {
+            return Err("Truncated portable update file.".to_string());
         }
         out.sync_all()
             .map_err(|error| format!("Failed flushing portable update file: {error}"))?;
@@ -1689,32 +1748,24 @@ pub async fn install_app_update(
             )
             .await?;
 
-            let payload_dir = stage_temp.path().join("payload");
             let install_dir_for_extract = install_dir.clone();
-            let payload_dir_for_extract = payload_dir.clone();
-            let version_for_manifest = clean_version.clone();
             let old_version = app_handle.package_info().version.to_string();
             let original_exe = exe_path.clone();
-            let swap = tokio::task::spawn_blocking(move || {
-                let files = verify_and_extract_portable_zip(
-                    zip,
-                    &sha256,
-                    &payload_dir_for_extract,
-                    &version_for_manifest,
-                )?;
+            let (stage_temp, swap) = prepare_portable_stage(stage_temp, move |payload| {
+                let files = verify_and_extract_portable_zip(zip, &sha256, payload, &clean_version)?;
                 prepare_portable_swap(
                     &install_dir_for_extract,
-                    &payload_dir_for_extract,
+                    payload,
                     &original_exe,
                     &old_version,
-                    &version_for_manifest,
+                    &clean_version,
                     files,
                 )
             })
-            .await
-            .map_err(|error| format!("Portable update extraction failed: {error}"))??;
+            .await?;
 
             let _ = fs::remove_file(zip_path);
+            let payload_dir = stage_temp.path().join("payload");
             let stage_dir = PortableStageDir::new(stage_temp.keep());
             let (result, completion) = tokio::sync::oneshot::channel();
             crate::request_app_shutdown(
@@ -2264,6 +2315,80 @@ mod tests {
             path: path.to_string(),
             sha256: sha256_hex(Sha256::new_with_prefix(data)),
         }
+    }
+
+    #[tokio::test]
+    async fn portable_stage_lives_until_cancelled_extraction_finishes() {
+        let stage = tempfile::tempdir().unwrap();
+        let path = stage.path().to_owned();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let (finished, result) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(prepare_portable_stage(stage, move |payload| {
+            fs::create_dir(payload).unwrap();
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            finished
+                .send(fs::write(payload.join("file"), b"ok"))
+                .unwrap();
+            Err("interrupted".into())
+        }));
+        ready.await.unwrap();
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        assert!(path.is_dir());
+        resume.send(()).unwrap();
+        result.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled extraction left a staging directory");
+    }
+
+    #[test]
+    fn update_zip_bounds_the_raw_inventory_before_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("package.zip");
+        write_test_zip(&archive, &[("one", b"123"), ("two", b"456")]);
+        let open = |count, bytes| open_update_zip(File::open(&archive).unwrap(), 1..=count, bytes);
+        assert!(open(2, 6).is_ok());
+        assert!(open(1, 6).is_err());
+        assert!(open(2, 5).is_err());
+    }
+
+    #[test]
+    fn portable_zip_rejects_exact_duplicates_before_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("portable.zip");
+        let stage = dir.path().join("stage");
+        write_test_zip(
+            &archive,
+            &[
+                ("firelink.exe", b"first"),
+                ("firelinx.exe", b"second"),
+                ("portable.flag", b"portable"),
+            ],
+        );
+        // ZipWriter refuses duplicates. Rename both copies of the second
+        // filename in the local header and the central directory.
+        let mut bytes = fs::read(&archive).unwrap();
+        let offsets: Vec<_> = bytes
+            .windows(b"firelinx.exe".len())
+            .enumerate()
+            .filter_map(|(i, name)| (name == b"firelinx.exe").then_some(i))
+            .collect();
+        assert_eq!(offsets.len(), 2);
+        for offset in offsets {
+            bytes[offset + 7] = b'k';
+        }
+        fs::write(&archive, bytes).unwrap();
+        assert!(
+            extract_portable_zip_safely(File::open(archive).unwrap(), &stage, "1.6.0").is_err()
+        );
+        assert!(!stage.exists());
     }
 
     #[test]

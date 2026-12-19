@@ -442,6 +442,22 @@ test('npm outdated runs the Windows command shim through a shell', () => {
   assert.equal(fileRunCalled, false);
 });
 
+test('npm outages and malformed responses cannot produce a current report', () => {
+  const run = stdout => npmOutdated(process.cwd(), {
+    platform: 'linux',
+    runFile: () => { throw Object.assign(new Error('failed'), { status: 1, stdout }); },
+  });
+  for (const output of ['', '{}', '[]', '{"error":{"code":"EAI_AGAIN"}}']) {
+    assert.throws(() => run(output), /npm outdated/);
+  }
+  const updates = { dep: { current: '1.0.0', wanted: '1.1.0', latest: '2.0.0' } };
+  assert.deepEqual(run(JSON.stringify(updates)), updates);
+  for (const field of ['current', 'wanted', 'latest']) {
+    assert.throws(() => npmUpdateRows({ dep: { ...updates.dep, [field]: 'invalid' } }), /invalid/);
+  }
+  assert.throws(() => npmUpdateRows({ dep: [] }), /empty/);
+});
+
 test('npm update rows deduplicate nested records and retain compatible and major versions', () => {
   const rows = npmUpdateRows({
     '@babel/runtime': [
@@ -477,6 +493,58 @@ test('npm update rows deduplicate nested records and retain compatible and major
     lockfileOnly: false,
     dependents: ['another-package', 'react-i18next'],
   }]);
+});
+
+test('a peer cannot turn a direct major upgrade into a compatible update', () => {
+  const location = 'node_modules/@types/node';
+  const options = { lockfilePackages: {
+    '': { devDependencies: { '@types/node': '^22.20.8' } },
+    [location]: { version: '22.20.8' },
+  } };
+  const direct = { location, current: '22.20.8', wanted: '22.20.8', latest: '26.6.12' };
+  const peer = { ...direct, wanted: '26.6.12', dependent: 'vite' };
+  for (const records of [[direct], [peer, direct], [peer]]) {
+    const rows = npmUpdateRows({ '@types/node': records }, options);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].requiresRangeChange, true);
+    assert.equal(rows[0].latest, '26.6.12');
+  }
+  const compatible = npmUpdateRows({ '@types/node': [
+    peer, { ...direct, wanted: '22.20.9' },
+  ] }, options);
+  assert.equal(compatible.length, 1);
+  assert.equal(compatible[0].wanted, '22.20.9');
+  assert.ok(!compatible[0].requiresRangeChange);
+});
+
+test('a direct dependency range does not govern a separate nested copy', () => {
+  const location = 'node_modules/parent/node_modules/dep';
+  const rows = npmUpdateRows({
+    dep: { location, current: '2.0.0', wanted: '2.0.1', latest: '2.0.1' },
+  }, { lockfilePackages: {
+    '': { dependencies: { dep: '^1.0.0' } },
+    'node_modules/dep': { version: '1.0.0' },
+    [location]: { version: '2.0.0' },
+  } });
+  assert.equal(rows.length, 1);
+  assert.ok(!rows[0].requiresRangeChange);
+});
+
+test('locationless npm results preserve direct ranges only for identifiable copies', () => {
+  const options = { lockfilePackages: {
+    '': { dependencies: { dep: '^1.0.0' } },
+    'node_modules/dep': { version: '1.0.0' },
+    'node_modules/parent/node_modules/dep': { version: '2.0.0' },
+  } };
+  const direct = { current: '1.0.0', wanted: '1.0.0', latest: '2.0.1' };
+  const peer = { ...direct, wanted: '2.0.1' };
+  const nested = { ...peer, current: '2.0.0' };
+  const rows = npmUpdateRows({ dep: [direct, peer, nested] }, options);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].requiresRangeChange, true);
+  assert.ok(!rows[1].requiresRangeChange);
+  options.lockfilePackages['node_modules/parent/node_modules/dep'].version = '1.0.0';
+  assert.throws(() => npmUpdateRows({ dep: peer }, options), /ambiguous/);
 });
 
 test('npm update rows safely ignore absent optional platform packages', () => {

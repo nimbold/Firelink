@@ -251,6 +251,24 @@ fn remove_payload(dir: &Path, files: &Payload) -> io::Result<()> {
     fs::remove_dir(dir)
 }
 
+fn validate_engine_action(
+    action: &str,
+    version: &str,
+    expected: Option<&str>,
+    has_archive: bool,
+) -> Result<(), String> {
+    match action {
+        "status" | "check" => Ok(()),
+        "remove" | "install" | "repair" | "update" | "offline" => {
+            if expected != Some(version) || (action == "offline") != has_archive {
+                return Err("Review the selected NZBGet version again.".into());
+            }
+            Ok(())
+        }
+        _ => Err("Unknown NZBGet operation.".into()),
+    }
+}
+
 pub(crate) async fn manage(
     app: &tauri::AppHandle<Wry>,
     action: &str,
@@ -282,6 +300,12 @@ pub(crate) async fn manage(
             return Err("No newer NZBGet update is available.".into());
         }
     }
+    validate_engine_action(
+        action,
+        &manifest.version,
+        expected.as_deref(),
+        archive.is_some(),
+    )?;
     let files = manifest.payload(&target)?.clone();
     let dir = root(app).join(&manifest.version).join(&target);
     match action {
@@ -290,11 +314,6 @@ pub(crate) async fn manage(
             remove_payload(&dir, &files).map_err(|e| e.to_string())?;
         }
         "install" | "repair" | "update" | "offline" => {
-            if expected.as_ref() != Some(&manifest.version)
-                || (action == "offline") != archive.is_some()
-            {
-                return Err("Review the selected NZBGet version again.".into());
-            }
             install(app, &dir, &target, &manifest, archive, proxy).await?;
             if recovering {
                 let record = root(app).join(format!("{target}.json"));
@@ -349,8 +368,7 @@ async fn install(
     proxy: Option<&str>,
 ) -> Result<(), String> {
     let payload = manifest.payload(target)?.clone();
-    let dir = dir.to_owned();
-    if crate::path_has_symlink_component(&dir) {
+    if crate::path_has_symlink_component(dir) {
         return Err("Invalid NZBGet installation path.".into());
     }
     let parent = dir.parent().ok_or("Missing NZBGet installation parent")?;
@@ -363,7 +381,6 @@ async fn install(
         .tempdir_in(parent)
         .map_err(|e| e.to_string())?;
     let archive = work.path().join("engine.zip");
-    let payload_dir = work.path().join("payload");
     let asset = format!("nzbget-{}-{target}.zip", manifest.version);
     #[cfg(debug_assertions)]
     let offline = offline.or_else(|| {
@@ -402,16 +419,29 @@ async fn install(
         )
         .await?;
     }
-    tokio::task::spawn_blocking(move || {
-        let _work = work;
+    install_payload(work, dir, payload).await
+}
+
+async fn install_payload(
+    work: tempfile::TempDir,
+    dir: &Path,
+    payload: Payload,
+) -> Result<(), String> {
+    // A blocking worker can outlive a cancelled command and its CONFIG_GATE
+    // guard. Give it only the private staging tree. Only the live caller may
+    // replace the installed engine, without yielding during promotion.
+    let staged = tokio::task::spawn_blocking(move || {
+        let payload_dir = work.path().join("payload");
         fs::create_dir(&payload_dir)?;
-        unpack_verified(&archive, &payload_dir, &payload)?;
+        unpack_verified(&work.path().join("engine.zip"), &payload_dir, &payload)?;
         verify_directory(&payload_dir, &payload)?;
-        promote_directory(&payload_dir, &dir, &payload)
+        Ok((work, payload_dir, payload))
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|error| format!("Unable to install the NZBGet engine: {error}"))
+    .map_err(|e| e.to_string())?;
+    staged
+        .and_then(|(_work, path, files)| promote_directory(&path, dir, &files))
+        .map_err(|error| format!("Unable to install the NZBGet engine: {error}"))
 }
 
 async fn fetch_archive(
@@ -467,17 +497,18 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 fn unpack_verified(archive: &Path, dir: &Path, payload: &Payload) -> io::Result<()> {
-    let mut archive = zip::ZipArchive::new(File::open(archive)?)?;
-    if archive.len() != payload.len() {
-        return Err(invalid("unexpected NZBGet archive entries"));
-    }
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index)?;
-        let name = entry.name()?.into_owned();
-        let expected = payload
-            .get(&name)
-            .ok_or_else(|| invalid("unexpected NZBGet archive path"))?;
-        if !entry.is_file() || entry.is_symlink() || entry.size() != expected.bytes {
+    let mut archive = crate::updater::open_update_zip(
+        File::open(archive)?,
+        payload.len()..=payload.len(),
+        payload.values().map(|entry| entry.bytes).sum(),
+    )?;
+    for (name, expected) in payload {
+        let mut entry = archive.get_by_raw_name(name.as_bytes())?;
+        if entry.name()? != name.as_str()
+            || !entry.is_file()
+            || entry.is_symlink()
+            || entry.size() != expected.bytes
+        {
             return Err(invalid("invalid NZBGet archive entry"));
         }
         let mut options = OpenOptions::new();
@@ -490,7 +521,10 @@ fn unpack_verified(archive: &Path, dir: &Path, payload: &Payload) -> io::Result<
         }
         let mut output = options.open(dir.join(name))?;
         // The archive header is untrusted. Bound actual decompression too.
-        io::copy(&mut entry.by_ref().take(expected.bytes + 1), &mut output)?;
+        let written = io::copy(&mut entry.by_ref().take(expected.bytes + 1), &mut output)?;
+        if written != expected.bytes {
+            return Err(invalid("incorrect NZBGet entry size"));
+        }
         output.flush()?;
         output.sync_all()?;
     }
@@ -568,6 +602,94 @@ fn promote_directory(staged: &Path, target: &Path, files: &Payload) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_test_package(archive: &Path) -> Payload {
+        let mut writer = zip::ZipWriter::new(File::create(archive).unwrap());
+        writer
+            .start_file("engine", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"ok").unwrap();
+        drop(writer.finish().unwrap());
+        Payload::from([(
+            "engine".into(),
+            Entry {
+                bytes: 2,
+                sha256: crate::updater::sha256_hex(Sha256::new_with_prefix(b"ok")),
+            },
+        )])
+    }
+
+    #[test]
+    fn engine_mutations_require_the_reviewed_version_and_archive_kind() {
+        for action in ["remove", "install", "repair", "update", "offline"] {
+            let offline = action == "offline";
+            assert!(validate_engine_action(action, "26.4", None, offline).is_err());
+            assert!(validate_engine_action(action, "26.4", Some("26.3"), offline).is_err());
+            assert!(validate_engine_action(action, "26.4", Some("26.4"), !offline).is_err());
+            assert!(validate_engine_action(action, "26.4", Some("26.4"), offline).is_ok());
+        }
+    }
+
+    #[test]
+    fn cancelled_install_cannot_replace_a_newer_engine() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().canonicalize().unwrap();
+        let work = tempfile::tempdir_in(&parent).unwrap();
+        let payload = write_test_package(&work.path().join("engine.zip"));
+        let target = parent.join("installed");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        // Queue extraction behind a barrier. Drop the caller while the job
+        // is pending, then let a newer installation take its place.
+        let (release, wait) = std::sync::mpsc::channel();
+        let barrier = runtime.spawn_blocking(move || wait.recv().unwrap());
+        runtime.block_on(async {
+            let mut install = Box::pin(install_payload(work, &target, payload));
+            assert!(futures_util::poll!(&mut install).is_pending());
+            drop(install);
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("engine"), b"newer").unwrap();
+            release.send(()).unwrap();
+            barrier.await.unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+        });
+        assert_eq!(fs::read(target.join("engine")).unwrap(), b"newer");
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn live_install_promotes_verified_payload_and_cleans_up_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().canonicalize().unwrap();
+        let target = parent.join("installed");
+        let work = tempfile::tempdir_in(&parent).unwrap();
+        let payload = write_test_package(&work.path().join("engine.zip"));
+        install_payload(work, &target, payload).await.unwrap();
+        assert_eq!(fs::read(target.join("engine")).unwrap(), b"ok");
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rejects_disagreeing_zip_names_before_writing_payload() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("package.zip");
+        let payload = write_test_package(&archive);
+        let good = root.path().join("good");
+        fs::create_dir(&good).unwrap();
+        unpack_verified(&archive, &good, &payload).unwrap();
+        assert_eq!(fs::read(good.join("engine")).unwrap(), b"ok");
+
+        let mut bytes = fs::read(&archive).unwrap();
+        let local_name = bytes.windows(6).position(|name| name == b"engine").unwrap();
+        bytes[local_name] = b'X';
+        fs::write(&archive, bytes).unwrap();
+        let bad = root.path().join("bad");
+        fs::create_dir(&bad).unwrap();
+        assert!(unpack_verified(&archive, &bad, &payload).is_err());
+        assert_eq!(fs::read_dir(bad).unwrap().count(), 0);
+    }
 
     #[test]
     fn http_client_respects_direct_and_configured_proxies() {
