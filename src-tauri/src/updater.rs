@@ -134,15 +134,27 @@ pub(crate) struct UpdateAtExit {
     progress: UpdateProgress,
     restart_after_apply: bool,
     #[cfg(target_os = "linux")]
-    replaced_appimage: Option<PathBuf>,
+    replaced_appimage: Option<AppImageTarget>,
     result: tokio::sync::oneshot::Sender<Result<(), String>>,
     _operation: InstallInProgressGuard,
 }
 
-#[derive(Default)]
 pub struct PendingAppUpdateState {
+    #[cfg(target_os = "linux")]
+    appimage: Option<AppImageTarget>,
     downloaded_package: Mutex<Option<VerifiedPackage>>,
     in_progress: Arc<AtomicBool>,
+}
+
+impl Default for PendingAppUpdateState {
+    fn default() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            appimage: running_appimage(),
+            downloaded_package: Mutex::default(),
+            in_progress: Arc::default(),
+        }
+    }
 }
 
 impl UpdateAtExit {
@@ -151,7 +163,7 @@ impl UpdateAtExit {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn take_replaced_appimage(&mut self) -> Option<PathBuf> {
+    pub(crate) fn take_replaced_appimage(&mut self) -> Option<AppImageTarget> {
         self.replaced_appimage.take()
     }
 
@@ -174,7 +186,18 @@ impl UpdateAtExit {
             match payload {
                 UpdateAtExitPayload::TauriUpdate(update, bytes) => {
                     #[cfg(target_os = "linux")]
-                    return replace_appimage(&update, &bytes).map(Some);
+                    {
+                        let state = app.state::<PendingAppUpdateState>();
+                        let target = state.appimage.as_ref().ok_or_else(|| {
+                            "The running AppImage is no longer available.".to_string()
+                        })?;
+                        update.verify(&bytes).map_err(|error| {
+                            format!("AppImage signature verification failed: {error}")
+                        })?;
+                        return replace_appimage_file(target, &bytes)
+                            .map(Some)
+                            .map_err(|error| format!("Could not replace the running AppImage: {error}"));
+                    }
                     #[cfg(not(target_os = "linux"))]
                     update
                         .install(bytes)
@@ -538,15 +561,19 @@ pub(crate) fn detect_install_capability(app_handle: &tauri::AppHandle) -> Update
 
     #[cfg(target_os = "linux")]
     {
-        let appimage_env = running_appimage();
-        let in_appdir = appimage_env.is_some() || is_running_inside_appdir();
+        let state = app_handle.state::<PendingAppUpdateState>();
+        let appimage = state
+            .appimage
+            .as_ref()
+            .filter(|target| target.check().is_ok());
+        let in_appdir = state.appimage.is_some() || is_running_inside_appdir();
         let fallback_package_kind = if in_appdir {
             None
         } else {
             detect_linux_package_kind()
         };
         return detect_linux_capability_for_appimage(
-            appimage_env.as_deref().map(Path::as_os_str),
+            appimage.map(|target| target.path.as_os_str()),
             in_appdir,
             fallback_package_kind,
         );
@@ -868,20 +895,73 @@ async fn download_verified_release_asset(
     Ok((expected, file))
 }
 
-#[cfg(target_os = "linux")]
-fn replace_appimage(update: &Update, bytes: &[u8]) -> Result<PathBuf, String> {
-    let path = running_appimage()
-        .ok_or_else(|| "The running AppImage is no longer available.".to_string())?;
-    update
-        .verify(bytes)
-        .map_err(|error| format!("AppImage signature verification failed: {error}"))?;
-    replace_appimage_file(&path, bytes)
-        .map_err(|error| format!("Could not replace the running AppImage: {error}"))?;
-    Ok(path)
+// An external updater may have already replaced this pathname while Firelink
+// was running. Bind installation to the original file, and restart to the
+// replacement we actually wrote, independently of its filename or header.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct AppImageTarget {
+    path: PathBuf,
+    metadata: fs::Metadata,
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn replace_appimage_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+impl AppImageTarget {
+    fn open(path: PathBuf) -> std::io::Result<Self> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = options.open(&path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut header = [0; 11];
+        file.read_exact(&mut header)?;
+        if !has_appimage_header(&header) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self { path, metadata })
+    }
+
+    fn restart_command(
+        &self,
+        env: Vec<(OsString, OsString)>,
+    ) -> std::io::Result<std::process::Command> {
+        self.check()?;
+        // A torrent, deep link or login launch flag belongs to the original
+        // invocation. Replaying it can import the download twice or hide the UI.
+        let mut command = std::process::Command::new(&self.path);
+        command.env_clear().envs(env);
+        Ok(command)
+    }
+
+    fn check(&self) -> std::io::Result<fs::Metadata> {
+        let current = fs::symlink_metadata(&self.path)?;
+        #[cfg(unix)]
+        let same_file = {
+            use std::os::unix::fs::MetadataExt;
+            self.metadata.dev() == current.dev() && self.metadata.ino() == current.ino()
+        };
+        #[cfg(not(unix))]
+        let same_file = true;
+        if !current.is_file()
+            || !same_file
+            || self.metadata.len() != current.len()
+            || self.metadata.modified()? != current.modified()?
+        {
+            return Err(std::io::Error::other("AppImage changed since launch"));
+        }
+        Ok(current)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn replace_appimage_file(target: &AppImageTarget, bytes: &[u8]) -> std::io::Result<AppImageTarget> {
+    let path = &target.path;
     if !has_appimage_header(bytes) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -891,31 +971,29 @@ fn replace_appimage_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     staged.write_all(bytes)?;
-    let target_meta = fs::symlink_metadata(path)?;
-    if !target_meta.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Target AppImage is not a regular file",
-        ));
-    }
     #[allow(unused_mut)]
-    let mut permissions = target_meta.permissions();
+    let mut permissions = target.check()?.permissions();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Ensure the replacement remains executable by its owner even if mode
-        // bits were cleared while the AppImage was running.
-        permissions.set_mode(permissions.mode() | 0o100);
+        // The runtime must read its own image. Never transfer special bits or
+        // allow other users to modify the replacement before restart.
+        permissions.set_mode((permissions.mode() & 0o755) | 0o500);
     }
     staged.as_file().set_permissions(permissions)?;
     staged.as_file().sync_all()?;
-    // The running image remains available until the fully written replacement is renamed over it.
+    let replacement = AppImageTarget {
+        path: path.clone(),
+        metadata: staged.as_file().metadata()?,
+    };
+    // Recheck after the potentially slow write and fsync.
+    target.check()?;
     staged.persist(path).map_err(|error| error.error)?;
     #[cfg(unix)]
     if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
         log::warn!("Could not fsync AppImage parent directory after update: {error}");
     }
-    Ok(())
+    Ok(replacement)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1019,12 +1097,11 @@ fn sanitize_appimage_restart_env(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn restart_updated_appimage(app: &tauri::AppHandle, appimage_path: PathBuf) {
+pub(crate) fn restart_updated_appimage(app: &tauri::AppHandle, target: AppImageTarget) {
     let cleanup = app.clone();
     if app
         .run_on_main_thread(move || {
             let env = cleanup.env();
-            let args: Vec<OsString> = env.args_os.iter().skip(1).cloned().collect();
             let mut appdir_roots = Vec::new();
             for candidate in [std::env::var_os("APPDIR"), env.appdir]
                 .into_iter()
@@ -1054,36 +1131,26 @@ pub(crate) fn restart_updated_appimage(app: &tauri::AppHandle, appimage_path: Pa
             // before spawning the updated AppImage so it starts as primary.
             cleanup.cleanup_before_exit();
 
-            if let Err(error) = std::process::Command::new(&appimage_path)
-                .args(&args)
-                .env_clear()
-                .envs(sanitized_env)
-                .spawn()
-            {
-                log::error!("failed to restart updated AppImage: {error}");
+            if let Err(error) = target.restart_command(sanitized_env).and_then(|mut cmd| cmd.spawn()) {
+                log::error!("Failed to restart updated AppImage: {error}");
+                std::process::exit(1);
             }
             std::process::exit(0);
         })
         .is_err()
     {
-        app.request_restart();
+        log::error!("Could not schedule AppImage restart on the main thread");
+        app.exit(1);
     }
 }
 
 #[cfg(target_os = "linux")]
-fn running_appimage() -> Option<PathBuf> {
+fn running_appimage() -> Option<AppImageTarget> {
     let path = PathBuf::from(std::env::var_os("APPIMAGE")?);
-    let appdir = fs::canonicalize(std::env::var_os("APPDIR")?).ok()?;
-    if appdir.parent().is_none()
-        || !std::env::current_exe().ok()?.starts_with(appdir)
-        || !path.is_absolute()
-        || !fs::symlink_metadata(&path).ok()?.file_type().is_file()
-    {
+    if !path.is_absolute() || !is_running_inside_appdir() {
         return None;
     }
-    let mut header = [0; 11];
-    File::open(&path).ok()?.read_exact(&mut header).ok()?;
-    has_appimage_header(&header).then_some(path)
+    AppImageTarget::open(path).ok()
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -2154,6 +2221,21 @@ mod tests {
         assert!(verify_saved_package(&path, &expected).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn appimage_replacement_drops_special_and_shared_write_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Firelink.AppImage");
+        fs::write(&path, b"\x7fELF0000AI\x02old").unwrap();
+        let launch = AppImageTarget::open(path.clone()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o3777)).unwrap();
+        let updated = replace_appimage_file(&launch, b"\x7fELF0000AI\x02new").unwrap();
+        assert_eq!(updated.check().unwrap().permissions().mode() & 0o7777, 0o755);
+        fs::write(&path, b"\x7fELF0000AI\x02modified").unwrap();
+        assert!(updated.restart_command(Vec::new()).is_err());
+    }
+
     #[test]
     fn appimage_replacement_preserves_the_previous_image_on_rejection() {
         let directory = tempfile::tempdir().unwrap();
@@ -2161,9 +2243,14 @@ mod tests {
         let original = b"\x7fELF0000AI\x02old";
         let replacement = b"\x7fELF0000AI\x02new";
         fs::write(&path, original).unwrap();
-        assert!(replace_appimage_file(&path, b"bad payload").is_err());
+        let launch = AppImageTarget::open(path.clone()).unwrap();
+        assert!(replace_appimage_file(&launch, b"bad payload").is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
-        replace_appimage_file(&path, replacement).unwrap();
+        let updated = replace_appimage_file(&launch, replacement).unwrap();
+        let command = updated.restart_command(vec![("LANG".into(), "en_US".into())]).unwrap();
+        assert_eq!(command.get_program(), path.as_os_str());
+        assert_eq!(command.get_args().count(), 0);
+        assert_eq!(command.get_envs().count(), 1);
         assert_eq!(fs::read(&path).unwrap(), replacement);
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
 
@@ -2172,7 +2259,10 @@ mod tests {
             use std::os::unix::fs::{symlink, PermissionsExt};
             // Owner-execute bit is restored even if cleared while running.
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-            replace_appimage_file(&path, original).unwrap();
+            assert!(replace_appimage_file(&launch, original).is_err());
+            assert_eq!(fs::read(&path).unwrap(), replacement);
+            let next = replace_appimage_file(&updated, original).unwrap();
+            assert!(updated.restart_command(Vec::new()).is_err());
             assert_eq!(fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777, 0o740);
 
             // Reject a target swapped for a symlink instead of copying 0o777 symlink mode.
@@ -2180,7 +2270,10 @@ mod tests {
             fs::write(&target, b"keep").unwrap();
             let link = directory.path().join("link.AppImage");
             symlink(&target, &link).unwrap();
-            assert!(replace_appimage_file(&link, replacement).is_err());
+            assert!(AppImageTarget::open(link).is_err());
+            fs::remove_file(&path).unwrap();
+            symlink(&target, &path).unwrap();
+            assert!(replace_appimage_file(&next, replacement).is_err());
             assert_eq!(fs::read(&target).unwrap(), b"keep");
         }
     }

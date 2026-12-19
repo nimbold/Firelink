@@ -1,6 +1,6 @@
 import { initMediaDomains, isActiveDownloadStatus, isTransferActiveStatus } from './utils/downloads';
 import { schedulerCompletionState } from './utils/schedulerCompletion';
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState, type CSSProperties } from "react";
 import { useShallow } from 'zustand/react/shallow';
 import { Sidebar, SidebarFilter } from "./components/Sidebar";
 import { DownloadTable, type DownloadTableStatusSummary } from "./components/DownloadTable";
@@ -50,7 +50,7 @@ import { formatDownloadBytes } from './utils/downloadProgress';
 import { synchronizeDocumentAppearance } from './utils/documentAppearance';
 import { createMainWindowSizePersistence } from './utils/mainWindowState';
 import { createSidebarResizeSession, readSidebarWidth, saveSidebarWidth } from './utils/sidebarResize';
-import { retainExitListener } from './utils/exitListener';
+import { frontendLifecycle, listenerScope, retainExitListener } from './utils/exitListener';
 import { MediaExitRecoveryQueue } from './utils/mediaExitRecovery';
 import {
   resolveFallbackFilter,
@@ -206,8 +206,9 @@ function App() {
   const handleOpenDonate = useCallback(() => setIsDonateModalOpen(true), []);
   const handleCloseDonate = useCallback(() => setIsDonateModalOpen(false), []);
   const [downloadTableSummary, setDownloadTableSummary] = useState<DownloadTableStatusSummary | null>(null);
-  const [coreReady, setCoreReady] = useState(false);
-  const [exitPreparing, setExitPreparing] = useState(false);
+  const [lifecycle, dispatchLifecycle] = useReducer(frontendLifecycle, { startup: 'pending', exitId: null });
+  const coreReady = lifecycle.startup === 'ready';
+  const exitPreparing = lifecycle.exitId !== null;
   const [schedulerStartPending, setSchedulerStartPending] = useState(false);
   const [keychainConsentVersion, setKeychainConsentVersion] = useState('');
 
@@ -688,11 +689,8 @@ function App() {
         useSettingsStore.getState().setMainWindowSize(size);
       }
     });
-    let cleanupListeners: (() => void) | null = null;
-    let unlistenExit: (() => void) | null = null;
-    let unlistenExitCancelled: (() => void) | null = null;
-    let unlistenExitMediaRecovery: (() => void) | null = null;
-    let unlistenExitFinalFlush: (() => void) | null = null;
+    const startupListeners = listenerScope();
+    const exitListeners = listenerScope();
     let unlistenExitDownload: (() => void) | null = null;
     let bodyWasInertBeforeExit = false;
     let activeExitRequestId: string | null = null;
@@ -705,7 +703,7 @@ function App() {
       exiting = false;
       frontendExitPreparing = false;
       reopenDownloadWorkAdmission();
-      setExitPreparing(false);
+      dispatchLifecycle({ type: 'cancel', requestId });
       document.body.inert = bodyWasInertBeforeExit;
       if (exitPersistenceDisposed) {
         disposePersistence = initializeDownloadPersistence('main');
@@ -720,16 +718,14 @@ function App() {
       }
     };
     const exitListener = listen('app-exit-requested', async (event) => {
-      if (!active || exitRequested || exiting) return;
+      // Never lock the UI unless cancellation and finalization can reach it.
+      if (!exitListeners.ready || exitRequested || exiting) return;
       const isCurrentExit = () => active && activeExitRequestId === event.payload.requestId;
       activeExitRequestId = event.payload.requestId;
       exitRequested = true;
       frontendExitPreparing = true;
       closeDownloadWorkAdmission();
-      const windowHidden = document.visibilityState === 'hidden';
-      if (!windowHidden) {
-        setExitPreparing(true);
-      }
+      dispatchLifecycle({ type: 'exit', requestId: event.payload.requestId });
       bodyWasInertBeforeExit = document.body.inert;
       document.body.inert = true;
       clearPendingPostActionTimer();
@@ -797,14 +793,15 @@ function App() {
       }
     };
     const exitCancelledListener = listen('app-exit-cancelled', event => {
-      if (activeExitRequestId !== event.payload.requestId) return;
+      if (!active || activeExitRequestId !== event.payload.requestId) return;
       restoreExitAttempt(event.payload.requestId, true);
       resumeInterruptedMedia(event.payload.interruptedMediaIds);
     });
     const exitMediaRecoveryListener = listen('app-exit-media-recovery-complete', event => {
-      resumeInterruptedMedia(event.payload.interruptedMediaIds);
+      if (active) resumeInterruptedMedia(event.payload.interruptedMediaIds);
     });
     const exitFinalFlushListener = listen('app-exit-final-flush-requested', async event => {
+      if (!active) return;
       if (activeExitRequestId !== event.payload.requestId || !exiting) {
         await invoke('ack_frontend_exit_finalization', {
           requestId: event.payload.requestId,
@@ -850,71 +847,16 @@ function App() {
         console.error('Failed to acknowledge the final exit flush:', error);
       }
     });
-    void exitListener.then(unlisten => {
-      if (active) unlistenExit = unlisten;
-      else unlisten();
-    }).catch(error => {
-      console.error('Failed to listen for frontend exit flush:', error);
-    });
-    void exitCancelledListener.then(unlisten => {
-      if (active) unlistenExitCancelled = unlisten;
-      else unlisten();
-    }).catch(error => {
-      console.error('Failed to listen for frontend exit cancellation:', error);
-    });
-    void exitMediaRecoveryListener.then(unlisten => {
-      if (active) unlistenExitMediaRecovery = unlisten;
-      else unlisten();
-    }).catch(error => {
-      console.error('Failed to listen for media recovery after exit cancellation:', error);
-    });
-    void exitFinalFlushListener.then(unlisten => {
-      if (active) unlistenExitFinalFlush = unlisten;
-      else unlisten();
-    }).catch(error => {
-      console.error('Failed to listen for final frontend exit flush:', error);
-    });
-    void Promise.all([exitListener, exitCancelledListener, exitFinalFlushListener])
+    void exitListeners.register([
+      exitListener, exitCancelledListener, exitMediaRecoveryListener, exitFinalFlushListener
+    ])
       .then(() => {
-        if (active) {
-          void invoke('mark_frontend_exit_ready', {}).catch(() => undefined);
-        }
+        if (active) return invoke('mark_frontend_exit_ready', {});
       })
-      .catch(() => undefined);
+      .catch(error => {
+        if (active) console.error('Failed to initialize frontend exit listeners:', error);
+      });
     const initialize = async () => {
-      let unlistenDownload: (() => void) | null = null;
-      let unlistenTerminalState: (() => void) | null = null;
-      let unlistenExtension: (() => void) | null = null;
-      let unlistenMediaDiscovery: (() => void) | null = null;
-      let unlistenDeepLink: (() => void) | null = null;
-      let unlistenTrayActionResult: (() => void) | null = null;
-      const disposeListeners = () => {
-        void queueFrontendReadyUpdate(false).catch(() => {});
-        mainWindowSizePersistence.dispose();
-        unlistenExit?.();
-        unlistenExit = null;
-        unlistenExitCancelled?.();
-        unlistenExitCancelled = null;
-        unlistenExitMediaRecovery?.();
-        unlistenExitMediaRecovery = null;
-        unlistenExitFinalFlush?.();
-        unlistenExitFinalFlush = null;
-        unlistenExitDownload?.();
-        unlistenExitDownload = null;
-        unlistenTerminalState?.();
-        unlistenTerminalState = null;
-        unlistenExtension?.();
-        unlistenExtension = null;
-        unlistenMediaDiscovery?.();
-        unlistenMediaDiscovery = null;
-        unlistenDeepLink?.();
-        unlistenDeepLink = null;
-        unlistenTrayActionResult?.();
-        unlistenTrayActionResult = null;
-        unlistenDownload?.();
-        unlistenDownload = null;
-      };
-
       // Establish the consent barrier before registering listeners or loading
       // persisted downloads. Those later startup steps can cause user-facing
       // work to begin; the explanation must already be committed before any
@@ -1015,7 +957,7 @@ function App() {
       }
 
       try {
-        await Promise.all([
+        await startupListeners.register([
           listen('tray-action-result', event => {
             const { action, failedCount, operationFailed, persistenceFailed } = event.payload;
             if (
@@ -1043,8 +985,8 @@ function App() {
               variant: 'warning',
               isActionable: true
             });
-          }).then(fn => { unlistenTrayActionResult = fn; }),
-          initDownloadListener().then(fn => { unlistenDownload = fn; }),
+          }),
+          initDownloadListener(),
           listen('download-state', (event) => {
             if (event.payload.status !== 'completed' && event.payload.status !== 'failed') return;
             const settings = useSettingsStore.getState();
@@ -1076,7 +1018,7 @@ function App() {
                 console.error('Failure notification failed:', error);
               }
             }
-          }).then(fn => { unlistenTerminalState = fn; }),
+          }),
           listen('extension-add-download', (event) => {
             if (
               !startupInputReady.current
@@ -1089,7 +1031,7 @@ function App() {
             enqueueAddInput(() => processExtensionDownload(event.payload)).catch(error => {
               console.error('Failed to handle browser extension download:', error);
             });
-          }).then(fn => { unlistenExtension = fn; }),
+          }),
           listen('extension-media-discovery', (event) => {
             if (
               !startupInputReady.current
@@ -1102,7 +1044,7 @@ function App() {
             enqueueMediaDiscoveryInput(() => processExtensionMediaDiscovery(event.payload)).catch(error => {
               console.error('Failed to handle browser media discovery:', error);
             });
-          }).then(fn => { unlistenMediaDiscovery = fn; }),
+          }),
           listen('deep-link-add-download', (event) => {
             if (
               !startupInputReady.current
@@ -1113,18 +1055,11 @@ function App() {
               return;
             }
             enqueueAddInput(() => useDownloadStore.getState().openAddModalWithUrls(event.payload));
-          }).then(fn => { unlistenDeepLink = fn; }),
+          }),
         ]);
 
-        cleanupListeners = disposeListeners;
-        if (!active) {
-          disposeListeners();
-          cleanupListeners = null;
-          return;
-        }
+        if (!active) return;
       } catch (error) {
-        disposeListeners();
-        cleanupListeners = null;
         if (!active) return;
         console.error('Failed to initialize Firelink listeners:', error);
         addToast({
@@ -1139,6 +1074,7 @@ function App() {
         await downloadStateInitPromise;
         if (!active) return;
         const trayStartup = await drainPendingTrayActionsAfterHydration();
+        if (!active) return;
         if (
           trayStartup.startupPauseAllSeen
           || trayStartup.startupActionStateUnknown
@@ -1156,10 +1092,11 @@ function App() {
             isActionable: true
           });
         }
-        disposePersistence = initializeDownloadPersistence(getCurrentWindow().label);
+        if (!exitPersistenceDisposed) {
+          disposePersistence ??= initializeDownloadPersistence(getCurrentWindow().label);
+        }
       } catch (error) {
-        disposeListeners();
-        cleanupListeners = null;
+        startupListeners.dispose();
         if (!active) return;
         console.error('Failed to initialize Firelink state:', error);
         addToast({
@@ -1170,24 +1107,16 @@ function App() {
         return;
       }
 
-      if (!active || exitRequested || exiting) return;
-      setCoreReady(true);
+      dispatchLifecycle({ type: 'initialized' });
     };
     void initialize();
     return () => {
       active = false;
       startupInputReady.current = false;
       pendingStartupInputs.current = [];
-      cleanupListeners?.();
-      cleanupListeners = null;
-      unlistenExit?.();
-      unlistenExit = null;
-      unlistenExitCancelled?.();
-      unlistenExitCancelled = null;
-      unlistenExitMediaRecovery?.();
-      unlistenExitMediaRecovery = null;
-      unlistenExitFinalFlush?.();
-      unlistenExitFinalFlush = null;
+      void queueFrontendReadyUpdate(false).catch(() => {});
+      startupListeners.dispose();
+      exitListeners.dispose();
       unlistenExitDownload?.();
       unlistenExitDownload = null;
       unlistenSettingsHydration?.();
@@ -1198,17 +1127,17 @@ function App() {
   }, [addToast, enqueueAddInput, enqueueMediaDiscoveryInput, processExtensionDownload, processExtensionMediaDiscovery, queueFrontendReadyUpdate]);
 
   useEffect(() => {
-    if (!coreReady || exitPreparing) return;
+    if (!coreReady || exitPreparing || frontendExitPreparing) return;
     // The backend must not emit extension/deep-link handoffs while the
     // explanatory Keychain dialog is active. Deep links are buffered by the
     // coordinator, and extension callers receive a retryable 503 instead.
     void queueFrontendReadyUpdate(!showKeychainModal).catch(error => {
       console.error('Failed to update browser extension readiness:', error);
     });
-  }, [coreReady, exitPreparing, queueFrontendReadyUpdate, showKeychainModal]);
+  }, [lifecycle, queueFrontendReadyUpdate, showKeychainModal]);
 
   useEffect(() => {
-    if (!coreReady || showKeychainModal || exitPreparing) {
+    if (!coreReady || showKeychainModal || exitPreparing || frontendExitPreparing) {
       startupInputReady.current = false;
       return;
     }
@@ -1233,7 +1162,7 @@ function App() {
         enqueueAddInput(() => useDownloadStore.getState().openAddModalWithUrls(input.payload));
       }
     }
-  }, [coreReady, enqueueAddInput, enqueueMediaDiscoveryInput, exitPreparing, processExtensionDownload, processExtensionMediaDiscovery, showKeychainModal, startAtLoginSyncState]);
+  }, [lifecycle, enqueueAddInput, enqueueMediaDiscoveryInput, processExtensionDownload, processExtensionMediaDiscovery, showKeychainModal, startAtLoginSyncState]);
 
   useEffect(() => {
     if (!coreReady || showKeychainModal || startupResumeStarted.current || exitPreparing || frontendExitPreparing) return;
@@ -1246,7 +1175,7 @@ function App() {
         isActionable: true
       });
     });
-  }, [addToast, coreReady, exitPreparing, showKeychainModal]);
+  }, [addToast, lifecycle, showKeychainModal]);
 
   useLayoutEffect(() => {
     if (fontFamily === 'outfit') {

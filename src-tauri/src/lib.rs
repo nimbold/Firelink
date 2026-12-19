@@ -19134,21 +19134,23 @@ fn get_extension_server_port(
 }
 
 #[tauri::command]
-fn set_extension_frontend_ready(
+async fn set_extension_frontend_ready(
     caller: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
     ready: bool,
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
-    state
-        .extension_frontend_ready
-        .store(ready, Ordering::Release);
-    let coordinator = state.download_coordinator.clone();
-    tauri::async_runtime::spawn(async move {
-        let _ = coordinator
-            .send(download::DownloadCmd::FrontendReady(ready))
-            .await;
-    });
+    // The frontend serializes these calls. A detached send could arrive
+    // after a subsequent cancellation and strand deep links indefinitely.
+    if !ready {
+        state.extension_frontend_ready.store(false, Ordering::Release);
+    }
+    state.download_coordinator
+        .send(download::DownloadCmd::FrontendReady(ready))
+        .await?;
+    if ready {
+        state.extension_frontend_ready.store(true, Ordering::Release);
+    }
     Ok(())
 }
 
@@ -26530,8 +26532,8 @@ fn request_app_shutdown_with_recovery(
             update.complete(Ok(()));
             if should_restart {
                 #[cfg(target_os = "linux")]
-                if let Some(appimage_path) = replaced_appimage {
-                    updater::restart_updated_appimage(&app, appimage_path);
+                if let Some(target) = replaced_appimage {
+                    updater::restart_updated_appimage(&app, target);
                     return;
                 }
                 app.request_restart();

@@ -125,25 +125,25 @@ test('verifyZsyncFile validates UTF-8 header before binary checksums against the
   try {
     const appImageName = 'Firelink-1.6.2-x86_64.AppImage';
     const appImagePath = path.join(root, appImageName);
-    const payload = Buffer.from('\x7fELF0000AI\x02mock-appimage-payload');
+    const payload = Buffer.alloc(2049); // Partial last block still needs a complete record.
     fs.writeFileSync(appImagePath, payload);
     const sha1 = crypto.createHash('sha1').update(payload).digest('hex');
 
-    const makeZsync = ({ filename = appImageName, url = appImageName, length = payload.length, hash = sha1 } = {}) => {
+    const makeZsync = ({ filename = appImageName, url = appImageName, length = payload.length, hash = sha1, blocksize = 2048, lengths = '2,3,5', eol = '\n' } = {}) => {
       const header = [
         'zsync: 0.6.2',
         `Filename: ${filename}`,
         'MTime: Fri, 18 Dec 2026 07:00:00 +0000',
-        'Blocksize: 2048',
+        `Blocksize: ${blocksize}`,
         `Length: ${length}`,
-        'Hash-Lengths: 2,3,5',
+        `Hash-Lengths: ${lengths}`,
         `URL: ${url}`,
         `SHA-1: ${hash}`,
         '',
         '',
-      ].join('\n');
+      ].join(eol);
       // Append non-UTF-8 bytes after the blank line like real zsyncmake output.
-      return Buffer.concat([Buffer.from(header, 'utf8'), Buffer.from([0xff, 0xfe, 0x00, 0x80])]);
+      return Buffer.concat([Buffer.from(header, 'utf8'), Buffer.alloc(16, 0xff)]);
     };
 
     const zsyncPath = `${appImagePath}.zsync`;
@@ -151,6 +151,24 @@ test('verifyZsyncFile validates UTF-8 header before binary checksums against the
     const headers = verifyZsyncFile(zsyncPath, appImagePath);
     assert.equal(headers.get('Filename'), appImageName);
     assert.equal(headers.get('URL'), appImageName);
+
+    for (const eol of ['\n', '\r\n']) {
+      const complete = makeZsync({ eol });
+      fs.writeFileSync(zsyncPath, complete);
+      verifyZsyncFile(zsyncPath, appImagePath);
+      for (const broken of [complete.subarray(0, -16), complete.subarray(0, -1), Buffer.concat([complete, Buffer.alloc(1)])]) {
+        fs.writeFileSync(zsyncPath, broken);
+        assert.throws(() => verifyZsyncFile(zsyncPath, appImagePath), /block checksum/);
+      }
+    }
+    for (const blocksize of [0, 2047, '2048junk', 2 ** 32]) {
+      fs.writeFileSync(zsyncPath, makeZsync({ blocksize }));
+      assert.throws(() => verifyZsyncFile(zsyncPath, appImagePath), /Blocksize/);
+    }
+    for (const lengths of ['3,3,5', '2,5,3', '2,3,2', '1,4,17', '2,3,5,1']) {
+      fs.writeFileSync(zsyncPath, makeZsync({ lengths }));
+      assert.throws(() => verifyZsyncFile(zsyncPath, appImagePath), /Hash-Lengths/);
+    }
 
     fs.writeFileSync(zsyncPath, makeZsync({ url: 'Firelink_1.6.2_amd64.AppImage' }));
     assert.throws(() => verifyZsyncFile(zsyncPath, appImagePath), /zsync URL mismatch/);

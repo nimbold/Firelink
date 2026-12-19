@@ -233,6 +233,10 @@ export function verifyAppDirDesktopMetadata(appDir, version, options = {}) {
  * before the first blank line). The binary block checksums follow that marker.
  */
 export function parseZsyncHeader(buffer) {
+  return parseZsyncControl(buffer).headers;
+}
+
+function parseZsyncControl(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
     throw new Error('zsync file is empty.');
   }
@@ -260,7 +264,8 @@ export function parseZsyncHeader(buffer) {
     }
     headers.set(key, value);
   }
-  return headers;
+  const dataStart = headerEnd + (headerEnd === crlfEnd ? 4 : 2);
+  return { headers, checksumBytes: buffer.length - dataStart };
 }
 
 export function sha1File(filePath) {
@@ -287,10 +292,9 @@ export function verifyZsyncFile(zsyncPath, appImagePath, { expectedFilename } = 
     throw new Error(`Expected AppImage file does not exist: ${appImagePath}`);
   }
 
-  const headers = parseZsyncHeader(fs.readFileSync(zsyncPath));
+  const { headers, checksumBytes } = parseZsyncControl(fs.readFileSync(zsyncPath));
   const filename = expectedFilename ?? path.basename(appImagePath);
   const actualSize = fs.statSync(appImagePath).size;
-  const actualSha1 = sha1File(appImagePath);
 
   if (!headers.get('zsync')) {
     throw new Error(`zsync file ${zsyncPath} is missing the zsync version header.`);
@@ -305,11 +309,25 @@ export function verifyZsyncFile(zsyncPath, appImagePath, { expectedFilename } = 
       `zsync URL mismatch: expected ${JSON.stringify(filename)}, got ${JSON.stringify(headers.get('URL'))}.`,
     );
   }
-  if (headers.get('Length') !== String(actualSize)) {
+  if (!actualSize || headers.get('Length') !== String(actualSize)) {
     throw new Error(
       `zsync Length mismatch: expected ${actualSize}, got ${JSON.stringify(headers.get('Length'))}.`,
     );
   }
+  // zsyncmake emits one rolling + strong checksum pair per block, including
+  // the final partial block. The first Hash-Lengths field is a match count.
+  const blockSize = Number(headers.get('Blocksize'));
+  if (String(blockSize) !== headers.get('Blocksize') || !Number.isInteger(blockSize)
+      || blockSize <= 0 || blockSize > 0x7fffffff || (blockSize & (blockSize - 1)) !== 0) {
+    throw new Error('Invalid zsync Blocksize.');
+  }
+  const lengths = /^[12],([1-4]),([3-9]|1[0-6])$/.exec(headers.get('Hash-Lengths'));
+  if (!lengths) throw new Error('Invalid zsync Hash-Lengths.');
+  const expectedBytes = Math.ceil(actualSize / blockSize) * (Number(lengths[1]) + Number(lengths[2]));
+  if (checksumBytes !== expectedBytes) {
+    throw new Error(`zsync block checksum size mismatch: expected ${expectedBytes}, got ${checksumBytes}.`);
+  }
+  const actualSha1 = sha1File(appImagePath);
   if (headers.get('SHA-1') !== actualSha1) {
     throw new Error(
       `zsync SHA-1 mismatch: expected ${actualSha1}, got ${JSON.stringify(headers.get('SHA-1'))}.`,
