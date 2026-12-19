@@ -5,6 +5,197 @@ import path from 'node:path';
 export const APPIMAGE_REPOSITORY = 'nimbold/Firelink';
 export const APPIMAGE_HOMEPAGE = `https://github.com/${APPIMAGE_REPOSITORY}`;
 export const APPIMAGE_NAME = 'Firelink';
+export const APPRUN_ENV_SANITIZER_MARKER = '# firelink:sanitize-stale-appimage-env';
+
+const APPRUN_THIS_DIR_LINE = /^this_dir="\$\(readlink -f "\$\(dirname "\$0"\)"\)"$/m;
+const APPRUN_GTK_HOOK_LINE = /^[\t ]*source[\t ]+"\$this_dir"\/apprun-hooks\/"linuxdeploy-plugin-gtk\.sh"(?=[\t ]|$)/m;
+const APPRUN_WRAPPED_EXEC_LINE = /^[\t ]*exec[\t ]+"?\$this_dir"?\/AppRun\.wrapped(?=[\t ]|$)/m;
+
+const APPRUN_ENV_SANITIZER_BLOCK = `${APPRUN_ENV_SANITIZER_MARKER}
+# Older AppImage releases (v1.6.0/v1.6.1) call Tauri's request_restart()
+# without clearing the previous mount's APPDIR-scoped environment. Strip stale
+# mount paths using bash builtins before sourcing the GTK hook or launching
+# AppRun.wrapped so dbus-send/gsettings/GTK never read an unmounting AppImage.
+# Keep APPIMAGE intact so this instance still detects itself for future updates.
+_firelink_old_appdir="\${APPDIR-}"
+while [ -n "$_firelink_old_appdir" ] && [ "$_firelink_old_appdir" != "/" ] && [ "\${_firelink_old_appdir%/}" != "$_firelink_old_appdir" ]; do
+  _firelink_old_appdir="\${_firelink_old_appdir%/}"
+done
+_firelink_tmp="\${TMPDIR:-/tmp}"
+while [ -n "$_firelink_tmp" ] && [ "$_firelink_tmp" != "/" ] && [ "\${_firelink_tmp%/}" != "$_firelink_tmp" ]; do
+  _firelink_tmp="\${_firelink_tmp%/}"
+done
+_firelink_this_dir="\${this_dir-}"
+while [ -n "$_firelink_this_dir" ] && [ "$_firelink_this_dir" != "/" ] && [ "\${_firelink_this_dir%/}" != "$_firelink_this_dir" ]; do
+  _firelink_this_dir="\${_firelink_this_dir%/}"
+done
+_firelink_is_stale_appdir_path() {
+  local _candidate="$1"
+  [ -n "$_candidate" ] || return 1
+  if [ -n "$_firelink_this_dir" ] && [ "$_firelink_this_dir" != "/" ] && { [ "$_candidate" = "$_firelink_this_dir" ] || [[ "$_candidate" == "$_firelink_this_dir"/* ]]; }; then
+    return 1
+  fi
+  case "$_candidate" in
+    /tmp/.mount_*|/tmp/appimage_extracted_*|/var/tmp/.mount_*|/var/tmp/appimage_extracted_*) return 0 ;;
+  esac
+  if [ -n "$_firelink_tmp" ] && [ "$_firelink_tmp" != "/" ]; then
+    case "$_firelink_tmp" in
+      /*)
+        case "$_candidate" in
+          "$_firelink_tmp"/.mount_*|"$_firelink_tmp"/appimage_extracted_*) return 0 ;;
+        esac
+        ;;
+    esac
+  fi
+  if [ -n "$_firelink_old_appdir" ] && [ "$_firelink_old_appdir" != "/" ]; then
+    case "$_firelink_old_appdir" in
+      /*)
+        case "$_candidate" in
+          "$_firelink_old_appdir"|"$_firelink_old_appdir"/*) return 0 ;;
+        esac
+        ;;
+    esac
+  fi
+  return 1
+}
+_firelink_strip_appdir_list() {
+  local _var="$1"
+  local _val="\${!_var-}"
+  [ -n "$_val" ] || return 0
+  local _has_ifs="\${IFS+1}"
+  local _old_ifs="\${IFS-}"
+  local _had_noglob=0
+  case "$-" in *f*) _had_noglob=1 ;; esac
+  set -f
+  IFS=':'
+  local _kept="" _entry
+  for _entry in $_val; do
+    [ -n "$_entry" ] || continue
+    if _firelink_is_stale_appdir_path "$_entry"; then
+      continue
+    fi
+    _kept="\${_kept:+$_kept:}$_entry"
+  done
+  if [ -n "$_has_ifs" ]; then IFS="$_old_ifs"; else unset IFS; fi
+  [ "$_had_noglob" = 1 ] || set +f
+  if [ -n "$_kept" ]; then
+    export "$_var=$_kept"
+  else
+    unset "$_var"
+  fi
+}
+for _firelink_var in \\
+  GDK_PIXBUF_MODULE_FILE GDK_PIXBUF_MODULEDIR GTK_DATA_PREFIX \\
+  GTK_EXE_PREFIX GTK_IM_MODULE_FILE GIO_MODULE_DIR GST_PLUGIN_SCANNER \\
+  WEBKIT_EXEC_PATH WEBKIT_INJECTED_BUNDLE_PATH PYTHONHOME; do
+  if _firelink_is_stale_appdir_path "\${!_firelink_var-}"; then
+    unset "$_firelink_var"
+  fi
+done
+for _firelink_var in \\
+  LD_LIBRARY_PATH PATH XDG_DATA_DIRS XDG_CONFIG_DIRS GSETTINGS_SCHEMA_DIR \\
+  GI_TYPELIB_PATH GIO_EXTRA_MODULES GTK_PATH GST_PLUGIN_PATH \\
+  GST_PLUGIN_SYSTEM_PATH PERLLIB PYTHONPATH GCONV_PATH QT_PLUGIN_PATH; do
+  _firelink_strip_appdir_list "$_firelink_var"
+done
+unset -f _firelink_is_stale_appdir_path _firelink_strip_appdir_list
+unset _firelink_old_appdir _firelink_tmp _firelink_this_dir _firelink_var
+export APPDIR="$this_dir"`;
+
+function validateAppRunSanitizerPlacement(normalized) {
+  const thisDirMatch = APPRUN_THIS_DIR_LINE.exec(normalized);
+  if (!thisDirMatch) {
+    throw new Error('AppRun is missing the expected this_dir assignment.');
+  }
+  const hookMatch = APPRUN_GTK_HOOK_LINE.exec(normalized);
+  const execMatch = APPRUN_WRAPPED_EXEC_LINE.exec(normalized);
+  if (!hookMatch || !execMatch) {
+    throw new Error('AppRun does not match the supported linuxdeploy GTK launcher structure.');
+  }
+  if (hookMatch.index <= thisDirMatch.index) {
+    throw new Error('AppRun sources linuxdeploy-plugin-gtk.sh before setting this_dir.');
+  }
+  if (execMatch.index <= hookMatch.index) {
+    throw new Error('AppRun invokes AppRun.wrapped before sourcing linuxdeploy-plugin-gtk.sh.');
+  }
+  const blockIndex = normalized.indexOf(APPRUN_ENV_SANITIZER_BLOCK);
+  const markerIndex = normalized.indexOf(APPRUN_ENV_SANITIZER_MARKER);
+  const secondMarkerIndex = markerIndex >= 0
+    ? normalized.indexOf(APPRUN_ENV_SANITIZER_MARKER, markerIndex + APPRUN_ENV_SANITIZER_MARKER.length)
+    : -1;
+  return {
+    thisDirMatch,
+    hookMatch,
+    markerIndex,
+    secondMarkerIndex,
+    blockIndex,
+  };
+}
+
+/**
+ * Injects the stale-APPDIR environment sanitizer into a linuxdeploy `AppRun`
+ * script before it sources `linuxdeploy-plugin-gtk.sh` or executes
+ * `AppRun.wrapped`. Idempotent when already patched with the current block.
+ */
+export function sanitizeAppRunScript(content) {
+  const normalized = String(content).replace(/\r\n/g, '\n');
+  const {
+    thisDirMatch,
+    hookMatch,
+    markerIndex,
+    secondMarkerIndex,
+    blockIndex,
+  } = validateAppRunSanitizerPlacement(normalized);
+  if (markerIndex >= 0) {
+    if (
+      blockIndex < 0
+      || secondMarkerIndex >= 0
+      || blockIndex <= thisDirMatch.index
+      || blockIndex >= hookMatch.index
+    ) {
+      throw new Error('AppRun contains an unexpected or misplaced stale AppImage environment sanitizer.');
+    }
+    return normalized;
+  }
+  const insertAt = thisDirMatch.index + thisDirMatch[0].length;
+  return `${normalized.slice(0, insertAt)}\n\n${APPRUN_ENV_SANITIZER_BLOCK}${normalized.slice(insertAt)}`;
+}
+
+function readRegularAppRun(appDir) {
+  const appRunPath = path.join(appDir, 'AppRun');
+  const info = fs.lstatSync(appRunPath);
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new Error(`AppRun must be a regular file: ${appRunPath}`);
+  }
+  return { appRunPath, content: fs.readFileSync(appRunPath, 'utf8') };
+}
+
+export function injectAppDirAppRunSanitizer(appDir) {
+  const { appRunPath, content } = readRegularAppRun(appDir);
+  const updated = sanitizeAppRunScript(content);
+  fs.writeFileSync(appRunPath, updated, 'utf8');
+  return appRunPath;
+}
+
+export function verifyAppDirAppRunSanitizer(appDir) {
+  const { appRunPath, content } = readRegularAppRun(appDir);
+  const normalized = content.replace(/\r\n/g, '\n');
+  const {
+    thisDirMatch,
+    hookMatch,
+    secondMarkerIndex,
+    blockIndex,
+  } = validateAppRunSanitizerPlacement(normalized);
+  if (
+    blockIndex < 0
+    || secondMarkerIndex >= 0
+    || blockIndex <= thisDirMatch.index
+    || blockIndex >= hookMatch.index
+  ) {
+    throw new Error(`AppRun is missing a valid stale AppImage environment sanitizer: ${appRunPath}`);
+  }
+  return appRunPath;
+}
 
 const TARGET_ARCH = {
   'x86_64-unknown-linux-gnu': 'x86_64',

@@ -15,8 +15,10 @@ import {
   appImageArchForTarget,
   appImageUpdateInformation,
   canonicalAppImageFilename,
+  injectAppDirAppRunSanitizer,
   injectAppDirDesktopMetadata,
   validateAppImageVersion,
+  verifyAppDirAppRunSanitizer,
   verifyAppDirDesktopMetadata,
   verifyZsyncFile,
 } from './appimage-metadata.js';
@@ -183,6 +185,10 @@ function main() {
   // release version and repository even when Firelink updates itself in place.
   injectAppDirDesktopMetadata(appDir, version, { arch, homepage, updateUrl: homepage });
 
+  // Strip stale APPDIR-scoped environment variables when v1.6.0/v1.6.1 AppImage
+  // restarts directly into this updated bundle via Tauri's request_restart().
+  injectAppDirAppRunSanitizer(appDir);
+
   // AppImage tooling maps ownership to root in the final SquashFS. Normalize
   // every path needed by AppRun so its root-owned read-only mount remains usable
   // by ordinary users. Reject unknown launcher layouts instead of skipping checks.
@@ -251,6 +257,7 @@ function main() {
     mustBeDirectory(extractedPayload, 'Extracted AppImage engine payload');
     validatePayloadManifest(extractedPayload, target, 'Extracted AppImage engine');
     verifyAppDirDesktopMetadata(squashfsRoot, version, { arch, homepage, updateUrl: homepage });
+    verifyAppDirAppRunSanitizer(squashfsRoot);
   } finally {
     fs.rmSync(extractRoot, { recursive: true, force: true });
   }
