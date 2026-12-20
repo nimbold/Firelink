@@ -15,7 +15,8 @@ pub enum DownloadEvent {
 
 #[derive(Clone)]
 pub struct DownloadCoordinator {
-    tx: mpsc::Sender<DownloadCmd>,
+    tx: mpsc::Sender<Vec<String>>,
+    frontend_ready: watch::Sender<bool>,
     media_tx: mpsc::Sender<MediaCmd>,
     media_registration: std::sync::Arc<tokio::sync::Mutex<MediaRegistrationState>>,
 }
@@ -44,9 +45,11 @@ impl DownloadCoordinator {
     fn spawn_with_events(events: CoordinatorEventSink) -> Self {
         let (tx, rx) = mpsc::channel(128);
         let (media_tx, media_rx) = mpsc::channel(32);
-        tauri::async_runtime::spawn(run_coordinator(events, rx, media_rx));
+        let (frontend_ready, readiness) = watch::channel(false);
+        tauri::async_runtime::spawn(run_coordinator(events, rx, media_rx, readiness));
         Self {
             tx,
+            frontend_ready,
             media_tx,
             media_registration: std::sync::Arc::new(tokio::sync::Mutex::new(
                 MediaRegistrationState::default(),
@@ -55,9 +58,25 @@ impl DownloadCoordinator {
     }
 
     pub async fn send(&self, command: DownloadCmd) -> Result<(), String> {
-        self.tx
-            .send(command)
-            .await
+        match command {
+            DownloadCmd::CaptureUrls(urls) => self
+                .tx
+                .send(urls)
+                .await
+                .map_err(|_| "download coordinator is unavailable".to_string()),
+            DownloadCmd::FrontendReady(ready) => self.set_frontend_ready(ready),
+        }
+    }
+
+    pub(crate) fn readiness(&self) -> watch::Receiver<bool> {
+        self.frontend_ready.subscribe()
+    }
+
+    // Navigating away must revoke delivery synchronously, even with a full
+    // command queue. A queued wakeup always observes the latest document.
+    pub(crate) fn set_frontend_ready(&self, ready: bool) -> Result<(), String> {
+        self.frontend_ready
+            .send(ready)
             .map_err(|_| "download coordinator is unavailable".to_string())
     }
 
@@ -227,8 +246,9 @@ struct PendingMediaShutdown {
 
 async fn run_coordinator(
     events: CoordinatorEventSink,
-    mut command_rx: mpsc::Receiver<DownloadCmd>,
+    mut command_rx: mpsc::Receiver<Vec<String>>,
     mut media_rx: mpsc::Receiver<MediaCmd>,
+    mut frontend_ready: watch::Receiver<bool>,
 ) {
     let mut active_media = HashMap::<String, (u64, watch::Sender<bool>)>::new();
     let mut cancelled_media_generations = HashMap::<String, u64>::new();
@@ -236,7 +256,7 @@ async fn run_coordinator(
         HashMap::<(String, u64), tokio::sync::oneshot::Sender<bool>>::new();
     let mut pending_shutdown: Option<PendingMediaShutdown> = None;
     let mut pending_captured_urls = Vec::<String>::new();
-    let mut frontend_ready = false;
+    let mut readiness_open = true;
     let mut command_open = true;
     let mut media_open = true;
 
@@ -244,28 +264,12 @@ async fn run_coordinator(
         tokio::select! {
             command = command_rx.recv(), if command_open => {
                 match command {
-                    Some(command) => match command {
-                        DownloadCmd::CaptureUrls(urls) => {
-                            append_unique_urls(&mut pending_captured_urls, urls);
-                            if frontend_ready && !pending_captured_urls.is_empty() {
-                                let payload = pending_captured_urls.join("\n");
-                                if events.emit_captured_urls(payload) {
-                                    pending_captured_urls.clear();
-                                }
-                            }
-                        }
-                        DownloadCmd::FrontendReady(ready) => {
-                            frontend_ready = ready;
-                            if ready && !pending_captured_urls.is_empty() {
-                                let payload = pending_captured_urls.join("\n");
-                                if events.emit_captured_urls(payload) {
-                                    pending_captured_urls.clear();
-                                }
-                            }
-                        }
-                    },
+                    Some(urls) => append_unique_urls(&mut pending_captured_urls, urls),
                     None => command_open = false,
                 }
+            }
+            result = frontend_ready.changed(), if readiness_open => {
+                readiness_open = result.is_ok();
             }
             command = media_rx.recv(), if media_open => {
                 match command {
@@ -370,7 +374,15 @@ async fn run_coordinator(
                     },
                     None => media_open = false,
                 }
+                continue;
             }
+        }
+        let ready = readiness_open && *frontend_ready.borrow_and_update();
+        if ready
+            && !pending_captured_urls.is_empty()
+            && events.emit_captured_urls(pending_captured_urls.join("\n"))
+        {
+            pending_captured_urls.clear();
         }
     }
 
@@ -431,6 +443,7 @@ mod tests {
             CoordinatorEventSink::Headless(event_tx),
             command_rx,
             media_rx,
+            tokio::sync::watch::channel(false).1,
         ));
 
         drop(command_tx);
@@ -470,6 +483,28 @@ mod tests {
                 .unwrap(),
             DownloadEvent::CapturedUrls("https://example.com/startup.zip".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn reload_revokes_queued_readiness_and_retains_links_for_the_next_document() {
+        let (coordinator, mut events) = DownloadCoordinator::spawn_headless();
+        let browser = coordinator.readiness();
+        coordinator.set_frontend_ready(true).unwrap();
+        assert!(*browser.borrow());
+        coordinator.set_frontend_ready(false).unwrap();
+        assert!(!*browser.borrow());
+        coordinator
+            .send(DownloadCmd::CaptureUrls(vec!["first".into(), "second".into()]))
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(30), events.recv()).await.is_err());
+        coordinator.set_frontend_ready(true).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), events.recv()).await.unwrap(),
+            Some(DownloadEvent::CapturedUrls("first\nsecond".to_string()))
+        );
+        coordinator.set_frontend_ready(true).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(30), events.recv()).await.is_err());
     }
 
     #[tokio::test]

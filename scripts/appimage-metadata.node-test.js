@@ -190,6 +190,10 @@ test('verifyZsyncFile validates UTF-8 header before binary checksums against the
     assert.throws(() => parseZsyncHeader(Buffer.alloc(0)), /empty/);
     assert.throws(() => parseZsyncHeader(Buffer.from('zsync: 0.6.2\n')), /header terminator/);
 
+    const invalidUtf8 = Buffer.concat([Buffer.from('zsync: '), Buffer.from([0xff, 10, 10])]);
+    assert.throws(() => parseZsyncHeader(invalidUtf8), /UTF-8/);
+    assert.throws(() => parseZsyncHeader(Buffer.from('zsync: 0.6.2\nURL: a\nurl: b\n\n')), /Duplicate/);
+
     // CRLF header terminator must win over an accidental LF-LF sequence inside binary checksums.
     const crlfBuf = Buffer.concat([
       Buffer.from('zsync: 0.6.2\r\nFilename: app.AppImage\r\n\r\n', 'utf8'),
@@ -379,6 +383,20 @@ test('sanitizeAppRunScript strips stale v1.6.0/v1.6.1 AppImage env vars before G
     assert.equal(scenarioD.status, 0, scenarioD.stderr);
     const envD = parseEnv(scenarioD.stdout);
     assert.equal(envD.LD_LIBRARY_PATH, '<unset>');
+    const mixed = spawnSync('/usr/bin/env', ['bash', path.join(appDir, 'AppRun')], {
+      encoding: 'utf8',
+      env: {
+        APPDIR: expectedAppDir,
+        PATH: '/usr/bin:/bin',
+        LD_LIBRARY_PATH: '/opt/lib;/tmp/.mount_FireliOLD/lib::/usr/lib;',
+        GI_TYPELIB_PATH: '/opt/with;semicolon:/tmp/.mount_FireliOLD/lib',
+      },
+    });
+    assert.equal(mixed.status, 0, mixed.stderr);
+    const clean = parseEnv(mixed.stdout);
+    assert.equal(clean.LD_LIBRARY_PATH, '/opt/lib:/usr/lib');
+    assert.equal(clean.GI_TYPELIB_PATH, '/opt/with;semicolon');
+
     // Verify via bash check that verifyAppDirAppRunSanitizer rejects tampered/duplicate markers.
     fs.writeFileSync(path.join(appDir, 'AppRun'), patched.replace('export APPDIR="$this_dir"', 'export APPDIR="tampered"'), { mode: 0o755 });
     assert.throws(() => verifyAppDirAppRunSanitizer(appDir), /missing a valid stale AppImage environment sanitizer/);

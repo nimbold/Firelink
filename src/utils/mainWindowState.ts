@@ -1,3 +1,4 @@
+import { listenerScope } from './exitListener';
 import type { MainWindowSize } from '../bindings/MainWindowSize';
 
 export type { MainWindowSize } from '../bindings/MainWindowSize';
@@ -59,17 +60,25 @@ export interface MainWindowSizePersistence {
 export const createMainWindowSizePersistence = ({
   appWindow,
   onSize,
+  acceptEvents = () => true,
   debounceMs = 250
 }: {
   appWindow: MainWindowEventSource;
   onSize: (size: MainWindowSize) => void;
+  acceptEvents?: () => boolean;
   debounceMs?: number;
 }): MainWindowSizePersistence => {
+  const listeners = listenerScope();
   let disposed = false;
-  let generation = 0;
   let pendingSize: MainWindowSize | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
-  const pendingScaleReads = new Set<Promise<void>>();
+  // Only the most recent event may affect the saved size. Wake any flush
+  // waiting for an older scale read even if its IPC reply never arrives.
+  let pendingRead: { done: Promise<void>; finish: () => void } | null = null;
+  const invalidateRead = () => {
+    pendingRead?.finish();
+    pendingRead = null;
+  };
 
   const clearTimer = () => {
     if (timer === null) return;
@@ -90,8 +99,7 @@ export const createMainWindowSizePersistence = ({
     timer = setTimeout(commit, debounceMs);
   };
 
-  const record = (size: PhysicalSize, scaleFactor: number, eventGeneration: number) => {
-    if (disposed || eventGeneration !== generation) return;
+  const record = (size: PhysicalSize, scaleFactor: number) => {
     const logicalSize = physicalToLogicalSize(size.width, size.height, scaleFactor);
     if (!logicalSize) return;
     pendingSize = logicalSize;
@@ -99,26 +107,29 @@ export const createMainWindowSizePersistence = ({
   };
 
   const recordResized = (size: PhysicalSize) => {
-    const eventGeneration = ++generation;
+    if (listeners.disposed || !acceptEvents()) return;
+    invalidateRead();
     let scaleFactorRead: Promise<number>;
     try {
       scaleFactorRead = appWindow.scaleFactor();
     } catch {
       return;
     }
-    const read = scaleFactorRead
-      .then(scaleFactor => record(size, scaleFactor, eventGeneration))
-      .catch(() => undefined);
-    pendingScaleReads.add(read);
-    void read.then(
-      () => pendingScaleReads.delete(read),
-      () => pendingScaleReads.delete(read)
-    );
+    let finish!: () => void;
+    const done = new Promise<void>(resolve => { finish = resolve; });
+    const read = { done, finish };
+    pendingRead = read;
+    void scaleFactorRead.then(scaleFactor => {
+      if (pendingRead === read) record(size, scaleFactor);
+    }).catch(() => undefined).finally(() => {
+      if (pendingRead === read) invalidateRead();
+    });
   };
 
   const recordScaleChanged = ({ scaleFactor, size }: { scaleFactor: number; size: PhysicalSize }) => {
-    const eventGeneration = ++generation;
-    record(size, scaleFactor, eventGeneration);
+    if (listeners.disposed || !acceptEvents()) return;
+    invalidateRead();
+    record(size, scaleFactor);
   };
 
   const registerListener = <T>(register: () => Promise<T>): Promise<T> => {
@@ -128,47 +139,25 @@ export const createMainWindowSizePersistence = ({
       return Promise.reject(error);
     }
   };
-  const listenersReady = Promise.allSettled([
+  void listeners.register([
     registerListener(() => appWindow.onResized(({ payload }) => recordResized(payload))),
     registerListener(() => appWindow.onScaleChanged(({ payload }) => recordScaleChanged(payload)))
-  ]);
-  let listenerDisposers: (() => void)[] | null = null;
-  let listenersDisposed = false;
-  const disposeListeners = (disposers: (() => void)[]) => {
-    if (listenersDisposed) return;
-    listenersDisposed = true;
-    disposers.forEach(dispose => {
-      try {
-        dispose();
-      } catch {
-        // Listener teardown is best-effort; continue cleaning up the rest.
-      }
-    });
-  };
-  void listenersReady.then(results => {
-    const disposers = results
-      .filter((result): result is PromiseFulfilledResult<() => void> => result.status === 'fulfilled')
-      .map(result => result.value);
-    const hasRegistrationFailure = results.some(result => result.status === 'rejected');
-    if (disposed || hasRegistrationFailure) disposeListeners(disposers);
-    else listenerDisposers = disposers;
+  ]).catch(() => {
+    // Registration is optional. The scope releases successful siblings.
   });
 
   return {
     flush: async () => {
-      while (pendingScaleReads.size > 0) {
-        await Promise.all([...pendingScaleReads]);
-      }
+      while (pendingRead) await pendingRead.done;
       commit();
     },
     dispose: () => {
       if (disposed) return;
       disposed = true;
-      generation += 1;
+      invalidateRead();
       clearTimer();
       pendingSize = null;
-      if (listenerDisposers) disposeListeners(listenerDisposers);
-      listenerDisposers = null;
+      listeners.dispose();
     }
   };
 };

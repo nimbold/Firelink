@@ -8,7 +8,7 @@ export async function retainExitListener(
 ): Promise<void> {
   const release = await pending;
   if (isCurrent()) retain(release);
-  else release();
+  else void releaseListener(release);
 }
 
 // A cancellation must publish a new state even when React batches it with
@@ -35,6 +35,16 @@ export function frontendLifecycle(state: FrontendLifecycle, event: LifecycleEven
   }
 }
 
+// Tauri can return an async unlisten function even though its public type
+// returns void. Teardown of a retired WebView must still release every sibling.
+async function releaseListener(release: () => void) {
+  try {
+    await release();
+  } catch {
+    // The native event target may already have disappeared.
+  }
+}
+
 // Each group is usable only after all of its listeners are installed.
 // Late registrations still own a release after failure or effect teardown.
 export function listenerScope() {
@@ -44,15 +54,16 @@ export function listenerScope() {
   const dispose = () => {
     disposed = true;
     ready = false;
-    for (const release of releases.splice(0)) release();
+    for (const release of releases.splice(0)) void releaseListener(release);
   };
   return {
+    get disposed() { return disposed; },
     get ready() { return ready; },
     async register(registrations: Promise<() => void>[]) {
       try {
         await Promise.all(registrations.map(async pending => {
           const release = await pending;
-          if (disposed) release();
+          if (disposed) void releaseListener(release);
           else releases.push(release);
         }));
         ready = !disposed;

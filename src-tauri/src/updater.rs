@@ -1024,7 +1024,7 @@ fn is_running_inside_appdir() -> bool {
     is_exe_inside_appdir(std::env::var_os("APPDIR").as_deref(), &exe)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn sanitize_appimage_restart_env(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
     appdirs: &[&Path],
@@ -1078,16 +1078,18 @@ fn sanitize_appimage_restart_env(
             continue;
         }
         if PATH_LIST_VARS.contains(&name) {
-            let kept: Vec<PathBuf> = std::env::split_paths(&value)
-                .filter(|entry| !inside_appdir(entry))
-                .collect();
-            if kept.iter().all(|entry| entry.as_os_str().is_empty()) {
-                continue;
-            }
-            if let Ok(joined) = std::env::join_paths(kept) {
+            use std::os::unix::ffi::OsStrExt;
+            // This environment is consumed before AppRun executes. glibc also
+            // splits LD_LIBRARY_PATH on ';' and treats empty entries as cwd.
+            let kept = value
+                .as_bytes()
+                .split(|&byte| byte == b':' || (name == "LD_LIBRARY_PATH" && byte == b';'))
+                .filter(|entry| !entry.is_empty())
+                .map(|entry| Path::new(OsStr::from_bytes(entry)))
+                .filter(|entry| !inside_appdir(entry));
+            let joined = std::env::join_paths(kept).expect("path entries contain no colon");
+            if !joined.is_empty() {
                 sanitized.push((key, joined));
-            } else {
-                sanitized.push((key, value));
             }
             continue;
         }
@@ -2294,6 +2296,21 @@ mod tests {
         assert!(is_exe_inside_appdir(Some(appdir.as_os_str()), &exe));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn appimage_restart_removes_empty_and_stale_loader_search_paths() {
+        let vars = [
+            ("LD_LIBRARY_PATH".into(), ":/opt/lib;/old/usr/lib::/usr/lib;".into()),
+            ("GI_TYPELIB_PATH".into(), "/opt/with;semicolon:/old/lib".into()),
+        ];
+        let clean: HashMap<_, _> = sanitize_appimage_restart_env(vars, &[Path::new("/old")])
+            .into_iter()
+            .collect();
+        assert_eq!(clean[OsStr::new("LD_LIBRARY_PATH")], "/opt/lib:/usr/lib");
+        assert_eq!(clean[OsStr::new("GI_TYPELIB_PATH")], "/opt/with;semicolon");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn appimage_restart_env_strips_old_appdir_entries_and_preserves_user_env() {
         let appdir = Path::new("/tmp/.mount_FireliOLD");

@@ -460,6 +460,9 @@ pub async fn open_download_properties_window(
     let builder = builder.transparent(false).shadow(false);
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     let builder = builder.decorations(false);
+    let surface = crate::renderer::SurfaceRevision::default();
+    let document = surface.clone();
+    let builder = builder.on_page_load(move |_, _| document.invalidate());
     let window = match builder.build() {
         Ok(window) => window,
         Err(error) => {
@@ -470,14 +473,14 @@ pub async fn open_download_properties_window(
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
-                crate::renderer::monitor(&window);
+                crate::renderer::monitor(&window, surface);
                 return Ok(label);
             }
             let _ = registry.remove_window(&label);
             return Err(format!("Could not open Properties window: {error}"));
         }
     };
-    crate::renderer::monitor(&window);
+    crate::renderer::monitor(&window, surface);
     Ok(label)
 }
 

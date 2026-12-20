@@ -118,6 +118,42 @@ describe('main window geometry', () => {
     controller.dispose();
   });
 
+  it('flushes the last admitted resize while ignoring teardown events and superseded scale reads', async () => {
+    const mock = createWindowMock();
+    const onSize = vi.fn();
+    let accepting = true;
+    vi.mocked(mock.appWindow.scaleFactor).mockReturnValueOnce(new Promise(() => {}));
+    const controller = createMainWindowSizePersistence({
+      appWindow: mock.appWindow, onSize, acceptEvents: () => accepting,
+    });
+    mock.resize(2500, 1700);
+    const pendingFlush = controller.flush();
+    mock.resize(2800, 1800);
+    accepting = false;
+    mock.scale(1, 1280, 800);
+    mock.resize(3200, 2000);
+    expect(mock.appWindow.scaleFactor).toHaveBeenCalledTimes(2);
+    await pendingFlush;
+    expect(onSize).toHaveBeenCalledExactlyOnceWith({ width: 1400, height: 900 });
+
+    accepting = true;
+    mock.scale(1, 1600, 1000);
+    await controller.flush();
+    expect(onSize).toHaveBeenLastCalledWith({ width: 1600, height: 1000 });
+    controller.dispose();
+  });
+
+  it('releases a registered resize handler even if the scale listener never resolves', async () => {
+    const { appWindow } = createWindowMock();
+    const release = vi.fn();
+    vi.mocked(appWindow.onResized).mockResolvedValue(release);
+    vi.mocked(appWindow.onScaleChanged).mockReturnValue(new Promise(() => {}));
+    const controller = createMainWindowSizePersistence({ appWindow, onSize: vi.fn() });
+    await Promise.resolve();
+    controller.dispose();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
   it('cleans up listeners when one registration fails', async () => {
     const unlistenResize = vi.fn();
     const onResized = vi.fn(async () => unlistenResize);

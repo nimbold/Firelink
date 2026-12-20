@@ -664,6 +664,7 @@ function App() {
   useEffect(() => {
     let disposePersistence: (() => void) | null = null;
     let active = true;
+    let activeExitRequestId: string | null = null;
     let exitRequested = false;
     let exiting = false;
     let settingsHydrated = useSettingsStore.persist.hasHydrated();
@@ -674,14 +675,17 @@ function App() {
         settingsHydrated = true;
         const size = latestSizeBeforeHydration;
         latestSizeBeforeHydration = null;
-        if (size && active && !exitRequested && !exiting) {
+        if (size && active && !exiting) {
           useSettingsStore.getState().setMainWindowSize(size);
         }
       });
     const mainWindowSizePersistence = createMainWindowSizePersistence({
       appWindow: getCurrentWindow(),
+      // Stop admitting resize events on quit, but persist the last accepted
+      // size even if its scale read or debounce finishes during the flush.
+      acceptEvents: () => active && activeExitRequestId === null,
       onSize: size => {
-        if (!active || exitRequested || exiting) return;
+        if (!active || exiting) return;
         if (!settingsHydrated) {
           latestSizeBeforeHydration = size;
           return;
@@ -693,7 +697,6 @@ function App() {
     const exitListeners = listenerScope();
     let unlistenExitDownload: (() => void) | null = null;
     let bodyWasInertBeforeExit = false;
-    let activeExitRequestId: string | null = null;
     let exitPersistenceDisposed = false;
     const deferredMediaRecovery = new MediaExitRecoveryQueue();
     const restoreExitAttempt = (requestId: string, showCancelledNotice: boolean) => {
@@ -1020,6 +1023,7 @@ function App() {
             }
           }),
           listen('extension-add-download', (event) => {
+            if (startupListeners.disposed) return;
             if (
               !startupInputReady.current
               || useSettingsStore.getState().showKeychainModal
@@ -1033,6 +1037,7 @@ function App() {
             });
           }),
           listen('extension-media-discovery', (event) => {
+            if (startupListeners.disposed) return;
             if (
               !startupInputReady.current
               || useSettingsStore.getState().showKeychainModal
@@ -1046,6 +1051,7 @@ function App() {
             });
           }),
           listen('deep-link-add-download', (event) => {
+            if (startupListeners.disposed) return;
             if (
               !startupInputReady.current
               || useSettingsStore.getState().showKeychainModal

@@ -54,6 +54,7 @@ it('releases each startup listener once even when registration fails before a si
     Promise.resolve(early), Promise.reject(new Error('failed')), pending
   ])).rejects.toThrow('failed');
   expect(scope.ready).toBe(false);
+  expect(scope.disposed).toBe(true);
   expect(early).toHaveBeenCalledTimes(1);
   finish(late);
   await pending;
@@ -68,6 +69,7 @@ it('cannot start an exit until its cancellation listener is installed', async ()
     const release = vi.fn();
     const pending = scope.register([Promise.resolve(release), Promise.resolve(release)]);
     expect(scope.ready).toBe(false);
+    expect(scope.disposed).toBe(false);
     if (unmount) scope.dispose();
     await pending;
     expect(scope.ready).toBe(!unmount);
@@ -75,4 +77,17 @@ it('cannot start an exit until its cancellation listener is installed', async ()
     expect(scope.ready).toBe(false);
     expect(release).toHaveBeenCalledTimes(2);
   }
+});
+
+it('keeps tearing down other listeners when a native unlisten fails', async () => {
+  const scope = listenerScope();
+  const release = vi.fn();
+  await scope.register([
+    Promise.resolve(() => { throw new Error('WebView destroyed'); }),
+    Promise.resolve(async () => { throw new Error('IPC unavailable'); }),
+    Promise.resolve(release),
+  ]);
+  scope.dispose();
+  expect(release).toHaveBeenCalledTimes(1);
+  expect(scope.ready).toBe(false);
 });

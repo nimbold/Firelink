@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
@@ -61,7 +60,7 @@ const EXTENSION_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 
 type HmacSha256 = Hmac<Sha256>;
 pub type SharedExtensionToken = Arc<RwLock<String>>;
-pub type SharedFrontendReady = Arc<AtomicBool>;
+pub type SharedFrontendReady = watch::Receiver<bool>;
 pub type SharedServerPort = Arc<RwLock<Option<u16>>>;
 pub type SharedExtensionAcks = Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>;
 pub type SharedMediaHandoffs = Arc<Mutex<MediaHandoffRegistry>>;
@@ -307,7 +306,7 @@ fn require_frontend_ready(frontend_ready: &SharedFrontendReady) -> Result<(), St
     // Startup intentionally seeds the server with a per-launch token while
     // the frontend decides whether credential-store access is allowed. Do
     // not expose that temporary token as an authentication failure.
-    if frontend_ready.load(Ordering::Acquire) {
+    if frontend_ready.has_changed().is_ok() && *frontend_ready.borrow() {
         Ok(())
     } else {
         Err(StatusCode::SERVICE_UNAVAILABLE)
@@ -804,13 +803,10 @@ fn signed_server_response(
 }
 
 async fn wait_for_frontend(frontend_ready: &SharedFrontendReady) -> bool {
-    for _ in 0..40 {
-        if frontend_ready.load(Ordering::Acquire) {
-            return true;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    false
+    let mut readiness = frontend_ready.clone();
+    let result = tokio::time::timeout(Duration::from_secs(2), readiness.wait_for(|ready| *ready))
+        .await;
+    matches!(result, Ok(Ok(_))) && frontend_ready.has_changed().is_ok()
 }
 
 fn register_extension_ack(
@@ -1809,7 +1805,6 @@ mod tests {
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, RwLock};
     use std::time::{Duration, Instant};
 
@@ -1857,16 +1852,27 @@ mod tests {
         server.abort();
     }
 
-    #[test]
-    fn reports_startup_as_retryable_until_the_frontend_is_ready() {
-        let frontend_ready = Arc::new(AtomicBool::new(false));
+    #[tokio::test]
+    async fn reports_startup_as_retryable_until_the_frontend_is_ready() {
+        let (sender, frontend_ready) = tokio::sync::watch::channel(false);
         assert_eq!(
             require_frontend_ready(&frontend_ready),
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
 
-        frontend_ready.store(true, Ordering::Release);
+        let waiting = super::wait_for_frontend(&frontend_ready);
+        let (ready, ()) = tokio::join!(waiting, async {
+            tokio::task::yield_now().await;
+            sender.send(true).unwrap();
+        });
+        assert!(ready);
         assert_eq!(require_frontend_ready(&frontend_ready), Ok(()));
+        sender.send(false).unwrap();
+        assert_eq!(require_frontend_ready(&frontend_ready), Err(StatusCode::SERVICE_UNAVAILABLE));
+        sender.send(true).unwrap();
+        drop(sender);
+        assert!(!super::wait_for_frontend(&frontend_ready).await);
+        assert_eq!(require_frontend_ready(&frontend_ready), Err(StatusCode::SERVICE_UNAVAILABLE));
     }
 
     #[test]

@@ -154,6 +154,16 @@ async fn probe(window: &WebviewWindow, slots: &Arc<Semaphore>) -> Probe {
     dom
 }
 
+// An empty root is still a reply from a responsive renderer. It cannot
+// authorize the missing-flush fallback reserved for a stalled WebView.
+fn dom_reply(result: &str) -> Probe {
+    match result {
+        "true" => Probe::Healthy,
+        "false" => Probe::Blank,
+        _ => Probe::Unhealthy,
+    }
+}
+
 async fn mounted(window: &WebviewWindow, slots: &Arc<Semaphore>) -> Probe {
     // Saturation is not evidence that a replacement document is broken.
     let Ok(permit) = slots.clone().try_acquire_owned() else {
@@ -167,7 +177,7 @@ async fn mounted(window: &WebviewWindow, slots: &Arc<Semaphore>) -> Probe {
             "Boolean(document.querySelector('#root > *'))",
             move |result| {
                 if let Some((tx, _permit)) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    let _ = tx.send(result == "true");
+                    let _ = tx.send(dom_reply(&result));
                 }
             },
         )
@@ -175,13 +185,9 @@ async fn mounted(window: &WebviewWindow, slots: &Arc<Semaphore>) -> Probe {
     {
         return Probe::Unhealthy;
     }
-    if matches!(
-        tokio::time::timeout(Duration::from_secs(5), rx).await,
-        Ok(Ok(true))
-    ) {
-        Probe::Healthy
-    } else {
-        Probe::Unhealthy
+    match tokio::time::timeout(Duration::from_secs(5), rx).await {
+        Ok(Ok(reply)) => reply,
+        _ => Probe::Unhealthy,
     }
 }
 
@@ -246,15 +252,14 @@ impl Recovery {
 // Visibility and dimensions can return to their original values while a
 // probe or native dialog is pending. Keep a revision across those transitions.
 #[derive(Clone, Default)]
-struct SurfaceRevision(Arc<std::sync::atomic::AtomicU64>);
+pub(super) struct SurfaceRevision(Arc<std::sync::atomic::AtomicU64>);
 
 impl SurfaceRevision {
-    fn current(&self) -> u64 {
+    pub(super) fn current(&self) -> u64 {
         self.0.load(Ordering::Acquire)
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    fn invalidate(&self) {
+    pub(super) fn invalidate(&self) {
         self.0.fetch_add(1, Ordering::Release);
     }
 }
@@ -287,11 +292,10 @@ fn owner(window: &WebviewWindow, surface: &SurfaceRevision) -> Option<Owner> {
     })
 }
 
-pub fn monitor(window: &WebviewWindow) {
+pub(super) fn monitor(window: &WebviewWindow, surface: SurfaceRevision) {
     let app = window.app_handle().clone();
     let label = window.label().to_owned();
     let child = label != "main";
-    let surface = SurfaceRevision::default();
     #[cfg(target_os = "linux")]
     gtk_frame::track(window, surface.clone());
     tauri::async_runtime::spawn(async move {
@@ -411,24 +415,36 @@ pub fn monitor(window: &WebviewWindow) {
 
 // Release the previous shutdown fence before waiting for the user. A later
 // attempt invalidates this dialog even if that attempt is itself cancelled.
-pub fn offer_exit_retry(app: AppHandle, generation: u64) {
+pub fn offer_exit_retry(app: AppHandle, generation: u64, revision: u64) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<crate::MainWindowRestoreState>();
         let _dialog = state.recovery_dialog.lock().await;
-        if app
-            .state::<Aria2DaemonGuard>()
-            .is_shutdown_recovery_current(generation)
+        if state.surface.current() == revision
+            && app
+                .state::<Aria2DaemonGuard>()
+                .is_shutdown_recovery_current(generation)
             && confirm(&app, "exit").await
         {
-            crate::request_app_shutdown_with_recovery(
-                &app,
-                None,
-                None,
-                Some(Recovery {
-                    generation,
-                    allow_missing_flush: true,
-                }),
-            );
+            // A navigation can run between the native reply and this task.
+            let target = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if target
+                    .state::<crate::MainWindowRestoreState>()
+                    .surface
+                    .current()
+                    == revision
+                {
+                    crate::request_app_shutdown_with_recovery(
+                        &target,
+                        None,
+                        None,
+                        Some(Recovery {
+                            generation,
+                            allow_missing_flush: true,
+                        }),
+                    );
+                }
+            });
         }
     });
 }
@@ -436,6 +452,17 @@ pub fn offer_exit_retry(app: AppHandle, generation: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responsive_empty_documents_never_authorize_skipping_the_flush() {
+        assert_eq!(dom_reply("true"), Probe::Healthy);
+        assert_eq!(dom_reply("false"), Probe::Blank);
+        assert!(!Recovery::confirmed(1, dom_reply("false")).allow_missing_flush);
+        assert!(should_abort_confirmed_recovery(
+            Probe::Unhealthy,
+            dom_reply("false")
+        ));
+    }
 
     #[test]
     fn transient_surface_changes_invalidate_pending_evidence_and_consent() {

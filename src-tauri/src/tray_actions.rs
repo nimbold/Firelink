@@ -13,7 +13,14 @@ pub(crate) struct FrontendExitFlush {
 pub(crate) struct FrontendExitStatus {
     pub(crate) request: u64,
     pub(crate) succeeded: Option<bool>,
-    pub(crate) finalized: Option<bool>,
+    pub(crate) final_flush: FinalFlush,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FinalFlush {
+    NotRequested,
+    Pending,
+    Completed(bool),
 }
 
 impl FrontendExitFlush {
@@ -21,7 +28,7 @@ impl FrontendExitFlush {
         let (completed, _) = tokio::sync::watch::channel(FrontendExitStatus {
             request: 0,
             succeeded: None,
-            finalized: None,
+            final_flush: FinalFlush::NotRequested,
         });
         Self {
             next_request: AtomicU64::new(0),
@@ -29,7 +36,7 @@ impl FrontendExitFlush {
             status: Mutex::new(FrontendExitStatus {
                 request: 0,
                 succeeded: None,
-                finalized: None,
+                final_flush: FinalFlush::NotRequested,
             }),
         }
     }
@@ -43,7 +50,7 @@ impl FrontendExitFlush {
         let next = FrontendExitStatus {
             request,
             succeeded: None,
-            finalized: None,
+            final_flush: FinalFlush::NotRequested,
         };
         *current = next;
         self.completed.send_replace(next);
@@ -61,32 +68,47 @@ impl FrontendExitFlush {
         let next = FrontendExitStatus {
             request,
             succeeded: Some(succeeded),
-            finalized: None,
+            final_flush: FinalFlush::NotRequested,
         };
         *current = next;
         self.completed.send_replace(next);
         true
     }
 
-    pub(crate) fn finalize(&self, request: u64, succeeded: bool) -> bool {
+    fn transition_final_flush(&self, request: u64, from: FinalFlush, to: FinalFlush) -> bool {
         let mut current = self
             .status
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if current.request != request
             || current.succeeded != Some(true)
-            || current.finalized.is_some()
+            || current.final_flush != from
         {
             return false;
         }
-        let next = FrontendExitStatus {
-            request,
-            succeeded: current.succeeded,
-            finalized: Some(succeeded),
-        };
-        *current = next;
-        self.completed.send_replace(next);
+        current.final_flush = to;
+        self.completed.send_replace(*current);
         true
+    }
+
+    pub(crate) fn begin_final_flush(&self, request: u64) -> bool {
+        self.transition_final_flush(request, FinalFlush::NotRequested, FinalFlush::Pending)
+    }
+
+    pub(crate) fn finalize(&self, request: u64, succeeded: bool) -> bool {
+        self.transition_final_flush(
+            request,
+            FinalFlush::Pending,
+            FinalFlush::Completed(succeeded),
+        )
+    }
+
+    // Resolve both failed delivery and timeout under the same lock as the
+    // acknowledgement. Only an already committed success can beat the timeout.
+    pub(crate) fn close_final_flush(&self, request: u64) -> bool {
+        self.finalize(request, false);
+        let status = self.current();
+        status.request == request && status.final_flush == FinalFlush::Completed(true)
     }
 
     pub(crate) fn current(&self) -> FrontendExitStatus {

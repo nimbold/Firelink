@@ -6133,7 +6133,6 @@ pub struct AppState {
     pub keychain_grant_in_progress: Arc<AtomicBool>,
     keychain_grant: Arc<Mutex<KeychainGrantState>>,
     pub extension_pairing_token: extension_server::SharedExtensionToken,
-    pub extension_frontend_ready: extension_server::SharedFrontendReady,
     pub extension_acks: extension_server::SharedExtensionAcks,
     pub extension_server_port: extension_server::SharedServerPort,
     pub extension_server_shutdown: tokio::sync::watch::Sender<bool>,
@@ -6254,6 +6253,7 @@ struct MainWindowRestoreState {
     hide_main_window_at_startup: AtomicBool,
     tray_startup_warning: AtomicBool,
     recovery_dialog: tokio::sync::Mutex<()>,
+    surface: renderer::SurfaceRevision,
     #[cfg(target_os = "linux")]
     frame_requested: tokio::sync::Notify,
     pending_opened_torrent_paths: std::sync::Mutex<PendingOpenedTorrentPaths>,
@@ -19134,24 +19134,13 @@ fn get_extension_server_port(
 }
 
 #[tauri::command]
-async fn set_extension_frontend_ready(
+fn set_extension_frontend_ready(
     caller: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
     ready: bool,
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
-    // The frontend serializes these calls. A detached send could arrive
-    // after a subsequent cancellation and strand deep links indefinitely.
-    if !ready {
-        state.extension_frontend_ready.store(false, Ordering::Release);
-    }
-    state.download_coordinator
-        .send(download::DownloadCmd::FrontendReady(ready))
-        .await?;
-    if ready {
-        state.extension_frontend_ready.store(true, Ordering::Release);
-    }
-    Ok(())
+    state.download_coordinator.set_frontend_ready(ready)
 }
 
 #[tauri::command]
@@ -21335,10 +21324,63 @@ mod tests {
         assert!(flush.finish(request, true));
         assert_eq!(completed.borrow().succeeded, Some(true));
         assert!(!flush.finish(request, false));
-        assert_eq!(completed.borrow().finalized, None);
+        assert_eq!(completed.borrow().final_flush, super::FinalFlush::NotRequested);
+        assert!(!flush.finalize(request, true), "final flush has not been requested yet");
+        assert!(flush.begin_final_flush(request));
+        assert!(!flush.begin_final_flush(request));
         assert!(flush.finalize(request, true));
-        assert_eq!(completed.borrow().finalized, Some(true));
+        assert_eq!(completed.borrow().final_flush, super::FinalFlush::Completed(true));
+        assert!(flush.close_final_flush(request));
         assert!(!flush.finalize(request, false));
+    }
+
+    #[test]
+    fn final_flush_timeout_rejects_late_or_superseded_acknowledgements() {
+        let flush = FrontendExitFlush::new();
+        let request = flush.request();
+        assert!(!flush.begin_final_flush(request));
+        assert!(flush.finish(request, true));
+        assert!(flush.begin_final_flush(request));
+        assert!(!flush.close_final_flush(request));
+        assert!(!flush.finalize(request, true));
+        assert!(!flush.begin_final_flush(request));
+
+        let next = flush.request();
+        assert!(flush.finish(next, true));
+        assert!(flush.begin_final_flush(next));
+        assert!(!flush.close_final_flush(request));
+        assert!(flush.finalize(next, true));
+        assert!(!flush.close_final_flush(request));
+        assert!(flush.close_final_flush(next));
+    }
+
+    #[test]
+    fn final_flush_ack_and_timeout_agree_on_the_winner() {
+        use std::sync::{Arc, Barrier};
+        let flush = Arc::new(FrontendExitFlush::new());
+        let request = flush.request();
+        assert!(flush.finish(request, true));
+        assert!(flush.begin_final_flush(request));
+        let barrier = Arc::new(Barrier::new(2));
+        let ack = {
+            let flush = flush.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                flush.finalize(request, true)
+            })
+        };
+        barrier.wait();
+        assert_eq!(flush.close_final_flush(request), ack.join().unwrap());
+        assert!(!flush.finalize(request, true));
+    }
+
+    #[test]
+    fn updates_require_a_flush_even_before_readiness_signals_arrive() {
+        assert!(super::requires_frontend_flush(true, false, false));
+        assert!(super::requires_frontend_flush(false, true, false));
+        assert!(super::requires_frontend_flush(false, false, true));
+        assert!(!super::requires_frontend_flush(false, false, false));
     }
 
     #[test]
@@ -26064,6 +26106,12 @@ enum FlushDecision {
     Reject,
 }
 
+// An install command is itself evidence of a live frontend. Never tear down
+// transfers for an update that cannot pass the mandatory final flush.
+fn requires_frontend_flush(is_update: bool, responsive_blank: bool, mounted: bool) -> bool {
+    is_update || responsive_blank || mounted
+}
+
 // Resolve timeout and delivery failures against the same lock as the IPC
 // acknowledgement. Consent only applies when no reply won that race.
 fn resolve_missing_flush(
@@ -26105,6 +26153,7 @@ fn request_app_shutdown_with_recovery(
     recovery: Option<renderer::Recovery>,
 ) {
     let guard = app_handle.state::<Aria2DaemonGuard>();
+    let revision = app_handle.state::<MainWindowRestoreState>().surface.current();
     let expected = recovery.map(|r| r.generation);
     let Some(shutdown_generation) = guard.begin_shutdown_after(expected) else {
         if let Some(update) = update_at_exit {
@@ -26130,9 +26179,12 @@ fn request_app_shutdown_with_recovery(
         // A mounted app may have pending writes even if registering an
         // exit listener failed. Require its acknowledgement or recovery.
         let responsive_blank = recovery.is_some_and(|r| !r.allow_missing_flush);
-        let frontend_mounted = responsive_blank
-            || app_state.frontend_exit_listener_ready.load(Ordering::Acquire)
-            || app_state.frontend_core_ready_logged.load(Ordering::Acquire);
+        let frontend_mounted = requires_frontend_flush(
+            is_update,
+            responsive_blank,
+            app_state.frontend_exit_listener_ready.load(Ordering::Acquire)
+                || app_state.frontend_core_ready_logged.load(Ordering::Acquire),
+        );
         let is_hidden = || app.get_webview_window("main")
             .is_some_and(|window| matches!(window.is_visible(), Ok(false)));
         let started_hidden = is_hidden();
@@ -26198,7 +26250,7 @@ fn request_app_shutdown_with_recovery(
                 FlushDecision::Reject | FlushDecision::OfferRetry => {
                     reject_app_exit_request(&app, request, shutdown_generation, reason, &[]).await;
                     if decision == FlushDecision::OfferRetry {
-                        renderer::offer_exit_retry(app.clone(), shutdown_generation);
+                        renderer::offer_exit_retry(app.clone(), shutdown_generation, revision);
                     }
                     log::info!(
                         "app_shutdown_phase=total outcome=cancelled elapsed_ms={}",
@@ -26360,7 +26412,7 @@ fn request_app_shutdown_with_recovery(
 
         let final_flush_started = Instant::now();
         let mut final_flush_succeeded = false;
-        if !frontend_unresponsive {
+        if !frontend_unresponsive && frontend_exit_flush.begin_final_flush(request) {
             let mut final_completed = frontend_exit_flush.completed.subscribe();
             let final_flush_emitted = app.emit_to(
                 "main",
@@ -26373,41 +26425,21 @@ fn request_app_shutdown_with_recovery(
             if let Err(error) = final_flush_emitted {
                 log::warn!("app_shutdown_phase=final_flush signal failed: {error}");
             } else {
-                let final_flush_wait = async move {
-                    loop {
-                        let status = *final_completed.borrow_and_update();
-                        if status.request == request && status.succeeded == Some(true) {
-                            if let Some(succeeded) = status.finalized {
-                                break succeeded;
-                            }
-                        }
-                        if final_completed.changed().await.is_err() {
-                            break false;
-                        }
-                    }
-                };
                 let phase2_deadline =
                     (tokio::time::Instant::now() + Duration::from_millis(2500)).min(shutdown_deadline);
-                match tokio::time::timeout_at(phase2_deadline, final_flush_wait).await {
-                    Ok(true) => {
-                        final_flush_succeeded = true;
-                        log::info!(
-                            "app_shutdown_phase=final_flush outcome=complete elapsed_ms={}",
-                            final_flush_started.elapsed().as_millis()
-                        );
-                    }
-                    Ok(false) => log::warn!(
-                        "app_shutdown_phase=final_flush outcome=failed elapsed_ms={}",
-                        final_flush_started.elapsed().as_millis()
-                    ),
-                    Err(_) => {
-                        log::warn!(
-                            "app_shutdown_phase=final_flush outcome=timeout elapsed_ms={}",
-                            final_flush_started.elapsed().as_millis()
-                        );
-                    }
+                let reply = final_completed.wait_for(|status| {
+                    status.request != request || status.final_flush != FinalFlush::Pending
+                });
+                if tokio::time::timeout_at(phase2_deadline, reply).await.is_err() {
+                    log::warn!("app_shutdown_phase=final_flush wait timed out");
                 }
             }
+            final_flush_succeeded = frontend_exit_flush.close_final_flush(request);
+            log::info!(
+                "app_shutdown_phase=final_flush outcome={} elapsed_ms={}",
+                if final_flush_succeeded { "complete" } else { "failed" },
+                final_flush_started.elapsed().as_millis()
+            );
         }
         let shutdown_guard = app.state::<Aria2DaemonGuard>();
         let failed_rows_are_durably_completed = shutdown_failed_rows_are_durably_completed(
@@ -26575,8 +26607,6 @@ pub fn run() {
 
     let extension_pairing_token = Arc::new(RwLock::new(String::new()));
     let server_pairing_token = extension_pairing_token.clone();
-    let extension_frontend_ready = Arc::new(AtomicBool::new(false));
-    let server_frontend_ready = extension_frontend_ready.clone();
     let extension_acks = Arc::new(Mutex::new(HashMap::new()));
     let server_extension_acks = extension_acks.clone();
     let extension_media_handoffs = extension_server::new_media_handoffs();
@@ -26980,14 +27010,15 @@ pub fn run() {
             });
 
             let queue_manager_poll = Arc::clone(&queue_manager);
+            let download_coordinator = download::DownloadCoordinator::spawn(app.handle().clone());
+            let server_frontend_ready = download_coordinator.readiness();
             app.manage(AppState {
-                download_coordinator: download::DownloadCoordinator::spawn(app.handle().clone()),
+                download_coordinator,
                 storage_layout,
                 keychain_access_authorized: Arc::new(AtomicBool::new(false)),
                 keychain_grant_in_progress: Arc::new(AtomicBool::new(false)),
                 keychain_grant: Arc::new(Mutex::new(KeychainGrantState::default())),
                 extension_pairing_token,
-                extension_frontend_ready,
                 extension_acks,
                 extension_server_port,
                 extension_server_shutdown: extension_server_shutdown_tx.clone(),
@@ -27063,10 +27094,20 @@ pub fn run() {
                     .focusable(false);
             }
             let window_build_started = Instant::now();
+            let surface = app.state::<MainWindowRestoreState>().surface.clone();
+            let document = surface.clone();
             let main_window = main_window_builder
+                .on_page_load(move |window, payload| {
+                    document.invalidate();
+                    if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                        if let Some(state) = window.try_state::<AppState>() {
+                            let _ = state.download_coordinator.set_frontend_ready(false);
+                        }
+                    }
+                })
                 .build()
                 .map_err(|error| format!("failed to create main window: {error}"))?;
-            renderer::monitor(&main_window);
+            renderer::monitor(&main_window, surface);
             log_startup_phase("main_window_build", window_build_started, app_startup_started_at);
             restore_pending_main_window(app.handle());
 

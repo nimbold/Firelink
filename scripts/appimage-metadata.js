@@ -61,13 +61,13 @@ _firelink_is_stale_appdir_path() {
 _firelink_strip_appdir_list() {
   local _var="$1"
   local _val="\${!_var-}"
-  [ -n "$_val" ] || return 0
-  local _has_ifs="\${IFS+1}"
-  local _old_ifs="\${IFS-}"
+  # The Linux loader accepts both separators. Other lists can contain a
+  # literal semicolon. Never leave an empty search element in the result.
+  local IFS=':'
+  if [ "$_var" = LD_LIBRARY_PATH ]; then IFS=':;'; fi
   local _had_noglob=0
   case "$-" in *f*) _had_noglob=1 ;; esac
   set -f
-  IFS=':'
   local _kept="" _entry
   for _entry in $_val; do
     [ -n "$_entry" ] || continue
@@ -76,7 +76,6 @@ _firelink_strip_appdir_list() {
     fi
     _kept="\${_kept:+$_kept:}$_entry"
   done
-  if [ -n "$_has_ifs" ]; then IFS="$_old_ifs"; else unset IFS; fi
   [ "$_had_noglob" = 1 ] || set +f
   if [ -n "$_kept" ]; then
     export "$_var=$_kept"
@@ -441,7 +440,13 @@ function parseZsyncControl(buffer) {
     throw new Error('zsync file is missing its header terminator.');
   }
 
-  const headerText = buffer.subarray(0, headerEnd).toString('utf8');
+  let headerText;
+  try {
+    headerText = new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, headerEnd));
+  } catch {
+    throw new Error('Invalid UTF-8 in zsync header.');
+  }
+  const seen = new Set();
   const headers = new Map();
   for (const rawLine of headerText.split(/\r?\n/)) {
     const colon = rawLine.indexOf(':');
@@ -450,9 +455,10 @@ function parseZsyncControl(buffer) {
     }
     const key = rawLine.slice(0, colon).trim();
     const value = rawLine.slice(colon + 1).trim();
-    if (headers.has(key)) {
+    if (seen.has(key.toLowerCase())) {
       throw new Error(`Duplicate zsync header field: ${key}`);
     }
+    seen.add(key.toLowerCase());
     headers.set(key, value);
   }
   const dataStart = headerEnd + (headerEnd === crlfEnd ? 4 : 2);
