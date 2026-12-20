@@ -146,6 +146,12 @@ pub struct PendingAppUpdateState {
     in_progress: Arc<AtomicBool>,
 }
 
+impl PendingAppUpdateState {
+    pub(crate) fn is_in_progress(&self) -> bool {
+        self.in_progress.load(Ordering::Acquire)
+    }
+}
+
 impl Default for PendingAppUpdateState {
     fn default() -> Self {
         Self {
@@ -317,7 +323,7 @@ fn is_dir_writable(dir: &Path) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn find_enclosing_app_bundle(exe_path: &Path) -> Option<PathBuf> {
+pub(crate) fn find_enclosing_app_bundle(exe_path: &Path) -> Option<PathBuf> {
     let executables = exe_path.parent()?;
     let contents = executables.parent()?;
     let bundle = contents.parent()?;
@@ -387,6 +393,18 @@ fn detect_macos_capability_with_ro_check(
 
 #[cfg(target_os = "macos")]
 fn detect_macos_capability_for_exe(exe_path: Option<&Path>) -> UpdateInstallCapability {
+    if let Some(exe) = exe_path {
+        let exe_is_symlink = fs::symlink_metadata(exe)
+            .is_ok_and(|meta| meta.file_type().is_symlink());
+        let bundle_is_symlink = find_enclosing_app_bundle(exe)
+            .and_then(|bundle| fs::symlink_metadata(bundle).ok())
+            .is_some_and(|meta| meta.file_type().is_symlink());
+        if exe_is_symlink || bundle_is_symlink {
+            return UpdateInstallCapability::PackageDownload {
+                package_kind: UpdatePackageKind::MacOsDmg,
+            };
+        }
+    }
     detect_macos_capability_with_ro_check(exe_path, |dir| !dir.is_dir() || is_mount_read_only(dir))
 }
 
@@ -459,6 +477,15 @@ fn is_dpkg_status_installed(status_output: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn detect_linux_package_kind() -> Option<UpdatePackageKind> {
+    if std::env::var_os("FLATPAK_ID").is_some()
+        || Path::new("/.flatpak-info").exists()
+        || std::env::var_os("SNAP").is_some()
+        || std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| exe.to_string_lossy().starts_with("/nix/store/"))
+    {
+        return None;
+    }
     if std::process::Command::new("dpkg-query")
         .args(["-W", "-f=${Status}", "firelink"])
         .output()
@@ -590,7 +617,7 @@ pub(crate) fn detect_install_capability(app_handle: &tauri::AppHandle) -> Update
 async fn load_update(
     app: &tauri::AppHandle,
     proxy: Option<&str>,
-) -> Result<Option<Update>, String> {
+) -> Result<(Option<Update>, semver::Version), String> {
     let endpoint = app
         .config()
         .plugins
@@ -600,27 +627,41 @@ async fn load_update(
         .and_then(|endpoints| endpoints.get(0))
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "No update manifest endpoint is configured.".to_string())?;
-    let metadata = fetch_release_json(endpoint, proxy).await?;
+    let metadata: serde_json::Value = fetch_release_json(endpoint, proxy).await?;
+    let version = metadata.get("version").and_then(serde_json::Value::as_str)
+        .and_then(|value| semver::Version::parse(value.trim_start_matches('v')).ok())
+        .filter(|version| version.pre.is_empty() && version.build.is_empty())
+        .ok_or("Invalid stable release version in the update manifest.")?;
     let builder = app.updater_builder();
     // The default Windows hook hides windows and drops Tauri resources before
     // ShellExecute reports whether it launched. Keep them intact for recovery.
     #[cfg(target_os = "windows")]
     let builder = builder.on_before_exit(|| {});
-    builder
+    let update = builder
         .build()
         .and_then(|updater| updater.restore_update(metadata))
-        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))
+        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
+    Ok((update, version))
+}
+
+pub(crate) enum UpdaterEndpointCheck {
+    UpdateAvailable(AvailableUpdaterRelease),
+    UpToDate { latest_version: String },
 }
 
 pub(crate) async fn check_updater_endpoint(
     app_handle: &tauri::AppHandle,
     proxy: Option<&str>,
-) -> Result<Option<AvailableUpdaterRelease>, String> {
-    let Some(update) = load_update(app_handle, proxy).await? else {
-        return Ok(None);
+) -> Result<UpdaterEndpointCheck, String> {
+    let (update, version) = load_update(app_handle, proxy).await?;
+    let Some(update) = update else {
+        if version != app_handle.package_info().version {
+            return Err("Update manifest does not match the installed release.".to_string());
+        }
+        return Ok(UpdaterEndpointCheck::UpToDate { latest_version: version.to_string() });
     };
     validate_update_target(&update, &app_handle.package_info().version)?;
-    Ok(Some(AvailableUpdaterRelease {
+    Ok(UpdaterEndpointCheck::UpdateAvailable(AvailableUpdaterRelease {
         version: update.version,
         release_notes: update.body,
         history: update
@@ -1730,11 +1771,10 @@ pub async fn install_app_update(
             let operation = InstallInProgressGuard::try_acquire(&state.in_progress)?;
             let current = &app_handle.package_info().version;
             let expected = newer_stable_version(&version, current)?;
-            let update = load_update(&app_handle, proxy.as_deref())
-                .await?
-                .ok_or_else(|| {
-                    "No update is currently available. Check again for updates.".to_string()
-                })?;
+            let (update, _) = load_update(&app_handle, proxy.as_deref()).await?;
+            let update = update.ok_or_else(|| {
+                "No update is currently available. Check again for updates.".to_string()
+            })?;
             validate_update_target(&update, current)?;
             if update.version != expected.to_string() {
                 return Err("The available version changed. Check again for updates.".to_string());

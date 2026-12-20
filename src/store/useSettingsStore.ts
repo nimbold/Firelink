@@ -115,7 +115,9 @@ export const runSettingsPersistenceTransaction = <T>(
 
 export const waitForSettingsPersistence = (): Promise<void> => settingsQueue;
 
-export const flushSettingsPersistence = async (): Promise<void> => {
+export const flushSettingsPersistence = async (
+  options: { allowReadOnlyExit?: boolean } = {}
+): Promise<void> => {
   while (true) {
     const latestWrite = latestSettingsPersistenceWrite;
     const queues = [
@@ -125,7 +127,10 @@ export const flushSettingsPersistence = async (): Promise<void> => {
       torrentMaxOpenFilesQueue,
       startAtLoginOperationQueue
     ] as const;
-    await Promise.all([latestWrite, ...queues]);
+    // A failed initial load leaves settings read-only. The error listener
+    // reports this, but there is no writable snapshot to retry on quit.
+    const readOnlyExit = options.allowReadOnlyExit && settingsLoadFailed;
+    await Promise.all([readOnlyExit ? latestWrite.catch(() => undefined) : latestWrite, ...queues]);
     if (
       latestWrite === latestSettingsPersistenceWrite
       && queues[0] === settingsQueue
@@ -245,21 +250,57 @@ const persistedFiniteInteger = (
   return value >= minimum && value <= maximum ? value : fallback;
 };
 
+let settingsReadGeneration = 0;
+let settingsReadPending = false;
+let settingsLoadFailed = false;
+
+const isTauriRuntime = (): boolean =>
+  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
 const tauriStorage: StateStorage = {
   getItem: async (name: string): Promise<string | null> => {
     if (name === 'firelink-settings') {
+      const generation = ++settingsReadGeneration;
+      settingsReadPending = isTauriRuntime();
       try {
-        return await invoke('db_load_settings');
-      } catch (e) {
-        console.error("Failed to load settings from DB", e);
-        return null;
+        const result = await invoke('db_load_settings');
+        if (result != null) {
+          // Parse here so malformed storage completes hydration in read-only
+          // mode instead of leaving onFinishHydration subscribers waiting.
+          const stored: unknown = JSON.parse(result);
+          if (!stored || typeof stored !== 'object' || !('state' in stored)
+            || !stored.state || typeof stored.state !== 'object' || Array.isArray(stored.state)) {
+            throw new Error('Invalid settings document');
+          }
+        }
+        if (generation === settingsReadGeneration) {
+          if (settingsLoadFailed) {
+            latestSettingsPersistenceWrite = Promise.resolve();
+            settingsPersistenceFailed = false;
+          }
+          settingsLoadFailed = false;
+        }
+        return result;
+      } catch {
+        if (generation === settingsReadGeneration && isTauriRuntime()) {
+          settingsLoadFailed = true;
+          notifySettingsPersistenceError();
+        }
+        console.error('Failed to load settings from DB');
+      } finally {
+        if (generation === settingsReadGeneration) settingsReadPending = false;
       }
     }
     return null;
   },
   setItem: async (name: string, value: string): Promise<void> => {
     if (name === 'firelink-settings') {
+      const generation = settingsReadGeneration;
+      const blocked = settingsLoadFailed || settingsReadPending;
       const write = enqueueSettingsTask(async () => {
+        if (blocked || settingsLoadFailed || generation !== settingsReadGeneration) {
+          throw new SettingsPersistenceError(notifySettingsPersistenceError());
+        }
         try {
           await invoke('db_save_settings', { data: value });
           settingsPersistenceFailed = false;

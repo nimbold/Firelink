@@ -2035,7 +2035,9 @@ pub fn media_progress_checkpoint_epoch(
     };
     let value: Value = serde_json::from_str(&data)
         .map_err(|error| format!("persisted download '{id}' is malformed: {error}"))?;
-    if value.get("isMedia").and_then(Value::as_bool) != Some(true) {
+    if value.get("isMedia").and_then(Value::as_bool) != Some(true)
+        && !value.get("url").and_then(Value::as_str).is_some_and(crate::usenet::is_nzb_reference)
+    {
         return Ok(None);
     }
     Ok(Some(

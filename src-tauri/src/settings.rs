@@ -325,6 +325,20 @@ pub fn preserve_scheduler_runtime_keys(
             incoming_state.insert(key.to_string(), value.clone());
         }
     }
+    // Cancel the captured stop durably when the user disables scheduling.
+    // Retain the last start identity to prevent replay and legacy stop inference.
+    if incoming_state.get("scheduler").and_then(|value| value.get("enabled")) == Some(&Value::Bool(false)) {
+        incoming_state.remove("schedulerTriggeredStartKey");
+        let last_start = incoming_state.get("schedulerLastStartKey")
+            .and_then(Value::as_str).unwrap_or_default().to_string();
+        if last_start.is_empty() {
+            incoming_state.remove("schedulerActiveRunSnapshot");
+        } else {
+            incoming_state.insert("schedulerActiveRunSnapshot".into(), serde_json::json!({
+                "startKey": last_start, "stopKey": null, "stopMinute": null, "queueIds": null
+            }));
+        }
+    }
     serde_json::to_string(&incoming_document)
         .map_err(|error| format!("failed to encode persisted settings: {error}"))
 }
@@ -1157,6 +1171,24 @@ mod tests {
         torrent_startup_settings,
     };
     use serde_json::{json, Value};
+
+    #[test]
+    fn disabling_scheduler_retires_the_prior_stop_across_reenable_and_restart() {
+        let existing = json!({"state": {
+            "schedulerLastStartKey": "2026-06-22-start",
+            "schedulerTriggeredStartKey": "2026-06-22-start",
+            "schedulerActiveRunSnapshot": {"startKey":"2026-06-22-start","stopKey":"2026-06-23-stop"}
+        }}).to_string();
+        let save = |old: &str, enabled| {
+            let data = json!({"state":{"scheduler":{"enabled":enabled}}}).to_string();
+            preserve_scheduler_runtime_keys(Some(old), &data).unwrap()
+        };
+        let result: Value = serde_json::from_str(&save(&save(&existing, false), true)).unwrap();
+        let state = &result["state"];
+        assert!(state.get("schedulerTriggeredStartKey").is_none());
+        assert_eq!(state["schedulerActiveRunSnapshot"]["startKey"], "2026-06-22-start");
+        assert!(state["schedulerActiveRunSnapshot"]["stopKey"].is_null());
+    }
 
     #[test]
     fn frontend_settings_save_preserves_backend_scheduler_keys() {

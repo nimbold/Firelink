@@ -6,6 +6,17 @@ $backupDir = [IO.Path]::Combine($plan.stageDir, 'backup')
 $ready = [IO.Path]::Combine($plan.stageDir, 'ready')
 $failureLog = [IO.Path]::Combine($plan.stageDir, 'failure.txt')
 
+function Remove-UpdateStage {
+    for ($attempt = 0; $attempt -lt 10; $attempt++) {
+        try {
+            [IO.Directory]::Delete($plan.stageDir, $true)
+            break
+        } catch {
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
 function Resolve-FilePath([string]$root, [string]$relative) {
     $path = $root
     $parts = $relative.Split('/')
@@ -152,7 +163,7 @@ try {
     if ($restored) {
         try {
             Start-Firelink $plan.originalExe
-            [IO.Directory]::Delete($plan.stageDir, $true)
+            Remove-UpdateStage
             exit 1
         } catch {
             $failures.Add($_.ToString())
@@ -166,4 +177,4 @@ foreach ($file in $backedUp) {
     $oldPath = [IO.Path]::Combine($plan.installDir, $file.path)
     Prune-EmptyParents $oldPath
 }
-[IO.Directory]::Delete($plan.stageDir, $true)
+Remove-UpdateStage

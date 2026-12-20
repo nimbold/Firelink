@@ -313,6 +313,7 @@ pub fn spawn_scheduler(
                     was_enabled = Some(false);
                     last_day_eligibility = None;
                     suppressed_start_key = None;
+                    triggered_start_key.clear();
                     continue;
                 }
 
@@ -441,7 +442,20 @@ pub fn spawn_scheduler(
                         });
                     (key, run_key)
                 });
-                let start_due = allowed_today
+                let in_overnight_window = scheduler.stop_time_enabled && overnight
+                    && stop_minute.is_some_and(|stop| current_minute < stop);
+                if in_overnight_window && (just_enabled || start_time_changed) {
+                    suppressed_start_key = Some(previous_start_key.clone());
+                }
+                let overnight_wake_start_due = in_overnight_window
+                    && previous_day_allowed
+                    && !previous_start_key.is_empty()
+                    && scheduler_last_start_key != previous_start_key
+                    && suppressed_start_key.as_deref() != Some(previous_start_key.as_str())
+                    && last_emit
+                        .get("start")
+                        .is_none_or(|instant| instant.elapsed() >= Duration::from_secs(5));
+                let today_start_due = allowed_today
                     && start_minute.is_some_and(|start| current_minute >= start)
                     && (overnight || before_stop)
                     && scheduler_last_start_key != start_key
@@ -449,11 +463,18 @@ pub fn spawn_scheduler(
                     && last_emit
                         .get("start")
                         .is_none_or(|instant| instant.elapsed() >= Duration::from_secs(5));
+                let (start_due, candidate_start_key) = if today_start_due {
+                    (true, start_key.as_str())
+                } else if overnight_wake_start_due {
+                    (true, previous_start_key.as_str())
+                } else {
+                    (false, start_key.as_str())
+                };
                 let active_stop_pending = active_snapshot.is_some_and(|snapshot| {
-                    prior_snapshot_stop_is_pending(snapshot, &start_key, &scheduler_last_stop_key)
+                    prior_snapshot_stop_is_pending(snapshot, candidate_start_key, &scheduler_last_stop_key)
                 });
                 let due_start_key =
-                    eligible_start_key(start_due, stop_due, active_stop_pending, &start_key);
+                    eligible_start_key(start_due, stop_due, active_stop_pending, candidate_start_key);
 
                 match next_scheduler_action(due_stop, due_start_key) {
                     Some(SchedulerAction::Stop { key, run_key }) => {
@@ -507,7 +528,7 @@ pub fn spawn_scheduler(
                             )
                             .is_ok()
                         {
-                            triggered_start_key = start_key;
+                            triggered_start_key = key;
                             last_emit.insert("start", std::time::Instant::now());
                         }
                     }

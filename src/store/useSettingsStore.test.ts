@@ -1249,3 +1249,40 @@ describe('scheduled trigger durability', () => {
     }
   });
 });
+
+describe('settings load recovery', () => {
+  it('prevents default writes after a failed read even when an older read succeeds late', async () => {
+    await waitForSettingsPersistence();
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+    const invoke = vi.mocked(ipc.invokeCommand);
+    invoke.mockClear();
+    let resolveOld!: (value: string) => void;
+    const old = new Promise<string>(resolve => { resolveOld = resolve; });
+    try {
+      invoke.mockImplementationOnce(() => old as never)
+        .mockRejectedValueOnce(new Error('read failed'))
+        .mockResolvedValue(undefined as never);
+      const first = useSettingsStore.persist.rehydrate();
+      await useSettingsStore.persist.rehydrate();
+      resolveOld(JSON.stringify({ state: {}, version: 6 }));
+      await first;
+      useSettingsStore.setState({ showMenuBarIcon: true });
+      await expect(flushSettingsPersistence()).rejects.toBeInstanceOf(SettingsPersistenceError);
+      expect(invoke).not.toHaveBeenCalledWith('db_save_settings', expect.anything());
+      invoke.mockResolvedValueOnce('{malformed' as never);
+      await useSettingsStore.persist.rehydrate();
+      expect(useSettingsStore.persist.hasHydrated()).toBe(true);
+      useSettingsStore.setState({ showMenuBarIcon: false });
+      await expect(flushSettingsPersistence()).rejects.toBeInstanceOf(SettingsPersistenceError);
+      await expect(flushSettingsPersistence({ allowReadOnlyExit: true })).resolves.toBeUndefined();
+      expect(invoke).not.toHaveBeenCalledWith('db_save_settings', expect.anything());
+    } finally {
+      invoke.mockResolvedValueOnce(null as never);
+      await useSettingsStore.persist.rehydrate();
+      vi.unstubAllGlobals();
+    }
+    useSettingsStore.setState({ showMenuBarIcon: false });
+    await flushSettingsPersistence();
+    expect(invoke).toHaveBeenCalledWith('db_save_settings', expect.anything());
+  });
+});

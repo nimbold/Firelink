@@ -252,11 +252,13 @@ pub async fn start_server(
         .expose_headers(Any);
 
     let app = Router::new()
-        .route("/ping", get(ping_handler))
-        .route("/download", post(download_handler))
-        .route("/media-discovery", post(media_discovery_handler))
+        .route("/ping", limited_route(get(ping_handler), MAX_NON_TORRENT_REQUEST_BODY_BYTES))
+        .route("/download", limited_route(post(download_handler), MAX_REQUEST_BODY_BYTES))
+        .route(
+            "/media-discovery",
+            limited_route(post(media_discovery_handler), MAX_NON_TORRENT_REQUEST_BODY_BYTES),
+        )
         .layer(cors)
-        .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
         .layer(middleware::from_fn(add_server_identity))
         .with_state(state);
 
@@ -281,6 +283,16 @@ pub async fn start_server(
     }
 
     server_result
+}
+
+fn limited_route<S: Clone + Send + Sync + 'static>(
+    route: axum::routing::MethodRouter<S>,
+    limit: usize,
+) -> axum::routing::MethodRouter<S> {
+    // Bytes has its own 2 MiB default independent of tower's streaming limit.
+    route
+        .layer::<_, std::convert::Infallible>(axum::extract::DefaultBodyLimit::max(limit))
+        .layer(RequestBodyLimitLayer::new(limit))
 }
 
 async fn add_server_identity(request: Request<Body>, next: Next) -> Response {
@@ -1823,6 +1835,24 @@ mod tests {
             headers: headers.map(str::to_string),
         })
         .expect("valid discovery payload")
+    }
+
+    #[tokio::test]
+    async fn extension_body_limits_allow_large_torrents_only_on_download() {
+        use tower_service::Service;
+        let post = || axum::routing::post(|_: axum::body::Bytes| async { StatusCode::OK });
+        let mut app = Router::new()
+            .route("/download", super::limited_route(post(), super::MAX_REQUEST_BODY_BYTES))
+            .route("/media-discovery", super::limited_route(post(), super::MAX_NON_TORRENT_REQUEST_BODY_BYTES));
+        for (path, size, expected) in [
+            ("/download", 2 * 1024 * 1024 + 1, StatusCode::OK),
+            ("/media-discovery", super::MAX_NON_TORRENT_REQUEST_BODY_BYTES, StatusCode::OK),
+            ("/media-discovery", super::MAX_NON_TORRENT_REQUEST_BODY_BYTES + 1, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let request = axum::http::Request::post(path)
+                .body(axum::body::Body::from(vec![0u8; size])).unwrap();
+            assert_eq!(app.call(request).await.unwrap().status(), expected);
+        }
     }
 
     #[tokio::test]

@@ -948,7 +948,7 @@ pub async fn check_for_updates(
 
     if supports_self_update {
         match crate::updater::check_updater_endpoint(&app_handle, proxy.as_deref()).await {
-            Ok(Some(update)) => {
+            Ok(crate::updater::UpdaterEndpointCheck::UpdateAvailable(update)) => {
                 let latest_version = update.version.trim_start_matches(['v', 'V']).to_string();
                 let tag_name = format!("v{latest_version}");
                 return Ok(ReleaseCheckOutcome::UpdateAvailable {
@@ -972,7 +972,12 @@ pub async fn check_for_updates(
                     },
                 });
             }
-            Ok(None) => {}
+            Ok(crate::updater::UpdaterEndpointCheck::UpToDate { latest_version }) => {
+                return Ok(ReleaseCheckOutcome::UpToDate {
+                    local_version: current_version,
+                    latest_version,
+                });
+            }
             Err(error) => {
                 log::warn!(
                     "Updater endpoint check failed, falling back to GitHub Releases API: {error}"

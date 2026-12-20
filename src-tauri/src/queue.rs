@@ -1633,6 +1633,17 @@ impl<R: tauri::Runtime> QueueManager<R> {
             return Err("System action is already being performed".to_string());
         }
         let mut moves = self.torrent_moves.lock().expect("Torrent move lock poisoned");
+        // Check after acquiring admission. Shutdown closes admission before
+        // reading this same set, so neither side can miss the other.
+        if self.aria2_shutdown_requested()
+            || self.app_handle.try_state::<crate::updater::PendingAppUpdateState>()
+                .is_some_and(|pending| pending.is_in_progress())
+        {
+            return Err("Cannot move Torrent data while Firelink is updating or shutting down.".to_string());
+        }
+        if moves.contains(id) {
+            return Err("Torrent data is already being moved.".to_string());
+        }
         self.torrent_move_cancellations
             .lock()
             .expect("Torrent move cancellation lock poisoned")
@@ -2339,7 +2350,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
         }
     }
 
-    async fn sync_power_activity(&self) {
+    pub(crate) async fn sync_power_activity(&self) {
         let active_transfers = self.active_permits.lock().await.len();
         self.power_manager
             .set_active_transfer_count(active_transfers);
@@ -5639,20 +5650,36 @@ impl<R: tauri::Runtime> QueueManager<R> {
                                 .await;
                                 return;
                             }
-                            let transient_preflight = (error.contains("preflight is retryable")
-                                || is_transient_network_error(&error))
-                                && {
-                                    let mut flags = self.aria2_fallback_flags.lock().await;
-                                    let entry = flags.entry(id.clone()).or_default();
-                                    if entry.preflight_retries < 2 {
-                                        entry.preflight_retries += 1;
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                };
-                            if transient_preflight {
+                            let preflight_retry_attempt = if error.contains("preflight is retryable")
+                                || is_transient_network_error(&error)
+                            {
+                                let mut flags = self.aria2_fallback_flags.lock().await;
+                                let entry = flags.entry(id.clone()).or_default();
+                                if is_aria2_ipv6_unreachable_error(&error) {
+                                    entry.disable_ipv6_fallback = true;
+                                }
+                                if entry.preflight_retries < 2 {
+                                    entry.preflight_retries += 1;
+                                    Some(entry.preflight_retries)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(attempt) = preflight_retry_attempt {
+                                // The handoff and dispatch remain visible to shutdown and
+                                // removal during backoff. Reacquire control before restoring.
+                                drop(_control_guard);
+                                tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                                let _control_guard = self.acquire_aria2_control(&id).await;
                                 self.finish_aria2_dispatch(&id, lifecycle_epoch).await;
+                                if !self.is_aria2_control_epoch_current(&id, lifecycle_epoch).await
+                                    || !self.is_registered(&id).await
+                                {
+                                    self.forget_pending_order_ordinal(&id, lifecycle_generation).await;
+                                    return;
+                                }
                                 self.restore_dispatch_task_to_pending(
                                     pending_index,
                                     pending_ordinal,
@@ -5661,8 +5688,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
                                     None,
                                 )
                                 .await;
-                                drop(_control_guard);
-                                drop(_handoff_guard);
                                 return;
                             }
                             self.forget_pending_order_ordinal(&id, lifecycle_generation)
@@ -8286,6 +8311,8 @@ fn is_aria2_http_403_error(error: &str) -> bool {
     lower.contains("errorcode=22") && lower.contains("403")
         || lower.contains("status=403")
         || lower.contains("http/1.1 403")
+        || lower.contains("http/2 403")
+        || lower.contains("http 403")
         || lower.contains("http error 403")
 }
 
@@ -8344,11 +8371,16 @@ fn aria2_retry_action_with_fallbacks(
     if !payload.is_torrent
         && is_aria2_http_403_error(error)
         && !flags.http_403_fallback_used
-        && (payload.connections.unwrap_or(1) > 1
-            || payload.user_agent.as_deref().is_none_or(|ua| ua.trim().is_empty()))
     {
+        let explicit_agent = payload.user_agent.as_deref().is_some_and(|ua| !ua.trim().is_empty())
+            || payload.headers.as_deref().is_some_and(|headers| headers.lines().any(|line| {
+                line.split_once(':').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("user-agent"))
+            }));
+        if explicit_agent && payload.connections.unwrap_or(1) <= 1 {
+            return Aria2RetryAction::Terminal;
+        }
         flags.http_403_fallback_used = true;
-        flags.browser_ua_fallback = true;
+        flags.browser_ua_fallback = !explicit_agent;
         return Aria2RetryAction::OrdinaryRetry;
     }
 
@@ -10709,18 +10741,18 @@ impl SidecarSpawner for ProductionSpawner {
             }
             apply_checksum_options(&mut options, payload.checksum.as_deref());
         }
-        if let Some(ua) = payload
+        if fallback_flags.browser_ua_fallback {
+            options.insert(
+                "user-agent".to_string(),
+                serde_json::json!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+            );
+        } else if let Some(ua) = payload
             .user_agent
             .as_deref()
             .map(str::trim)
             .filter(|ua| !ua.is_empty())
         {
             options.insert("user-agent".to_string(), serde_json::json!(ua));
-        } else if fallback_flags.browser_ua_fallback {
-            options.insert(
-                "user-agent".to_string(),
-                serde_json::json!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
-            );
         }
         apply_aria2_header_options(&mut options, payload, credentials_allowed);
         let retry_strike = state.queue_manager.aria2_retry_strike(id).await;
@@ -11582,6 +11614,7 @@ mod tests {
     }
 
     struct UnavailableAria2Spawner {
+        error: &'static str,
         add_uri_calls: AtomicUsize,
         gate_add_uri: bool,
         add_uri_started: Arc<tokio::sync::Notify>,
@@ -11593,6 +11626,7 @@ mod tests {
             Self {
                 add_uri_calls: AtomicUsize::new(0),
                 gate_add_uri,
+                error: "aria2 daemon is not ready",
                 add_uri_started: Arc::new(tokio::sync::Notify::new()),
                 release_add_uri: Arc::new(tokio::sync::Notify::new()),
             }
@@ -11607,7 +11641,7 @@ mod tests {
             if self.gate_add_uri {
                 self.release_add_uri.notified().await;
             }
-            Err("aria2 daemon is not ready".to_string())
+            Err(self.error.to_string())
         }
 
         async fn remove_uri(&self, _gid: &str) -> Result<(), String> {
@@ -12116,6 +12150,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preflight_backoff_stays_owned_and_does_not_restore_a_retired_attempt() {
+        let app = tauri::test::mock_builder()
+            .manage(crate::Aria2DaemonGuard::new())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let spawner = Arc::new(UnavailableAria2Spawner {
+            error: "normal transfer preflight is retryable for example.com: timeout",
+            ..UnavailableAria2Spawner::new(false)
+        });
+        let manager = Arc::new(QueueManager::test_new(app.handle().clone(), 1, spawner.clone()));
+        let id = "delayed-preflight";
+        enqueue_test_task(&manager, id, "main", TaskKind::Aria2, 13).await;
+        let (permit, task, index, cursor, ordinal, handoff) = manager.try_admit_next_task().await.unwrap();
+        let dispatch = tokio::spawn(Arc::clone(&manager).dispatch_one(
+            permit, task, index, cursor, ordinal, handoff,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), spawner.add_uri_started.notified()).await.unwrap();
+        let control = manager.acquire_aria2_control(id).await;
+        assert_eq!(manager.aria2_handoff_count.load(Ordering::Acquire), 1);
+        assert!(manager.aria2_dispatch_inflight.lock().await.contains_key(id));
+        manager.next_aria2_control_epoch(id).await;
+        manager.release_permit_for_generation(id, 13).await;
+        manager.release_registered_id_for_generation(id, 13).await;
+        drop(control);
+        tokio::time::timeout(Duration::from_secs(2), dispatch).await.unwrap().unwrap();
+        assert!(manager.pending_order(None).await.is_empty());
+        assert_eq!(manager.available_permits(), 1);
+        assert_eq!(manager.aria2_handoff_count.load(Ordering::Acquire), 0);
+        assert!(!manager.aria2_dispatch_inflight.lock().await.contains_key(id));
+    }
+
+    #[tokio::test]
     async fn shutdown_waits_for_gated_add_uri_dispatch_handoff_to_restore() {
         let app = tauri::test::mock_builder()
             .manage(crate::Aria2DaemonGuard::new())
@@ -12236,6 +12302,8 @@ mod tests {
         tokio::task::yield_now().await;
 
         let shutdown_generation = guard.begin_shutdown().unwrap();
+        assert!(manager.begin_torrent_move("late-move").await.is_err());
+        assert!(!manager.has_torrent_moves());
         manager.close_aria2_handoffs_for_shutdown();
         let waiting_manager = Arc::clone(&manager);
         let shutdown_drain = tokio::spawn(async move {
@@ -16114,5 +16182,42 @@ mod tests {
             encode_aria2_torrent_payload(b"Firelink\0torrent"),
             "RmlyZWxpbmsAdG9ycmVudA=="
         );
+    }
+
+    #[test]
+    fn aria2_http_403_detector_and_fallback_cover_http2_and_custom_ua() {
+        assert!(is_aria2_http_403_error("HTTP/2 403 Forbidden"));
+        assert!(is_aria2_http_403_error("HTTP 403 Forbidden"));
+        let payload = SpawnPayload {
+            url: "https://example.com/file.bin".to_string(),
+            connections: Some(1),
+            user_agent: Some("CustomAgent/1.0".to_string()),
+            ..SpawnPayload::default()
+        };
+        let mut flags = Aria2FallbackFlags::default();
+        let action = aria2_retry_action_with_fallbacks(
+            &payload,
+            "HTTP/2 403 Forbidden",
+            0,
+            false,
+            &mut flags,
+        );
+        assert_eq!(action, Aria2RetryAction::Terminal);
+        assert!(!flags.browser_ua_fallback);
+        let mut payload = payload;
+        payload.user_agent = None;
+        payload.headers = Some("User-Agent: Firefox".into());
+        payload.connections = Some(4);
+        assert_eq!(aria2_retry_action_with_fallbacks(
+            &payload, "HTTP 403", 0, false, &mut flags,
+        ), Aria2RetryAction::OrdinaryRetry);
+        assert!(flags.http_403_fallback_used);
+        assert!(!flags.browser_ua_fallback);
+        payload.headers = None;
+        let mut flags = Aria2FallbackFlags::default();
+        assert_eq!(aria2_retry_action_with_fallbacks(
+            &payload, "HTTP 403", 0, false, &mut flags,
+        ), Aria2RetryAction::OrdinaryRetry);
+        assert!(flags.browser_ua_fallback);
     }
 }

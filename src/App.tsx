@@ -753,7 +753,7 @@ function App() {
           new Promise<void>(resolve => setTimeout(resolve, 1500))
         ]);
         if (!isCurrentExit()) return;
-        await flushSettingsPersistence();
+        await flushSettingsPersistence({ allowReadOnlyExit: true });
         if (!isCurrentExit()) return;
         await flushDownloadPersistence();
         if (!isCurrentExit()) return;
@@ -827,7 +827,7 @@ function App() {
           ]);
         }
         if (!isCurrentExit()) return;
-        await flushSettingsPersistence();
+        await flushSettingsPersistence({ allowReadOnlyExit: true });
         if (!isCurrentExit()) return;
         await flushDownloadPersistence();
         if (!isCurrentExit()) return;
@@ -1133,18 +1133,16 @@ function App() {
   }, [addToast, enqueueAddInput, enqueueMediaDiscoveryInput, processExtensionDownload, processExtensionMediaDiscovery, queueFrontendReadyUpdate]);
 
   useEffect(() => {
-    if (!coreReady || exitPreparing || frontendExitPreparing) return;
-    // The backend must not emit extension/deep-link handoffs while the
-    // explanatory Keychain dialog is active. Deep links are buffered by the
-    // coordinator, and extension callers receive a retryable 503 instead.
-    void queueFrontendReadyUpdate(!showKeychainModal).catch(error => {
-      console.error('Failed to update browser extension readiness:', error);
-    });
-  }, [lifecycle, queueFrontendReadyUpdate, showKeychainModal]);
-
-  useEffect(() => {
     if (!coreReady || showKeychainModal || exitPreparing || frontendExitPreparing) {
       startupInputReady.current = false;
+      if (coreReady && !exitPreparing && !frontendExitPreparing) {
+        // The backend must not emit extension/deep-link handoffs while the
+        // explanatory Keychain dialog is active. Deep links are buffered by the
+        // coordinator, and extension callers receive a retryable 503 instead.
+        void queueFrontendReadyUpdate(false).catch(error => {
+          console.error('Failed to update browser extension readiness:', error);
+        });
+      }
       return;
     }
     if (startupInputReady.current && pendingStartupInputs.current.length === 0) return;
@@ -1153,8 +1151,20 @@ function App() {
       pendingStartupInputs.current,
       startAtLoginSettled
     );
-    if (!pendingInputs) return;
-    startupInputReady.current = true;
+    // The native ready flag also opens the deep-link channel. Extension-only
+    // inputs can drain early, but an empty buffer does not settle login sync.
+    if (!pendingInputs || !startAtLoginSettled) {
+      startupInputReady.current = false;
+      void queueFrontendReadyUpdate(false).catch(error => {
+        console.error('Failed to update browser extension readiness:', error);
+      });
+      if (!pendingInputs) return;
+    } else {
+      startupInputReady.current = true;
+      void queueFrontendReadyUpdate(true).catch(error => {
+        console.error('Failed to update browser extension readiness:', error);
+      });
+    }
     for (const input of pendingInputs) {
       if (input.type === 'extension') {
         enqueueAddInput(() => processExtensionDownload(input.payload)).catch(error => {
@@ -1168,7 +1178,7 @@ function App() {
         enqueueAddInput(() => useDownloadStore.getState().openAddModalWithUrls(input.payload));
       }
     }
-  }, [lifecycle, enqueueAddInput, enqueueMediaDiscoveryInput, processExtensionDownload, processExtensionMediaDiscovery, showKeychainModal, startAtLoginSyncState]);
+  }, [lifecycle, enqueueAddInput, enqueueMediaDiscoveryInput, processExtensionDownload, processExtensionMediaDiscovery, queueFrontendReadyUpdate, showKeychainModal, startAtLoginSyncState]);
 
   useEffect(() => {
     if (!coreReady || showKeychainModal || startupResumeStarted.current || exitPreparing || frontendExitPreparing) return;
@@ -1255,21 +1265,24 @@ function App() {
   }, [platform.os, showDockBadge, dockBadgeSyncVersion, activeDownloadCount]);
 
   useEffect(() => {
-    const sync = () => {
-      if (document.visibilityState === 'hidden') return;
+    const synchronizeLogin = () => {
       void syncStartAtLogin().catch(error => {
         console.error('Failed to synchronize start-at-login state:', error);
       });
     };
 
+    const sync = () => {
+      if (document.visibilityState !== 'hidden') synchronizeLogin();
+    };
     window.addEventListener('focus', sync);
     document.addEventListener('visibilitychange', sync);
 
+    // An autostart window can stay hidden until a browser handoff arrives.
     let unsubscribeHydration: (() => void) | undefined;
     if (useSettingsStore.persist.hasHydrated()) {
-      sync();
+      synchronizeLogin();
     } else {
-      unsubscribeHydration = useSettingsStore.persist.onFinishHydration(sync);
+      unsubscribeHydration = useSettingsStore.persist.onFinishHydration(synchronizeLogin);
     }
 
     return () => {
@@ -1486,6 +1499,7 @@ function App() {
             acknowledgedStartKey = payload.runKey;
             setSchedulerStartPending(false);
           } else if (payload.action === 'stop') {
+            if (!state.scheduler.enabled) return;
             if (!shouldApplySchedulerTriggerToRun(
               'stop', payload.key, payload.runKey, activeSchedulerRunKey
             )) {

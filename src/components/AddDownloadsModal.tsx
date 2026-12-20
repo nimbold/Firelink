@@ -81,9 +81,10 @@ import {
 } from '../utils/duplicateResolution';
 
 const formatBytes = (bytes: number) => {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 Bytes';
   const k = 1024;
   const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  const i = Math.max(0, Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1));
   return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 };
 
@@ -411,6 +412,7 @@ export const AddDownloadsModal = () => {
       if (!accepted) throw new Error(useDownloadStore.getState().downloads.find(row => row.id === imported.id)?.lastError
         || t($ => $.addDownloads.backendRejectedStart));
       addToast({ message: t($ => $.addDownloads.addedOne), variant: 'success' });
+      if (request === folderPickerRequestRef.current) toggleAddModal(false);
     } catch (error) {
       addToast({ message: error instanceof Error ? error.message : String(error), variant: 'error' });
     } finally {
@@ -1372,7 +1374,8 @@ export const AddDownloadsModal = () => {
     const root = useSharedDestination
       ? finalLocation
       : await categoryLocationForFile(fileName, isTorrent);
-    return saveInDedicatedFolder
+    const useDedicatedFolder = parsedItems.length > 1 && saveInDedicatedFolder;
+    return useDedicatedFolder
       ? resolveSubfolderDestination(root, dedicatedFolderName)
       : root;
   };
@@ -1497,7 +1500,7 @@ export const AddDownloadsModal = () => {
       addToast({ message: t($ => $.addDownloads.invalidDownloadGroupName), variant: 'error', isActionable: true });
       return;
     }
-    if (!groupChoice && saveInDedicatedFolder && !sanitizeBatchFolderName(dedicatedFolderName)) {
+    if (!groupChoice && parsedItems.length > 1 && saveInDedicatedFolder && !sanitizeBatchFolderName(dedicatedFolderName)) {
       addToast({
         message: t($ => $.addDownloads.dedicatedFolderNameRequired),
         variant: 'error',
@@ -2121,6 +2124,14 @@ export const AddDownloadsModal = () => {
              headers: headersForRow(item.sourceUrl, item.isMedia, item.mediaMode, contextUrl) || undefined,
              cookies: cookiesForRow(item.sourceUrl, item.downloadUrl, item.isMedia, item.mediaMode, contextUrl) || undefined,
              mirrors: item.sourceUrl === mirrorTarget?.sourceUrl ? normalizedMirrors : undefined,
+             connections: item.isTorrent ? undefined : Number(connections),
+             speedLimit: speedLimitEnabled ? `${speedLimit}K` : undefined,
+             checksum: checksumEnabled && checksumValue.trim()
+               ? `${checksumAlgo}=${checksumValue.trim()}`
+               : undefined,
+             sftpHostKeyMd: !item.isTorrent && item.sourceUrl.trim().toLowerCase().startsWith('sftp:')
+               ? sftpHostKeyMd.trim() || undefined
+               : undefined,
              lastError: undefined
            }, pendingAction);
            if (!replaced) {
@@ -2205,7 +2216,7 @@ export const AddDownloadsModal = () => {
             : undefined,
           cookies: item.isTorrent ? undefined : cookiesForRow(item.sourceUrl, item.downloadUrl, item.isMedia, item.mediaMode, contextUrl) || undefined,
           mirrors: item.sourceUrl === mirrorTarget?.sourceUrl ? normalizedMirrors : undefined,
-          destination: submissionGroup?.destination ?? (useSharedDestination || saveInDedicatedFolder || itemOverride
+          destination: submissionGroup?.destination ?? (useSharedDestination || (parsedItems.length > 1 && saveInDedicatedFolder) || itemOverride
             ? await destinationForFile(
                 finalFile,
                 finalLocation,
@@ -3752,7 +3763,7 @@ export const AddDownloadsModal = () => {
                     {t($ => $.addDownloads.categoryFolders)}
                   </p>
                 )}
-                {!groupChoice && isSaveLocationManual && !saveInDedicatedFolder && (
+                {!groupChoice && isSaveLocationManual && (parsedItems.length <= 1 || !saveInDedicatedFolder) && (
                   <p className="mt-2 text-[11px] text-text-muted">
                     {t($ => $.addDownloads.sharedFolder)}
                   </p>

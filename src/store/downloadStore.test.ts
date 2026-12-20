@@ -2453,4 +2453,108 @@ describe('useDownloadProgressStore', () => {
     }
     release();
   });
+
+  it('accepts Usenet state and progress events without requiring an Aria2 owner', async () => {
+    const handlers: Record<string, (event: any) => void> = {};
+    vi.mocked(ipc.listenEvent).mockImplementation((event, handler) => {
+      handlers[event] = handler as (event: any) => void;
+      return Promise.resolve(vi.fn());
+    });
+    useDownloadStore.setState({
+      downloads: [{
+        id: 'nzb-1',
+        url: 'firelink-nzb://nzb-1',
+        fileName: 'archive.nzb',
+        status: 'queued',
+        category: 'Other',
+        dateAdded: ''
+      }]
+    });
+    const generation = currentDownloadLifecycleGeneration('nzb-1');
+
+    const release = await initDownloadListener();
+    await handlers['download-state']({
+      payload: {
+        id: 'nzb-1',
+        status: 'downloading',
+        lifecycleGeneration: generation
+      }
+    });
+    expect(useDownloadStore.getState().downloads[0].status).toBe('downloading');
+
+    handlers['download-progress']({
+      payload: {
+        id: 'nzb-1',
+        fraction: 0.4,
+        speed: '2 MB/s',
+        eta: '3s',
+        size: '10 MB',
+        size_is_final: false,
+        downloaded_bytes: 4_000_000,
+        total_bytes: 10_000_000,
+        lifecycle_generation: generation,
+        progress_checkpoint_epoch: '0'
+      }
+    });
+    expect(useDownloadStore.getState().downloads[0].fraction).toBe(0.4);
+    expect(useDownloadStore.getState().downloads[0].downloadedBytes).toBe(4_000_000);
+    release();
+  });
+
+  it('preserves persisted progress on initial 0-byte startup frame with known total_bytes and during verifying', async () => {
+    const handlers: Record<string, (event: any) => void> = {};
+    vi.mocked(ipc.listenEvent).mockImplementation((event, handler) => {
+      handlers[event] = handler as (event: any) => void;
+      return Promise.resolve(vi.fn());
+    });
+    useDownloadStore.setState({
+      downloads: [{
+        id: 'resume-progress',
+        url: 'https://example.com/big.bin',
+        fileName: 'big.bin',
+        status: 'downloading',
+        category: 'Other',
+        dateAdded: '',
+        fraction: 0.5,
+        downloadedBytes: 50_000_000,
+        totalBytes: 100_000_000
+      }]
+    });
+    const release = await initDownloadListener();
+    const owner = aria2Owner('resume-progress');
+    await emitAria2OwnerState(handlers, 'resume-progress', 'downloading', owner);
+
+    handlers['download-progress']({
+      payload: {
+        id: 'resume-progress',
+        fraction: 0,
+        speed: '0 B/s',
+        eta: '-',
+        size: '100 MB',
+        size_is_final: false,
+        downloaded_bytes: 0,
+        total_bytes: 100_000_000,
+        ...aria2ProgressOwnerFields(owner)
+      }
+    });
+    expect(useDownloadStore.getState().downloads[0].fraction).toBe(0.5);
+    expect(useDownloadStore.getState().downloads[0].downloadedBytes).toBe(50_000_000);
+
+    await emitAria2OwnerState(handlers, 'resume-progress', 'verifying', owner);
+    handlers['download-progress']({
+      payload: {
+        id: 'resume-progress',
+        fraction: 0.1,
+        speed: '0 B/s',
+        eta: '-',
+        size: '100 MB',
+        size_is_final: false,
+        downloaded_bytes: 0,
+        total_bytes: 100_000_000,
+        ...aria2ProgressOwnerFields(owner)
+      }
+    });
+    expect(useDownloadStore.getState().downloads[0].downloadedBytes).toBe(50_000_000);
+    release();
+  });
 });

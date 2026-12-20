@@ -931,6 +931,53 @@ describe('useDownloadStore', () => {
     expect(ipc.invokeCommand).not.toHaveBeenCalledWith('remove_download', expect.anything());
   });
 
+  it('moves a replacement before redispatch and preserves other pending queues', async () => {
+    useDownloadStore.setState({
+      queues: [{ id: MAIN_QUEUE_ID, name: 'Main', isMain: true }, { id: 'later', name: 'Later', isMain: false }],
+      downloads: [{
+        id: 'replace-queued', fileName: 'file.bin', status: 'queued',
+        url: 'https://old.example/file.bin', category: 'Other', dateAdded: '', queueId: MAIN_QUEUE_ID,
+      }],
+      backendRegisteredIds: new Set(['replace-queued']),
+      pendingOrder: ['other', 'replace-queued'],
+    });
+    vi.mocked(ipc.invokeCommand).mockResolvedValue(undefined as never);
+    const replaced = await useDownloadStore.getState().replaceDownload(
+      'replace-queued', { url: 'https://new.example/file.bin' }, { type: 'add-to-queue', queueId: 'later' }
+    );
+    expect(replaced).toBe(true);
+    expect(ipc.invokeCommand).not.toHaveBeenCalledWith('enqueue_download', expect.anything());
+    expect(useDownloadStore.getState().pendingOrder).toEqual(['other']);
+    expect(useDownloadStore.getState().downloads[0]).toMatchObject({
+      status: 'staged', queueId: 'later', url: 'https://new.example/file.bin'
+    });
+  });
+
+  it('does not restage a completed row when the old transfer finishes during replacement', async () => {
+    const id = 'finished-during-detach';
+    useDownloadStore.setState({
+      queues: [{ id: MAIN_QUEUE_ID, name: 'Main', isMain: true }, { id: 'later', name: 'Later', isMain: false }],
+      downloads: [{
+        id, fileName: 'file.bin', status: 'queued',
+        url: 'https://old.example/file.bin', category: 'Other', dateAdded: '', queueId: MAIN_QUEUE_ID,
+      }],
+      backendRegisteredIds: new Set([id]),
+    });
+    vi.mocked(ipc.invokeCommand).mockImplementation(async command => {
+      if (command === 'detach_download_for_reconfigure') {
+        useDownloadStore.getState().updateDownload(id, { status: 'completed' });
+      }
+      return undefined as never;
+    });
+    const replaced = await useDownloadStore.getState().replaceDownload(
+      id, { url: 'https://new.example/file.bin' }, { type: 'add-to-queue', queueId: 'later' }
+    );
+    expect(replaced).toBe(false);
+    expect(useDownloadStore.getState().downloads[0]).toMatchObject({
+      status: 'completed', queueId: MAIN_QUEUE_ID, url: 'https://old.example/file.bin'
+    });
+  });
+
   it('resumes a replaced paused download without creating a second row', async () => {
     useDownloadStore.setState({
       downloads: [{

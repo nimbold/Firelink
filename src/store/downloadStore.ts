@@ -10,7 +10,7 @@ import {
 } from '../ipc';
 import type { DownloadItem } from '../bindings/DownloadItem';
 import type { DownloadProgressEvent } from '../bindings/DownloadProgressEvent';
-import { categoryForDownload, isDownloadStatus } from '../utils/downloads';
+import { categoryForDownload, isDownloadStatus, isUsenetReference } from '../utils/downloads';
 import { canPauseDownload, canStartDownload } from '../utils/downloadActions';
 import { useDownloadProgressStore } from './downloadProgressStore';
 import i18n from '../i18n';
@@ -512,7 +512,7 @@ const startDownloadListeners = async () => {
         useDownloadProgressStore.getState().clearDownloadProgress(payload.id);
         return;
       }
-      if (current.isMedia === true) {
+      if (current.isMedia === true || isUsenetReference(current.url)) {
         const currentGeneration = currentDownloadLifecycleGeneration(payload.id);
         const currentCheckpointEpoch = isLifecycleGeneration(current.progressCheckpointEpoch)
           ? current.progressCheckpointEpoch
@@ -548,7 +548,9 @@ const startDownloadListeners = async () => {
       const isInitialEmptyPoll =
         (
           (sanitizedPayload.total_bytes === null || sanitizedPayload.total_bytes === undefined)
-          || (current.isTorrent === true && sanitizedPayload.speed === '0 B/s')
+          || sanitizedPayload.speed === '0 B/s'
+          || sanitizedPayload.speed === ''
+          || sanitizedPayload.speed === '-'
         )
         && (sanitizedPayload.downloaded_bytes ?? 0) === 0
         && sanitizedPayload.fraction === 0
@@ -570,7 +572,10 @@ const startDownloadListeners = async () => {
       if (shouldUpdateSize && current.size !== sanitizedPayload.size) {
         updates.size = sanitizedPayload.size!;
       }
-      if (!isInitialEmptyPoll && sanitizedPayload.downloaded_bytes !== null && sanitizedPayload.downloaded_bytes !== undefined) {
+      if (!isInitialEmptyPoll
+        && current.status !== 'verifying'
+        && sanitizedPayload.downloaded_bytes !== null
+        && sanitizedPayload.downloaded_bytes !== undefined) {
         updates.downloadedBytes = sanitizedPayload.downloaded_bytes;
       }
       if (sanitizedPayload.total_bytes !== null && sanitizedPayload.total_bytes !== undefined) {
@@ -758,7 +763,7 @@ const startDownloadListeners = async () => {
       }
 
       const progressState = useDownloadProgressStore.getState();
-      if (current.isMedia === true) {
+      if (current.isMedia === true || isUsenetReference(current.url)) {
         const mediaLifecycleStatuses = [
           'queued', 'downloading', 'processing', 'retrying', 'completed', 'failed', 'paused'
         ];

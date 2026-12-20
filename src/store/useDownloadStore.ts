@@ -1490,7 +1490,11 @@ export const useDownloadStore = create<DownloadState>()(
     }
   };
 
-  const applyPropertiesInternal = async (id: string, updates: Partial<DownloadItem>): Promise<void> => {
+  const applyPropertiesInternal = async (
+    id: string,
+    updates: Partial<DownloadItem>,
+    replacementQueueId?: string,
+  ): Promise<void> => {
     await waitForPendingStartupResume();
     const initialItem = get().downloads.find(download => download.id === id);
     if (!initialItem) return;
@@ -1600,6 +1604,37 @@ export const useDownloadStore = create<DownloadState>()(
       || item.status === 'moving'
     ) {
       throw new Error(i18n.t($ => $.downloadTable.transferActive));
+    }
+
+    // Detach once and commit the replacement and queue change under the
+    // same lifecycle lock. A queued row must not restart in its old queue.
+    if (replacementQueueId && item.status !== 'completed'
+      && (item.queueId || MAIN_QUEUE_ID) !== replacementQueueId
+      && state.queues.some(queue => queue.id === replacementQueueId)) {
+      if (wasBackendRegistered || item.status === 'paused') {
+        await invoke('detach_download_for_reconfigure', { id });
+        state.unregisterBackendIds([id]);
+      }
+      const latest = get().downloads.find(row => row.id === id);
+      if (!latest || latest.status === 'completed') return;
+      set(current => {
+        const queueId = current.queues.some(queue => queue.id === replacementQueueId)
+          ? replacementQueueId : MAIN_QUEUE_ID;
+        const queuePosition = current.downloads.reduce((max, row) =>
+          row.id !== id && (row.queueId || MAIN_QUEUE_ID) === queueId
+            ? Math.max(max, row.queuePosition ?? 0) : max, -1) + 1;
+        const downloads = current.downloads.map(row => row.id === id ? {
+          ...row, ...normalizedUpdates, queueId, queuePosition,
+          status: item.status === 'paused' ? 'paused' as const : 'staged' as const,
+          hasBeenDispatched: false,
+        } : row);
+        return {
+          downloads: reorderQueueWithPausedAtEnd(downloads, queueId),
+          pendingOrder: current.pendingOrder.filter(value => value !== id)
+        };
+      });
+      await commitProperties();
+      return;
     }
 
     if (item.status === 'ready' || item.status === 'staged' || item.status === 'completed' || item.status === 'failed') {
@@ -2731,9 +2766,10 @@ export const useDownloadStore = create<DownloadState>()(
     id,
     'replace',
     async () => {
-      if (!get().downloads.some(download => download.id === id)) return false;
-      await applyPropertiesInternal(id, updates);
-      if (!get().downloads.some(download => download.id === id)) return false;
+      const replaceable = () => get().downloads.some(row => row.id === id && row.status !== 'completed');
+      if (!replaceable()) return false;
+      await applyPropertiesInternal(id, updates, action.type === 'add-to-queue' ? action.queueId : undefined);
+      if (!replaceable()) return false;
       if (action.type === 'start-now') {
         const resumed = await resumeDownloadInternal(id);
         if (resumed) get().updateDownload(id, { hasBeenDispatched: true });
@@ -3452,21 +3488,35 @@ export const useDownloadStore = create<DownloadState>()(
         }
 
         if (isCurrentQueueControlGeneration(queueId, requestedGeneration) && acceptedIds.length > 0) {
-          const orderedIds = get().downloads
-            .filter(download =>
-              (download.queueId || MAIN_QUEUE_ID) === queueId
-              && get().pendingOrder.includes(download.id)
-            )
-            .sort(queuePositionComparator)
-            .map(download => download.id);
-          if (orderedIds.length > 1) {
-            await invoke('move_many_in_queue', {
-              ids: orderedIds,
-              queueId,
-              direction: 'up',
-              targetIndex: 0
-            }).catch(() => undefined);
-          }
+          const previousOperation = queueReorderPromises.get(queueId) ?? Promise.resolve();
+          const reorder = previousOperation.catch(() => undefined).then(async () => {
+            if (!isCurrentQueueControlGeneration(queueId, requestedGeneration)) return;
+            const { downloads, pendingOrder } = get();
+            const pending = new Set(pendingOrder);
+            const ids = downloads
+              .filter(row => (row.queueId || MAIN_QUEUE_ID) === queueId && pending.has(row.id))
+              .sort(queuePositionComparator)
+              .map(row => row.id);
+            if (ids.length < 2) return;
+            const order = await invoke('move_many_in_queue', {
+              ids, queueId, direction: 'up', targetIndex: 0
+            });
+            if (!Array.isArray(order) || !isCurrentQueueControlGeneration(queueId, requestedGeneration)) return;
+            // The RPC returns this queue only. Preserve other queues and
+            // ignore replies overtaken by a native pending-order event.
+            set(current => {
+              if (current.pendingOrder !== pendingOrder) return current;
+              const queueIds = new Set(current.downloads
+                .filter(row => (row.queueId || MAIN_QUEUE_ID) === queueId)
+                .map(row => row.id));
+              return { pendingOrder: [...pendingOrder.filter(id => !queueIds.has(id)), ...order] };
+            });
+          }).catch(error => console.warn('Could not synchronize queue order:', error));
+          const tracked = reorder.finally(() => {
+            if (queueReorderPromises.get(queueId) === tracked) queueReorderPromises.delete(queueId);
+          });
+          queueReorderPromises.set(queueId, tracked);
+          await tracked;
         }
       } finally {
         if (holdRefreshTimer !== undefined) {
@@ -4197,7 +4247,12 @@ export const useDownloadStore = create<DownloadState>()(
       set({ isInitialized: false });
       // Register before recovery starts; no worker runs until snapshots hydrate.
       if (!removalListener) removalListener = await listenEvent('download-removal', event => get().applyRemovalJob(event.payload));
-      const removalJobs = await invoke('list_download_removals');
+      const [removalJobs, rawPersistedQueues, rawGroups, rawDownloads] = await Promise.all([
+        invoke('list_download_removals'),
+        invoke('db_get_all_queues'),
+        invoke('db_get_download_groups'),
+        invoke('db_get_all_downloads'),
+      ]);
       set(state => {
         const merged: Record<string, DownloadRemovalJob> = { ...state.removalJobs };
         for (const job of removalJobs) {
@@ -4208,7 +4263,7 @@ export const useDownloadStore = create<DownloadState>()(
         }
         return { removalJobs: merged };
       });
-      const persistedQueues = (await invoke('db_get_all_queues')).flatMap(value => {
+      const persistedQueues = rawPersistedQueues.flatMap(value => {
         try {
           return [JSON.parse(value) as PersistedQueue];
         } catch {
@@ -4219,8 +4274,8 @@ export const useDownloadStore = create<DownloadState>()(
       const normalizedQueueState = normalizePersistedQueueState(persistedQueues);
       const queues = normalizedQueueState.queues;
       const knownQueueIds = new Set(queues.map(queue => queue.id));
-      const groups = (await invoke('db_get_download_groups')) ?? [];
-      const downloads = (await invoke('db_get_all_downloads')).flatMap(value => {
+      const groups = rawGroups ?? [];
+      const downloads = rawDownloads.flatMap(value => {
         try {
           const parsed: unknown = JSON.parse(value);
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -4237,7 +4292,7 @@ export const useDownloadStore = create<DownloadState>()(
           || (knownQueueIds.has(persistedQueueId) ? persistedQueueId : MAIN_QUEUE_ID);
         return normalizePersistedDownloadProgress({ ...download, queueId });
       });
-      
+
       set(state => ({
         queues,
         groups,
@@ -4249,22 +4304,13 @@ export const useDownloadStore = create<DownloadState>()(
       }));
 
       await invoke('resume_download_removals');
+      await Promise.all([
+        invoke('reconcile_torrent_removal_reservations').catch(error => {
+          console.warn('Could not reconcile Torrent removal reservations during startup:', error);
+        }),
+        synchronizeQueueConcurrencyLimits(queues),
+      ]);
 
-      // A process can die after Aria2 has removed the unselected files but
-      // before the terminal event clears Firelink's reservation. Reclaim
-      // only the conservative terminal cases in the backend before queued
-      // downloads are allowed to claim paths on startup.
-      try {
-        await invoke('reconcile_torrent_removal_reservations');
-      } catch (error) {
-        console.warn('Could not reconcile Torrent removal reservations during startup:', error);
-      }
-
-      // The backend dispatcher is live before the frontend finishes startup.
-      // Synchronize the normalized queue policy before any saved download is
-      // allowed to claim a permit.
-      await synchronizeQueueConcurrencyLimits(queues);
-      
       // Reset interrupted active downloads to queued.
       set((state) => ({
         downloads: normalizeQueuePositions(state.downloads.map(d =>
@@ -4273,6 +4319,14 @@ export const useDownloadStore = create<DownloadState>()(
             : d
         ))
       }));
+      // Only skip the initial write for an exact match. Normalization,
+      // redaction or removal events during startup can all change the rows.
+      const hydrated = persistenceSnapshotForState(get());
+      if (hydrated.downloadsData === `[${rawDownloads.join(',')}]`
+        && hydrated.queuesData === `[${rawPersistedQueues.join(',')}]`
+        && JSON.stringify(hydrated.groups) === JSON.stringify(rawGroups)) {
+        lastCommittedPersistenceKey = hydrated.key;
+      }
       if (downloadPersistenceUnsubscribe) {
         downloadPersistenceReady = true;
       }

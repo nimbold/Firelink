@@ -638,10 +638,11 @@ async fn track_job(
     if *cancel.borrow() {
         return Err(MEDIA_RUN_CANCELLED.into());
     }
+    let checkpoint = crate::load_progress_checkpoint_epoch(app, id)?;
     session.resume(job).await?;
-    let checkpoint = uuid::Uuid::new_v4().to_string();
     let mut progress = crate::MediaProgressEmitterState::new();
     let mut reported_status = None;
+    let mut last_total_bytes: u64 = 0;
     loop {
         if *cancel.borrow() {
             return Err(MEDIA_RUN_CANCELLED.into());
@@ -666,8 +667,11 @@ async fn track_job(
                 reported_status = Some(status.as_str());
             }
             let (downloaded, total) = entry.bytes();
+            if total > 0 {
+                last_total_bytes = total;
+            }
             let fraction = if total > 0 {
-                downloaded as f64 / total as f64
+                (downloaded as f64 / total as f64).clamp(0.0, 1.0)
             } else {
                 0.0
             };
@@ -680,9 +684,9 @@ async fn track_job(
                     fraction,
                     speed: String::new(),
                     eta: String::new(),
-                    size: None,
+                    size: (total > 0).then(|| crate::download::format_size(total as f64)),
                     downloaded_bytes: Some(downloaded as f64),
-                    total_bytes: Some(total as f64),
+                    total_bytes: (total > 0).then_some(total as f64),
                     total_is_estimate: false,
                     track_id: None,
                 },
@@ -698,6 +702,35 @@ async fn track_job(
             .iter()
             .find(|entry| entry.id == job && entry.dupe_key == id)
         {
+            if entry.status.starts_with("SUCCESS/") && last_total_bytes > 0 {
+                let total = last_total_bytes as f64;
+                let _ = app.emit(
+                    "download-progress",
+                    crate::DownloadProgressEvent {
+                        id: id.to_string(),
+                        fraction: 1.0,
+                        speed: "0 B/s".to_string(),
+                        eta: "-".to_string(),
+                        size: Some(crate::download::format_size(total)),
+                        size_is_final: true,
+                        downloaded_bytes: Some(total),
+                        total_bytes: Some(total),
+                        total_is_estimate: Some(false),
+                        active_connections: None,
+                        requested_connections: None,
+                        effective_connections: None,
+                        num_seeders: None,
+                        upload_speed: None,
+                        uploaded_bytes: None,
+                        torrent_seeded_seconds: None,
+                        gid: None,
+                        control_epoch: None,
+                        owner_revision: None,
+                        lifecycle_generation: Some(generation.to_string()),
+                        progress_checkpoint_epoch: Some(checkpoint.clone()),
+                    },
+                );
+            }
             return terminal(&entry.status);
         } else {
             return Err("NZBGet no longer owns this download.".into());

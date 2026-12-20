@@ -1314,8 +1314,7 @@ export const PropertiesWindowApp = () => {
   const indeterminate = allocationPending
     || snapshot.removalPhase === 'pending'
     || snapshot.removalPhase === 'running'
-    || (isTorrent
-      && snapshot.status === 'downloading'
+    || (snapshot.status === 'downloading'
       && !waitingForPeers
       && progress <= 0
       && !(snapshot.totalBytes !== undefined && snapshot.totalBytes > 0));
