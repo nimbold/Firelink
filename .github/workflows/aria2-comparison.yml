@@ -9,9 +9,14 @@ on:
       - scripts/aria2/**
       - scripts/aria2-route-contract.js
       - scripts/engine-aria2-cache.js
+      - scripts/engine-download.js
+      - scripts/engine-payload-integrity.js
+      - scripts/engine-payload-promotion.js
       - scripts/engine-toolchain-fingerprint.js
+      - scripts/engine-workspace.js
       - scripts/smoke-aria2-*.js
       - scripts/smoke-torrent.js
+      - '!scripts/aria2/README.md'
   pull_request:
     paths: *comparison-paths
 

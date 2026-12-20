@@ -4,17 +4,41 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: '17 3 * * 2'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  scope:
+    name: Select CI jobs
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      desktop: ${{ steps.select.outputs.desktop }}
+      audit: ${{ steps.select.outputs.audit }}
+      node-versions: ${{ steps.select.outputs.node_versions }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          sparse-checkout: scripts/ci-scope.mjs
+          sparse-checkout-cone-mode: false
+      - name: Select checks for the event and changed files
+        id: select
+        env:
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: node scripts/ci-scope.mjs
+
   rust-security:
     name: Rust advisory audit
+    needs: scope
+    if: needs.scope.outputs.audit == 'true'
     timeout-minutes: 15
     runs-on: ubuntu-22.04
     steps:
@@ -37,12 +61,13 @@ jobs:
 
   frontend:
     name: Frontend checks (Node ${{ matrix.node }})
+    needs: scope
     timeout-minutes: 15
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
-        node: [22.23.5, 24.22.3, 26.13.1]
+        node: ${{ fromJSON(needs.scope.outputs.node-versions) }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -58,6 +83,8 @@ jobs:
 
   desktop:
     name: Desktop checks (${{ matrix.target }})
+    needs: scope
+    if: needs.scope.outputs.desktop == 'true'
     timeout-minutes: 45
     strategy:
       fail-fast: false

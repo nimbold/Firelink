@@ -1,6 +1,7 @@
 # Tauri 3 compatibility spike
 
 - Date: 2026-10-14
+- Last reviewed: 2026-10-20
 - Status: report-only, isolated non-production experiment
 - Production decision: Firelink remains on stable Tauri 2
 
@@ -8,43 +9,49 @@ This report records the result of an isolated Tauri 3 alpha experiment. The
 alpha dependency and source changes used for the experiment are intentionally
 not part of the production refresh.
 
+## 2026-10-20 refresh
+
+At the time of the October experiment, production used Tauri 2. The migration
+guide reviewed then labeled v3 alpha, warned that its APIs
+could change, described a manual migration, and recommended keeping
+production apps on v2. The migration requires explicit runtime selection and
+coordinated updates to core, plugins, and npm packages. It also changes resource
+resolution in development and generated permission manifests.
+
+The shell gap recorded by the October 14 experiment was resolved in the tested
+alpha. `tauri-plugin-shell` alpha.3 provides `.set_process_group(true)` and
+implements Unix process groups and Windows Job Objects. In an isolated copy,
+the Firelink source adapted to Tauri 3 alpha5/alpha4 and the matching alpha
+plugins passes `cargo check --all-targets`; the existing descendant-cleanup
+regression tests pass against this plugin version on macOS. This removes the
+known API blocker but does not establish release readiness. Production remains
+on Tauri 2 until native packaging and runtime behavior are validated on all
+three supported platforms.
+
 ## Findings
 
-The main migration shape is tractable: add a direct runtime crate, select Wry
-on the builder, and replace `tauri::Wry` type parameters with
-`tauri::DynRuntime`. Firelink's command dispatcher, setup, tray/menu code,
-capability files, and macOS run-event handling compiled with that model.
-
-The blocking incompatibility is `tauri-plugin-shell` alpha.2. Firelink relies
-on `.set_process_group(true)` for media subprocesses and tests that killing a
-launcher also kills its descendants. The alpha crate has no such method or
-process-group/job-object implementation. A normal `cargo check --lib` failed
-at `src/lib.rs:2779` with:
-
-```text
-error[E0599]: no method named `set_process_group` found for struct `tauri_plugin_shell::process::Command`
-```
-
-The same API is used by the shell regression test and
-`tests/shell_process_group.rs`. Removing those calls only for diagnosis let
-the remaining code compile, but would discard Unix process-group and Windows
-Job Object behavior. The calls were restored; the alpha migration is not
-release-safe until the plugin restores that contract or Firelink adopts a
-separately validated process supervisor.
+The migration shape is tractable: add a direct runtime crate, select Wry on the
+builder, and replace `tauri::Wry` type parameters with `tauri::DynRuntime`.
+Firelink's command dispatcher, setup, tray/menu code, capability files, and
+macOS run-event handling compile with that model. The October 14 alpha.2 shell
+plugin did not expose `.set_process_group(true)`, which Firelink needs to kill
+media subprocess descendants. Shell alpha.3 restores the method and includes
+Unix process-group and Windows Job Object support, so that finding is resolved
+in the current alpha rather than a current migration blocker.
 
 ## Dependency and runtime surface
 
 The official [Tauri 2-to-3 alpha migration guide](https://v3.tauri.app/start/migrate/from-tauri-2/)
 requires Rust 1.95 or newer, explicit runtime selection, and v3 alpha
-plugins. The registry versions were staggered on 2026-10-14:
+plugins. The registry versions checked on 2026-10-20 are staggered:
 
 | Component | Spike version |
 | --- | --- |
-| `tauri` / `tauri-runtime-wry` | `3.0.0-alpha.4` |
-| `tauri-build` | `3.0.0-alpha.3` |
-| Rust dialog plugin | `3.0.0-alpha.3` |
-| Rust opener, shell, notification, clipboard-manager, deep-link, single-instance, log plugins | `3.0.0-alpha.2` |
-| `@tauri-apps/api` / CLI | `3.0.0-alpha.2` / `3.0.0-alpha.4` |
+| `tauri` / `tauri-runtime-wry` | `3.0.0-alpha.5` |
+| `tauri-build` | `3.0.0-alpha.4` |
+| Rust dialog plugin | `3.0.0-alpha.4` |
+| Rust shell, opener, notification, clipboard-manager, deep-link, single-instance, log plugins | `3.0.0-alpha.3` |
+| `@tauri-apps/api` / CLI | `3.0.0-alpha.3` / `3.0.0-alpha.5` |
 
 The installed Rust toolchain was 1.99.0, above the documented MSRV. The
 selected runtime was Wry; `tauri info` reported Wry 0.57.0 and Tao 0.37.1,
@@ -77,9 +84,13 @@ regeneration.
 
 - `npm run build` passed with the v3 alpha JS packages.
 - Tauri CLI version/config/runtime detection passed.
-- `cargo check --lib` and `cargo check --all-targets` failed only at the
-  restored shell process-group calls; with those calls temporarily removed for
-  diagnosis, both checks passed after updating `tauri::Wry` references.
+- In a fresh isolated copy with the alpha versions above, `cargo check
+  --all-targets` passed after selecting the Wry runtime with the alpha API's
+  `Wry {}` constructor and adapting `tauri::Wry` references. No production
+  manifest or source file was changed for this probe.
+- Both tests in `cargo test --test shell_process_group` passed against shell
+  alpha.3 on macOS, including descendant cleanup after the launcher exits.
+  Windows Job Object behavior still requires a native Windows run.
 - A Windows cross-target check stopped in `ring` because this macOS host lacks
   Windows SDK headers. Linux package checks were unavailable because this host
   lacks WebKitGTK/GTK/Ayatana AppIndicator development modules.
@@ -89,10 +100,9 @@ regeneration.
 
 ## Required next validation
 
-Preserve process-group/job-object cancellation semantics while resolving the
-shell-plugin gap, then run the existing Rust tests and packaged smoke checks on
-native macOS arm64, Windows x64, and Ubuntu 22.04 Linux x64. Include Linux
-tray validation, deep-link/single-instance launch checks, staged-engine
-resource-path verification, and before/after artifact-size measurements. Keep
-the alpha dependency/configuration experiment isolated until those results and
-upstream plugin compatibility are resolved.
+Run the existing Rust tests and packaged smoke checks on native macOS arm64,
+Windows x64, and Ubuntu 22.04 Linux x64. Include Unix process-group and Windows
+Job Object descendant cleanup, Linux tray validation, deep-link/single-instance
+launch checks, staged-engine resource-path verification, and before/after
+artifact-size measurements. Keep the alpha dependency/configuration experiment
+isolated until these results are available and the upstream alpha APIs stabilize.
