@@ -5,6 +5,33 @@ All notable changes to Firelink will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.2] - 2026-12-20
+
+Update directly in-app from Firelink 1.6.1. This release adds Linux AppImage update metadata and `.zsync` support, prevents blank Linux WebKitGTK windows with automatic renderer recovery, and hardens transfer reliability, browser handoffs, and in-app updates.
+
+### New features
+
+- **Linux AppImage update metadata and `.zsync` support** (addressing [#50](https://github.com/nimbold/Firelink/issues/50))
+  - Embed standard `X-AppImage-*` desktop metadata (with build-time version info) and update information directly inside the Linux AppImage so AppImage managers such as AppManager and AppImageUpdate can detect new releases automatically.
+  - Publish a verified `.AppImage.zsync` file alongside every Linux release for faster delta updates.
+  - Sanitize stale launcher environment paths and verify the target AppImage file before replacing and restarting after an update.
+
+### Improvements
+
+- **More reliable window and tray lifecycle:** Preserve the last valid window size across restarts and handle window reloads, listener cleanup, and tray shutdowns more cleanly.
+- **Updated dependencies and cleaner codebase:** Refreshed TypeScript, Vite, i18next, Lucide, and Rust dependencies, strengthened engine source archive verification, and removed unused code and orphaned translation keys.
+
+### Fixes
+
+- **Linux blank window prevention and renderer recovery** (addressing [#49](https://github.com/nimbold/Firelink/issues/49)): Default Linux launches to a safer WebKitGTK buffer mode (while still respecting explicit `WEBKIT_DISABLE_DMABUF_RENDERER` and `WEBKIT_DISABLE_COMPOSITING_MODE` overrides), detect stalled or blank Main and Properties windows after startup, preserve pending changes, and offer a localized recovery prompt.
+- **Transfer ownership and queue consistency:** Keep retries, torrent moves, file replacements, and late completion events tied to the active transfer, restore Usenet progress cleanly, and retire outdated scheduled stop tasks across restarts.
+- **Media, Torrent, and browser handoff reliability:** Bound media retries, limit public tracker fallback to trackerless magnet links, keep browser and deep-link handoffs ready across reloads or hidden startups, and protect saved settings if a settings file fails to load.
+- **Safer in-app updates and engine installs:** Wake minimized windows to save state before updating, release the macOS single-instance lock before relaunching, validate ZIP archive limits before applying portable updates or installing NZBGet, and prevent cancelled or stale NZBGet installs from overwriting an active engine.
+
+### Compatibility
+
+- Use the [latest Firelink Companion (`2.2.9`)](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension) with Firelink `1.6.2`.
+
 ## [1.6.1] - 2026-12-15
 
 Update directly in-app from Firelink 1.6.0. This release brings optional Usenet (NZBGet) support, reusable download groups, macOS Safari extension preview support, much smaller app packages, and faster media and Torrent transfers.

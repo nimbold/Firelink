@@ -47,7 +47,7 @@ The app bundles its core download and media engines, so you can start downloadin
 
 ### Desktop & integration
 
-- 🔄 **In-app updates** — Ed25519-verified updates with skipped-release notes, automatic transfer pausing, and database backups.
+- 🔄 **In-app updates** — Ed25519-verified updates with skipped-release notes, automatic transfer pausing, database backups, and Linux AppImage `.zsync` metadata.
 - 🧩 **Browser handoff** — Capture downloads, media, and Torrents from Firefox, Edge, Chromium, and Safari (macOS preview) through local pairing.
 - 🎨 **Customizable display** — Sortable and reorderable columns, window styles, multilingual fonts, localized dates, and RTL support.
 - 🖥️ **Desktop controls** — Launch at login, tray management, notifications, sounds, sleep prevention, SOCKS5/HTTP proxies, and secure credential storage.
@@ -66,9 +66,9 @@ Disabling Usenet keeps your provider settings and download records. When Usenet 
 
 ## Status
 
-Firelink `1.6.1` adds optional Usenet (NZBGet) support, reusable download groups, macOS Safari Companion preview support, faster media solving, and smaller packages under 50 MB.
+Firelink `1.6.2` adds Linux AppImage update metadata and `.zsync` support, prevents Linux WebKitGTK blank windows with automatic renderer recovery, and hardens transfer ownership, browser handoffs, and in-app updates.
 
-Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.6.1 pairs with [Companion 2.2.8](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.8).
+Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.6.2 pairs with [Companion 2.2.9](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.9).
 
 Current stack and engine baseline:
 
