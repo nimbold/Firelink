@@ -6,11 +6,36 @@ use gtk::cairo::{Context, Filter, Format, ImageSurface, SurfacePattern};
 use gtk::{glib, prelude::*, Widget};
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 use std::time::Duration;
+use tauri::Manager;
 use tokio::sync::oneshot;
 
+const MAX_WEB_PROCESS_TERMINATION_LOGS: u8 = 3;
+
+static DISPLAY_BACKEND: OnceLock<&'static str> = OnceLock::new();
+
+fn record_display_backend() {
+    let _ = DISPLAY_BACKEND.get_or_init(|| match gtk::gdk::Display::default() {
+        Some(display) if display.backend().is_wayland() => "wayland",
+        Some(display) if display.backend().is_x11() => "x11",
+        Some(_) => "other",
+        None => "none",
+    });
+}
+
+pub(super) fn diagnostics() -> String {
+    let backend = DISPLAY_BACKEND.get().copied().unwrap_or("unknown");
+    super::format_linux_diagnostics(backend, |key| std::env::var(key).ok())
+}
+
 pub(super) fn track(window: &tauri::WebviewWindow, revision: super::SurfaceRevision) {
+    let app = window.app_handle().clone();
+    let child = window.label() != "main";
+    let kind = if child { "child" } else { "main" };
     let _ = window.with_webview(move |platform| {
+        record_display_backend();
         let widget = platform.inner().upcast::<Widget>();
         let unmap = revision.clone();
         widget.connect_unmap(move |_| unmap.invalidate());
@@ -18,12 +43,59 @@ pub(super) fn track(window: &tauri::WebviewWindow, revision: super::SurfaceRevis
             let revision = revision.clone();
             widget.connect_notify_local(Some(property), move |_, _| revision.invalidate());
         }
+        let terminated_revision = revision.clone();
         let size = Cell::new((widget.allocated_width(), widget.allocated_height()));
         widget.connect_size_allocate(move |_, allocation| {
             let next = (allocation.width(), allocation.height());
             if size.replace(next) != next {
                 revision.invalidate();
             }
+        });
+        let unexpected_terminations = Cell::new(0u8);
+        widget.connect_local("web-process-terminated", false, move |args| {
+            if app
+                .try_state::<crate::Aria2DaemonGuard>()
+                .is_some_and(|guard| guard.is_shutting_down())
+            {
+                return None;
+            }
+            let reason_code = args
+                .get(1)
+                .and_then(|arg| arg.transform::<i32>().ok())
+                .and_then(|value| value.get::<i32>().ok());
+            let reason = super::web_process_termination_reason(reason_code);
+            if super::is_unexpected_web_process_termination(reason_code) {
+                // Invalidate any in-flight probe so a stale Healthy reply from
+                // before the crash cannot overwrite the unhealthy close guard.
+                terminated_revision.invalidate();
+                if !child {
+                    if let Some(state) = app.try_state::<crate::MainWindowRestoreState>() {
+                        state.main_renderer_unhealthy.store(true, Ordering::Release);
+                        state.frame_requested.notify_one();
+                    }
+                }
+                let count = unexpected_terminations.get().saturating_add(1);
+                unexpected_terminations.set(count);
+                if count <= MAX_WEB_PROCESS_TERMINATION_LOGS {
+                    let diag = diagnostics();
+                    log::warn!(
+                        "renderer_web_process_terminated window={kind} reason={reason} count={count} {diag}"
+                    );
+                    eprintln!(
+                        "[firelink] renderer_web_process_terminated window={kind} reason={reason} count={count} {diag}"
+                    );
+                } else if count == MAX_WEB_PROCESS_TERMINATION_LOGS + 1 {
+                    log::warn!(
+                        "renderer_web_process_terminated window={kind} reason={reason} suppressed=true"
+                    );
+                    eprintln!(
+                        "[firelink] renderer_web_process_terminated window={kind} reason={reason} suppressed=true"
+                    );
+                }
+            } else {
+                log::debug!("renderer_web_process_terminated window={kind} reason={reason}");
+            }
+            None
         });
     });
 }

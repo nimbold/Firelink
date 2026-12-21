@@ -6292,6 +6292,7 @@ struct MainWindowRestoreState {
     startup_complete: AtomicBool,
     hide_main_window_at_startup: AtomicBool,
     tray_startup_warning: AtomicBool,
+    main_renderer_unhealthy: AtomicBool,
     recovery_dialog: tokio::sync::Mutex<()>,
     surface: renderer::SurfaceRevision,
     #[cfg(target_os = "linux")]
@@ -26238,8 +26239,12 @@ fn should_hide_main_window_for_login(started_at_login: bool, tray_available: boo
     started_at_login && tray_available
 }
 
-fn should_hide_main_window_on_close(tray_available: bool) -> bool {
-    cfg!(target_os = "macos") || tray_available
+fn should_hide_main_window_on_close(
+    tray_available: bool,
+    frontend_ready: bool,
+    renderer_unhealthy: bool,
+) -> bool {
+    frontend_ready && !renderer_unhealthy && (cfg!(target_os = "macos") || tray_available)
 }
 
 fn should_report_startup_tray_unavailable(tray_requested: bool, tray_available: bool) -> bool {
@@ -26285,11 +26290,19 @@ mod tray_startup_policy_tests {
 
     #[test]
     fn closing_the_main_window_hides_when_the_dock_or_tray_can_restore_it() {
-        assert!(should_hide_main_window_on_close(true));
+        assert!(should_hide_main_window_on_close(true, true, false));
         assert_eq!(
-            should_hide_main_window_on_close(false),
+            should_hide_main_window_on_close(false, true, false),
             cfg!(target_os = "macos")
         );
+        // Never hide an unmounted or unhealthy window to the tray/dock; exiting
+        // lets single-instance relaunches start cleanly instead of raising a
+        // broken blank window.
+        assert!(!should_hide_main_window_on_close(true, false, false));
+        assert!(!should_hide_main_window_on_close(false, false, false));
+        assert!(!should_hide_main_window_on_close(true, true, true));
+        assert!(!should_hide_main_window_on_close(false, true, true));
+        assert!(!should_hide_main_window_on_close(true, false, true));
     }
 
     #[test]
@@ -29129,6 +29142,7 @@ pub fn run() {
                     if state.recovery_dialog.try_lock().is_err() {
                         return;
                     }
+                    let tray_available = window.app_handle().tray_by_id("main").is_some();
                     if window
                         .app_handle()
                         .try_state::<updater::PendingAppUpdateState>()
@@ -29136,10 +29150,7 @@ pub fn run() {
                     {
                         // Do not start a competing exit while an in-app update
                         // download/install is in flight.
-                        if should_hide_main_window_on_close(
-                            window.app_handle().tray_by_id("main").is_some(),
-                        ) && window.hide().is_ok()
-                        {
+                        if (cfg!(target_os = "macos") || tray_available) && window.hide().is_ok() {
                             sync_macos_activation_policy_with_overrides(
                                 window.app_handle(),
                                 Some(false),
@@ -29148,8 +29159,18 @@ pub fn run() {
                         }
                         return;
                     }
+                    let frontend_ready = window
+                        .app_handle()
+                        .try_state::<AppState>()
+                        .is_some_and(|app_state| {
+                            app_state.frontend_core_ready_logged.load(Ordering::Acquire)
+                                || app_state.frontend_exit_listener_ready.load(Ordering::Acquire)
+                        });
+                    let renderer_unhealthy = state.main_renderer_unhealthy.load(Ordering::Acquire);
                     if should_hide_main_window_on_close(
-                        window.app_handle().tray_by_id("main").is_some(),
+                        tray_available,
+                        frontend_ready,
+                        renderer_unhealthy,
                     ) {
                         if window.hide().is_ok() {
                             sync_macos_activation_policy_with_overrides(

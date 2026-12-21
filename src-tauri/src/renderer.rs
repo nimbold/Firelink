@@ -104,6 +104,85 @@ fn probe_slots() -> Arc<Semaphore> {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn sanitize_diag_token(value: Option<&str>) -> String {
+    let Some(raw) = value else {
+        return "unset".into();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "empty".into();
+    }
+    if trimmed.len() <= 32
+        && trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ','))
+    {
+        trimmed.into()
+    } else {
+        "set".into()
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn presence_flag(value: Option<&str>) -> &'static str {
+    if value.is_some_and(|raw| !raw.trim().is_empty()) {
+        "set"
+    } else {
+        "unset"
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn web_process_termination_reason(code: Option<i32>) -> String {
+    match code {
+        Some(0) => "crashed".into(),
+        Some(1) => "exceeded_memory_limit".into(),
+        Some(2) => "terminated_by_api".into(),
+        Some(other) => format!("unknown({other})"),
+        None => "unknown".into(),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_unexpected_web_process_termination(code: Option<i32>) -> bool {
+    code != Some(2)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn format_linux_diagnostics(
+    gdk_backend: &str,
+    env_var: impl Fn(&str) -> Option<String>,
+) -> String {
+    let token = |key: &str| sanitize_diag_token(env_var(key).as_deref());
+    let present = |key: &str| presence_flag(env_var(key).as_deref());
+    format!(
+        "gdk_backend={} session_type={} wayland_display={} display={} gdk_backend_env={} dmabuf_disabled={} dmabuf_force_shm={} compositing_disabled={} sandbox_disabled={} force_sandbox={}",
+        sanitize_diag_token(Some(gdk_backend)),
+        token("XDG_SESSION_TYPE"),
+        present("WAYLAND_DISPLAY"),
+        present("DISPLAY"),
+        token("GDK_BACKEND"),
+        token("WEBKIT_DISABLE_DMABUF_RENDERER"),
+        token("WEBKIT_DMABUF_RENDERER_FORCE_SHM"),
+        token("WEBKIT_DISABLE_COMPOSITING_MODE"),
+        token("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS"),
+        token("WEBKIT_FORCE_SANDBOX"),
+    )
+}
+
+fn next_main_renderer_unhealthy(
+    current: bool,
+    sample: Probe,
+    confirmed_unhealthy: bool,
+) -> bool {
+    match sample {
+        Probe::Healthy => false,
+        Probe::Blank | Probe::Unhealthy if confirmed_unhealthy => true,
+        _ => current,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 const SAMPLE_WIDTH: i32 = 192;
 #[cfg(any(target_os = "linux", test))]
 const SAMPLE_HEIGHT: i32 = 128;
@@ -231,6 +310,10 @@ impl Health {
             Some(Probe::Unhealthy) => !self.notified_hung,
             _ => false,
         }
+    }
+
+    fn is_confirmed_unhealthy(&self) -> bool {
+        self.notified_blank || self.notified_hung
     }
 }
 
@@ -360,7 +443,17 @@ pub(super) fn monitor(window: &WebviewWindow, surface: SurfaceRevision) {
                 first_paint = false;
                 log::info!("app_startup_milestone=gtk_frame_visible");
             }
-            if !health.should_prompt(result) {
+            let prompt = health.should_prompt(result);
+            if !child {
+                let state = app.state::<crate::MainWindowRestoreState>();
+                let current = state.main_renderer_unhealthy.load(Ordering::Acquire);
+                let next =
+                    next_main_renderer_unhealthy(current, result, health.is_confirmed_unhealthy());
+                if next != current {
+                    state.main_renderer_unhealthy.store(next, Ordering::Release);
+                }
+            }
+            if !prompt {
                 continue;
             }
             let kind = if child { "child" } else { "main" };
@@ -375,19 +468,34 @@ pub(super) fn monitor(window: &WebviewWindow, surface: SurfaceRevision) {
                 };
                 Some(lease)
             };
-            if result == Probe::Blank {
-                log::warn!("renderer_blank_frame window={kind}");
+            let event = if result == Probe::Blank {
+                "renderer_blank_frame"
             } else {
-                log::warn!("renderer_unresponsive window={kind}");
+                "renderer_unresponsive"
+            };
+            #[cfg(target_os = "linux")]
+            {
+                let diag = gtk_frame::diagnostics();
+                log::warn!("{event} window={kind} {diag}");
+                eprintln!("[firelink] {event} window={kind} {diag}");
             }
+            #[cfg(not(target_os = "linux"))]
+            log::warn!("{event} window={kind}");
             if !confirm(&app, kind).await || owner(&window, &surface).as_ref() != Some(expected) {
                 continue;
             }
-            if should_abort_confirmed_recovery(result, probe(&window, &slots).await) {
+            let recheck = probe(&window, &slots).await;
+            if owner(&window, &surface).as_ref() != Some(expected) {
                 health = Health::default();
                 continue;
             }
-            if owner(&window, &surface).as_ref() != Some(expected) {
+            if !child && recheck == Probe::Healthy {
+                app.state::<crate::MainWindowRestoreState>()
+                    .main_renderer_unhealthy
+                    .store(false, Ordering::Release);
+            }
+            if should_abort_confirmed_recovery(result, recheck) {
+                health = Health::default();
                 continue;
             }
             // Serialize the final check and action with GTK reloads, unmaps
@@ -624,5 +732,75 @@ mod tests {
         assert_eq!(language.get(), "system");
         language.set("fa".into());
         assert_eq!(language.get(), "fa");
+    }
+
+    #[test]
+    fn main_renderer_unhealthy_requires_confirmed_failure_and_clears_only_on_healthy_probe() {
+        use Probe::*;
+        let mut health = Health::default();
+        let mut unhealthy = false;
+
+        // A single transient failure must not disable normal close-to-tray.
+        assert!(!health.should_prompt(Unhealthy));
+        unhealthy = next_main_renderer_unhealthy(unhealthy, Unhealthy, health.is_confirmed_unhealthy());
+        assert!(!unhealthy);
+
+        // Two consecutive identical failures confirm unhealthy state.
+        assert!(health.should_prompt(Unhealthy));
+        unhealthy = next_main_renderer_unhealthy(unhealthy, Unhealthy, health.is_confirmed_unhealthy());
+        assert!(unhealthy);
+
+        // Ambiguous probes never clear a confirmed failure.
+        unhealthy = next_main_renderer_unhealthy(unhealthy, Inconclusive, health.is_confirmed_unhealthy());
+        assert!(unhealthy);
+        unhealthy = next_main_renderer_unhealthy(unhealthy, Saturated, health.is_confirmed_unhealthy());
+        assert!(unhealthy);
+
+        // A confirmed healthy probe clears both Health and unhealthy close state.
+        assert!(!health.should_prompt(Healthy));
+        unhealthy = next_main_renderer_unhealthy(unhealthy, Healthy, health.is_confirmed_unhealthy());
+        assert!(!unhealthy);
+        assert!(!health.is_confirmed_unhealthy());
+
+        // Same 2-miss policy for Blank frames.
+        assert!(!health.should_prompt(Blank));
+        unhealthy = next_main_renderer_unhealthy(unhealthy, Blank, health.is_confirmed_unhealthy());
+        assert!(!unhealthy);
+        assert!(health.should_prompt(Blank));
+        unhealthy = next_main_renderer_unhealthy(unhealthy, Blank, health.is_confirmed_unhealthy());
+        assert!(unhealthy);
+    }
+
+    #[test]
+    fn linux_renderer_diagnostics_sanitize_values_and_classify_web_process_exit() {
+        assert_eq!(web_process_termination_reason(Some(0)), "crashed");
+        assert_eq!(
+            web_process_termination_reason(Some(1)),
+            "exceeded_memory_limit"
+        );
+        assert_eq!(web_process_termination_reason(Some(2)), "terminated_by_api");
+        assert_eq!(web_process_termination_reason(Some(9)), "unknown(9)");
+        assert_eq!(web_process_termination_reason(None), "unknown");
+        assert!(is_unexpected_web_process_termination(Some(0)));
+        assert!(is_unexpected_web_process_termination(Some(1)));
+        assert!(!is_unexpected_web_process_termination(Some(2)));
+        assert!(is_unexpected_web_process_termination(None));
+
+        let diag = format_linux_diagnostics("wayland", |key| match key {
+            "XDG_SESSION_TYPE" => Some("wayland".into()),
+            "WAYLAND_DISPLAY" => Some("/run/user/1000/wayland-0".into()),
+            "DISPLAY" => Some(":0".into()),
+            "GDK_BACKEND" => Some("wayland,x11".into()),
+            "WEBKIT_DISABLE_DMABUF_RENDERER" => Some("1".into()),
+            "WEBKIT_FORCE_SANDBOX" => Some("/secret/path?token=abc".into()),
+            _ => None,
+        });
+        assert_eq!(
+            diag,
+            "gdk_backend=wayland session_type=wayland wayland_display=set display=set gdk_backend_env=wayland,x11 dmabuf_disabled=1 dmabuf_force_shm=unset compositing_disabled=unset sandbox_disabled=unset force_sandbox=set"
+        );
+        assert!(!diag.contains("wayland-0"));
+        assert!(!diag.contains("secret"));
+        assert!(!diag.contains("token"));
     }
 }
