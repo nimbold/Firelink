@@ -99,12 +99,28 @@ In-app updates work on writable macOS `.app` installs, Windows NSIS and portable
 <summary><strong>Linux graphics and blank windows</strong></summary>
 
 Run Firelink as your normal desktop user. Firelink leaves the display backend
-to GTK and defaults to disabling WebKitGTK's DMA-BUF renderer to avoid blank
-windows on affected drivers. This can increase CPU use. If you explicitly set
-`WEBKIT_DISABLE_DMABUF_RENDERER` or `WEBKIT_DISABLE_COMPOSITING_MODE`, Firelink
-respects your setting. To compare with WebKit's auto-selection, quit Firelink
-completely and run `WEBKIT_DISABLE_DMABUF_RENDERER=0 firelink` from a terminal.
-For an AppImage, substitute its executable path for `firelink`.
+to GTK and defaults to WebKitGTK's shared-memory buffer transport
+(`WEBKIT_DMABUF_RENDERER_FORCE_SHM=1`) to avoid blank windows on affected GPU
+drivers while keeping a valid accelerated backing store on WebKitGTK 2.44+.
+This can slightly increase CPU use. If you explicitly set
+`WEBKIT_DMABUF_RENDERER_FORCE_SHM`, `WEBKIT_DISABLE_DMABUF_RENDERER`, or
+`WEBKIT_DISABLE_COMPOSITING_MODE`, Firelink respects your setting. To compare
+with WebKit's hardware DMA-BUF auto-selection, quit Firelink completely and run
+`WEBKIT_DMABUF_RENDERER_FORCE_SHM=0 firelink` from a terminal (or try
+`WEBKIT_DISABLE_DMABUF_RENDERER=1` / `WEBKIT_DISABLE_COMPOSITING_MODE=1` on
+older or affected GPU drivers). For an AppImage, substitute its executable path
+for `firelink`.
+
+If Firelink still opens to a solid blank window under your normal user account
+(even with those environment variables), check for a conflicting user Fontconfig
+cache in `~/.cache/fontconfig` (for example, mixed `cache-*` versions or
+symlinks left behind by other apps or browsers). Quit Firelink, then clear and
+rebuild the Fontconfig cache:
+
+```bash
+rm -rf ~/.cache/fontconfig
+fc-cache -f
+```
 
 If the window still appears blank, include the Firelink package and version,
 desktop session (Wayland or X11), WebKitGTK version, GPU and driver in your

@@ -218,10 +218,10 @@ the repository root with an extracted AppImage in `squashfs-root`, run
 xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- bash scripts/smoke-linux-rendering.sh "$PWD/squashfs-root/AppRun"
 ```
 
-These checks cannot qualify a physical GPU or a specific Fedora driver. For
-issue #49, also verify the installed RPM as a regular user on Fedora 45,
-including first launch, Properties, tray restore and quit. Record the session
-type, driver and WebKitGTK version.
+These checks cannot qualify a physical GPU or distro-specific graphics driver.
+When qualifying a Linux release on physical hardware, verify an installed
+package as a regular user, including first launch, Properties, tray restore and
+quit, and record the session type, driver and WebKitGTK version.
 
 The Windows hosted runner smoke does not qualify the declared Windows 10
 22H2 minimum. Before claiming that minimum as verified for a release, run the

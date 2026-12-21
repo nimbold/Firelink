@@ -12,7 +12,7 @@ cleanup() {
   rm -rf -- "$XDG_RUNTIME_DIR"
 }
 trap cleanup EXIT
-unset WAYLAND_DISPLAY GDK_BACKEND WEBKIT_DISABLE_COMPOSITING_MODE WEBKIT_DISABLE_DMABUF_RENDERER
+unset WAYLAND_DISPLAY GDK_BACKEND WEBKIT_DISABLE_COMPOSITING_MODE WEBKIT_DISABLE_DMABUF_RENDERER WEBKIT_DMABUF_RENDERER_FORCE_SHM
 smoke=(node "$(dirname "$0")/smoke-packaged-app.js" --executable "${1:?missing executable}" --assert-linux-paint)
 XDG_SESSION_TYPE=x11 "${smoke[@]}"
 weston --backend=x11-backend.so --use-pixman --width=1280 --height=800 \

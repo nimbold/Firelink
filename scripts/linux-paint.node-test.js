@@ -34,10 +34,11 @@ test('all Linux package checks require painted X11 and Wayland content with prod
   const smoke = await read('./smoke-packaged-app.js');
   assert.match(release, /smoke-linux-rendering\.sh .*squashfs-root\/AppRun/);
   assert.match(native, /smoke-linux-rendering\.sh/);
+  assert.match(rendering, /unset .*WEBKIT_DISABLE_COMPOSITING_MODE .*WEBKIT_DISABLE_DMABUF_RENDERER .*WEBKIT_DMABUF_RENDERER_FORCE_SHM/);
   assert.match(rendering, /XDG_SESSION_TYPE=x11 .*smoke/);
   assert.match(rendering, /GDK_BACKEND=wayland .*smoke/);
   assert.match(rendering, /--assert-linux-paint/);
-  assert.doesNotMatch(smoke, /WEBKIT_DISABLE_|GDK_BACKEND/);
+  assert.doesNotMatch(smoke, /WEBKIT_DISABLE_|WEBKIT_DMABUF_|GDK_BACKEND/);
   assert.match(smoke, /await assertStableReady\(\);[\s\S]*assertLinuxPaint\(\);/);
 });
 
