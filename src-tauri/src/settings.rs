@@ -511,6 +511,7 @@ fn sanitize_persisted_setting_values(state: &mut Value) {
         "showNotifications",
         "playCompletionSound",
         "autoAddClipboardLinks",
+        "autoStartDownloads",
         "showDockBadge",
         "showMenuBarIcon",
         "torrentEnableDht",
@@ -1072,7 +1073,7 @@ fn derived_location_path(base: &str, subfolder: &str) -> String {
     }
 }
 
-fn default_settings() -> PersistedSettings {
+pub(crate) fn default_settings() -> PersistedSettings {
     PersistedSettings {
         theme: Theme::System,
         font_family: FontFamily::System,
@@ -1120,6 +1121,7 @@ fn default_settings() -> PersistedSettings {
         show_notifications: true,
         play_completion_sound: false,
         auto_add_clipboard_links: false,
+        auto_start_downloads: false,
         app_font_size: AppFontSize::Standard,
         list_row_density: ListRowDensity::Standard,
         show_dock_badge: true,
@@ -1824,11 +1826,27 @@ mod tests {
     fn opt_in_defaults_match_the_frontend_defaults() {
         assert!(!default_settings().play_completion_sound);
         assert!(!default_settings().auto_add_clipboard_links);
+        assert!(!default_settings().auto_start_downloads);
         assert!(default_settings().torrent_separate_seed_slots);
         assert_eq!(
             default_settings().torrent_max_concurrent_seeds,
             crate::queue::DEFAULT_TORRENT_MAX_CONCURRENT_SEEDS
         );
+    }
+
+    #[test]
+    fn auto_start_downloads_round_trips_and_sanitizes_malformed_values() {
+        let enabled = decode_stored_settings(&Value::String(
+            json!({ "state": { "autoStartDownloads": true }, "version": 6 }).to_string(),
+        ))
+        .unwrap();
+        assert!(enabled.auto_start_downloads);
+
+        let malformed = decode_stored_settings(&Value::String(
+            json!({ "state": { "autoStartDownloads": "yes" }, "version": 6 }).to_string(),
+        ))
+        .unwrap();
+        assert!(!malformed.auto_start_downloads);
     }
 
     #[test]

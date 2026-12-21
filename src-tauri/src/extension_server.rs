@@ -57,6 +57,8 @@ const MEDIA_HANDOFF_TTL: Duration = Duration::from_secs(30);
 const MEDIA_DISCOVERY_ATTEMPT_TTL: Duration = Duration::from_secs(10);
 const MAX_PENDING_EXTENSION_ACKS: usize = 64;
 const EXTENSION_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const SILENT_ACK_WAKE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+const HIDDEN_WAKE_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 
 type HmacSha256 = Hmac<Sha256>;
 pub type SharedExtensionToken = Arc<RwLock<String>>;
@@ -522,17 +524,29 @@ async fn download_handler(
     }
     let cached_torrent = download.torrent_path.is_some();
 
+    let persisted_settings = crate::settings::load_settings(&state.app_handle).ok();
+    let skip_window_restore = should_skip_window_restore(&download, persisted_settings.as_ref());
     let is_hidden = state
         .app_handle
         .get_webview_window("main")
         .is_some_and(|window| {
             !window.is_visible().unwrap_or(true) || window.is_minimized().unwrap_or(false)
         });
-    crate::restore_main_window(&state.app_handle);
-    if is_hidden {
-        // Sleep briefly to let the webview wake up from macOS App Nap
-        // otherwise the IPC event emitted immediately after is dropped.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut restored_window = false;
+    if !skip_window_restore {
+        crate::restore_main_window(&state.app_handle);
+        restored_window = true;
+        if is_hidden {
+            // Sleep briefly to let the webview wake up from macOS App Nap
+            // otherwise the IPC event emitted immediately after is dropped.
+            tokio::time::sleep(HIDDEN_WAKE_SETTLE_DELAY).await;
+        }
+    } else if is_hidden && !*state.frontend_ready.borrow() {
+        // A hidden autostart window whose renderer has not finished mounting
+        // needs to be woken before waiting for readiness.
+        crate::restore_main_window(&state.app_handle);
+        restored_window = true;
+        tokio::time::sleep(HIDDEN_WAKE_SETTLE_DELAY).await;
     }
 
     if !wait_for_frontend(&state.frontend_ready).await {
@@ -574,6 +588,8 @@ async fn download_handler(
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     };
     download.request_id = Some(request_id.clone());
+    let retry_download =
+        (skip_window_restore && is_hidden && !restored_window).then(|| download.clone());
 
     if state
         .app_handle
@@ -590,7 +606,26 @@ async fn download_handler(
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    if !wait_for_extension_acknowledgement(ack_receiver, EXTENSION_ACK_TIMEOUT).await {
+    let acknowledged = if let Some(retry_payload) = retry_download {
+        let app_handle = state.app_handle.clone();
+        wait_for_extension_acknowledgement_with_wake(
+            ack_receiver,
+            EXTENSION_ACK_TIMEOUT,
+            SILENT_ACK_WAKE_GRACE,
+            move || async move {
+                // Hidden webviews can be throttled by macOS App Nap or WebView2
+                // occlusion and drop the first IPC emit. Wake the window and
+                // re-emit with the same request_id (the frontend deduplicates).
+                crate::restore_main_window(&app_handle);
+                tokio::time::sleep(HIDDEN_WAKE_SETTLE_DELAY).await;
+                let _ = app_handle.emit("extension-add-download", retry_payload);
+            },
+        )
+        .await
+    } else {
+        wait_for_extension_acknowledgement(ack_receiver, EXTENSION_ACK_TIMEOUT).await
+    };
+    if !acknowledged {
         remove_extension_ack(&state.extension_acks, &request_id);
         // The event may already have reached the frontend even when its
         // acknowledgement was delayed or lost. Do not return 503 here:
@@ -859,11 +894,62 @@ fn remove_extension_ack(registry: &SharedExtensionAcks, request_id: &str) {
     }
 }
 
+fn should_skip_window_restore(
+    download: &ExtensionDownload,
+    settings: Option<&crate::ipc::PersistedSettings>,
+) -> bool {
+    let Some(settings) = settings else {
+        return false;
+    };
+    settings.auto_start_downloads
+        && !settings.ask_where_to_save_each_file
+        && download.silent
+        && !download.media
+        && !download.batch
+        && download.urls.len() == 1
+}
+
 async fn wait_for_extension_acknowledgement(
     receiver: oneshot::Receiver<()>,
     timeout: Duration,
 ) -> bool {
     matches!(tokio::time::timeout(timeout, receiver).await, Ok(Ok(())))
+}
+
+async fn wait_for_extension_acknowledgement_with_wake<F, Fut>(
+    mut receiver: oneshot::Receiver<()>,
+    timeout: Duration,
+    wake_grace: Duration,
+    wake: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    if wake_grace >= timeout {
+        return wait_for_extension_acknowledgement(receiver, timeout).await;
+    }
+    let started = Instant::now();
+    match tokio::time::timeout(wake_grace, &mut receiver).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            let wake_fut = wake();
+            tokio::pin!(wake_fut);
+            let wake_completed = tokio::select! {
+                res = &mut receiver => return res.is_ok(),
+                _ = &mut wake_fut => true,
+            };
+            if !wake_completed {
+                return false;
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return matches!(receiver.try_recv(), Ok(()));
+            }
+            matches!(tokio::time::timeout(remaining, receiver).await, Ok(Ok(())))
+        }
+    }
 }
 
 fn is_valid_media_handoff_id(value: &str) -> bool {
@@ -1792,7 +1878,8 @@ mod tests {
         normalize_media_url, normalize_referer, normalize_url,
         expire_media_handoff, finish_media_discovery_attempt, new_media_handoffs,
         register_media_handoff,
-        reject_extension_download, wait_for_extension_acknowledgement,
+        reject_extension_download, should_skip_window_restore,
+        wait_for_extension_acknowledgement, wait_for_extension_acknowledgement_with_wake,
         require_frontend_ready, required_client_nonce, same_origin_url, sanitize_filename,
         server_session_for_request, session_binding_requested,
         sign_server_proof,
@@ -3322,5 +3409,118 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn should_skip_window_restore_only_for_eligible_silent_single_captures() {
+        let mut settings = crate::settings::default_settings();
+        let make_download = |silent: bool, media: bool, batch: bool, urls: Vec<&str>| {
+            super::ExtensionDownload {
+                request_id: None,
+                urls: urls.into_iter().map(str::to_string).collect(),
+                referer: None,
+                silent,
+                filename: Some("archive.zip".to_string()),
+                headers: None,
+                cookies: None,
+                cookie_scopes: None,
+                media,
+                torrent: false,
+                batch,
+                batch_name: None,
+                handoff_id: None,
+                phase: None,
+                torrent_path: None,
+                torrent_bytes: None,
+            }
+        };
+
+        let eligible = make_download(true, false, false, vec!["https://example.com/a.zip"]);
+        assert!(!should_skip_window_restore(&eligible, None));
+        assert!(!should_skip_window_restore(&eligible, Some(&settings)));
+
+        settings.auto_start_downloads = true;
+        assert!(should_skip_window_restore(&eligible, Some(&settings)));
+
+        // Precedence: ask_where_to_save_each_file always restores the window.
+        settings.ask_where_to_save_each_file = true;
+        assert!(!should_skip_window_restore(&eligible, Some(&settings)));
+        settings.ask_where_to_save_each_file = false;
+
+        // Manual, media, batch, and multi-URL handoffs always restore the window.
+        assert!(!should_skip_window_restore(
+            &make_download(false, false, false, vec!["https://example.com/a.zip"]),
+            Some(&settings),
+        ));
+        assert!(!should_skip_window_restore(
+            &make_download(true, true, false, vec!["https://example.com/video"]),
+            Some(&settings),
+        ));
+        assert!(!should_skip_window_restore(
+            &make_download(true, false, true, vec!["https://example.com/a.zip", "https://example.com/b.zip"]),
+            Some(&settings),
+        ));
+    }
+
+    #[tokio::test]
+    async fn silent_wake_skips_restore_when_ack_arrives_within_grace() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let wake_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake_flag = Arc::clone(&wake_called);
+        let _ = tx.send(());
+
+        let acked = wait_for_extension_acknowledgement_with_wake(
+            rx,
+            Duration::from_millis(500),
+            Duration::from_millis(100),
+            move || async move {
+                wake_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        )
+        .await;
+
+        assert!(acked);
+        assert!(!wake_called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn silent_wake_restores_and_succeeds_when_ack_arrives_after_wake() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let wake_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake_flag = Arc::clone(&wake_called);
+
+        let acked = wait_for_extension_acknowledgement_with_wake(
+            rx,
+            Duration::from_millis(500),
+            Duration::from_millis(20),
+            move || async move {
+                wake_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx.send(());
+            },
+        )
+        .await;
+
+        assert!(acked);
+        assert!(wake_called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn silent_wake_times_out_if_ack_never_arrives() {
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let wake_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake_flag = Arc::clone(&wake_called);
+
+        let acked = wait_for_extension_acknowledgement_with_wake(
+            rx,
+            Duration::from_millis(60),
+            Duration::from_millis(20),
+            move || async move {
+                wake_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        )
+        .await;
+
+        assert!(!acked);
+        assert!(wake_called.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

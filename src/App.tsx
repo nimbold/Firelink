@@ -12,7 +12,7 @@ import { extractValidDownloadUrls } from './utils/url';
 import { takeSettledStartupInputs } from './utils/startupInputs';
 import { readClipboardDownloadUrls, writeClipboardSecret } from './utils/clipboard';
 import { listenEvent as listen, invokeCommand as invoke } from "./ipc";
-import { flushDownloadPersistence, initializeDownloadPersistence, useDownloadStore, waitForDownloadLifecycleWork, MAIN_QUEUE_ID, type ExtensionDownloadRequest } from './store/useDownloadStore';
+import { flushDownloadPersistence, initializeDownloadPersistence, subscribeToAutoStartedDownloads, useDownloadStore, waitForDownloadLifecycleWork, MAIN_QUEUE_ID, type ExtensionDownloadRequest } from './store/useDownloadStore';
 import { closeDownloadWorkAdmission, reopenDownloadWorkAdmission } from './store/downloadWorkBarrier';
 import type { ExtensionMediaDiscoveryUpdate } from './bindings/ExtensionMediaDiscoveryUpdate';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -399,7 +399,14 @@ function App() {
       variant: 'error',
       isActionable: true
     });
-  }), [addToast]);
+  }), [addToast, t]);
+
+  useEffect(() => subscribeToAutoStartedDownloads(({ fileName }) => {
+    addToast({
+      message: t($ => $.app.downloadAutoStarted, { fileName }),
+      variant: 'info'
+    });
+  }), [addToast, t]);
 
   const acknowledgePairingTokenChange = () => {
     invoke('acknowledge_pairing_token_change').catch(error => {
@@ -440,8 +447,10 @@ function App() {
   }, []);
 
   const processExtensionDownload = useCallback(async (payload: ExtensionDownloadRequest) => {
-    await useDownloadStore.getState().handleExtensionDownload(payload);
-    await acknowledgeExtensionDownload(payload.request_id);
+    const accepted = await useDownloadStore.getState().handleExtensionDownload(payload);
+    if (accepted) {
+      await acknowledgeExtensionDownload(payload.request_id);
+    }
   }, [acknowledgeExtensionDownload]);
 
   const acknowledgeExtensionMediaDiscovery = useCallback(async (requestId?: string) => {

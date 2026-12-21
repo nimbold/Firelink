@@ -435,6 +435,7 @@ const he = {
   app: {
     loading: 'טוען…',
     settingsSaveFailed: 'לא ניתן לשמור הגדרות. בדוק הרשאות אחסון ונסה שוב.',
+    downloadAutoStarted: 'ההורדה של {{fileName}} החלה',
     exitFlushFailed: 'Firelink לא הצליחה לשמור את כל השינויים לפני היציאה: {{detail}}',
     exitFlushCancelled: 'היציאה מ-Firelink בוטלה כי לא ניתן היה לאשר שכל השינויים נשמרו.',
     trayActionFailed: 'לא ניתן היה להשלים את פעולת מגש המערכת. בדוק את מצב ההורדות ב-Firelink.',
@@ -866,6 +867,9 @@ const he = {
       completionChimeDescription: 'צליל Firelink אופציונלי, ללא קשר להתראות המערכת',
       clipboardLinks: 'הוסף קישורים מהלוח כאשר Firelink הופך לפעיל',
       clipboardLinksDescription: 'פותח קישורים מועתקים נתמכים בחלון ההוספה. כבוי כברירת מחדל.',
+      autoStartDownloads: 'התחל הורדות שנלכדו באופן אוטומטי',
+      autoStartDownloadsDescription: 'מתחיל מיד קבצים וטורנטים מתאימים שנלכדו מהדפדפן ללא פתיחת חלון ההוספה. מדיה, אצוות ופריטים הדורשים בדיקה עדיין יציגו חלון אישור. כבוי כברירת מחדל.',
+      autoStartDownloadsDisabledByAskWhereToSave: 'מושהה בזמן ש-"שאל היכן לשמור בעת הוספת הורדות" מופעל במיקומים.',
     },
     lookAndFeel: {
       language: 'שפה',

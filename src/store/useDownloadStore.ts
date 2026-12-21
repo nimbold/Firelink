@@ -24,6 +24,12 @@ import {
 } from '../utils/downloadLocations';
 import { canPauseDownload, canStartDownload } from '../utils/downloadActions';
 import { updateDockBadge } from '../utils/dockBadge';
+import { getPlatformInfo } from '../utils/platform';
+import { createSerialTaskQueue } from '../utils/serialTaskQueue';
+import {
+  executeAutoStartExtensionDownload,
+  isEligibleForAutoStart
+} from '../utils/autoStartDownload';
 import {
   moveSelectedBlockToIndex,
   targetIndexForDesiredOrder
@@ -74,6 +80,41 @@ const preemptStartSelected = ['dispatch', 'start-selected'] as const;
 let pendingStartupResume: Promise<void> | null = null;
 type PendingAddHandoffWaiter = () => void;
 const pendingAddHandoffWaiters = new Map<string, PendingAddHandoffWaiter[]>();
+const MAX_CLAIMED_EXTENSION_REQUEST_IDS = 256;
+const claimedExtensionRequestIds = new Set<string>();
+const fallbackExtensionHandoffs = new WeakSet<ExtensionDownloadRequest>();
+let autoStartExtensionQueue = createSerialTaskQueue();
+type AutoStartedDownloadListener = (event: { id: string; fileName: string }) => void;
+const autoStartedDownloadListeners = new Set<AutoStartedDownloadListener>();
+
+export const subscribeToAutoStartedDownloads = (
+  listener: AutoStartedDownloadListener
+): (() => void) => {
+  autoStartedDownloadListeners.add(listener);
+  return () => {
+    autoStartedDownloadListeners.delete(listener);
+  };
+};
+
+const notifyAutoStartedDownload = (event: { id: string; fileName: string }): void => {
+  for (const listener of autoStartedDownloadListeners) {
+    try {
+      listener(event);
+    } catch (error) {
+      console.error('Auto-started download listener failed:', error);
+    }
+  }
+};
+
+const claimExtensionRequestId = (requestId?: string | null): void => {
+  const normalized = requestId?.trim();
+  if (!normalized) return;
+  claimedExtensionRequestIds.add(normalized);
+  if (claimedExtensionRequestIds.size > MAX_CLAIMED_EXTENSION_REQUEST_IDS) {
+    const oldest = claimedExtensionRequestIds.values().next().value;
+    if (oldest) claimedExtensionRequestIds.delete(oldest);
+  }
+};
 
 const waitForPendingAddHandoff = (requestId?: string): Promise<void> => {
   const key = requestId?.trim();
@@ -1394,7 +1435,7 @@ interface DownloadState {
     torrentCacheId?: string,
     handoffId?: string
   ) => void;
-  handleExtensionDownload: (request: ExtensionDownloadRequest) => Promise<void>;
+  handleExtensionDownload: (request: ExtensionDownloadRequest) => Promise<boolean>;
   handleExtensionMediaDiscoveryUpdate: (
     update: ExtensionMediaDiscoveryUpdate
   ) => Promise<MediaDiscoveryDisposition>;
@@ -2521,56 +2562,155 @@ export const useDownloadStore = create<DownloadState>()(
   }),
   handleExtensionDownload: async (request) => {
     const urls = [...new Set(request.urls.map(url => url.trim()).filter(Boolean))];
-    if (urls.length === 0) return;
+    if (urls.length === 0) return true;
+
+    const requestId = request.request_id?.trim();
+    const isFallbackHandoff = fallbackExtensionHandoffs.has(request);
+    if (requestId && !isFallbackHandoff && claimedExtensionRequestIds.has(requestId)) {
+      resolvePendingAddHandoff(request.request_id);
+      return true;
+    }
+
+    const openInAddModal = (targetRequest: ExtensionDownloadRequest, targetUrls: string[], surfaceWindow: boolean) => {
+      // Explicit media authentication belongs to yt-dlp's configured browser
+      // cookie source. Keep this frontend guard for events from older desktop or
+      // extension builds; ordinary captured downloads retain their cookies.
+      const cookies = targetRequest.media === true || targetUrls.length > 1 ? null : targetRequest.cookies;
+      const headers = targetRequest.media === true || targetUrls.length > 1
+        ? stripSensitiveMediaHeaders(targetRequest.headers) || null
+        : targetRequest.headers;
+
+      get().openAddModalWithUrls(
+        targetUrls.join('\n'),
+        targetRequest.referer,
+        targetUrls.length === 1 ? targetRequest.filename : null,
+        headers,
+        cookies,
+        targetRequest.media === true,
+        targetRequest.media === true ? undefined : targetRequest.cookie_scopes,
+        targetRequest.batch === true && targetUrls.length >= 2,
+        targetRequest.batch_name,
+        targetRequest.torrent === true,
+        targetRequest.torrent_path || undefined,
+        targetRequest.request_id || undefined,
+        targetRequest.handoff_id || undefined
+      );
+      if (surfaceWindow) {
+        invoke('show_main_window').catch(error => {
+          console.warn('Failed to restore main window for Add Downloads modal:', error);
+        });
+      }
+    };
+
+    const queueFallbackInAddModal = (targetRequest: ExtensionDownloadRequest, targetUrls: string[]) => {
+      if (get().pendingAddModalBusy) {
+        const fallbackRequest: ExtensionDownloadRequest = {
+          ...targetRequest,
+          silent: false
+        };
+        fallbackExtensionHandoffs.add(fallbackRequest);
+        set(state => ({
+          pendingAddHandoffs: [
+            ...state.pendingAddHandoffs,
+            fallbackRequest
+          ]
+        }));
+        invoke('show_main_window').catch(() => undefined);
+        return;
+      }
+      openInAddModal(targetRequest, targetUrls, true);
+    };
+
+    const normalizedRequest: ExtensionDownloadRequest = { ...request, urls };
 
     // Add-window submission and duplicate resolution are asynchronous. Keep
-    // incoming browser handoffs behind that mutation instead of appending to
-    // rows that the submitter already snapshotted and will later clear.
+    // incoming browser handoffs behind that mutation instead of racing with
+    // disk target checks or appending to rows the submitter already snapshotted.
     if (get().pendingAddModalBusy) {
       const delivery = waitForPendingAddHandoff(request.request_id);
       set(state => {
-        const requestId = request.request_id?.trim();
         if (requestId && state.pendingAddHandoffs.some(item => item.request_id === requestId)) {
           return state;
         }
         return {
           pendingAddHandoffs: [
             ...state.pendingAddHandoffs,
-            { ...request, urls }
+            normalizedRequest
           ]
         };
       });
-      return delivery;
+      await delivery;
+      return true;
     }
 
-    // Explicit media authentication belongs to yt-dlp's configured browser
-    // cookie source. Keep this frontend guard for events from older desktop or
-    // extension builds; ordinary captured downloads retain their cookies.
-    const cookies = request.media === true || urls.length > 1 ? null : request.cookies;
-    const headers = request.media === true || urls.length > 1
-      ? stripSensitiveMediaHeaders(request.headers) || null
-      : request.headers;
+    const settings = useSettingsStore.getState();
+    const mayHaveSkippedRestore = settings.autoStartDownloads
+      && !settings.askWhereToSaveEachFile
+      && normalizedRequest.silent === true
+      && normalizedRequest.media !== true
+      && normalizedRequest.batch !== true
+      && urls.length === 1;
 
-    get().openAddModalWithUrls(
-      urls.join('\n'),
-      request.referer,
-      urls.length === 1 ? request.filename : null,
-      headers,
-      cookies,
-      request.media === true,
-      request.media === true ? undefined : request.cookie_scopes,
-      request.batch === true && urls.length >= 2,
-      request.batch_name,
-      request.torrent === true,
-      request.torrent_path || undefined,
-      request.request_id || undefined,
-      request.handoff_id || undefined
-    );
+    if (!isFallbackHandoff && isEligibleForAutoStart(normalizedRequest, settings)) {
+      const releaseWork = beginDownloadWork();
+      if (!releaseWork) {
+        // App exit has already closed download admission; do not claim or
+        // acknowledge the handoff so the browser extension preserves its file.
+        return false;
+      }
+      claimExtensionRequestId(requestId);
+      // Acknowledge the browser extension immediately upon claiming ownership
+      // so slow remote metadata probes never exceed EXTENSION_ACK_TIMEOUT (2s).
+      // The download work barrier ensures app shutdown waits for admission.
+      resolvePendingAddHandoff(request.request_id);
+
+      void autoStartExtensionQueue(async () => {
+        try {
+          const outcome = await executeAutoStartExtensionDownload(normalizedRequest, {
+            getSettings: () => useSettingsStore.getState(),
+            getDownloads: () => get().downloads,
+            getPlatformOs: async () => (await getPlatformInfo()).os,
+            getProxyArgs,
+            getSiteLogin,
+            getKeychainPassword: (loginId) => invoke('get_keychain_password', { id: loginId }),
+            fetchMetadata: (args) => invoke('fetch_metadata', args),
+            inspectTorrent: (args) => invoke('inspect_torrent', args),
+            copyTorrentMetadata: (args) => invoke('copy_torrent_metadata', args),
+            removeTorrentMetadata: (cacheId) => invoke('remove_torrent_metadata', { id: cacheId }),
+            inspectDownloadTarget: (path) => invoke('inspect_download_target', { path }),
+            addDownload: (draft) => get().addDownload(draft, { type: 'start-now' })
+          });
+
+          if (outcome.outcome === 'started') {
+            notifyAutoStartedDownload({ id: outcome.id, fileName: outcome.fileName });
+            return;
+          }
+          if (outcome.outcome === 'persisted-not-started') {
+            if (useSettingsStore.getState().showKeychainModal) {
+              invoke('show_main_window').catch(() => undefined);
+            }
+            return;
+          }
+
+          queueFallbackInAddModal(normalizedRequest, urls);
+        } catch (error) {
+          console.error('Unexpected error during auto-start download; falling back to Add window:', error);
+          queueFallbackInAddModal(normalizedRequest, urls);
+        } finally {
+          releaseWork();
+        }
+      });
+      return true;
+    }
+
+    claimExtensionRequestId(requestId);
+    openInAddModal(normalizedRequest, urls, isFallbackHandoff || mayHaveSkippedRestore);
     // App-level acknowledgement is intentionally delayed until a queued
     // handoff has reached the reviewable Add window. A process exit or stalled
     // duplicate-resolution flow therefore leaves the extension request
     // ambiguous instead of acknowledging an item that only existed in memory.
     resolvePendingAddHandoff(request.request_id);
+    return true;
   },
   handleExtensionMediaDiscoveryUpdate: async (update) => {
     const handoffId = update.handoff_id?.trim();
@@ -4675,6 +4815,9 @@ export const resetDownloadStoreModuleStateForTests = (): void => {
   downloadLifecycleOperations.clear();
   pendingStartupResume = null;
   pendingAddHandoffWaiters.clear();
+  claimedExtensionRequestIds.clear();
+  autoStartExtensionQueue = createSerialTaskQueue();
+  autoStartedDownloadListeners.clear();
   downloadControlIntents.clear();
   persistenceRevision = 0;
   committedPersistenceRevision = 0;

@@ -771,6 +771,8 @@ pub struct PersistedSettings {
     pub play_completion_sound: bool,
     #[serde(default)]
     pub auto_add_clipboard_links: bool,
+    #[serde(default)]
+    pub auto_start_downloads: bool,
     pub app_font_size: AppFontSize,
     pub list_row_density: ListRowDensity,
     pub show_dock_badge: bool,

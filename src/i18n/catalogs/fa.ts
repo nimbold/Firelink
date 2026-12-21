@@ -435,6 +435,7 @@ const fa = {
   app: {
     loading: 'در حال بارگذاری…',
     settingsSaveFailed: 'تنظیمات ذخیره نشدند. دسترسی‌های ذخیره‌سازی را بررسی کرده و دوباره امتحان کنید.',
+    downloadAutoStarted: 'دانلود {{fileName}} آغاز شد',
     exitFlushFailed: 'Firelink نتوانست همه تغییرات را پیش از خروج ذخیره کند: {{detail}}',
     exitFlushCancelled: 'خروج از Firelink لغو شد، چون ذخیره شدن همه تغییرات تأیید نشد.',
     trayActionFailed: 'انجام اقدام منوی سینی ممکن نشد. وضعیت دانلودها را در Firelink بررسی کنید.',
@@ -866,6 +867,9 @@ const fa = {
       completionChimeDescription: 'صدای اختیاری Firelink، مستقل از اعلان‌های سیستم',
       clipboardLinks: 'افزودن پیوندهای کلیپ‌بورد وقتی Firelink فعال می‌شود',
       clipboardLinksDescription: 'پیوندهای کپی‌شده پشتیبانی‌شده را در پنجره افزودن باز می‌کند. به‌طور پیش‌فرض خاموش است.',
+      autoStartDownloads: 'شروع خودکار دانلودهای دریافت‌شده',
+      autoStartDownloadsDescription: 'فایل‌ها و تورنت‌های واجد شرایط دریافت‌شده از مرورگر را بدون باز کردن پنجره افزودن بلافاصله شروع می‌کند. رسانه‌ها، دسته‌ها و موارد نیازمند بررسی همچنان پرسیده می‌شوند. به‌طور پیش‌فرض خاموش است.',
+      autoStartDownloadsDisabledByAskWhereToSave: 'تا زمانی که گزینه «پرسیدن محل ذخیره هنگام افزودن دانلودها» در بخش مسیرها فعال است، غیرفعال می‌ماند.',
     },
     lookAndFeel: {
       language: 'زبان',

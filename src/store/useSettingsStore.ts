@@ -393,6 +393,7 @@ export interface SettingsState {
   showNotifications: boolean;
   playCompletionSound: boolean;
   autoAddClipboardLinks: boolean;
+  autoStartDownloads: boolean;
   appFontSize: AppFontSize;
   listRowDensity: ListRowDensity;
   showDockBadge: boolean;
@@ -485,6 +486,7 @@ export interface SettingsState {
   setShowNotifications: (show: boolean) => void;
   setPlayCompletionSound: (play: boolean) => void;
   setAutoAddClipboardLinks: (enabled: boolean) => void;
+  setAutoStartDownloads: (enabled: boolean) => void;
   setAppFontSize: (size: AppFontSize) => void;
   setListRowDensity: (density: ListRowDensity) => void;
   setShowDockBadge: (show: boolean) => void;
@@ -593,6 +595,7 @@ export const useSettingsStore = create<SettingsState>()(
       showNotifications: true,
       playCompletionSound: false,
       autoAddClipboardLinks: false,
+      autoStartDownloads: false,
       appFontSize: 'standard',
       listRowDensity: 'standard',
       showDockBadge: true,
@@ -803,6 +806,7 @@ export const useSettingsStore = create<SettingsState>()(
       setShowNotifications: (showNotifications) => set({ showNotifications }),
       setPlayCompletionSound: (playCompletionSound) => set({ playCompletionSound }),
       setAutoAddClipboardLinks: (autoAddClipboardLinks) => set({ autoAddClipboardLinks }),
+      setAutoStartDownloads: (autoStartDownloads) => set({ autoStartDownloads }),
       setAppFontSize: (appFontSize) => {
         const safe = isAllowedSetting(APP_FONT_SIZE_VALUES, appFontSize) ? appFontSize : 'standard';
         set({ appFontSize: safe });
@@ -1148,6 +1152,7 @@ export const useSettingsStore = create<SettingsState>()(
         showNotifications: state.showNotifications,
         playCompletionSound: state.playCompletionSound,
         autoAddClipboardLinks: state.autoAddClipboardLinks,
+        autoStartDownloads: state.autoStartDownloads,
         appFontSize: state.appFontSize,
         listRowDensity: state.listRowDensity,
         showDockBadge: state.showDockBadge,
@@ -1330,6 +1335,10 @@ export const useSettingsStore = create<SettingsState>()(
           autoAddClipboardLinks: persistedBoolean(
             persisted.autoAddClipboardLinks,
             currentState.autoAddClipboardLinks
+          ),
+          autoStartDownloads: persistedBoolean(
+            persisted.autoStartDownloads,
+            currentState.autoStartDownloads
           ),
           rememberLastUsedDownloadDirectory: persistedBoolean(
             persisted.rememberLastUsedDownloadDirectory,

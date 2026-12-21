@@ -1285,4 +1285,12 @@ describe('settings load recovery', () => {
     await flushSettingsPersistence();
     expect(invoke).toHaveBeenCalledWith('db_save_settings', expect.anything());
   });
+
+  it('defaults autoStartDownloads to false and updates via setter', () => {
+    expect(useSettingsStore.getState().autoStartDownloads).toBe(false);
+    useSettingsStore.getState().setAutoStartDownloads(true);
+    expect(useSettingsStore.getState().autoStartDownloads).toBe(true);
+    useSettingsStore.getState().setAutoStartDownloads(false);
+    expect(useSettingsStore.getState().autoStartDownloads).toBe(false);
+  });
 });

@@ -19309,6 +19309,16 @@ fn fail_extension_media_discovery(
     Ok(())
 }
 
+#[tauri::command]
+fn show_main_window(
+    caller: tauri::WebviewWindow,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    properties_window::ensure_main_window(&caller)?;
+    restore_main_window(&app_handle);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -28990,6 +29000,7 @@ pub fn run() {
         ack_extension_download,
         ack_extension_media_discovery,
         fail_extension_media_discovery,
+        show_main_window,
     ]);
     let torrent_limits_handler: FirelinkInvokeHandler = Box::new(tauri::generate_handler![
         set_concurrent_limit,
@@ -29157,7 +29168,8 @@ pub fn run() {
                 | "ack_frontend_exit_finalization"
                 | "ack_extension_download"
                 | "ack_extension_media_discovery"
-                | "fail_extension_media_discovery" => extension_handler(invoke),
+                | "fail_extension_media_discovery"
+                | "show_main_window" => extension_handler(invoke),
                 "set_concurrent_limit"
                 | "set_queue_concurrency_limits"
                 | "set_download_speed_limit"

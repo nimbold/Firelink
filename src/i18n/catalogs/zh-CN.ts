@@ -435,6 +435,7 @@ const zhCN = {
   app: {
     loading: '加载中…',
     settingsSaveFailed: '无法保存设置。请检查存储权限并重试。',
+    downloadAutoStarted: '已开始下载 {{fileName}}',
     exitFlushFailed: 'Firelink 退出前无法保存所有更改：{{detail}}',
     exitFlushCancelled: '无法确认所有更改均已保存，因此 Firelink 已取消退出。',
     trayActionFailed: '无法完成托盘操作。请在 Firelink 中检查下载状态。',
@@ -866,6 +867,9 @@ const zhCN = {
       completionChimeDescription: '可选的 Firelink 声音，独立于系统通知',
       clipboardLinks: '当 Firelink 处于活动状态时添加剪贴板链接',
       clipboardLinksDescription: '在“添加”窗口中打开支持的已复制链接。默认关闭。',
+      autoStartDownloads: '自动开始捕获的下载',
+      autoStartDownloadsDescription: '无需打开“添加”窗口，立即开始符合条件的浏览器捕获文件和种子下载。媒体、批量下载和需要确认的项目仍会提示。默认关闭。',
+      autoStartDownloadsDisabledByAskWhereToSave: '在“位置”中启用“添加下载时询问保存位置”时此选项暂不生效。',
     },
     lookAndFeel: {
       language: '语言',

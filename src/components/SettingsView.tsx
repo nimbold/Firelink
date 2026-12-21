@@ -1137,6 +1137,23 @@ runEngineChecks(false);
                     className="mac-switch"
                   />
                 </label>
+                <label className="mac-settings-row cursor-default">
+                  <div className="settings-row-label">
+                    <span>{t($ => $.settings.downloads.autoStartDownloads)}</span>
+                    <small>{t($ => $.settings.downloads.autoStartDownloadsDescription)}</small>
+                    {settings.askWhereToSaveEachFile && (
+                      <small className="text-orange-400">
+                        {t($ => $.settings.downloads.autoStartDownloadsDisabledByAskWhereToSave)}
+                      </small>
+                    )}
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.autoStartDownloads}
+                    onChange={(e) => settings.setAutoStartDownloads(e.target.checked)}
+                    className="mac-switch"
+                  />
+                </label>
               </div>
             </div>
           )}

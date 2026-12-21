@@ -135,7 +135,7 @@ test('live download progress uses React/store state without imperative DOM mutat
   }
 });
 
-test('browser extension captures route through Add window and strip media cookies', () => {
+test('browser extension captures strip media cookies and gate opt-in auto-start safely', () => {
   const storeSource = readRepoFile('src/store/useDownloadStore.ts');
   const sigMatch = storeSource.match(/handleExtensionDownload:\s*async\s*\([^)]*\)\s*=>\s*\{/);
   assert.ok(sigMatch, 'handleExtensionDownload must exist in src/store/useDownloadStore.ts');
@@ -146,13 +146,33 @@ test('browser extension captures route through Add window and strip media cookie
     'handleExtensionDownload must route captures through openAddModalWithUrls',
   );
   assert.ok(
-    body.includes('request.media === true') && body.includes('stripSensitiveMediaHeaders'),
+    body.includes('.media === true') && body.includes('stripSensitiveMediaHeaders'),
     'handleExtensionDownload must strip cookies/sensitive headers for media captures',
   );
-  assert.equal(
-    /\b(addDownload|addDownloads|startDownload|invokeCommand)\b|\bdownloads:\s*\[/.test(body),
-    false,
-    'handleExtensionDownload must never enqueue or add intercepted URLs directly to downloads',
+  assert.ok(
+    body.includes('isEligibleForAutoStart(') && body.includes('executeAutoStartExtensionDownload('),
+    'handleExtensionDownload must gate any direct auto-start through isEligibleForAutoStart and executeAutoStartExtensionDownload',
+  );
+
+  const autoStartSource = readRepoFile('src/utils/autoStartDownload.ts');
+  const eligibilityMatch = autoStartSource.match(/export const isEligibleForAutoStart\s*=\s*\([^)]*\)[^=]*=>\s*\{/);
+  assert.ok(eligibilityMatch, 'isEligibleForAutoStart must exist in src/utils/autoStartDownload.ts');
+  const eligibilityBody = extractBraceBlock(
+    autoStartSource,
+    eligibilityMatch.index + eligibilityMatch[0].length - 1,
+  );
+  assert.ok(
+    eligibilityBody.includes('settings.autoStartDownloads')
+      && eligibilityBody.includes('settings.askWhereToSaveEachFile'),
+    'isEligibleForAutoStart must require autoStartDownloads and yield to askWhereToSaveEachFile',
+  );
+  assert.ok(
+    eligibilityBody.includes('request.silent !== true')
+      && eligibilityBody.includes('request.media === true')
+      && eligibilityBody.includes('request.batch === true')
+      && eligibilityBody.includes('isMediaUrl(')
+      && eligibilityBody.includes('isDirectMediaManifestUrl('),
+    'isEligibleForAutoStart must reject manual, media, manifest, and batch captures',
   );
 });
 

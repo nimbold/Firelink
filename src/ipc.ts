@@ -236,6 +236,7 @@ type CommandMap = {
   ack_extension_download: { args: { requestId: string }; result: void };
   ack_extension_media_discovery: { args: { requestId: string }; result: void };
   fail_extension_media_discovery: { args: { requestId: string }; result: void };
+  show_main_window: { args: undefined; result: void };
   get_system_proxy: { args: undefined; result: string | null };
   get_file_category: { args: { filename: string }; result: DownloadCategory };
   check_for_updates: { args: { proxy?: string | null } | undefined; result: ReleaseCheckOutcome };

@@ -435,6 +435,7 @@ const common = {
   app: {
     loading: 'Loading…',
     settingsSaveFailed: 'Could not save settings. Check storage permissions and try again.',
+    downloadAutoStarted: 'Started downloading {{fileName}}',
     exitFlushFailed: 'Firelink could not save all changes before quitting: {{detail}}',
     exitFlushCancelled: 'Firelink cancelled quitting because it could not confirm that all changes were saved.',
     trayActionFailed: 'The tray action could not be completed. Review download status in Firelink.',
@@ -866,6 +867,9 @@ const common = {
       completionChimeDescription: 'Optional Firelink sound, independent of system notifications',
       clipboardLinks: 'Add clipboard links when Firelink becomes active',
       clipboardLinksDescription: 'Opens supported copied links in the Add window. Off by default.',
+      autoStartDownloads: 'Start captured downloads automatically',
+      autoStartDownloadsDescription: 'Starts eligible browser-captured files and Torrents immediately without opening the Add window. Media, batches, and items needing review still prompt. Off by default.',
+      autoStartDownloadsDisabledByAskWhereToSave: 'Paused while "Ask where to save when adding downloads" is enabled in Locations.',
     },
     lookAndFeel: {
       language: 'Language',

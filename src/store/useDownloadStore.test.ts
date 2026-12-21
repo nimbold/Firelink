@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { commitDownloadState, currentDownloadLifecycleGeneration, dispatchItem, flushDownloadPersistence, getProxyArgs, getSiteLogin, hasStaleTemporaryMediaEstimate, initializeDownloadPersistence, MAIN_QUEUE_ID, normalizeCustomProxy, normalizePersistedDownloadProgress, normalizePersistedQueueState, normalizePersistedQueues, resetDownloadStoreModuleStateForTests, useDownloadStore } from './useDownloadStore';
+import { commitDownloadState, currentDownloadLifecycleGeneration, dispatchItem, flushDownloadPersistence, getProxyArgs, getSiteLogin, hasStaleTemporaryMediaEstimate, initializeDownloadPersistence, MAIN_QUEUE_ID, normalizeCustomProxy, normalizePersistedDownloadProgress, normalizePersistedQueueState, normalizePersistedQueues, resetDownloadStoreModuleStateForTests, subscribeToAutoStartedDownloads, useDownloadStore, waitForDownloadLifecycleWork } from './useDownloadStore';
+import { closeDownloadWorkAdmission, reopenDownloadWorkAdmission } from './downloadWorkBarrier';
 import { useDownloadProgressStore } from './downloadProgressStore';
 import { useSettingsStore } from './useSettingsStore';
 import * as ipc from '../ipc';
@@ -6345,6 +6346,256 @@ describe('useDownloadStore', () => {
     });
 
     expect(useDownloadStore.getState().pendingAddMediaUrls).toEqual([]);
+  });
+
+  it('auto-starts eligible silent extension captures when autoStartDownloads is enabled and deduplicates retried request_ids', async () => {
+    const baseSettings = useSettingsStore.getState();
+    vi.mocked(useSettingsStore.getState).mockReturnValue({
+      ...baseSettings,
+      autoStartDownloads: true,
+      askWhereToSaveEachFile: false,
+      baseDownloadFolder: '/Users/tester/Downloads',
+      categorySubfoldersEnabled: true
+    } as never);
+
+    const invokeMock = vi.mocked(ipc.invokeCommand);
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === 'get_platform_info') return { os: 'macos', arch: 'aarch64', targetTriple: 'aarch64-apple-darwin', portable: false } as never;
+      if (command === 'fetch_metadata') {
+        return {
+          url: 'https://example.com/auto.zip',
+          filename: 'auto.zip',
+          size: '5 MB',
+          size_bytes: 5 * 1024 * 1024,
+          resumable: true
+        } as never;
+      }
+      if (command === 'inspect_download_target') return { kind: 'missing' } as never;
+      if (command === 'db_commit_download_state') return undefined as never;
+      if (command === 'enqueue_download') {
+        const item = (args as { item?: { id?: string } } | undefined)?.item;
+        return { id: item?.id ?? 'auto-id', filename: 'auto.zip' } as never;
+      }
+      if (command === 'get_pending_order') return [] as never;
+      if (command === 'show_main_window') return undefined as never;
+      return undefined as never;
+    });
+
+    const autoStarted: Array<{ id: string; fileName: string }> = [];
+    const unsubscribe = subscribeToAutoStartedDownloads(event => autoStarted.push(event));
+    try {
+      const request = {
+        request_id: 'd'.repeat(32),
+        urls: ['https://example.com/auto.zip'],
+        referer: 'https://example.com/page',
+        silent: true,
+        filename: 'auto.zip',
+        headers: 'User-Agent: Test',
+        cookies: 'sid=1',
+        cookie_scopes: null,
+        media: false,
+        torrent: false,
+        batch: false,
+        batch_name: null
+      };
+
+      await useDownloadStore.getState().handleExtensionDownload(request);
+      // Simulate a duplicate re-emit from the hidden-webview wake retry.
+      await useDownloadStore.getState().handleExtensionDownload({ ...request });
+      await waitForDownloadLifecycleWork();
+
+      expect(useDownloadStore.getState().isAddModalOpen).toBe(false);
+      expect(useDownloadStore.getState().downloads).toHaveLength(1);
+      expect(useDownloadStore.getState().downloads[0]).toMatchObject({
+        url: 'https://example.com/auto.zip',
+        fileName: 'auto.zip',
+        category: 'Compressed',
+        hasBeenDispatched: true
+      });
+      expect(autoStarted).toEqual([{
+        id: useDownloadStore.getState().downloads[0].id,
+        fileName: 'auto.zip'
+      }]);
+      expect(invokeMock).not.toHaveBeenCalledWith('show_main_window');
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('falls back to Add window and restores main window when auto-start detects an active duplicate', async () => {
+    const baseSettings = useSettingsStore.getState();
+    vi.mocked(useSettingsStore.getState).mockReturnValue({
+      ...baseSettings,
+      autoStartDownloads: true,
+      askWhereToSaveEachFile: false
+    } as never);
+    useDownloadStore.setState({
+      downloads: [{
+        id: 'active-dup-1',
+        url: 'https://example.com/dup.zip',
+        fileName: 'dup.zip',
+        status: 'downloading',
+        category: 'Compressed',
+        queueId: 'default',
+        dateAdded: '2026-12-20T00:00:00.000Z'
+      }]
+    });
+
+    const invokeMock = vi.mocked(ipc.invokeCommand);
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'get_platform_info') return { os: 'macos', arch: 'aarch64', targetTriple: 'aarch64-apple-darwin', portable: false } as never;
+      if (command === 'fetch_metadata') {
+        return {
+          url: 'https://example.com/dup.zip',
+          filename: 'dup.zip',
+          size: '5 MB',
+          size_bytes: 5 * 1024 * 1024,
+          resumable: true
+        } as never;
+      }
+      if (command === 'show_main_window') return undefined as never;
+      return undefined as never;
+    });
+
+    await useDownloadStore.getState().handleExtensionDownload({
+      request_id: 'e'.repeat(32),
+      urls: ['https://example.com/dup.zip'],
+      referer: null,
+      silent: true,
+      filename: 'dup.zip',
+      headers: null,
+      cookies: null,
+      cookie_scopes: null,
+      media: false,
+      torrent: false,
+      batch: false,
+      batch_name: null
+    });
+    await waitForDownloadLifecycleWork();
+
+    expect(useDownloadStore.getState().isAddModalOpen).toBe(true);
+    expect(useDownloadStore.getState().pendingAddUrls).toBe('https://example.com/dup.zip');
+    expect(invokeMock).toHaveBeenCalledWith('show_main_window');
+  });
+
+  it('respects askWhereToSaveEachFile precedence over autoStartDownloads', async () => {
+    const baseSettings = useSettingsStore.getState();
+    vi.mocked(useSettingsStore.getState).mockReturnValue({
+      ...baseSettings,
+      autoStartDownloads: true,
+      askWhereToSaveEachFile: true
+    } as never);
+
+    await useDownloadStore.getState().handleExtensionDownload({
+      request_id: 'f'.repeat(32),
+      urls: ['https://example.com/ask.zip'],
+      referer: null,
+      silent: true,
+      filename: 'ask.zip',
+      headers: null,
+      cookies: null,
+      cookie_scopes: null,
+      media: false,
+      torrent: false,
+      batch: false,
+      batch_name: null
+    });
+
+    expect(useDownloadStore.getState().isAddModalOpen).toBe(true);
+    expect(useDownloadStore.getState().pendingAddUrls).toBe('https://example.com/ask.zip');
+    expect(useDownloadStore.getState().downloads).toHaveLength(0);
+  });
+
+  it('returns false without acknowledging when app shutdown closes download work admission', async () => {
+    const baseSettings = useSettingsStore.getState();
+    vi.mocked(useSettingsStore.getState).mockReturnValue({
+      ...baseSettings,
+      autoStartDownloads: true,
+      askWhereToSaveEachFile: false
+    } as never);
+
+    closeDownloadWorkAdmission();
+    try {
+      const accepted = await useDownloadStore.getState().handleExtensionDownload({
+        request_id: '1'.repeat(32),
+        urls: ['https://example.com/shutdown.zip'],
+        referer: null,
+        silent: true,
+        filename: 'shutdown.zip',
+        headers: null,
+        cookies: null,
+        cookie_scopes: null,
+        media: false,
+        torrent: false,
+        batch: false,
+        batch_name: null
+      });
+
+      expect(accepted).toBe(false);
+      expect(useDownloadStore.getState().downloads).toHaveLength(0);
+      expect(useDownloadStore.getState().isAddModalOpen).toBe(false);
+    } finally {
+      reopenDownloadWorkAdmission();
+    }
+  });
+
+  it('queues eligible silent captures behind pendingAddModalBusy to avoid racing modal disk checks', async () => {
+    const baseSettings = useSettingsStore.getState();
+    vi.mocked(useSettingsStore.getState).mockReturnValue({
+      ...baseSettings,
+      autoStartDownloads: true,
+      askWhereToSaveEachFile: false
+    } as never);
+    useDownloadStore.getState().setPendingAddModalBusy(true);
+
+    const request = {
+      request_id: '2'.repeat(32),
+      urls: ['https://example.com/queued-behind-modal.zip'],
+      referer: null,
+      silent: true,
+      filename: 'queued-behind-modal.zip',
+      headers: null,
+      cookies: null,
+      cookie_scopes: null,
+      media: false,
+      torrent: false,
+      batch: false,
+      batch_name: null
+    };
+
+    const pendingDelivery = useDownloadStore.getState().handleExtensionDownload(request);
+    expect(useDownloadStore.getState().pendingAddHandoffs).toHaveLength(1);
+    expect(useDownloadStore.getState().downloads).toHaveLength(0);
+
+    const invokeMock = vi.mocked(ipc.invokeCommand);
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === 'get_platform_info') return { os: 'macos', arch: 'aarch64', targetTriple: 'aarch64-apple-darwin', portable: false } as never;
+      if (command === 'fetch_metadata') {
+        return {
+          url: 'https://example.com/queued-behind-modal.zip',
+          filename: 'queued-behind-modal.zip',
+          size: '1 MB',
+          size_bytes: 1024 * 1024,
+          resumable: true
+        } as never;
+      }
+      if (command === 'inspect_download_target') return { kind: 'missing' } as never;
+      if (command === 'db_commit_download_state') return undefined as never;
+      if (command === 'enqueue_download') {
+        const item = (args as { item?: { id?: string } } | undefined)?.item;
+        return { id: item?.id ?? 'queued-id', filename: 'queued-behind-modal.zip' } as never;
+      }
+      if (command === 'get_pending_order') return [] as never;
+      return undefined as never;
+    });
+
+    const released = useDownloadStore.getState().releasePendingAddHandoffs();
+    await useDownloadStore.getState().handleExtensionDownload(released.handoffs[0]);
+    await expect(pendingDelivery).resolves.toBe(true);
+    await waitForDownloadLifecycleWork();
+
+    expect(useDownloadStore.getState().downloads).toHaveLength(1);
+    expect(useDownloadStore.getState().downloads[0].fileName).toBe('queued-behind-modal.zip');
   });
 
   it('resumeDownload does not revert completed status back to paused when completion races', async () => {
