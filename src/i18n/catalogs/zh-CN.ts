@@ -935,6 +935,8 @@ const zhCN = {
       osIntegration: '系统集成',
       dockBadge: '在 Dock 图标上显示角标',
       dockBadgeDescription: '在 Firelink 的 Dock 图标上显示活动下载计数。',
+      hideDockIconWhenClosed: '关闭窗口时隐藏 Dock 图标',
+      hideDockIconWhenClosedDescription: '没有打开的窗口时，Firelink 仅在菜单栏运行。重新打开 Firelink 时 Dock 图标会再次显示。',
       menuBarIcon: '显示菜单栏图标',
       statusIndicatorIcon: '显示状态指示器图标',
       systemTrayIcon: '显示系统托盘图标',
@@ -951,6 +953,7 @@ const zhCN = {
       startAtLoginUpdateFailed: '无法更新自动启动设置：{{detail}}',
       startAtLoginSettingsFailed: '无法打开登录项设置：{{detail}}',
       trayRequiredForStartAtLogin: '启用自动启动后，托盘图标会保持可用。',
+      trayRequiredForMenuBarOnly: '启用关闭窗口时隐藏 Dock 图标后，菜单栏图标会保持可用。',
     },
     network: {
       proxy: '代理',

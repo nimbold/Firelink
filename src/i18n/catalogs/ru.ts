@@ -935,6 +935,8 @@ const ru = {
       osIntegration: 'Интеграция с ОС',
       dockBadge: 'Показывать счётчик на значке в Dock',
       dockBadgeDescription: 'Отображает количество активных загрузок на значке Firelink в Dock.',
+      hideDockIconWhenClosed: 'Скрывать значок в Dock при закрытии окна',
+      hideDockIconWhenClosedDescription: 'Когда нет открытых окон, Firelink работает только в строке меню. Значок в Dock снова появляется при открытии Firelink.',
       menuBarIcon: 'Показывать значок в строке меню',
       statusIndicatorIcon: 'Показывать значок состояния',
       systemTrayIcon: 'Показывать значок в системном трее',
@@ -951,6 +953,7 @@ const ru = {
       startAtLoginUpdateFailed: 'Не удалось обновить автоматический запуск: {{detail}}',
       startAtLoginSettingsFailed: 'Не удалось открыть настройки автозапуска: {{detail}}',
       trayRequiredForStartAtLogin: 'Значок в трее остаётся доступным, пока включён автоматический запуск.',
+      trayRequiredForMenuBarOnly: 'Значок в строке меню остаётся доступным, пока включено скрытие значка в Dock.',
     },
     network: {
       proxy: 'Прокси',

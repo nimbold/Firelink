@@ -188,6 +188,7 @@ type CommandMap = {
   delete_site_login: { args: { id: string }; result: void };
   inspect_download_target: { args: { path: string }; result: DownloadTargetInfo };
   toggle_tray_icon: { args: { show: boolean }; result: void };
+  set_hide_dock_icon_when_closed: { args: { enabled: boolean }; result: void };
   has_startup_tray_warning: { args: undefined; result: boolean };
   mark_frontend_core_ready: { args: undefined; result: void };
   take_pending_tray_action: { args: undefined; result: PendingTrayAction | null };

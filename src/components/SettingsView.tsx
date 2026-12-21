@@ -1320,18 +1320,32 @@ runEngineChecks(false);
               <h2 className="settings-section-title">{t($ => $.settings.lookAndFeel.osIntegration)}</h2>
               <div className="mac-settings-group">
                 {platform.os === 'macos' && (
-                  <label className="mac-settings-row cursor-default">
-                    <div className="settings-row-label">
-                      <span>{t($ => $.settings.lookAndFeel.dockBadge)}</span>
-                      <small>{t($ => $.settings.lookAndFeel.dockBadgeDescription)}</small>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={settings.showDockBadge}
-                      onChange={(e) => settings.setShowDockBadge(e.target.checked)}
-                      className="mac-switch"
-                    />
-                  </label>
+                  <>
+                    <label className="mac-settings-row cursor-default">
+                      <div className="settings-row-label">
+                        <span>{t($ => $.settings.lookAndFeel.dockBadge)}</span>
+                        <small>{t($ => $.settings.lookAndFeel.dockBadgeDescription)}</small>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.showDockBadge}
+                        onChange={(e) => settings.setShowDockBadge(e.target.checked)}
+                        className="mac-switch"
+                      />
+                    </label>
+                    <label className="mac-settings-row cursor-default">
+                      <div className="settings-row-label">
+                        <span>{t($ => $.settings.lookAndFeel.hideDockIconWhenClosed)}</span>
+                        <small>{t($ => $.settings.lookAndFeel.hideDockIconWhenClosedDescription)}</small>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.hideDockIconWhenClosed}
+                        onChange={(e) => settings.setHideDockIconWhenClosed(e.target.checked)}
+                        className="mac-switch"
+                      />
+                    </label>
+                  </>
                 )}
                 <div className="mac-settings-row">
                   <div className="settings-row-label">
@@ -1378,13 +1392,23 @@ runEngineChecks(false);
                       {settings.startAtLogin
                         ? ` ${t($ => $.settings.lookAndFeel.trayRequiredForStartAtLogin)}`
                         : ''}
+                      {platform.os === 'macos' && settings.hideDockIconWhenClosed
+                        ? ` ${t($ => $.settings.lookAndFeel.trayRequiredForMenuBarOnly)}`
+                        : ''}
                     </small>
                   </div>
                   <input
                     type="checkbox"
-                    checked={settings.showMenuBarIcon || settings.startAtLogin}
+                    checked={
+                      settings.showMenuBarIcon
+                      || settings.startAtLogin
+                      || (platform.os === 'macos' && settings.hideDockIconWhenClosed)
+                    }
                     onChange={(e) => settings.setShowMenuBarIcon(e.target.checked)}
-                    disabled={settings.startAtLogin}
+                    disabled={
+                      settings.startAtLogin
+                      || (platform.os === 'macos' && settings.hideDockIconWhenClosed)
+                    }
                     className="mac-switch"
                   />
                 </label>

@@ -400,6 +400,7 @@ export interface SettingsState {
   /** Forces the App-level badge effect to run for every toggle request. */
   dockBadgeSyncVersion: number;
   showMenuBarIcon: boolean;
+  hideDockIconWhenClosed: boolean;
   /** Session-only OS-backed startup state; intentionally not persisted. */
   startAtLogin: boolean;
   startAtLoginSupported: boolean;
@@ -491,6 +492,7 @@ export interface SettingsState {
   setListRowDensity: (density: ListRowDensity) => void;
   setShowDockBadge: (show: boolean) => void;
   setShowMenuBarIcon: (show: boolean) => void;
+  setHideDockIconWhenClosed: (hide: boolean) => void;
   syncStartAtLogin: () => Promise<LoginStartStatus>;
   setStartAtLogin: (enabled: boolean) => Promise<LoginStartStatus>;
   openLoginItemsSettings: () => Promise<void>;
@@ -601,6 +603,7 @@ export const useSettingsStore = create<SettingsState>()(
       showDockBadge: true,
       dockBadgeSyncVersion: 0,
       showMenuBarIcon: true,
+      hideDockIconWhenClosed: false,
       startAtLogin: false,
       startAtLoginSupported: true,
       startAtLoginRequiresApproval: false,
@@ -822,6 +825,7 @@ export const useSettingsStore = create<SettingsState>()(
         }));
       },
       setShowMenuBarIcon: (showMenuBarIcon) => set({ showMenuBarIcon }),
+      setHideDockIconWhenClosed: (hideDockIconWhenClosed) => set({ hideDockIconWhenClosed }),
       syncStartAtLogin: () => {
         if (startAtLoginSyncRequest) return startAtLoginSyncRequest;
 
@@ -1157,6 +1161,7 @@ export const useSettingsStore = create<SettingsState>()(
         listRowDensity: state.listRowDensity,
         showDockBadge: state.showDockBadge,
         showMenuBarIcon: state.showMenuBarIcon,
+        hideDockIconWhenClosed: state.hideDockIconWhenClosed,
         proxyMode: state.proxyMode,
         proxyHost: state.proxyHost,
         proxyPort: state.proxyPort,
@@ -1346,6 +1351,10 @@ export const useSettingsStore = create<SettingsState>()(
           ),
           showDockBadge: persistedBoolean(persisted.showDockBadge, currentState.showDockBadge),
           showMenuBarIcon: persistedBoolean(persisted.showMenuBarIcon, currentState.showMenuBarIcon),
+          hideDockIconWhenClosed: persistedBoolean(
+            persisted.hideDockIconWhenClosed,
+            currentState.hideDockIconWhenClosed
+          ),
           askWhereToSaveEachFile: persistedBoolean(
             persisted.askWhereToSaveEachFile,
             currentState.askWhereToSaveEachFile

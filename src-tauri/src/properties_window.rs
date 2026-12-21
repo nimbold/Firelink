@@ -421,6 +421,7 @@ pub async fn open_download_properties_window(
     let _window_creation_guard = registry.lock_window_creation().await;
     if let Some(previous) = registry.window_for_download(&id)? {
         if let Some(window) = app.get_webview_window(&previous) {
+            crate::ensure_macos_regular_activation_policy(&app);
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
@@ -470,6 +471,7 @@ pub async fn open_download_properties_window(
             // Prefer that registered native owner over discarding its registry
             // entry and leaving the child inaccessible.
             if let Some(window) = app.get_webview_window(&label) {
+                crate::ensure_macos_regular_activation_policy(&app);
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
@@ -533,6 +535,7 @@ pub fn properties_window_reveal(
             return Err("Properties window session is no longer current".to_string());
         }
     }
+    crate::ensure_macos_regular_activation_policy(caller.app_handle());
     caller.show().map_err(|error| error.to_string())?;
     registry.mark_ready(caller.label())?;
     let _ = caller.set_focus();

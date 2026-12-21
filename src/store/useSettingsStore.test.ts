@@ -1286,11 +1286,17 @@ describe('settings load recovery', () => {
     expect(invoke).toHaveBeenCalledWith('db_save_settings', expect.anything());
   });
 
-  it('defaults autoStartDownloads to false and updates via setter', () => {
+  it('defaults autoStartDownloads and hideDockIconWhenClosed to false and updates via setters', () => {
     expect(useSettingsStore.getState().autoStartDownloads).toBe(false);
     useSettingsStore.getState().setAutoStartDownloads(true);
     expect(useSettingsStore.getState().autoStartDownloads).toBe(true);
     useSettingsStore.getState().setAutoStartDownloads(false);
     expect(useSettingsStore.getState().autoStartDownloads).toBe(false);
+
+    expect(useSettingsStore.getState().hideDockIconWhenClosed).toBe(false);
+    useSettingsStore.getState().setHideDockIconWhenClosed(true);
+    expect(useSettingsStore.getState().hideDockIconWhenClosed).toBe(true);
+    useSettingsStore.getState().setHideDockIconWhenClosed(false);
+    expect(useSettingsStore.getState().hideDockIconWhenClosed).toBe(false);
   });
 });

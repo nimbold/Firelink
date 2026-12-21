@@ -514,6 +514,7 @@ fn sanitize_persisted_setting_values(state: &mut Value) {
         "autoStartDownloads",
         "showDockBadge",
         "showMenuBarIcon",
+        "hideDockIconWhenClosed",
         "torrentEnableDht",
         "torrentEnableDht6",
         "torrentEnablePex",
@@ -1126,6 +1127,7 @@ pub(crate) fn default_settings() -> PersistedSettings {
         list_row_density: ListRowDensity::Standard,
         show_dock_badge: true,
         show_menu_bar_icon: true,
+        hide_dock_icon_when_closed: false,
         proxy_mode: ProxyMode::None,
         proxy_host: String::new(),
         proxy_port: 8080,
@@ -1827,11 +1829,27 @@ mod tests {
         assert!(!default_settings().play_completion_sound);
         assert!(!default_settings().auto_add_clipboard_links);
         assert!(!default_settings().auto_start_downloads);
+        assert!(!default_settings().hide_dock_icon_when_closed);
         assert!(default_settings().torrent_separate_seed_slots);
         assert_eq!(
             default_settings().torrent_max_concurrent_seeds,
             crate::queue::DEFAULT_TORRENT_MAX_CONCURRENT_SEEDS
         );
+    }
+
+    #[test]
+    fn hide_dock_icon_when_closed_round_trips_and_sanitizes_malformed_values() {
+        let enabled = decode_stored_settings(&Value::String(
+            json!({ "state": { "hideDockIconWhenClosed": true }, "version": 6 }).to_string(),
+        ))
+        .unwrap();
+        assert!(enabled.hide_dock_icon_when_closed);
+
+        let malformed = decode_stored_settings(&Value::String(
+            json!({ "state": { "hideDockIconWhenClosed": "always" }, "version": 6 }).to_string(),
+        ))
+        .unwrap();
+        assert!(!malformed.hide_dock_icon_when_closed);
     }
 
     #[test]

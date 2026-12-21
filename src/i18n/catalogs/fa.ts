@@ -935,6 +935,8 @@ const fa = {
       osIntegration: 'یکپارچه‌سازی سیستم‌عامل',
       dockBadge: 'نمایش نشان روی آیکون Dock',
       dockBadgeDescription: 'تعداد دانلودهای فعال را روی آیکون Firelink در Dock نشان می‌دهد.',
+      hideDockIconWhenClosed: 'پنهان کردن آیکون Dock هنگام بسته بودن پنجره',
+      hideDockIconWhenClosedDescription: 'وقتی پنجره‌ای باز نیست، Firelink فقط در نوار منو اجرا می‌شود. با باز کردن Firelink آیکون Dock دوباره ظاهر می‌شود.',
       menuBarIcon: 'نمایش آیکون نوار منو',
       statusIndicatorIcon: 'نمایش آیکون نشانگر وضعیت',
       systemTrayIcon: 'نمایش آیکون سینی سیستم',
@@ -951,6 +953,7 @@ const fa = {
       startAtLoginUpdateFailed: 'به‌روزرسانی شروع خودکار ممکن نیست: {{detail}}',
       startAtLoginSettingsFailed: 'باز کردن تنظیمات موارد ورود ممکن نیست: {{detail}}',
       trayRequiredForStartAtLogin: 'تا زمانی که شروع خودکار فعال است، آیکون سینی در دسترس می‌ماند.',
+      trayRequiredForMenuBarOnly: 'تا زمانی که پنهان کردن آیکون Dock هنگام بسته بودن فعال است، آیکون نوار منو در دسترس می‌ماند.',
     },
     network: {
       proxy: 'پروکسی',

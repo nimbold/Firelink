@@ -935,6 +935,8 @@ const he = {
       osIntegration: 'שילוב במערכת ההפעלה',
       dockBadge: 'הצג תג על סמל ה-Dock',
       dockBadgeDescription: 'מציג את ספירת ההורדות הפעילות על סמל Firelink ב-Dock.',
+      hideDockIconWhenClosed: 'הסתר את סמל ה-Dock כשהחלון סגור',
+      hideDockIconWhenClosedDescription: 'מריץ את Firelink רק בשורת התפריטים כשאין חלון פתוח. סמל ה-Dock מופיע שוב בכל פעם שפותחים את Firelink.',
       menuBarIcon: 'הצג סמל בשורת התפריטים',
       statusIndicatorIcon: 'הצג סמל מחוון סטטוס',
       systemTrayIcon: 'הצג סמל במגש המערכת',
@@ -951,6 +953,7 @@ const he = {
       startAtLoginUpdateFailed: 'לא ניתן לעדכן את ההפעלה האוטומטית: {{detail}}',
       startAtLoginSettingsFailed: 'לא ניתן לפתוח את הגדרות פריטי הכניסה: {{detail}}',
       trayRequiredForStartAtLogin: 'סמל המגש נשאר זמין כל עוד ההפעלה האוטומטית פעילה.',
+      trayRequiredForMenuBarOnly: 'סמל שורת התפריטים נשאר זמין כל עוד הסתרת סמל ה-Dock בסגירה פעילה.',
     },
     network: {
       proxy: 'פרוקסי',

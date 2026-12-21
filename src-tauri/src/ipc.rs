@@ -777,6 +777,8 @@ pub struct PersistedSettings {
     pub list_row_density: ListRowDensity,
     pub show_dock_badge: bool,
     pub show_menu_bar_icon: bool,
+    #[serde(default)]
+    pub hide_dock_icon_when_closed: bool,
     pub proxy_mode: ProxyMode,
     pub proxy_host: String,
     pub proxy_port: u16,

@@ -935,6 +935,8 @@ const uk = {
       osIntegration: 'Інтеграція з ОС',
       dockBadge: 'Показувати значок на іконці Dock',
       dockBadgeDescription: 'Відображає кількість активних завантажень на іконці Firelink у Dock.',
+      hideDockIconWhenClosed: 'Приховувати іконку в Dock, коли вікно закрито',
+      hideDockIconWhenClosedDescription: 'Коли немає відкритих вікон, Firelink працює лише в рядку меню. Іконка в Dock знову з’являється під час відкриття Firelink.',
       menuBarIcon: 'Показувати іконку в рядку меню',
       statusIndicatorIcon: 'Показувати іконку індикатора стану',
       systemTrayIcon: 'Показувати іконку в системному треї',
@@ -951,6 +953,7 @@ const uk = {
       startAtLoginUpdateFailed: 'Не вдалося оновити автоматичний запуск: {{detail}}',
       startAtLoginSettingsFailed: 'Не вдалося відкрити налаштування елементів запуску: {{detail}}',
       trayRequiredForStartAtLogin: 'Піктограма в треї залишається доступною, доки автоматичний запуск увімкнено.',
+      trayRequiredForMenuBarOnly: 'Іконка в рядку меню залишається доступною, доки ввімкнено приховування іконки в Dock.',
     },
     network: {
       proxy: 'Проксі',

@@ -141,6 +141,7 @@ const PageLoadingFallback = () => {
 
 let automaticUpdateCheckStarted = false;
 let powerPreferencesSync: Promise<void> = Promise.resolve();
+let trayAndDockPolicySync: Promise<void> = Promise.resolve();
 let frontendExitPreparing = false;
 
 let downloadStateInitialization: Promise<void> | null = null;
@@ -246,6 +247,7 @@ function App() {
     showDockBadge,
     dockBadgeSyncVersion,
     showMenuBarIcon,
+    hideDockIconWhenClosed,
     startAtLogin,
     syncStartAtLogin,
     extensionPairingToken,
@@ -274,6 +276,7 @@ function App() {
       showDockBadge: state.showDockBadge,
       dockBadgeSyncVersion: state.dockBadgeSyncVersion,
       showMenuBarIcon: state.showMenuBarIcon,
+      hideDockIconWhenClosed: state.hideDockIconWhenClosed,
       startAtLogin: state.startAtLogin,
       syncStartAtLogin: state.syncStartAtLogin,
       extensionPairingToken: state.extensionPairingToken,
@@ -1333,23 +1336,56 @@ function App() {
 
   useEffect(() => {
     if (!coreReady) return;
+    if (platform.os === 'unknown' && hideDockIconWhenClosed) return;
     let active = true;
 
     const syncTrayAvailability = async () => {
-      const trayRequested = showMenuBarIcon || startAtLogin;
-      if (trayRequested) {
+      const hideDockEnabled = platform.os === 'macos' && hideDockIconWhenClosed;
+      const trayRequested = showMenuBarIcon || startAtLogin || hideDockEnabled;
+
+      if (hideDockEnabled) {
         try {
           await invoke('toggle_tray_icon', { show: true });
         } catch (error) {
           console.warn('System tray icon is unavailable:', error);
-          if (active) showTrayUnavailableNotice();
+          if (active) {
+            useSettingsStore.getState().setHideDockIconWhenClosed(false);
+            showTrayUnavailableNotice();
+          }
+          return;
+        }
+        try {
+          await invoke('set_hide_dock_icon_when_closed', { enabled: true });
+        } catch (error) {
+          console.warn('Could not enable menu-bar-only Dock policy:', error);
+          if (active) {
+            useSettingsStore.getState().setHideDockIconWhenClosed(false);
+            showTrayUnavailableNotice();
+          }
           return;
         }
       } else {
-        try {
-          await invoke('toggle_tray_icon', { show: false });
-        } catch (error) {
-          console.warn('Could not synchronize the system tray preference:', error);
+        if (platform.os === 'macos') {
+          try {
+            await invoke('set_hide_dock_icon_when_closed', { enabled: false });
+          } catch (error) {
+            console.warn('Could not disable menu-bar-only Dock policy:', error);
+          }
+        }
+        if (trayRequested) {
+          try {
+            await invoke('toggle_tray_icon', { show: true });
+          } catch (error) {
+            console.warn('System tray icon is unavailable:', error);
+            if (active) showTrayUnavailableNotice();
+            return;
+          }
+        } else {
+          try {
+            await invoke('toggle_tray_icon', { show: false });
+          } catch (error) {
+            console.warn('Could not synchronize the system tray preference:', error);
+          }
         }
       }
 
@@ -1361,12 +1397,19 @@ function App() {
       }
     };
 
-    void syncTrayAvailability();
+    trayAndDockPolicySync = trayAndDockPolicySync
+      .catch(() => undefined)
+      .then(() => {
+        if (!active) return;
+        return syncTrayAvailability();
+      });
     return () => {
       active = false;
     };
   }, [
     coreReady,
+    hideDockIconWhenClosed,
+    platform.os,
     showMenuBarIcon,
     startAtLogin,
     startAtLoginSyncState,

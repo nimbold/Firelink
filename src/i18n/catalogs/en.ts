@@ -935,6 +935,8 @@ const common = {
       osIntegration: 'OS Integration',
       dockBadge: 'Show badge on Dock icon',
       dockBadgeDescription: 'Displays active download count on Firelink Dock icon.',
+      hideDockIconWhenClosed: 'Hide Dock icon when window is closed',
+      hideDockIconWhenClosedDescription: 'Runs Firelink only in the menu bar when no window is open. The Dock icon reappears whenever you open Firelink.',
       menuBarIcon: 'Show menu bar icon',
       statusIndicatorIcon: 'Show status indicator icon',
       systemTrayIcon: 'Show system tray icon',
@@ -951,6 +953,7 @@ const common = {
       startAtLoginUpdateFailed: 'Could not update automatic startup: {{detail}}',
       startAtLoginSettingsFailed: 'Could not open login-item settings: {{detail}}',
       trayRequiredForStartAtLogin: 'The tray icon stays available while automatic startup is enabled.',
+      trayRequiredForMenuBarOnly: 'The menu bar icon stays available while hiding the Dock icon when closed.',
     },
     network: {
       proxy: 'Proxy',
