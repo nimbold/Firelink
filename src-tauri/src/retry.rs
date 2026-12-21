@@ -272,7 +272,7 @@ pub fn is_transient_network_error(message: &str) -> bool {
 
     let m = message.to_ascii_lowercase();
 
-    const TRANSIENT: [&str; 33] = [
+    const TRANSIENT: &[&str] = &[
         // socket-layer / HTTP-client phrasing surfaced by aria2 and yt-dlp
         "timed out",
         "timeout",
@@ -306,8 +306,12 @@ pub fn is_transient_network_error(message: &str) -> bool {
         "request timeout",
         "503 service unavailable",
         "429 too many requests",
-        // aria2c HTTP error formats
-        // aria2c log phrasing
+        // aria2c log phrasing (numeric error codes are matched exactly via
+        // `aria2_error_code()` below so code "2" cannot prefix-match 20..=28).
+        "network problem",
+        "connection closed",
+        "end of file",
+        "non-properly terminated",
         "connection was closed",
         "timeout.",
         "invalid range header",
@@ -315,6 +319,9 @@ pub fn is_transient_network_error(message: &str) -> bool {
     const TRANSIENT_HTTP_STATUS: [&str; 11] = [
         "408", "429", "500", "502", "503", "504", "520", "521", "522", "523", "524",
     ];
+    if matches!(aria2_error_code(message).as_deref(), Some("2" | "6" | "29")) {
+        return true;
+    }
     TRANSIENT_HTTP_STATUS
         .iter()
         .any(|status| contains_http_status(&m, status))
@@ -595,5 +602,33 @@ mod tests {
         assert!(!is_transient_network_error("invalid HTTP header: x-bad"));
         assert!(!is_transient_network_error("path traversal blocked"));
         assert!(!is_transient_network_error(""));
+    }
+
+    #[test]
+    fn recognizes_aria2_transient_codes_and_eof_errors() {
+        assert!(is_transient_network_error("aria2 error code 2: Timeout"));
+        assert!(is_transient_network_error("aria2 error code 6: Network problem"));
+        assert!(is_transient_network_error(
+            "aria2 error code 29: The remote server was unable to handle the request"
+        ));
+        assert!(is_transient_network_error("TLS connection non-properly terminated"));
+        assert!(is_transient_network_error("unexpected end of file while reading body"));
+        // Exact numeric matching: code 2 must never prefix-match permanent codes 20..=28.
+        for permanent in [
+            "aria2 error code 20: Failed to parse Metalink document",
+            "aria2 error code 22: The response status is not successful. status=403",
+            "aria2 error code 22: The response status is not successful. status=404",
+            "aria2 error code 23: Too many redirects occurred",
+            "aria2 error code 24: HTTP authorization failed",
+            "aria2 error code 25: Could not parse bencoded file",
+            "aria2 error code 26: Torrent file was corrupted",
+            "aria2 error code 27: Magnet URI was bad",
+            "aria2 error code 28: Bad/unrecognized option was given",
+        ] {
+            assert!(
+                !is_transient_network_error(permanent),
+                "permanent aria2 error must not be classified transient: {permanent}"
+            );
+        }
     }
 }

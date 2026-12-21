@@ -34,9 +34,9 @@ jobs:
         os: [macos-26, windows-latest, ubuntu-22.04]
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
-          node-version: 24.22.3
+          node-version: 24.24.0
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
         run: brew install autoconf automake libtool gettext pkgconf c-ares libssh2 cppunit
@@ -59,7 +59,7 @@ jobs:
       - name: Install Windows build dependencies
         id: msys2
         if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         with:
           msystem: UCRT64
           install: >-

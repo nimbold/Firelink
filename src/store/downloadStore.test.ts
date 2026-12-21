@@ -7,6 +7,7 @@ import {
   useDownloadProgressStore
 } from './downloadStore';
 import {
+  advanceDownloadLifecycle,
   clearDownloadControlIntents,
   currentDownloadLifecycleGeneration,
   flushDownloadPersistence,
@@ -2555,6 +2556,136 @@ describe('useDownloadProgressStore', () => {
       }
     });
     expect(useDownloadStore.getState().downloads[0].downloadedBytes).toBe(50_000_000);
+    release();
+  });
+
+  it('preserves persisted progress when initial yt-dlp frame reports Unknown B/s speed', async () => {
+    const handlers: Record<string, (event: any) => void> = {};
+    vi.mocked(ipc.listenEvent).mockImplementation((event, handler) => {
+      handlers[event] = handler as (event: any) => void;
+      return Promise.resolve(vi.fn());
+    });
+    useDownloadStore.setState({
+      downloads: [{
+        id: 'media-unknown-speed',
+        url: 'https://example.com/watch?v=1',
+        fileName: 'video.mp4',
+        status: 'downloading',
+        category: 'Movies',
+        dateAdded: '',
+        isMedia: true,
+        fraction: 0.45,
+        downloadedBytes: 4_500_000,
+        totalBytes: 10_000_000
+      }]
+    });
+    const generation = currentDownloadLifecycleGeneration('media-unknown-speed');
+    const release = await initDownloadListener();
+
+    handlers['download-progress']({
+      payload: {
+        id: 'media-unknown-speed',
+        fraction: 0,
+        speed: 'Unknown B/s',
+        eta: 'Unknown',
+        size: '10 MB',
+        size_is_final: false,
+        downloaded_bytes: 0,
+        total_bytes: 10_000_000,
+        lifecycle_generation: generation,
+        progress_checkpoint_epoch: '0'
+      }
+    });
+    expect(useDownloadStore.getState().downloads[0].fraction).toBe(0.45);
+    expect(useDownloadStore.getState().downloads[0].downloadedBytes).toBe(4_500_000);
+    release();
+  });
+
+  it('accepts progress and allocation events after pause + same-GID resume syncs lifecycleGeneration', async () => {
+    const handlers: DownloadEventHandlers = {};
+    vi.mocked(ipc.listenEvent).mockImplementation((event, handler) => {
+      handlers[event] = handler as (event: any) => void;
+      return Promise.resolve(vi.fn());
+    });
+    useDownloadStore.setState({
+      downloads: [{
+        id: 'pause-resume-sync',
+        url: 'https://example.com/archive.bin',
+        fileName: 'archive.bin',
+        status: 'downloading',
+        category: 'Other',
+        dateAdded: ''
+      }]
+    });
+
+    const release = await initDownloadListener();
+    const initialOwner = aria2Owner('pause-resume-sync', '1', '0', '1');
+    await emitAria2OwnerState(handlers, 'pause-resume-sync', 'downloading', initialOwner);
+
+    // Pause advances the frontend lifecycle generation.
+    const nextGen = advanceDownloadLifecycle('pause-resume-sync').toString();
+    useDownloadStore.setState(state => ({
+      downloads: state.downloads.map(d =>
+        d.id === 'pause-resume-sync' ? { ...d, status: 'paused' as const } : d
+      )
+    }));
+
+    // Stale pre-pause event from initialOwner must be rejected.
+    handlers['download-progress']({
+      payload: {
+        id: 'pause-resume-sync',
+        fraction: 0.25,
+        speed: '1 MB/s',
+        eta: '5s',
+        size: '10 MB',
+        size_is_final: false,
+        downloaded_bytes: 2_500_000,
+        total_bytes: 10_000_000,
+        ...aria2ProgressOwnerFields(initialOwner)
+      }
+    });
+    expect(useDownloadStore.getState().downloads[0].downloadedBytes).toBeUndefined();
+
+    // User clicks Resume: frontend transitions row to 'queued' and passes nextGen to resume_download.
+    useDownloadStore.setState(state => ({
+      downloads: state.downloads.map(d =>
+        d.id === 'pause-resume-sync' ? { ...d, status: 'queued' as const } : d
+      )
+    }));
+
+    // Backend syncs the same GID to nextGen on resume and emits fresh state/allocation/progress.
+    const resumedOwner = {
+      gid: initialOwner.gid,
+      controlEpoch: '2',
+      ownerRevision: '2',
+      lifecycleGeneration: nextGen
+    };
+    await emitAria2OwnerState(handlers, 'pause-resume-sync', 'downloading', resumedOwner);
+    handlers['download-allocation']({
+      payload: {
+        id: 'pause-resume-sync',
+        pending: true,
+        lifecycleGeneration: nextGen
+      }
+    });
+    expect(useDownloadStore.getState().allocationPendingIds.has('pause-resume-sync')).toBe(true);
+
+    handlers['download-progress']({
+      payload: {
+        id: 'pause-resume-sync',
+        fraction: 0.6,
+        speed: '2 MB/s',
+        eta: '2s',
+        size: '10 MB',
+        size_is_final: false,
+        downloaded_bytes: 6_000_000,
+        total_bytes: 10_000_000,
+        ...aria2ProgressOwnerFields(resumedOwner)
+      }
+    });
+    expect(useDownloadStore.getState().downloads[0].status).toBe('downloading');
+    expect(useDownloadStore.getState().downloads[0].fraction).toBe(0.6);
+    expect(useDownloadStore.getState().downloads[0].downloadedBytes).toBe(6_000_000);
     release();
   });
 });

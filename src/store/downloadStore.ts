@@ -45,9 +45,18 @@ let trayActionDrainRequested = false;
 let trayLocaleListenerRegistered = false;
 let startupTrayActionWindowOpen = true;
 let startupTrayPauseAllSeen = false;
+let trayActionRetryTimer: ReturnType<typeof setTimeout> | null = null;
 const attemptedTrayActions = new Map<string, TrayActionExecution>();
 
+const clearTrayActionRetryTimer = () => {
+  if (trayActionRetryTimer !== null) {
+    clearTimeout(trayActionRetryTimer);
+    trayActionRetryTimer = null;
+  }
+};
+
 export const resetTrayActionDrainStateForTests = (): void => {
+  clearTrayActionRetryTimer();
   trayActionDrain = null;
   trayActionDrainRequested = false;
   startupTrayActionWindowOpen = true;
@@ -103,6 +112,7 @@ const performPendingTrayAction = async (pending: PendingTrayAction): Promise<Tra
 
 const drainPendingTrayActions = (): Promise<TrayActionDrainResult> => {
   trayActionDrainRequested = true;
+  clearTrayActionRetryTimer();
   if (!useDownloadStore.getState().isInitialized) {
     return Promise.resolve({ pending: null });
   }
@@ -114,10 +124,10 @@ const drainPendingTrayActions = (): Promise<TrayActionDrainResult> => {
       trayActionDrainRequested = false;
       error = undefined;
       while (true) {
-        const pending = await invokeCommand('take_pending_tray_action');
-        if (!pending) break;
-
         try {
+          const pending = await invokeCommand('take_pending_tray_action');
+          if (!pending) break;
+
           if (startupTrayActionWindowOpen && pending.action === 'pause-all') {
             // Startup must not auto-resume persisted rows after a tray pause
             // was accepted, even when this background drain wins the race
@@ -167,6 +177,17 @@ const drainPendingTrayActions = (): Promise<TrayActionDrainResult> => {
         } catch (cause) {
           error = cause;
           console.error('Failed to handle a queued tray action:', cause);
+          // Re-check once after a brief backoff if a newer tray action arrived
+          // so transient IPC glitches do not permanently wedge subsequent menu clicks.
+          if (trayActionDrainRequested && trayActionRetryTimer === null) {
+            trayActionDrainRequested = false;
+            trayActionRetryTimer = setTimeout(() => {
+              trayActionRetryTimer = null;
+              if (useDownloadStore.getState().isInitialized && !trayActionDrain) {
+                void drainPendingTrayActions();
+              }
+            }, 500);
+          }
           break;
         }
       }
@@ -473,6 +494,7 @@ const mergeTerminalProgress = (
 };
 
 const disposeDownloadListeners = () => {
+  clearTrayActionRetryTimer();
   unlistenProgress?.();
   unlistenProgress = null;
   unlistenProgressInvalidated?.();
@@ -545,12 +567,16 @@ const startDownloadListeners = async () => {
         }
       }
       const sanitizedPayload = payload;
+      const speedNormalized = sanitizedPayload.speed.trim().toLowerCase();
       const isInitialEmptyPoll =
         (
           (sanitizedPayload.total_bytes === null || sanitizedPayload.total_bytes === undefined)
-          || sanitizedPayload.speed === '0 B/s'
-          || sanitizedPayload.speed === ''
-          || sanitizedPayload.speed === '-'
+          || speedNormalized === '0 b/s'
+          || speedNormalized === ''
+          || speedNormalized === '-'
+          || speedNormalized === 'unknown'
+          || speedNormalized === 'unknown b/s'
+          || speedNormalized === 'n/a'
         )
         && (sanitizedPayload.downloaded_bytes ?? 0) === 0
         && sanitizedPayload.fraction === 0
@@ -584,7 +610,7 @@ const startDownloadListeners = async () => {
       if (sanitizedPayload.total_is_estimate !== null && sanitizedPayload.total_is_estimate !== undefined) {
         updates.totalIsEstimate = sanitizedPayload.total_is_estimate;
       }
-      if (current.isMedia === true
+      if ((current.isMedia === true || isUsenetReference(current.url))
         && sanitizedPayload.lifecycle_generation === currentDownloadLifecycleGeneration(payload.id)
         && isLifecycleGeneration(sanitizedPayload.progress_checkpoint_epoch)
         && BigInt(sanitizedPayload.progress_checkpoint_epoch)

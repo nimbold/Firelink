@@ -1083,6 +1083,7 @@ fn aria2_recovery_should_rebuild_after_pause_error(status: &str) -> bool {
 #[derive(Debug, Clone)]
 pub enum TaskKind {
     Aria2,
+    Aria2Resume { control_epoch: u64 },
     Media,
 }
 
@@ -1187,6 +1188,7 @@ pub(crate) struct Aria2FallbackFlags {
     pub(crate) disable_ipv6_fallback: bool,
     pub(crate) browser_ua_fallback: bool,
     pub(crate) http_403_fallback_used: bool,
+    pub(crate) range_fallback_used: bool,
     pub(crate) preflight_retries: u8,
 }
 
@@ -1390,7 +1392,11 @@ pub struct QueueManager<R: tauri::Runtime = tauri::Wry> {
     dispatch_cursor: Mutex<Option<String>>,
     target_capacity: AtomicUsize,
     slots_to_retire: AtomicUsize,
+    capacity_lock: StdMutex<()>,
     notify: Notify,
+    /// Pending paused-GID Aria2 resume waiters routed through `self.pending`
+    /// so paused resumes honor strict queue order and user reordering.
+    aria2_pending_resume_waiters: StdMutex<HashMap<(String, u64), tokio::sync::oneshot::Sender<OwnedSemaphorePermit>>>,
     /// Firelink-owned seed capacity. Seeders keep the Aria2 GID and mapping
     /// alive, but release the download semaphore while they own a seed slot.
     seed_capacity: StdMutex<SeedCapacityState>,
@@ -1415,6 +1421,10 @@ pub struct QueueManager<R: tauri::Runtime = tauri::Wry> {
     /// Current Aria2 lifecycles whose files are expected to be preallocated.
     /// The generation fences late start/clear events from an older GID.
     aria2_allocation_pending: Mutex<HashMap<String, (u64, u64)>>,
+    /// Monotonic timestamp of the most recent WebSocket `onFileAllocationStart`
+    /// notification per download ID, fencing out earlier `tellActive` responses
+    /// initiated before allocation started.
+    aria2_allocation_ws_started_at: Mutex<HashMap<String, Instant>>,
     media_completed_generations: Mutex<HashMap<String, u64>>,
     /// Last media terminal outcome for each download. Keep it after queue
     /// ownership is released so a control command that was waiting for the
@@ -1529,7 +1539,9 @@ impl<R: tauri::Runtime> QueueManager<R> {
             dispatch_cursor: Mutex::new(None),
             target_capacity: AtomicUsize::new(capacity),
             slots_to_retire: AtomicUsize::new(0),
+            capacity_lock: StdMutex::new(()),
             notify: Notify::new(),
+            aria2_pending_resume_waiters: StdMutex::new(HashMap::new()),
             seed_capacity: StdMutex::new(SeedCapacityState {
                 enabled: false,
                 max_concurrent: DEFAULT_TORRENT_MAX_CONCURRENT_SEEDS as usize,
@@ -1543,6 +1555,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             pending_completion: Arc::new(Mutex::new(HashMap::new())),
             pending_download_starts: Arc::new(Mutex::new(HashSet::new())),
             aria2_allocation_pending: Mutex::new(HashMap::new()),
+            aria2_allocation_ws_started_at: Mutex::new(HashMap::new()),
             media_completed_generations: Mutex::new(HashMap::new()),
             media_terminal_outcomes: Mutex::new(HashMap::new()),
             aria2_payloads: Mutex::new(HashMap::new()),
@@ -1810,19 +1823,32 @@ impl<R: tauri::Runtime> QueueManager<R> {
         self.notify.notify_waiters();
     }
 
-    /// Stop tracking a seed lifecycle. This is called for terminal, manual
-    /// pause, and remove paths; releasing a download permit while a seed slot
-    /// is merely changing hands deliberately does not call it.
-    pub fn release_seed_tracking(&self, id: &str) {
+    fn requeue_reserved_seed_waiter_front(&self, waiter: SeedWaiter) {
         if let Ok(mut state) = self.seed_capacity.lock() {
-            state.owners.remove(id);
+            state.starting.remove(&waiter.id);
+            state.owners.remove(&waiter.id);
+            if !state.waiting.iter().any(|existing| existing.id == waiter.id) {
+                state.waiting.push_front(waiter);
+            }
+        }
+    }
+
+    /// Stop tracking a seed lifecycle. Returns `true` when an active seed owner
+    /// was removed so callers can synchronize OS sleep-prevention assertions.
+    pub fn release_seed_tracking(&self, id: &str) -> bool {
+        let removed_owner = if let Ok(mut state) = self.seed_capacity.lock() {
+            let removed = state.owners.remove(id);
             state.starting.remove(id);
             state.waiting.retain(|waiter| waiter.id != id);
-        }
+            removed
+        } else {
+            false
+        };
         if let Ok(mut budgets) = self.seed_budgets.lock() {
             budgets.remove(id);
         }
         self.notify.notify_waiters();
+        removed_owner
     }
 
     pub fn is_waiting_to_seed(&self, id: &str) -> bool {
@@ -1868,8 +1894,25 @@ impl<R: tauri::Runtime> QueueManager<R> {
             .aria2_handoff_accepting
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = false;
+        // Drop every pending paused-GID resume waiter so blocked resume tasks
+        // unwind immediately and release their Aria2HandoffGuard before exit.
+        self.aria2_pending_resume_waiters
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
         self.aria2_handoff_notify.notify_waiters();
         self.notify.notify_waiters();
+    }
+
+    pub(crate) async fn has_in_flight_work_for_shutdown(&self) -> bool {
+        let has_aria2_gids = self
+            .aria2_gids
+            .read()
+            .map(|gids| !gids.is_empty())
+            .unwrap_or_else(|error| !error.into_inner().is_empty());
+        !self.active_permits.lock().await.is_empty()
+            || has_aria2_gids
+            || self.has_active_or_waiting_seeds()
     }
 
     pub(crate) async fn wait_for_aria2_handoff(&self) -> Option<Aria2HandoffGuard> {
@@ -2058,12 +2101,19 @@ impl<R: tauri::Runtime> QueueManager<R> {
     }
 
     async fn try_start_waiting_seed(self: &Arc<Self>) -> bool {
+        if self.system_action_pending.load(Ordering::Acquire) {
+            return false;
+        }
         let Some(handoff_guard) = self.try_begin_aria2_handoff() else {
             return false;
         };
         let Some(waiter) = self.reserve_seed_waiter() else {
             return false;
         };
+        if self.system_action_pending.load(Ordering::Acquire) {
+            self.requeue_reserved_seed_waiter_front(waiter);
+            return false;
+        }
         let manager = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
             manager.resume_waiting_seed(waiter, handoff_guard).await;
@@ -2079,6 +2129,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
         let id = waiter.id.clone();
         let Some(gid) = self.aria2_gid_for_download(&id) else {
             self.abandon_seed_start(&id);
+            self.sync_power_activity().await;
             return;
         };
         if !self
@@ -2089,6 +2140,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
         {
             self.abandon_seed_start(&id);
             if self.removal_requested(&id) { self.release_seed_tracking(&id); }
+            self.sync_power_activity().await;
             return;
         }
         let control_epoch = self.current_aria2_control_epoch(&id).await;
@@ -2301,10 +2353,12 @@ impl<R: tauri::Runtime> QueueManager<R> {
                     {
                         let _ = self.spawner.pause_for_seed(&gid).await;
                         self.abandon_seed_start(&waiter.id);
+                        self.sync_power_activity().await;
                         return;
                     }
                     self.record_seed_started(&waiter.id).await;
                     self.finish_seed_start(&waiter.id);
+                    self.sync_power_activity().await;
                     self.emit_aria2_state_with_owner(
                         &waiter.id,
                         DownloadStatus::Seeding,
@@ -2330,6 +2384,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
                     let remaining = self.capture_seed_remaining(&waiter.id).await;
                     self.finish_seed_start(&waiter.id);
                     self.abandon_seed_start(&waiter.id);
+                    self.sync_power_activity().await;
                     self.add_seed_waiter(SeedWaiter {
                         id: waiter.id.clone(),
                         queue_id: waiter.queue_id.clone(),
@@ -2350,8 +2405,27 @@ impl<R: tauri::Runtime> QueueManager<R> {
         }
     }
 
+    fn has_active_or_waiting_seeds(&self) -> bool {
+        self.seed_capacity.lock().is_ok_and(|state| {
+            !state.owners.is_empty() || !state.starting.is_empty() || !state.waiting.is_empty()
+        })
+    }
+
     pub(crate) async fn sync_power_activity(&self) {
-        let active_transfers = self.active_permits.lock().await.len();
+        if self.system_action_pending.load(Ordering::Acquire) {
+            self.power_manager.set_active_transfer_count(0);
+            return;
+        }
+        let active_permits = self.active_permits.lock().await;
+        let separate_seed_owners = self.seed_capacity.lock().map_or(0, |state| {
+            state
+                .owners
+                .iter()
+                .filter(|id| !active_permits.contains_key(id.as_str()))
+                .count()
+        });
+        let active_transfers = active_permits.len() + separate_seed_owners;
+        drop(active_permits);
         self.power_manager
             .set_active_transfer_count(active_transfers);
     }
@@ -2475,7 +2549,9 @@ impl<R: tauri::Runtime> QueueManager<R> {
     pub async fn take_pending_task(&self, id: &str) -> Option<(usize, QueuedTask)> {
         let _admission_gate = self.admission_gate.lock().await;
         let mut pending = self.pending.lock().await;
-        let index = pending.iter().position(|task| task.id == id)?;
+        let index = pending
+            .iter()
+            .position(|task| task.id == id && !matches!(task.kind, TaskKind::Aria2Resume { .. }))?;
         pending.remove(index).map(|task| (index, task))
     }
 
@@ -2521,8 +2597,11 @@ impl<R: tauri::Runtime> QueueManager<R> {
         // Epoch checks remain the authoritative guard; removing this marker
         // prevents terminal downloads from accumulating cancellation entries.
         self.aria2_retry_cancelled.lock().await.remove(id);
-        self.release_seed_tracking(id);
+        let seed_removed = self.release_seed_tracking(id);
         self.notify.notify_waiters();
+        if seed_removed {
+            self.sync_power_activity().await;
+        }
     }
 
     pub async fn is_registered(&self, id: &str) -> bool {
@@ -2568,9 +2647,51 @@ impl<R: tauri::Runtime> QueueManager<R> {
         if released {
             self.forget_pending_order_ordinal(id, generation).await;
             self.aria2_retry_cancelled.lock().await.remove(id);
-            self.release_seed_tracking(id);
+            let seed_removed = self.release_seed_tracking(id);
             self.notify.notify_waiters();
+            if seed_removed {
+                self.sync_power_activity().await;
+            }
         }
+    }
+
+    /// Synchronize a live Aria2 download's lifecycle generation when resuming
+    /// its existing GID. Returns `Err(())` if a newer cancellation has already
+    /// superseded the requested generation so a stale resume cannot unpause a
+    /// freshly re-paused transfer.
+    pub async fn sync_resumed_lifecycle_generation(
+        &self,
+        id: &str,
+        requested_generation: Option<u64>,
+    ) -> Result<u64, ()> {
+        let effective = {
+            let cancellations = self.enqueue_cancellations.lock().await;
+            let mut generations = self.enqueue_generations.lock().await;
+            let mut registered = self.registered_lifecycle_generations.lock().await;
+            let current = registered.get(id).copied().unwrap_or_default();
+            if let Some(requested) = requested_generation {
+                if cancellations
+                    .get(id)
+                    .is_some_and(|cancelled| *cancelled >= requested)
+                {
+                    return Err(());
+                }
+                if requested > current {
+                    registered.insert(id.to_string(), requested);
+                    generations
+                        .entry(id.to_string())
+                        .and_modify(|seen| *seen = (*seen).max(requested))
+                        .or_insert(requested);
+                    requested
+                } else {
+                    current
+                }
+            } else {
+                current
+            }
+        };
+        self.clear_aria2_allocation(id).await;
+        Ok(effective)
     }
 
     /// Reject an in-flight enqueue generation if a newer UI action supersedes it.
@@ -2949,8 +3070,21 @@ impl<R: tauri::Runtime> QueueManager<R> {
         epochs.insert(id.to_string(), epoch);
         drop(epochs);
         self.next_aria2_owner_revision(id).await;
+        self.cancel_pending_aria2_resume_waiters(id).await;
         self.notify.notify_waiters();
         epoch
+    }
+
+    async fn cancel_pending_aria2_resume_waiters(&self, id: &str) {
+        let _admission_gate = self.admission_gate.lock().await;
+        self.aria2_pending_resume_waiters
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|(download_id, _), _| download_id != id);
+        let mut pending = self.pending.lock().await;
+        pending.retain(|task| {
+            !(task.id == id && matches!(task.kind, TaskKind::Aria2Resume { .. }))
+        });
     }
 
     /// Advance the presentation owner sequence without changing the control
@@ -4228,6 +4362,120 @@ impl<R: tauri::Runtime> QueueManager<R> {
         self.acquire_permit_after_retirement().await
     }
 
+    /// Route a paused-GID Aria2 resume through `QueueManager::pending` when no
+    /// slot is immediately free so `pendingOrder`, manual reordering, and
+    /// dispatcher admission treat resumed GIDs identically to queued tasks.
+    pub async fn enqueue_and_wait_for_aria2_resume_permit(
+        &self,
+        id: &str,
+        queue_id: &str,
+        lifecycle_generation: u64,
+        control_epoch: u64,
+    ) -> Option<OwnedSemaphorePermit> {
+        let rx = {
+            let _admission_gate = self.admission_gate.lock().await;
+            if self.aria2_shutdown_requested()
+                || !self
+                    .is_registered_generation_or_legacy(id, lifecycle_generation)
+                    .await
+                || self.is_aria2_retry_cancelled(id).await
+                || !self.is_aria2_control_epoch_current(id, control_epoch).await
+            {
+                return None;
+            }
+            let queue_has_earlier_pending = self
+                .pending
+                .lock()
+                .await
+                .iter()
+                .any(|task| task.queue_id == queue_id && task.id != id);
+            if !queue_has_earlier_pending
+                && !self.aria2_dispatch_held()
+                && !self.system_action_pending.load(Ordering::Acquire)
+                && !self.active_queue_dispatch_holds().await.contains(queue_id)
+            {
+                let global_target = self.target_capacity.load(Ordering::Relaxed);
+                let queue_limit = self
+                    .queue_limits
+                    .lock()
+                    .await
+                    .get(queue_id)
+                    .copied()
+                    .unwrap_or(global_target)
+                    .min(global_target);
+                let ownership = self.queue_permit_ownership.lock().await;
+                let active_in_queue = ownership
+                    .values()
+                    .filter(|active| active.queue_id == queue_id)
+                    .count();
+                let already_owned = ownership.contains_key(id);
+                drop(ownership);
+                if !already_owned && active_in_queue < queue_limit {
+                    if let Some(permit) = self.try_acquire_permit_after_retirement() {
+                        // Prune any superseded queued Aria2Resume for this id.
+                        self.pending.lock().await.retain(|existing| {
+                            !(existing.id == id
+                                && matches!(existing.kind, TaskKind::Aria2Resume { .. }))
+                        });
+                        self.aria2_pending_resume_waiters
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .retain(|(download_id, _), _| download_id != id);
+                        self.queue_permit_ownership.lock().await.insert(
+                            id.to_string(),
+                            QueuePermitOwnership {
+                                queue_id: queue_id.to_string(),
+                                lifecycle_generation,
+                                active: false,
+                            },
+                        );
+                        return Some(permit);
+                    }
+                }
+            }
+            if self.aria2_shutdown_requested()
+                || !self.is_aria2_control_epoch_current(id, control_epoch).await
+            {
+                return None;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let task = QueuedTask {
+                id: id.to_string(),
+                queue_id: queue_id.to_string(),
+                kind: TaskKind::Aria2Resume { control_epoch },
+                payload: SpawnPayload::default(),
+                lifecycle_generation,
+            };
+            self.ensure_pending_order_ordinal(&task).await;
+            {
+                let mut pending = self.pending.lock().await;
+                pending.retain(|existing| {
+                    !(existing.id == id && matches!(existing.kind, TaskKind::Aria2Resume { .. }))
+                });
+                pending.push_back(task);
+            }
+            {
+                let mut waiters = self
+                    .aria2_pending_resume_waiters
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                waiters.retain(|(download_id, _), _| download_id != id);
+                waiters.insert((id.to_string(), control_epoch), tx);
+            }
+            rx
+        };
+        self.notify.notify_waiters();
+        let permit = rx.await.ok();
+        if permit.is_none() {
+            let mut pending = self.pending.lock().await;
+            pending.retain(|task| {
+                !(task.id == id
+                    && matches!(task.kind, TaskKind::Aria2Resume { control_epoch: epoch } if epoch == control_epoch))
+            });
+        }
+        permit
+    }
+
     /// Acquire and reserve both the global slot and a queue slot for a resume
     /// that may still be outside the per-download control lock. The reservation
     /// is generation-stamped so a concurrent pause cannot be overwritten by a
@@ -4486,22 +4734,10 @@ impl<R: tauri::Runtime> QueueManager<R> {
         id: &str,
         lifecycle_generation: u64,
         permit: OwnedSemaphorePermit,
-    ) -> bool {
+    ) -> Result<(), Option<OwnedSemaphorePermit>> {
         let _admission_gate = self.admission_gate.lock().await;
         if self.system_action_pending.load(Ordering::Acquire) {
-            let removed = self
-                .queue_permit_ownership
-                .lock()
-                .await
-                .get(id)
-                .is_some_and(|entry| {
-                    entry.lifecycle_generation == lifecycle_generation && !entry.active
-                });
-            if removed {
-                self.queue_permit_ownership.lock().await.remove(id);
-                self.notify.notify_waiters();
-            }
-            return false;
+            return Err(Some(permit));
         }
         let mut ownership = self.queue_permit_ownership.lock().await;
         let owned = ownership
@@ -4513,7 +4749,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 ownership.remove(id);
                 self.notify.notify_waiters();
             }
-            return false;
+            return Err(None);
         }
         if let Some(entry) = ownership.get_mut(id) {
             entry.active = true;
@@ -4525,7 +4761,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             .await
             .insert(id.to_string(), lifecycle_generation);
         self.sync_power_activity().await;
-        true
+        Ok(())
     }
 
     async fn try_admit_next_task(
@@ -4558,7 +4794,8 @@ impl<R: tauri::Runtime> QueueManager<R> {
         let mut seen = HashSet::new();
         let aria2_dispatch_held = self.aria2_dispatch_held();
         for task in pending.iter() {
-            if (!aria2_dispatch_held || !matches!(&task.kind, TaskKind::Aria2))
+            if (!aria2_dispatch_held
+                || !matches!(&task.kind, TaskKind::Aria2 | TaskKind::Aria2Resume { .. }))
                 && !ownership.contains_key(&task.id)
                 && !held_queues.contains(&task.queue_id)
                 && seen.insert(task.queue_id.clone())
@@ -4594,7 +4831,8 @@ impl<R: tauri::Runtime> QueueManager<R> {
             .iter()
             .position(|task| {
                 task.queue_id == selected_queue
-                    && (!aria2_dispatch_held || !matches!(&task.kind, TaskKind::Aria2))
+                    && (!aria2_dispatch_held
+                        || !matches!(&task.kind, TaskKind::Aria2 | TaskKind::Aria2Resume { .. }))
                     && !ownership.contains_key(&task.id)
             })?;
         drop(queue_limits);
@@ -4841,9 +5079,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             self.notify.notify_waiters();
         }
         drop(_admission_gate);
-        if removed {
-            self.sync_power_activity().await;
-        }
+        self.sync_power_activity().await;
     }
 
     pub(crate) async fn release_permit_for_generation(&self, id: &str, generation: u64) {
@@ -4892,6 +5128,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             && (!self.pending.lock().await.is_empty()
                 || !self.queue_permit_ownership.lock().await.is_empty()
                 || !self.active_permits.lock().await.is_empty()
+                || self.has_active_or_waiting_seeds()
                 || self.has_torrent_moves())
         {
             return Err("System action was skipped because downloads are still active or queued".to_string());
@@ -4921,6 +5158,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
         let epoch = self.next_aria2_control_epoch(id).await;
         self.cancel_aria2_retries(id).await;
         self.clear_aria2_retry_state(id).await;
+        self.clear_aria2_allocation(id).await;
         self.forget_aria2_gid(id).await;
         self.release_registered_id(id).await;
         self.release_permit(id).await;
@@ -5079,6 +5317,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             pending.remove(id).map(|(_, generation)| generation)
         };
         if let Some(cleared_generation) = cleared_generation {
+            self.aria2_allocation_ws_started_at.lock().await.remove(id);
             self.emit_allocation_event(id, false, cleared_generation);
         }
     }
@@ -5095,6 +5334,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             pending.remove(id);
             lifecycle_generation
         };
+        self.aria2_allocation_ws_started_at.lock().await.remove(id);
         self.emit_allocation_event(id, false, lifecycle_generation);
     }
 
@@ -5105,6 +5345,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             .await
             .remove(id)
             .map(|(_, lifecycle_generation)| lifecycle_generation);
+        self.aria2_allocation_ws_started_at.lock().await.remove(id);
         if let Some(lifecycle_generation) = lifecycle_generation {
             self.emit_allocation_event(id, false, lifecycle_generation);
         }
@@ -5112,12 +5353,70 @@ impl<R: tauri::Runtime> QueueManager<R> {
 
     /// Apply explicit engine telemetry only to the observed native lifecycle.
     pub async fn observe_aria2_allocation(&self, gid: &str, mapping: &Aria2GidMapping, pending: bool) {
+        self.observe_aria2_allocation_inner(gid, mapping, pending, None, false).await;
+    }
+
+    /// Apply polled `tellActive` allocation telemetry, ignoring a `false` value
+    /// from a poll initiated before a newer WebSocket `onFileAllocationStart`.
+    pub async fn observe_aria2_allocation_from_poll(
+        &self,
+        gid: &str,
+        mapping: &Aria2GidMapping,
+        pending: bool,
+        poll_started_at: Instant,
+    ) {
+        self.observe_aria2_allocation_inner(gid, mapping, pending, Some(poll_started_at), false).await;
+    }
+
+    /// Apply real-time WebSocket `aria2.onFileAllocationStart`/`Complete` telemetry.
+    pub async fn observe_aria2_allocation_ws(&self, gid: &str, pending: bool) {
+        let Some(mapping) = self.aria2_gid_mapping(gid) else {
+            return;
+        };
+        self.observe_aria2_allocation_inner(gid, &mapping, pending, None, true)
+            .await;
+    }
+
+    async fn observe_aria2_allocation_inner(
+        &self,
+        gid: &str,
+        mapping: &Aria2GidMapping,
+        pending: bool,
+        poll_started_at: Option<Instant>,
+        from_ws: bool,
+    ) {
         let _guard = self.acquire_aria2_control(&mapping.id).await;
         if !self.is_current_aria2_gid_mapping(gid, mapping)
             || !self.is_aria2_control_epoch_current(&mapping.id, mapping.epoch).await {
             return;
         }
         let Some(generation) = self.registered_lifecycle_generation(&mapping.id).await else { return; };
+        if from_ws {
+            if pending {
+                self.aria2_allocation_ws_started_at
+                    .lock()
+                    .await
+                    .insert(mapping.id.clone(), Instant::now());
+            } else {
+                self.aria2_allocation_ws_started_at
+                    .lock()
+                    .await
+                    .remove(&mapping.id);
+            }
+        }
+        if !pending {
+            if let Some(polled_at) = poll_started_at {
+                if self
+                    .aria2_allocation_ws_started_at
+                    .lock()
+                    .await
+                    .get(&mapping.id)
+                    .is_some_and(|ws_started| *ws_started > polled_at)
+                {
+                    return;
+                }
+            }
+        }
         let changed = {
             let mut entries = self.aria2_allocation_pending.lock().await;
             if pending {
@@ -5126,6 +5425,12 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 entries.remove(&mapping.id).is_some()
             }
         };
+        if !pending {
+            self.aria2_allocation_ws_started_at
+                .lock()
+                .await
+                .remove(&mapping.id);
+        }
         if changed {
             self.emit_allocation_event(&mapping.id, pending, generation);
         }
@@ -5201,7 +5506,13 @@ impl<R: tauri::Runtime> QueueManager<R> {
 
     /// Resize the global concurrency limit. Grow adds permits immediately;
     /// shrink records a retirement debt honored lazily by the dispatcher.
+    /// Serialized by `capacity_lock` so concurrent shrink + grow cannot
+    /// transiently over-admit semaphore permits.
     pub fn set_capacity(&self, new_target: usize) {
+        let _capacity_guard = self
+            .capacity_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let prev_target = self.target_capacity.swap(new_target, Ordering::Relaxed);
         if new_target == prev_target {
             return;
@@ -5344,7 +5655,9 @@ impl<R: tauri::Runtime> QueueManager<R> {
     ) {
         let id = task.id.clone();
         let lifecycle_generation = task.lifecycle_generation;
-        if matches!(&task.kind, TaskKind::Aria2) && self.aria2_dispatch_held() {
+        if matches!(&task.kind, TaskKind::Aria2 | TaskKind::Aria2Resume { .. })
+            && self.aria2_dispatch_held()
+        {
             self.restore_dispatch_task_to_pending(
                 pending_index,
                 pending_ordinal,
@@ -5353,6 +5666,47 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 Some(permit),
             )
             .await;
+            return;
+        }
+        if let TaskKind::Aria2Resume { control_epoch } = task.kind {
+            if self.aria2_shutdown_requested() {
+                self.aria2_pending_resume_waiters
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&(id.clone(), control_epoch));
+                self.forget_pending_order_ordinal(&id, lifecycle_generation)
+                    .await;
+                self.release_queue_reservation_for_generation(&id, lifecycle_generation)
+                    .await;
+                return;
+            }
+            if self.system_action_pending.load(Ordering::Acquire) {
+                self.restore_dispatch_task_to_pending(
+                    pending_index,
+                    pending_ordinal,
+                    task,
+                    previous_cursor,
+                    Some(permit),
+                )
+                .await;
+                return;
+            }
+            let sender = self
+                .aria2_pending_resume_waiters
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&(id.clone(), control_epoch));
+            if let Some(tx) = sender {
+                if tx.send(permit).is_ok() {
+                    self.forget_pending_order_ordinal(&id, lifecycle_generation)
+                        .await;
+                    return;
+                }
+            }
+            self.forget_pending_order_ordinal(&id, lifecycle_generation)
+                .await;
+            self.release_queue_reservation_for_generation(&id, lifecycle_generation)
+                .await;
             return;
         }
         // Serialize activation with pause/remove/detach. The dispatcher can
@@ -5402,10 +5756,25 @@ impl<R: tauri::Runtime> QueueManager<R> {
         // Activate the reservation BEFORE spawning. Uniform parking:
         // aria2's RPC returns instantly, so the permit must outlive the
         // dispatch_one call. Media runners release on exit.
-        if !self
+        if let Err(deferred_permit) = self
             .activate_admitted_permit(&id, lifecycle_generation, permit)
             .await
         {
+            if let Some(permit) = deferred_permit {
+                // A system action fence arrived between admission and activation.
+                // Restore the task to pending instead of dropping it into a
+                // zombie Queued row.
+                drop(control_guard);
+                self.restore_dispatch_task_to_pending(
+                    pending_index,
+                    pending_ordinal,
+                    task,
+                    previous_cursor,
+                    Some(permit),
+                )
+                .await;
+                return;
+            }
             self.forget_pending_order_ordinal(&id, lifecycle_generation)
                 .await;
             drop(control_guard);
@@ -5710,6 +6079,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
                     }
                 }
             }
+            TaskKind::Aria2Resume { .. } => unreachable!("Aria2Resume handled before permit activation"),
             TaskKind::Media => {
                 self.forget_pending_order_ordinal(&id, lifecycle_generation)
                     .await;
@@ -5813,6 +6183,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
         if !shutdown_guard.is_shutting_down() {
             return;
         }
+        shutdown_guard.note_shutdown_terminal_event();
         let result = self
             .app_handle
             .try_state::<crate::db::DbState>()
@@ -7633,26 +8004,55 @@ impl<R: tauri::Runtime> QueueManager<R> {
         }
         let retry_gid = gid.to_string();
 
-        let step_down_single_connection = !payload.is_torrent
-            && (is_aria2_range_mode_error(&error)
-                || is_aria2_416_error(&error)
-                || is_aria2_rate_or_overload_error(&error)
+        let force_single_connection = !payload.is_torrent
+            && (is_aria2_range_mode_error(&error) || is_aria2_416_error(&error));
+        let halve_connections = !payload.is_torrent
+            && !force_single_connection
+            && (is_aria2_rate_or_overload_error(&error)
                 || is_aria2_http_403_error(&error)
                 || (strike > 0 && error.to_ascii_lowercase().contains("connection reset")));
-        if step_down_single_connection {
+        if force_single_connection || halve_connections {
+            let current_connections = payload
+                .connections
+                .unwrap_or(effective_connections)
+                .max(1);
+            let next_connections = if force_single_connection {
+                1
+            } else {
+                (current_connections / 2).max(1)
+            };
             log::warn!(
-                "aria2 adaptive fallback [{}]: stepping down to 1 connection on retry ({})",
+                "aria2 adaptive fallback [{}]: stepping down connections {} -> {} on retry ({})",
                 id,
+                current_connections,
+                next_connections,
                 diagnostic_error_code(&error)
             );
-            payload.connections = Some(1);
-            if is_aria2_range_mode_error(&error) || is_aria2_416_error(&error) {
+            payload.connections = Some(next_connections);
+            if force_single_connection {
                 if let Err(cleanup_error) = remove_incompatible_aria2_range_state(self, &id).await {
                     log::warn!(
                         "aria2 range mode [{}]: failed to remove incompatible partial state: {}",
                         id,
                         cleanup_error
                     );
+                } else if let Some(database) = self.app_handle.try_state::<crate::db::DbState>() {
+                    if let Ok(mut connection) = database.lock() {
+                        let _ = crate::db::mutate_download(
+                            &mut connection,
+                            &id,
+                            database.is_portable(),
+                            |object| {
+                                if object.get("status").and_then(serde_json::Value::as_str)
+                                    != Some("completed")
+                                {
+                                    object.remove("fraction");
+                                    object.remove("downloadedBytes");
+                                }
+                                Ok(())
+                            },
+                        );
+                    }
                 }
             }
             self.aria2_payloads
@@ -7835,6 +8235,40 @@ impl<R: tauri::Runtime> QueueManager<R> {
                             .is_aria2_control_epoch_current(&id_for_task, retry_epoch)
                             .await;
                     if !stale {
+                        let route_contract_available = this
+                            .app_handle
+                            .try_state::<crate::Aria2DaemonGuard>()
+                            .is_some_and(|guard| guard.route_contract_available());
+                        let mut probe_flags = this
+                            .aria2_fallback_flags
+                            .lock()
+                            .await
+                            .get(&id_for_task)
+                            .cloned()
+                            .unwrap_or_default();
+                        let next_action = aria2_retry_action_with_fallbacks(
+                            &current_payload,
+                            &retry_error,
+                            strike + 1,
+                            route_contract_available,
+                            &mut probe_flags,
+                        );
+                        if next_action != Aria2RetryAction::Terminal {
+                            this.aria2_retry_strikes
+                                .lock()
+                                .await
+                                .insert(id_for_task.clone(), strike + 1);
+                            drop(control_guard);
+                            this.finish_aria2_retry(&id_for_task, &retry_gid, retry_epoch)
+                                .await;
+                            this.handle_aria2_event_with_progress_under_terminal_lease(
+                                &retry_gid,
+                                PendingOutcome::Error(retry_error),
+                                progress_for_retry,
+                            )
+                            .await;
+                            return;
+                        }
                         this.apply_completion_locked_with_progress_unfenced(
                             &id_for_task,
                             PendingOutcome::Error(retry_error),
@@ -8225,6 +8659,10 @@ impl<R: tauri::Runtime> QueueManager<R> {
         pending.retain(|t| t.id != id);
         let removed = pending.len() < before;
         drop(pending);
+        self.aria2_pending_resume_waiters
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|(download_id, _), _| download_id != id);
         for (id, generation) in removed_keys {
             self.forget_pending_order_ordinal(&id, generation).await;
         }
@@ -8238,12 +8676,32 @@ impl<R: tauri::Runtime> QueueManager<R> {
         let _admission_gate = self.admission_gate.lock().await;
         let mut pending = self.pending.lock().await;
         let before = pending.len();
+        let removed_resume_epochs = pending
+            .iter()
+            .filter_map(|task| match task.kind {
+                TaskKind::Aria2Resume { control_epoch }
+                    if task.id == id && task.lifecycle_generation == generation =>
+                {
+                    Some(control_epoch)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         let removed = pending.iter().any(|task| {
             task.id == id && task.lifecycle_generation == generation
         });
         pending.retain(|task| !(task.id == id && task.lifecycle_generation == generation));
         let removed = removed && pending.len() < before;
         drop(pending);
+        if !removed_resume_epochs.is_empty() {
+            let mut waiters = self
+                .aria2_pending_resume_waiters
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for control_epoch in removed_resume_epochs {
+                waiters.remove(&(id.to_string(), control_epoch));
+            }
+        }
         if removed {
             self.forget_pending_order_ordinal(id, generation).await;
             self.notify.notify_one();
@@ -8266,12 +8724,18 @@ fn torrent_seeding_requested(payload: &SpawnPayload) -> bool {
                 .is_some_and(|ratio| ratio.is_finite() && ratio >= 0.0))
 }
 
-fn aria2_attempt_limit(max_tries: Option<i32>) -> u32 {
-    // Firelink owns the retry budget and performs the backoff/GID rotation.
-    // Keep each aria2 GID to one attempt so `max_tries` is not multiplied by
-    // aria2's own internal retry loop.
-    let _ = max_tries;
-    1
+fn aria2_attempt_limit(max_tries: Option<i32>, effective_connections: i32) -> u32 {
+    // Firelink owns the outer retry budget for single-connection transfers and
+    // when retries are explicitly disabled (max_tries == 0). For multi-connection
+    // transfers, allow a small constant per-connection retry budget so a transient
+    // socket glitch or TOO_SLOW_DOWNLOAD_SPEED recycle on one connection slot
+    // reconnects cleanly instead of blacklisting the URI and permanently losing
+    // that connection slot while sibling connections stay healthy.
+    if automatic_retry_limit(max_tries) == 0 || effective_connections <= 1 {
+        1
+    } else {
+        4
+    }
 }
 
 fn is_retryable_aria2_error(error: &str) -> bool {
@@ -8347,11 +8811,9 @@ fn aria2_retry_action_with_fallbacks(
     route_contract_available: bool,
     flags: &mut Aria2FallbackFlags,
 ) -> Aria2RetryAction {
-    let limit = automatic_retry_limit(payload.max_tries);
-    if strike >= limit {
-        return Aria2RetryAction::Terminal;
-    }
-
+    // Deterministic one-shot protocol/route fallbacks change the transfer
+    // strategy rather than blindly retrying, so allow them on the first
+    // failure even when the user set maxAutomaticRetries = 0.
     if route_contract_available
         && !flags.resolver_fallback
         && matches!(
@@ -8364,8 +8826,9 @@ fn aria2_retry_action_with_fallbacks(
         return Aria2RetryAction::ResolverFallback;
     }
 
-    if is_aria2_ipv6_unreachable_error(error) {
+    if !flags.disable_ipv6_fallback && is_aria2_ipv6_unreachable_error(error) {
         flags.disable_ipv6_fallback = true;
+        return Aria2RetryAction::OrdinaryRetry;
     }
 
     if !payload.is_torrent
@@ -8382,6 +8845,20 @@ fn aria2_retry_action_with_fallbacks(
         flags.http_403_fallback_used = true;
         flags.browser_ua_fallback = !explicit_agent;
         return Aria2RetryAction::OrdinaryRetry;
+    }
+
+    if !payload.is_torrent
+        && !flags.range_fallback_used
+        && (is_aria2_range_mode_error(error) || is_aria2_416_error(error))
+        && payload.connections.unwrap_or(1) > 1
+    {
+        flags.range_fallback_used = true;
+        return Aria2RetryAction::OrdinaryRetry;
+    }
+
+    let limit = automatic_retry_limit(payload.max_tries);
+    if strike >= limit {
+        return Aria2RetryAction::Terminal;
     }
 
     if is_aria2_416_error(error) {
@@ -8495,6 +8972,7 @@ struct PreparedNormalTransfer {
     requested_connections: i32,
     effective_connections: i32,
     credentials_allowed: bool,
+    expected_total_bytes: Option<u64>,
 }
 
 fn payload_has_credential_material(payload: &SpawnPayload) -> bool {
@@ -8565,12 +9043,33 @@ pub(crate) fn header_name_has_credential_material(name: &str) -> bool {
     .any(|marker| name.contains(marker))
 }
 
+const ARIA2_BROWSER_FALLBACK_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 async fn prepare_normal_transfer(
     id: &str,
     epoch: u64,
     payload: &SpawnPayload,
+    fallback_flags: &Aria2FallbackFlags,
 ) -> Result<PreparedNormalTransfer, String> {
-    prepare_normal_transfer_with_local_override(id, epoch, payload, false).await
+    prepare_normal_transfer_with_local_override_and_flags(id, epoch, payload, false, fallback_flags)
+        .await
+}
+
+#[cfg(test)]
+async fn prepare_normal_transfer_with_local_override(
+    id: &str,
+    epoch: u64,
+    payload: &SpawnPayload,
+    allow_localhost: bool,
+) -> Result<PreparedNormalTransfer, String> {
+    prepare_normal_transfer_with_local_override_and_flags(
+        id,
+        epoch,
+        payload,
+        allow_localhost,
+        &Aria2FallbackFlags::default(),
+    )
+    .await
 }
 
 struct PreparedUriCandidate {
@@ -8594,11 +9093,12 @@ enum NormalProbeOutcome {
     },
 }
 
-async fn prepare_normal_transfer_with_local_override(
+async fn prepare_normal_transfer_with_local_override_and_flags(
     id: &str,
     epoch: u64,
     payload: &SpawnPayload,
     allow_localhost: bool,
+    fallback_flags: &Aria2FallbackFlags,
 ) -> Result<PreparedNormalTransfer, String> {
     use futures_util::StreamExt as _;
 
@@ -8645,6 +9145,7 @@ async fn prepare_normal_transfer_with_local_override(
                     payload,
                     credential_origin,
                     allow_localhost,
+                    fallback_flags,
                 )
                 .await;
                 NormalProbeOutcome::Http {
@@ -8865,6 +9366,7 @@ async fn prepare_normal_transfer_with_local_override(
         requested_connections: requested,
         effective_connections: connections,
         credentials_allowed,
+        expected_total_bytes,
     })
 }
 
@@ -8877,13 +9379,13 @@ fn is_fatal_range_probe_error(error: &str) -> bool {
         || lower.contains("invalid range probe redirect")
         || lower.contains("range probe redirect uses an unsupported scheme")
         || lower.contains("range probe redirect has no valid location")
-        || lower.contains("range probe redirect limit exceeded")
-        || lower.contains("range probe redirect loop exhausted")
 }
 
 fn range_probe_error_code(error: &str) -> &'static str {
     let lower = error.to_ascii_lowercase();
-    if lower.contains("timed out") || lower.contains("timeout") {
+    if is_aria2_ipv6_unreachable_error(error) {
+        "network is unreachable"
+    } else if lower.contains("timed out") || lower.contains("timeout") {
         "timeout"
     } else if lower.contains("dns") || lower.contains("name resolution") {
         "dns"
@@ -8948,7 +9450,14 @@ async fn probe_bounded_range_support_local_test(
     payload: &SpawnPayload,
     credential_origin: &reqwest::Url,
 ) -> Result<HttpTransferProbe, String> {
-    probe_bounded_range_support_with_local_override(uri, payload, credential_origin, true).await
+    probe_bounded_range_support_with_local_override(
+        uri,
+        payload,
+        credential_origin,
+        true,
+        &Aria2FallbackFlags::default(),
+    )
+    .await
 }
 
 async fn probe_bounded_range_support_with_local_override(
@@ -8956,12 +9465,14 @@ async fn probe_bounded_range_support_with_local_override(
     payload: &SpawnPayload,
     credential_origin: &reqwest::Url,
     allow_localhost: bool,
+    fallback_flags: &Aria2FallbackFlags,
 ) -> Result<HttpTransferProbe, String> {
     crate::ensure_reqwest_crypto_provider();
 
+    const MAX_PROBE_REDIRECTS: usize = 20;
     let mut current = reqwest::Url::parse(uri).map_err(|error| error.to_string())?;
     let mut credentials_allowed = can_forward_payload_credentials(credential_origin, &current);
-    for redirect_count in 0..=5 {
+    for redirect_count in 0..=MAX_PROBE_REDIRECTS {
         if !allow_localhost {
             crate::network::validate_url(
                 &current,
@@ -8972,6 +9483,9 @@ async fn probe_bounded_range_support_with_local_override(
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(10));
+        if fallback_flags.disable_ipv6_fallback {
+            builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        }
         let route = if allow_localhost {
             crate::network::NetworkRoute::Direct
         } else {
@@ -8980,17 +9494,20 @@ async fn probe_bounded_range_support_with_local_override(
         builder = route.configure_reqwest(builder)?;
 
         let client = builder.build().map_err(|error| error.to_string())?;
-        let request = client
+        let mut request = client
             .get(current.clone())
             .header(reqwest::header::RANGE, "bytes=0-0")
             .header(reqwest::header::ACCEPT_ENCODING, "identity");
+        if fallback_flags.browser_ua_fallback {
+            request = request.header(reqwest::header::USER_AGENT, ARIA2_BROWSER_FALLBACK_USER_AGENT);
+        }
         let response = apply_payload_headers(request, payload, credentials_allowed)
             .send()
             .await
             .map_err(|error| error.to_string())?;
 
         if response.status().is_redirection() {
-            if redirect_count == 5 {
+            if redirect_count == MAX_PROBE_REDIRECTS {
                 return Err("range probe redirect limit exceeded".to_string());
             }
             let location = response
@@ -9333,20 +9850,38 @@ async fn normal_aria2_checkpoint_piece_length_at(path: &std::path::Path) -> Opti
     normal_aria2_checkpoint_piece_length(&header)
 }
 
+fn adaptive_aria2_piece_size(expected_total_bytes: Option<u64>) -> &'static str {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    match expected_total_bytes {
+        Some(bytes) if bytes <= 8 * MIB => "64K",
+        Some(bytes) if bytes <= 64 * MIB => "128K",
+        Some(bytes) if bytes <= 512 * MIB => "256K",
+        Some(bytes) if bytes <= 4 * GIB => "512K",
+        Some(_) => "1M",
+        None => "256K",
+    }
+}
+
 fn apply_aria2_piece_options(
     options: &mut serde_json::Map<String, serde_json::Value>,
     dynamic_split: bool,
     checkpoint_piece_length: Option<u32>,
+    expected_total_bytes: Option<u64>,
 ) {
+    let adaptive = adaptive_aria2_piece_size(expected_total_bytes);
     if dynamic_split {
-        options.insert("min-split-size".into(), serde_json::json!("256K"));
+        options.insert(
+            "min-split-size".into(),
+            serde_json::json!(if checkpoint_piece_length.is_some() { "256K" } else { adaptive }),
+        );
     }
     // Changing the piece length causes aria2 to restore complete pieces only.
     // Keep the existing layout on resume so partially written pieces survive.
     if let Some(length) = checkpoint_piece_length {
         options.insert("piece-length".into(), serde_json::json!(length.to_string()));
     } else if dynamic_split {
-        options.insert("piece-length".into(), serde_json::json!("256K"));
+        options.insert("piece-length".into(), serde_json::json!(adaptive));
     }
 }
 
@@ -10638,12 +11173,17 @@ impl SidecarSpawner for ProductionSpawner {
         if !payload.is_torrent {
             options.insert("out".to_string(), serde_json::json!(&safe_filename));
         }
-        let (transfer_uris, requested_connections, transfer_connections, credentials_allowed) =
-            if payload.is_torrent {
+        let (
+            transfer_uris,
+            requested_connections,
+            transfer_connections,
+            credentials_allowed,
+            expected_total_bytes,
+        ) = if payload.is_torrent {
                 // Torrent metadata acquisition credentials are never transfer
                 // credentials. Torrent trackers and web seeds use their own
                 // validated URI/options paths below.
-                (Vec::new(), DOWNLOAD_CONNECTIONS_MIN, DOWNLOAD_CONNECTIONS_MIN, false)
+                (Vec::new(), DOWNLOAD_CONNECTIONS_MIN, DOWNLOAD_CONNECTIONS_MIN, false, None)
             } else {
                 let requested_uris =
                     crate::collect_download_uris(&payload.url, payload.mirrors.as_deref());
@@ -10679,7 +11219,14 @@ impl SidecarSpawner for ProductionSpawner {
                     );
                     return Err(error.message);
                 }
-                let prepared = match prepare_normal_transfer(id, attempt_epoch, payload).await {
+                let prepared = match prepare_normal_transfer(
+                    id,
+                    attempt_epoch,
+                    payload,
+                    &fallback_flags,
+                )
+                .await
+                {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         log::error!(
@@ -10705,6 +11252,7 @@ impl SidecarSpawner for ProductionSpawner {
                     prepared.requested_connections,
                     prepared.effective_connections,
                     prepared.credentials_allowed,
+                    prepared.expected_total_bytes,
                 )
             };
         if should_apply_aria2_connection_options(payload) {
@@ -10715,14 +11263,18 @@ impl SidecarSpawner for ProductionSpawner {
                 &mut options,
                 crate::aria2_dynamic_split_supported(&self.app_handle),
                 checkpoint_piece_length,
+                expected_total_bytes,
             );
         }
         apply_aria2_normal_reliability_options(&mut options, payload, transfer_uris.len())?;
         apply_aria2_follow_options(&mut options, payload);
         apply_aria2_torrent_options(&mut options, payload)?;
-        let mt = aria2_attempt_limit(payload.max_tries);
+        let mt = aria2_attempt_limit(payload.max_tries, transfer_connections);
         options.insert("max-tries".to_string(), serde_json::json!(mt.to_string()));
-        options.insert("retry-wait".to_string(), serde_json::json!("2"));
+        options.insert(
+            "retry-wait".to_string(),
+            serde_json::json!(if mt > 1 { "1" } else { "2" }),
+        );
         options.insert("connect-timeout".to_string(), serde_json::json!("20"));
         options.insert("timeout".to_string(), serde_json::json!("60"));
         options.insert("continue".to_string(), serde_json::json!("true"));
@@ -10744,7 +11296,7 @@ impl SidecarSpawner for ProductionSpawner {
         if fallback_flags.browser_ua_fallback {
             options.insert(
                 "user-agent".to_string(),
-                serde_json::json!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+                serde_json::json!(ARIA2_BROWSER_FALLBACK_USER_AGENT),
             );
         } else if let Some(ua) = payload
             .user_agent
@@ -15166,6 +15718,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn system_action_safety_check_counts_separate_torrent_seed_slots() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = QueueManager::test_new(app.handle().clone(), 2, Arc::new(TestSpawner));
+        manager.configure_seed_capacity(true, 1);
+
+        assert!(manager.ensure_aria2_permit("seeder-1").await);
+        assert!(matches!(
+            manager.admit_seed_after_completion("seeder-1").await,
+            SeedAdmissionOutcome::Seeding
+        ));
+        assert!(manager.is_seed_owner("seeder-1"));
+        assert!(!manager.has_active_permit("seeder-1").await);
+
+        let err = manager
+            .begin_system_action(false)
+            .await
+            .expect_err("seeding torrent in separate slot must block non-forced system action");
+        assert!(err.contains("active or queued"), "unexpected error: {err}");
+
+        manager
+            .begin_system_action(true)
+            .await
+            .expect("forced system action should proceed");
+        manager.end_system_action();
+        manager.release_seed_tracking("seeder-1");
+        manager
+            .begin_system_action(false)
+            .await
+            .expect("system action should proceed once seed slot is released");
+        manager.end_system_action();
+    }
+
+    #[tokio::test]
     async fn same_epoch_gid_replacement_advances_owner_revision_only() {
         let app = tauri::test::mock_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -15546,15 +16133,29 @@ mod tests {
     fn aria2_piece_options_preserve_a_legacy_checkpoint_layout() {
         let mut header = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0];
         let mut options = serde_json::Map::new();
-        apply_aria2_piece_options(&mut options, true, normal_aria2_checkpoint_piece_length(&header));
+        apply_aria2_piece_options(
+            &mut options,
+            true,
+            normal_aria2_checkpoint_piece_length(&header),
+            Some(5 * 1024 * 1024 * 1024),
+        );
         assert_eq!(options["piece-length"], "1048576");
         assert_eq!(options["min-split-size"], "256K");
         assert!(!options.contains_key("allow-piece-length-change"));
 
         header[5] = 1;
         assert_eq!(normal_aria2_checkpoint_piece_length(&header), None);
-        apply_aria2_piece_options(&mut options, true, None);
+        apply_aria2_piece_options(&mut options, true, None, None);
         assert_eq!(options["piece-length"], "256K");
+
+        // Fresh transfers adapt piece-length to expected file size.
+        apply_aria2_piece_options(&mut options, true, None, Some(4 * 1024 * 1024));
+        assert_eq!(options["piece-length"], "64K");
+        assert_eq!(options["min-split-size"], "64K");
+
+        apply_aria2_piece_options(&mut options, true, None, Some(8 * 1024 * 1024 * 1024));
+        assert_eq!(options["piece-length"], "1M");
+        assert_eq!(options["min-split-size"], "1M");
     }
 
     #[test]
@@ -15999,8 +16600,11 @@ mod tests {
 
     #[test]
     fn aria2_internal_attempts_do_not_multiply_firelink_retry_budget() {
-        assert_eq!(aria2_attempt_limit(Some(0)), 1);
-        assert_eq!(aria2_attempt_limit(Some(10)), 1);
+        assert_eq!(aria2_attempt_limit(Some(0), 1), 1);
+        assert_eq!(aria2_attempt_limit(Some(0), 16), 1);
+        assert_eq!(aria2_attempt_limit(Some(10), 1), 1);
+        assert_eq!(aria2_attempt_limit(Some(3), 16), 4);
+        assert_eq!(aria2_attempt_limit(Some(10), 16), 4);
     }
 
     #[test]
@@ -16219,5 +16823,49 @@ mod tests {
             &payload, "HTTP 403", 0, false, &mut flags,
         ), Aria2RetryAction::OrdinaryRetry);
         assert!(flags.browser_ua_fallback);
+
+        // One-shot protocol fallbacks must fire even when max_tries == Some(0).
+        let zero_retry_payload = SpawnPayload {
+            url: "https://example.com/file.bin".to_string(),
+            connections: Some(8),
+            max_tries: Some(0),
+            ..SpawnPayload::default()
+        };
+        let mut flags = Aria2FallbackFlags::default();
+        assert_eq!(
+            aria2_retry_action_with_fallbacks(
+                &zero_retry_payload,
+                "Network is unreachable",
+                0,
+                false,
+                &mut flags,
+            ),
+            Aria2RetryAction::OrdinaryRetry
+        );
+        assert!(flags.disable_ipv6_fallback);
+        assert_eq!(
+            aria2_retry_action_with_fallbacks(
+                &zero_retry_payload,
+                "Network is unreachable",
+                1,
+                false,
+                &mut flags,
+            ),
+            Aria2RetryAction::Terminal
+        );
+
+        let mut flags = Aria2FallbackFlags::default();
+        assert_eq!(
+            aria2_retry_action_with_fallbacks(
+                &zero_retry_payload,
+                "HTTP error 416 Range Not Satisfiable",
+                0,
+                false,
+                &mut flags,
+            ),
+            Aria2RetryAction::OrdinaryRetry
+        );
+        assert!(flags.range_fallback_used);
+        assert!(!is_fatal_range_probe_error("range probe redirect limit exceeded"));
     }
 }

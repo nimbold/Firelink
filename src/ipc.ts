@@ -118,7 +118,7 @@ type CommandMap = {
   open_downloaded_file: { args: { path: string }; result: void };
   /** True when the pause won; false when a terminal/inactive lifecycle won. */
   pause_download: { args: { id: string }; result: boolean };
-  resume_download: { args: { id: string; queueId: string }; result: boolean };
+  resume_download: { args: { id: string; queueId: string; lifecycleGeneration?: string }; result: boolean };
   submit_download_removals: { args: { ids: string[]; deleteAssets: boolean }; result: DownloadRemovalJob[] };
   list_download_removals: { args: undefined; result: DownloadRemovalJob[] };
   resume_download_removals: { args: undefined; result: void };
@@ -316,7 +316,8 @@ export function invokeCommand<K extends CommandName>(
 }
 
 type EventMap = {
-  'schedule-trigger': { action: 'start' | 'stop'; key: string; runKey: string; queueIds?: string[] | null };
+  'schedule-trigger': { action: 'start' | 'stop'; key: string; runKey: string; queueIds?: string[] | null; sequence?: number };
+  'schedule-trigger-cleared': { runKey: string };
   'download-progress': DownloadProgressEvent;
   'download-progress-invalidated': {
     id: string;
@@ -334,7 +335,7 @@ type EventMap = {
   'deep-link-add-download': string;
   'tray-action-available': null;
   'tray-action-result': TrayActionResult;
-  'app-exit-requested': { requestId: string };
+  'app-exit-requested': { requestId: string; hasPendingTrayActions?: boolean };
   'app-exit-cancelled': {
     requestId: string;
     reason:

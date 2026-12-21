@@ -52,14 +52,17 @@ const loadLocaleFont = async (locale: AppLocale): Promise<void> => {
 };
 
 const loadLocale = (locale: AppLocale): Promise<void> => {
+  // Optional locale fonts load progressively in the background so cold startup
+  // and language switching are never blocked waiting on webfont CSS.
+  void loadLocaleFont(locale);
   if (loadedLocales.has(locale)) {
-    return loadLocaleFont(locale);
+    return Promise.resolve();
   }
 
   const existingLoad = localeLoadPromises.get(locale);
   if (existingLoad) return existingLoad;
 
-  const load = Promise.all([localeLoaders[locale](), loadLocaleFont(locale)]).then(([catalog]) => {
+  const load = localeLoaders[locale]().then((catalog) => {
     i18n.addResourceBundle(locale, defaultNS, catalog, true, true);
     loadedLocales.add(locale);
     localeLoadPromises.delete(locale);

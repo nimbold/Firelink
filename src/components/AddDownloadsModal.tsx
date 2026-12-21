@@ -1,4 +1,4 @@
-import { useCallback, useState, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useId, useState, useEffect, useMemo, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
   useDownloadStore,
@@ -67,6 +67,7 @@ import {
   isYtDlpDefaultMediaFormatSelected,
   selectYtDlpDefaultMediaFormat,
   classifyMediaMetadataError,
+  tokenizeAddInputUrls,
   updateRowIfCurrent,
   type AddDownloadDraftRow,
   type MediaSelection
@@ -160,6 +161,83 @@ const extensionHeaders = (context: PendingAddRequestContext | undefined, media =
   media ? mediaHeadersWithoutCredentialMaterial(context?.headers || '') : context?.headers
 ].filter(Boolean).join('\n');
 
+type PendingConfirmDialogState =
+  | { kind: 'discard'; message: string }
+  | { kind: 'torrent-remove-unselected'; message: string; action: AddDownloadAction };
+
+type SubmissionOptionsSnapshot = {
+  useDedicatedFolder: boolean;
+  dedicatedFolderName: string;
+  mirrorTargetSourceUrl?: string;
+  normalizedMirrors?: string;
+};
+
+const AddModalConfirmDialog = ({
+  message,
+  cancelLabel,
+  continueLabel,
+  onCancel,
+  onConfirm,
+}: {
+  message: string;
+  cancelLabel: string;
+  continueLabel: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) => {
+  const dialogRef = useModalFocus(true);
+  const descriptionId = useId();
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (!isTopmostModal(dialogRef.current)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onCancel();
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [dialogRef, onCancel]);
+
+  return (
+    <div
+      className="app-modal-backdrop fixed inset-0 z-[70] flex items-center justify-center p-4"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onCancel();
+      }}
+    >
+      <div
+        ref={dialogRef}
+        data-modal-surface="true"
+        tabIndex={-1}
+        role="alertdialog"
+        aria-modal="true"
+        aria-describedby={descriptionId}
+        className="w-full max-w-md rounded-xl border border-border-color bg-surface-overlay p-5 shadow-2xl backdrop-blur-xl outline-none"
+      >
+        <p id={descriptionId} className="text-sm leading-relaxed text-text-primary">{message}</p>
+        <div className="mt-5 flex justify-end gap-2">
+          <button
+            type="button"
+            className="app-button px-3 py-1.5 text-sm"
+            onClick={onCancel}
+          >
+            {cancelLabel}
+          </button>
+          <button
+            type="button"
+            className="app-button app-button-primary px-3 py-1.5 text-sm"
+            onClick={onConfirm}
+          >
+            {continueLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export const AddDownloadsModal = () => {
   const { t, i18n } = useTranslation();
   const isRtl = localeDirection(resolveAppLocale(i18n.language)) === 'rtl';
@@ -250,6 +328,7 @@ export const AddDownloadsModal = () => {
   };
 
   const [urls, setUrls] = useState('');
+  const urlsRef = useRef(urls);
   const [selectedItemIndex, setSelectedItemIndex] = useState<number | null>(null);
   const [parsedItems, setParsedItems] = useState<AddDownloadDraftRow[]>([]);
   const [metadataSchedulerRevision, setMetadataSchedulerRevision] = useState(0);
@@ -262,6 +341,7 @@ export const AddDownloadsModal = () => {
   const cachedTorrentDraftIdsRef = useRef(new Set<string>());
   const [playlistExpansions, setPlaylistExpansions] = useState<Record<string, MediaPlaylistMetadata>>({});
 
+  urlsRef.current = urls;
   parsedItemsRef.current = parsedItems;
   addModalOpenRef.current = isAddModalOpen;
 
@@ -314,6 +394,10 @@ export const AddDownloadsModal = () => {
 
   const [conflicts, setConflicts] = useState<DuplicateConflict[]>([]);
   const [showingDuplicates, setShowingDuplicates] = useState(false);
+  const [pendingConfirmDialog, setPendingConfirmDialog] = useState<PendingConfirmDialogState | null>(null);
+  const pendingDuplicateItemsRef = useRef<AddDownloadDraftRow[] | null>(null);
+  const duplicateSnapshotVersionRef = useRef<number | null>(null);
+  const pendingDuplicateOptionsRef = useRef<SubmissionOptionsSnapshot | null>(null);
   const modalRef = useModalFocus(isAddModalOpen);
   const [pendingAction, setPendingAction] = useState<AddDownloadAction>({ type: 'start-now' });
   const [pendingUseSharedDestination, setPendingUseSharedDestination] = useState(false);
@@ -382,12 +466,16 @@ export const AddDownloadsModal = () => {
     }
     isSubmittingRef.current = true;
     setIsSubmitting(true);
-    setPendingAddModalBusy(true);
     const request = ++folderPickerRequestRef.current;
+    const requestVersionAtOpen = useDownloadStore.getState().pendingAddRequestVersion;
     let release: ReturnType<typeof beginDownloadWork> = null;
+    let shouldCloseModal = false;
     try {
+      // Do not mark pendingAddModalBusy while waiting on the OS file picker;
+      // holding it across human interaction times out concurrent browser captures.
       const path = await open({ multiple: false, filters: [{ name: 'NZB', extensions: ['nzb'] }] });
       if (typeof path !== 'string' || request !== folderPickerRequestRef.current) return;
+      setPendingAddModalBusy(true);
       release = beginDownloadWork();
       if (!release) return;
       const store = useDownloadStore.getState();
@@ -412,7 +500,15 @@ export const AddDownloadsModal = () => {
       if (!accepted) throw new Error(useDownloadStore.getState().downloads.find(row => row.id === imported.id)?.lastError
         || t($ => $.addDownloads.backendRejectedStart));
       addToast({ message: t($ => $.addDownloads.addedOne), variant: 'success' });
-      if (request === folderPickerRequestRef.current) toggleAddModal(false);
+      const latestStore = useDownloadStore.getState();
+      if (
+        request === folderPickerRequestRef.current
+        && latestStore.pendingAddRequestVersion === requestVersionAtOpen
+        && urlsRef.current.trim() === ''
+        && !latestStore.pendingAddUrls.trim()
+      ) {
+        shouldCloseModal = true;
+      }
     } catch (error) {
       addToast({ message: error instanceof Error ? error.message : String(error), variant: 'error' });
     } finally {
@@ -420,7 +516,7 @@ export const AddDownloadsModal = () => {
       if (request === folderPickerRequestRef.current) {
         isSubmittingRef.current = false;
         setIsSubmitting(false);
-        flushQueuedExtensionHandoffs();
+        flushQueuedExtensionHandoffs(shouldCloseModal);
       }
     }
   };
@@ -489,9 +585,13 @@ export const AddDownloadsModal = () => {
     if (mediaRequestContext) {
       const useManualHeaders = headersManuallyEditedRef.current
         && (!context || context.version <= headersEditedAtVersionRef.current);
-      const raw = useManualHeaders
-        ? headers.trim()
-        : (context ? extensionHeaders(context, true) : (hasExtensionRequestContext ? '' : headers.trim()));
+      if (useManualHeaders) {
+        return headers.trim();
+      }
+      if (!context && !hasExtensionRequestContext) {
+        return headers.trim();
+      }
+      const raw = context ? extensionHeaders(context, true) : '';
       return mediaHeadersWithoutCredentialMaterial(raw);
     }
     if (context && (!headersManuallyEditedRef.current || context.version > headersEditedAtVersionRef.current)) {
@@ -513,7 +613,13 @@ export const AddDownloadsModal = () => {
     const mediaRequestContext = context?.media === true
       || mediaMode === 'media'
       || (mediaMode !== 'file' && (isMedia || automaticallyMedia));
-    if (mediaRequestContext) return '';
+    if (mediaRequestContext) {
+      const useManualCookies = cookiesManuallyEditedRef.current
+        && (!context || context.version <= cookiesEditedAtVersionRef.current);
+      if (useManualCookies) return cookies.trim();
+      if (!context && !hasExtensionRequestContext) return cookies.trim();
+      return '';
+    }
     if (context && (!cookiesManuallyEditedRef.current || context.version > cookiesEditedAtVersionRef.current)) {
       const scopedCookies = cookieScopeForUrl(context, targetUrl);
       if (scopedCookies) return scopedCookies;
@@ -526,6 +632,24 @@ export const AddDownloadsModal = () => {
     if (context && urlsHaveDifferentOrigins(sourceUrl, targetUrl)) return '';
     if (context) return context.cookies.trim();
     return hasExtensionRequestContext ? '' : cookies.trim();
+  };
+  const cookieScopesForRow = (
+    sourceUrl: string,
+    isMedia = false,
+    mediaMode?: MediaMode,
+    contextUrl = sourceUrl,
+  ) => {
+    const context = requestContextForUrl(contextUrl);
+    if (!context?.cookieScopes?.length) return undefined;
+    const automaticallyMedia = isMediaUrl(sourceUrl) || isDirectMediaManifestUrl(sourceUrl);
+    const mediaRequestContext = context.media === true
+      || mediaMode === 'media'
+      || (mediaMode !== 'file' && (isMedia || automaticallyMedia));
+    if (mediaRequestContext) return undefined;
+    if (cookiesManuallyEditedRef.current && context.version <= cookiesEditedAtVersionRef.current) {
+      return undefined;
+    }
+    return context.cookieScopes;
   };
   const shouldDeferCookiesForRow = (sourceUrl: string, contextUrl = sourceUrl) =>
     !cookiesManuallyEditedRef.current
@@ -568,9 +692,15 @@ export const AddDownloadsModal = () => {
     const hasPendingInput = Boolean(
       urls.trim() || pendingAddUrls.trim() || parsedItems.some(item => item.selected !== false) || headers.trim() || cookies.trim()
     );
-    if (hasPendingInput && !window.confirm(t($ => $.addDownloads.discardSetup))) return;
+    if (hasPendingInput) {
+      setPendingConfirmDialog({
+        kind: 'discard',
+        message: t($ => $.addDownloads.discardSetup)
+      });
+      return;
+    }
     toggleAddModal(false);
-  }, [cookies, headers, isSubmitting, parsedItems, pendingAddUrls, showKeychainModal, toggleAddModal, urls]);
+  }, [cookies, headers, isSubmitting, parsedItems, pendingAddUrls, showKeychainModal, t, toggleAddModal, urls]);
 
   useEffect(() => () => {
     modalSessionRef.current = false;
@@ -597,6 +727,11 @@ export const AddDownloadsModal = () => {
         flushQueuedExtensionHandoffs();
       }
       pendingLastUsedDownloadDirectoryRef.current = null;
+      setPendingConfirmDialog(null);
+      setShowingDuplicates(false);
+      pendingDuplicateItemsRef.current = null;
+      duplicateSnapshotVersionRef.current = null;
+      pendingDuplicateOptionsRef.current = null;
       setUrls('');
       setPlaylistExpansions({});
       latestPlaylistRequestRef.current.clear();
@@ -815,7 +950,7 @@ export const AddDownloadsModal = () => {
 
   useEffect(() => {
     const activeUrls = new Set(
-      urls.split('\n').map(url => url.trim()).filter(Boolean).map(normalizeComparableUrl)
+      tokenizeAddInputUrls(urls).map(normalizeComparableUrl)
     );
     for (const sourceUrl of latestPlaylistRequestRef.current.keys()) {
       if (!activeUrls.has(sourceUrl)) {
@@ -930,7 +1065,6 @@ export const AddDownloadsModal = () => {
           const settingsStore = useSettingsStore.getState();
           const login = getSiteLogin(row.sourceUrl, settingsStore);
           const contextUrl = requestContextUrlForRow(row);
-          const requestContext = requestContextForUrl(contextUrl);
           if (row.isTorrent) {
             const torrentCacheId = row.torrentCacheId || `${row.id}-${row.generation}`;
             const proxy = await getProxyArgs(settingsStore);
@@ -945,7 +1079,9 @@ export const AddDownloadsModal = () => {
               cookies: isMagnetUrl(row.sourceUrl)
                 ? undefined
                 : (cookiesForRow(row.sourceUrl, row.sourceUrl, false, undefined, contextUrl) || undefined),
-              cookieScopes: requestContext?.cookieScopes || undefined,
+              cookieScopes: isMagnetUrl(row.sourceUrl)
+                ? undefined
+                : cookieScopesForRow(row.sourceUrl, false, undefined, contextUrl),
               torrent: true
             });
             const isCurrentTorrentDraft = addModalOpenRef.current
@@ -1152,7 +1288,7 @@ export const AddDownloadsModal = () => {
               password: useAuth ? password || null : keychainPassword,
               headers: headersForRow(row.sourceUrl, row.isMedia, row.mediaMode, contextUrl) || null,
               cookies: cookiesForRow(row.sourceUrl, row.sourceUrl, row.isMedia, row.mediaMode, contextUrl) || null,
-              cookieScopes: requestContext?.cookieScopes || null,
+              cookieScopes: cookieScopesForRow(row.sourceUrl, row.isMedia, row.mediaMode, contextUrl) || null,
               proxy,
               deferCookies: shouldDeferCookiesForRow(row.sourceUrl, contextUrl)
             });
@@ -1368,15 +1504,21 @@ export const AddDownloadsModal = () => {
     finalLocation: string,
     useSharedDestination: boolean,
     destinationOverride?: string,
-    isTorrent = false
+    isTorrent = false,
+    dedicatedFolderOverride?: Pick<SubmissionOptionsSnapshot, 'useDedicatedFolder' | 'dedicatedFolderName'>
   ): Promise<string> => {
     if (destinationOverride) return destinationOverride;
     const root = useSharedDestination
       ? finalLocation
       : await categoryLocationForFile(fileName, isTorrent);
-    const useDedicatedFolder = parsedItems.length > 1 && saveInDedicatedFolder;
+    const useDedicatedFolder = dedicatedFolderOverride
+      ? dedicatedFolderOverride.useDedicatedFolder
+      : parsedItems.length > 1 && saveInDedicatedFolder;
+    const folderName = dedicatedFolderOverride
+      ? dedicatedFolderOverride.dedicatedFolderName
+      : dedicatedFolderName;
     return useDedicatedFolder
-      ? resolveSubfolderDestination(root, dedicatedFolderName)
+      ? resolveSubfolderDestination(root, folderName)
       : root;
   };
 
@@ -1398,7 +1540,10 @@ export const AddDownloadsModal = () => {
     });
   };
 
-  const handleAction = async (action: AddDownloadAction) => {
+  const handleAction = async (
+    action: AddDownloadAction,
+    options?: { skipTorrentRemoveConfirm?: boolean }
+  ) => {
     if (isSubmitting || isSubmittingRef.current || !canSubmitMetadataRows(parsedItems) || mirrorsValidationError) {
       return;
     }
@@ -1487,15 +1632,15 @@ export const AddDownloadsModal = () => {
       if (!selected || selected.length === 0 || selected.length >= item.torrentFiles.length) return total;
       return total + item.torrentFiles.length - selected.length;
     }, 0);
-    if (
-      torrentRemoveUnselectedFile
-      && removableTorrentFileCount > 0
-      && !window.confirm(t($ => $.addDownloads.torrentRemoveUnselectedFileConfirm, {
-        count: removableTorrentFileCount
-      }))
-    ) {
-      return;
-    }
+    const beginValidatedSubmission = async () => {
+      const releaseDownloadWork = beginDownloadWork();
+      if (!releaseDownloadWork) return;
+      try {
+        await runValidatedAddAction(action);
+      } finally {
+        releaseDownloadWork();
+      }
+    };
     if (groupChoice === 'new' && !sanitizeBatchFolderName(groupName)) {
       addToast({ message: t($ => $.addDownloads.invalidDownloadGroupName), variant: 'error', isActionable: true });
       return;
@@ -1508,19 +1653,22 @@ export const AddDownloadsModal = () => {
       });
       return;
     }
-    const releaseDownloadWork = beginDownloadWork();
-    if (!releaseDownloadWork) return;
-    try {
-      await runValidatedAddAction(action);
-    } finally {
-      releaseDownloadWork();
+    if (!options?.skipTorrentRemoveConfirm && torrentRemoveUnselectedFile && removableTorrentFileCount > 0) {
+      setPendingConfirmDialog({
+        kind: 'torrent-remove-unselected',
+        action,
+        message: t($ => $.addDownloads.torrentRemoveUnselectedFileConfirm, {
+          count: removableTorrentFileCount
+        })
+      });
+      return;
     }
+    await beginValidatedSubmission();
   };
 
   async function runValidatedAddAction(action: AddDownloadAction): Promise<void> {
     isSubmittingRef.current = true;
     setIsSubmitting(true);
-    setPendingAddModalBusy(true);
     const promptRequestId = ++folderPickerRequestRef.current;
     const promptRequestVersion = useDownloadStore.getState().pendingAddRequestVersion;
     const ownsPromptRequest = () => promptRequestId === folderPickerRequestRef.current;
@@ -1528,7 +1676,6 @@ export const AddDownloadsModal = () => {
       const currentStore = useDownloadStore.getState();
       return addModalOpenRef.current
         && currentStore.isAddModalOpen
-        && currentStore.pendingAddRequestVersion === promptRequestVersion
         && ownsPromptRequest();
     };
     const finishPromptRequest = () => {
@@ -1617,15 +1764,27 @@ export const AddDownloadsModal = () => {
       }
     }
 
+    // Enter the short busy window only after any interactive OS folder picker
+    // has completed so concurrent browser captures do not time out at 2s.
+    setPendingAddModalBusy(true);
     setResolvedLocation(finalLocation);
+    const validatedItemsSnapshot = parsedItems.map(item => ({ ...item }));
+    const submissionOptions: SubmissionOptionsSnapshot = {
+      useDedicatedFolder: validatedItemsSnapshot.length > 1 && saveInDedicatedFolder,
+      dedicatedFolderName,
+      mirrorTargetSourceUrl: mirrorTarget?.sourceUrl,
+      normalizedMirrors
+    };
     const newConflicts: DuplicateConflict[] = [];
     const plannedTargets: Array<{ location: string; fileName: string }> = [];
+    const plannedInfoHashes = new Set<string>();
+    const plannedUrls = new Set<string>();
     const reservedFilenameMatchIds = new Set<string>();
 
     try {
       const store = useDownloadStore.getState();
-      for (let i = 0; i < parsedItems.length; i++) {
-      const item = parsedItems[i];
+      for (let i = 0; i < validatedItemsSnapshot.length; i++) {
+      const item = validatedItemsSnapshot[i];
       if (item.selected === false) continue;
       let finalFile = item.isMedia
         ? mediaFileNameForSelectedFormat(item.file, item)
@@ -1635,21 +1794,30 @@ export const AddDownloadsModal = () => {
         finalLocation,
         useSharedDestination,
         destinationOverrides[i],
-        item.isTorrent === true
+        item.isTorrent === true,
+        submissionOptions
       );
 
       const itemInfoHash = item.isTorrent === true
         ? (item.torrentInfoHash?.trim().toLowerCase() || extractMagnetInfoHash(item.sourceUrl) || extractMagnetInfoHash(item.downloadUrl))
         : undefined;
+      const normalizedDownloadUrl = normalizeComparableUrl(item.downloadUrl);
       const urlMatch = store.downloads.find(d => {
-        if (d.status === 'failed' || d.status === 'completed') return false;
-        if (normalizeComparableUrl(d.url) === normalizeComparableUrl(item.downloadUrl)) return true;
+        if (d.status === 'failed') return false;
+        // Completed torrents still own their torrent output and infoHash, so
+        // surface them for explicit duplicate resolution (matching autoStart).
         if (itemInfoHash && d.isTorrent === true) {
           const existingHash = d.torrentInfoHash?.trim().toLowerCase() || extractMagnetInfoHash(d.url);
           if (existingHash && existingHash === itemInfoHash) return true;
         }
+        if (d.status === 'completed') return false;
+        if (normalizeComparableUrl(d.url) === normalizedDownloadUrl) return true;
         return false;
       });
+      const hasBatchSwarmOrUrlConflict = Boolean(
+        (itemInfoHash && plannedInfoHashes.has(itemInfoHash))
+        || plannedUrls.has(normalizedDownloadUrl)
+      );
       const hasBatchConflict = plannedTargets.some(target =>
         downloadLocationEquals(
           target.location,
@@ -1674,6 +1842,14 @@ export const AddDownloadsModal = () => {
           existingDownloadFileName: urlMatch.fileName,
           existingDownloadDestination: urlMatchDestination,
           existingDownloadIsMedia: Boolean(urlMatch.isMedia)
+        });
+      } else if (hasBatchSwarmOrUrlConflict) {
+        newConflicts.push({
+          id: item.id,
+          fileName: finalFile,
+          reason: { type: 'url', msg: t($ => $.addDownloads.urlAlreadyQueued) },
+          resolution: 'skip',
+          replaceAllowed: false
         });
       } else if (hasBatchConflict) {
         newConflicts.push({
@@ -1742,6 +1918,8 @@ export const AddDownloadsModal = () => {
           });
           reservedFilenameMatchIds.add(filenameMatch.id);
           plannedTargets.push({ location: itemLocation, fileName: finalFile });
+          plannedUrls.add(normalizedDownloadUrl);
+          if (itemInfoHash) plannedInfoHashes.add(itemInfoHash);
           continue;
         }
 
@@ -1817,6 +1995,8 @@ export const AddDownloadsModal = () => {
         }
       }
       plannedTargets.push({ location: itemLocation, fileName: finalFile });
+      plannedUrls.add(normalizedDownloadUrl);
+      if (itemInfoHash) plannedInfoHashes.add(itemInfoHash);
       }
     } catch (error) {
       // Conflict review is part of the submission transaction. If destination
@@ -1836,19 +2016,36 @@ export const AddDownloadsModal = () => {
     }
 
     if (newConflicts.length > 0) {
+      pendingDuplicateItemsRef.current = validatedItemsSnapshot;
+      duplicateSnapshotVersionRef.current = promptRequestVersion;
+      pendingDuplicateOptionsRef.current = submissionOptions;
       setConflicts(newConflicts);
       setPendingAction(action);
       setPendingUseSharedDestination(useSharedDestination);
       setPendingDestinationOverrides(destinationOverrides);
       setPendingGroup(submissionGroup);
       setShowingDuplicates(true);
+      // Release busy state while waiting on the user's duplicate decision so
+      // concurrent browser captures and Phase 2 media updates do not hit 2s
+      // HTTP 504 timeouts; executeAddDownloads commits the snapshotted rows.
+      flushQueuedExtensionHandoffs(false);
       isSubmittingRef.current = false;
       setIsSubmitting(false);
       return;
     }
 
     try {
-      await executeAddDownloads(action, finalLocation, useSharedDestination, undefined, destinationOverrides, submissionGroup);
+      await executeAddDownloads(
+        action,
+        finalLocation,
+        useSharedDestination,
+        undefined,
+        destinationOverrides,
+        submissionGroup,
+        validatedItemsSnapshot,
+        promptRequestVersion,
+        submissionOptions
+      );
     } catch (error) {
       addToast({
         message: error instanceof Error ? error.message : String(error),
@@ -1872,9 +2069,19 @@ export const AddDownloadsModal = () => {
       replaceFingerprint?: string;
     }[],
     destinationOverrides: Record<string | number, string> = {},
-    submissionGroup?: typeof pendingGroup
+    submissionGroup?: typeof pendingGroup,
+    itemsSnapshot?: AddDownloadDraftRow[],
+    snapshotRequestVersion?: number | null,
+    submissionOptions?: SubmissionOptionsSnapshot
   ) => {
-      let itemsToAdd: Array<AddDownloadDraftRow | null> = parsedItems.map(item =>
+      const sourceItems = itemsSnapshot ?? parsedItems;
+      const effectiveSubmissionOptions: SubmissionOptionsSnapshot = submissionOptions ?? {
+        useDedicatedFolder: sourceItems.length > 1 && saveInDedicatedFolder,
+        dedicatedFolderName,
+        mirrorTargetSourceUrl: mirrorTarget?.sourceUrl,
+        normalizedMirrors
+      };
+      let itemsToAdd: Array<AddDownloadDraftRow | null> = sourceItems.map(item =>
         item.selected === false ? null : item
       );
       const platform = await getPlatformInfo().catch(() => ({ os: 'unknown' }));
@@ -1917,7 +2124,8 @@ export const AddDownloadsModal = () => {
           finalLocation,
           useSharedDestination,
           itemOverride,
-          item.isTorrent === true
+          item.isTorrent === true,
+          effectiveSubmissionOptions
         );
                  
                  let count = 1;
@@ -1936,7 +2144,8 @@ export const AddDownloadsModal = () => {
                      finalLocation,
                      useSharedDestination,
                      candidateOverride,
-                     candidate.isTorrent === true
+                     candidate.isTorrent === true,
+                     effectiveSubmissionOptions
                    );
                    batchTargets.push({ location: candidateLocation, fileName: candidateFile });
                  }
@@ -2009,7 +2218,8 @@ export const AddDownloadsModal = () => {
           finalLocation,
           useSharedDestination,
           itemOverride,
-          item.isTorrent === true
+          item.isTorrent === true,
+          effectiveSubmissionOptions
         );
         const store = useDownloadStore.getState();
         let existingItem: DownloadItem | undefined;
@@ -2123,7 +2333,7 @@ export const AddDownloadsModal = () => {
              password: useAuth ? password.trim() : undefined,
              headers: headersForRow(item.sourceUrl, item.isMedia, item.mediaMode, contextUrl) || undefined,
              cookies: cookiesForRow(item.sourceUrl, item.downloadUrl, item.isMedia, item.mediaMode, contextUrl) || undefined,
-             mirrors: item.sourceUrl === mirrorTarget?.sourceUrl ? normalizedMirrors : undefined,
+             mirrors: item.sourceUrl === effectiveSubmissionOptions.mirrorTargetSourceUrl ? effectiveSubmissionOptions.normalizedMirrors : undefined,
              connections: item.isTorrent ? undefined : Number(connections),
              speedLimit: speedLimitEnabled ? `${speedLimit}K` : undefined,
              checksum: checksumEnabled && checksumValue.trim()
@@ -2180,7 +2390,7 @@ export const AddDownloadsModal = () => {
                 proxy: proxy ?? undefined,
                 headers: headersForRow(item.sourceUrl, item.isMedia, undefined, contextUrl) || undefined,
                 cookies: cookiesForRow(item.sourceUrl, item.sourceUrl, item.isMedia, undefined, contextUrl) || undefined,
-                cookieScopes: requestContextForUrl(contextUrl)?.cookieScopes || undefined,
+                cookieScopes: cookieScopesForRow(item.sourceUrl, item.isMedia, undefined, contextUrl),
                 torrent: true
               });
               torrentPath = torrentData.torrentPath;
@@ -2215,14 +2425,15 @@ export const AddDownloadsModal = () => {
             ? `${checksumAlgo}=${checksumValue.trim()}`
             : undefined,
           cookies: item.isTorrent ? undefined : cookiesForRow(item.sourceUrl, item.downloadUrl, item.isMedia, item.mediaMode, contextUrl) || undefined,
-          mirrors: item.sourceUrl === mirrorTarget?.sourceUrl ? normalizedMirrors : undefined,
-          destination: submissionGroup?.destination ?? (useSharedDestination || (parsedItems.length > 1 && saveInDedicatedFolder) || itemOverride
+          mirrors: item.sourceUrl === effectiveSubmissionOptions.mirrorTargetSourceUrl ? effectiveSubmissionOptions.normalizedMirrors : undefined,
+          destination: submissionGroup?.destination ?? (useSharedDestination || effectiveSubmissionOptions.useDedicatedFolder || itemOverride
             ? await destinationForFile(
                 finalFile,
                 finalLocation,
                 useSharedDestination,
                 itemOverride,
-                item.isTorrent === true
+                item.isTorrent === true,
+                effectiveSubmissionOptions
               )
             : undefined),
           isMedia: item.isMedia,
@@ -2304,7 +2515,50 @@ export const AddDownloadsModal = () => {
         );
       }
       pendingLastUsedDownloadDirectoryRef.current = null;
-      flushQueuedExtensionHandoffs(addedCount > 0 || updatedCount > 0 || failures.length === 0);
+      const newHandoffsArrivedDuringDuplicateReview = typeof snapshotRequestVersion === 'number'
+        && useDownloadStore.getState().pendingAddRequestVersion > snapshotRequestVersion;
+      const shouldAdvanceModal = addedCount > 0 || updatedCount > 0 || failures.length === 0;
+      if (newHandoffsArrivedDuringDuplicateReview && shouldAdvanceModal) {
+        const submittedSourceUrls = new Set(
+          sourceItems
+            .filter(item => item.selected !== false)
+            .map(item => normalizeComparableUrl(item.playlistSourceUrl || item.sourceUrl))
+        );
+        const latestStore = useDownloadStore.getState();
+        for (const [contextUrl, context] of Object.entries(latestStore.pendingAddRequestContexts)) {
+          if (context?.replacesUrl && submittedSourceUrls.has(normalizeComparableUrl(context.replacesUrl))) {
+            submittedSourceUrls.add(normalizeComparableUrl(contextUrl));
+          }
+        }
+        const seenRemaining = new Set<string>();
+        const remainingTokens = [
+          ...tokenizeAddInputUrls(urlsRef.current),
+          ...tokenizeAddInputUrls(latestStore.pendingAddUrls)
+        ].filter(token => {
+          const normalized = normalizeComparableUrl(token);
+          if (submittedSourceUrls.has(normalized) || seenRemaining.has(normalized)) return false;
+          seenRemaining.add(normalized);
+          return true;
+        });
+        setUrls(remainingTokens.join('\n'));
+        if (remainingTokens.length > 0) {
+          useDownloadStore.setState(state => {
+            const nextContexts: typeof state.pendingAddRequestContexts = {};
+            for (const [key, value] of Object.entries(state.pendingAddRequestContexts)) {
+              if (seenRemaining.has(key)) {
+                nextContexts[key] = value;
+              }
+            }
+            return {
+              pendingAddUrls: remainingTokens.join('\n'),
+              pendingAddRequestContexts: nextContexts
+            };
+          });
+        }
+        flushQueuedExtensionHandoffs(remainingTokens.length === 0);
+      } else {
+        flushQueuedExtensionHandoffs(shouldAdvanceModal);
+      }
       if (failures.length > 0) {
         addToast({
           message: t($ => $.addDownloads.addedWithFailures, { added: addedCount, failed: failures.length, detail: failures[0] }),
@@ -2611,7 +2865,7 @@ export const AddDownloadsModal = () => {
     blocked: blockedMetadataCount,
   });
   const activePlaylistUrls = new Set(
-    urls.split('\n').map(url => url.trim()).filter(Boolean).map(normalizeComparableUrl)
+    tokenizeAddInputUrls(urls).map(normalizeComparableUrl)
   );
   const playlistSummaries = Object.entries(playlistExpansions)
     .filter(([sourceUrl]) => activePlaylistUrls.has(sourceUrl));
@@ -2674,6 +2928,24 @@ export const AddDownloadsModal = () => {
 
   return (
     <>
+      {pendingConfirmDialog && (
+        <AddModalConfirmDialog
+          message={pendingConfirmDialog.message}
+          cancelLabel={t($ => $.actions.cancel)}
+          continueLabel={t($ => $.actions.continue)}
+          onCancel={() => setPendingConfirmDialog(null)}
+          onConfirm={() => {
+            const currentDialog = pendingConfirmDialog;
+            setPendingConfirmDialog(null);
+            if (currentDialog.kind === 'discard') {
+              toggleAddModal(false);
+              return;
+            }
+            if (isSubmittingRef.current) return;
+            void handleAction(currentDialog.action, { skipTorrentRemoveConfirm: true });
+          }}
+        />
+      )}
       {showingDuplicates && (
         <DuplicateResolutionModal 
           conflicts={conflicts} 
@@ -2684,7 +2956,14 @@ export const AddDownloadsModal = () => {
               flushQueuedExtensionHandoffs();
               return;
             }
+            const snapshot = pendingDuplicateItemsRef.current ?? undefined;
+            const snapshotVersion = duplicateSnapshotVersionRef.current;
+            const snapshotOptions = pendingDuplicateOptionsRef.current ?? undefined;
+            pendingDuplicateItemsRef.current = null;
+            duplicateSnapshotVersionRef.current = null;
+            pendingDuplicateOptionsRef.current = null;
             isSubmittingRef.current = true;
+            setPendingAddModalBusy(true);
             setShowingDuplicates(false);
             setIsSubmitting(true);
             void executeAddDownloads(
@@ -2693,7 +2972,10 @@ export const AddDownloadsModal = () => {
               pendingUseSharedDestination,
               resolutions,
               pendingDestinationOverrides,
-              pendingGroup
+              pendingGroup,
+              snapshot,
+              snapshotVersion,
+              snapshotOptions
             )
               .catch(error => {
                 addToast({
@@ -2710,6 +2992,9 @@ export const AddDownloadsModal = () => {
               });
           }}
           onCancel={() => {
+            pendingDuplicateItemsRef.current = null;
+            duplicateSnapshotVersionRef.current = null;
+            pendingDuplicateOptionsRef.current = null;
             setShowingDuplicates(false);
             flushQueuedExtensionHandoffs();
           }} 

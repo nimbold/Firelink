@@ -6,6 +6,7 @@ import { useSettingsStore } from './useSettingsStore';
 import * as ipc from '../ipc';
 import { MAX_DOWNLOAD_FILENAME_BYTES, redactDownloadForPersistence } from '../utils/downloads';
 import { resolveDownloadFraction } from '../utils/downloadProgress';
+import { registerPostActionCanceller } from '../utils/schedulerControl';
 import type { ExtensionMediaDiscoveryUpdate } from '../bindings/ExtensionMediaDiscoveryUpdate';
 
 vi.mock('../ipc', () => ({
@@ -2563,7 +2564,8 @@ describe('useDownloadStore', () => {
     expect(calls.some(c => c[0] === 'enqueue_download')).toBe(true);
     expect(calls.find(c => c[0] === 'resume_download')?.[1]).toEqual({
       id: 'resume-generation',
-      queueId: 'MAIN'
+      queueId: 'MAIN',
+      lifecycleGeneration: initialGeneration.toString()
     });
     expect(enqueueGeneration).toBe((initialGeneration + 1n).toString());
     expect(useDownloadStore.getState().downloads[0].lastTry).toEqual(expect.any(String));
@@ -3384,7 +3386,8 @@ describe('useDownloadStore', () => {
       await expect(resuming).resolves.toBe(true);
       expect(ipc.invokeCommand).toHaveBeenCalledWith('resume_download', {
         id: 'durable-resume',
-        queueId: 'main'
+        queueId: 'main',
+        lifecycleGeneration: expect.any(String)
       });
     } finally {
       disposePersistence();
@@ -5031,7 +5034,8 @@ describe('useDownloadStore', () => {
     await expect(useDownloadStore.getState().startAll()).resolves.toBe(1);
     expect(ipc.invokeCommand).toHaveBeenCalledWith('resume_download', {
       id: 'paused-before-dispatch',
-      queueId: 'MAIN'
+      queueId: 'MAIN',
+      lifecycleGeneration: expect.any(String)
     });
     expect(ipc.invokeCommand).toHaveBeenCalledWith(
       'enqueue_download',
@@ -5069,7 +5073,8 @@ describe('useDownloadStore', () => {
       .resolves.toBe(true);
     expect(ipc.invokeCommand).toHaveBeenCalledWith('resume_download', {
       id: 'individual-paused-before-dispatch',
-      queueId: 'MAIN'
+      queueId: 'MAIN',
+      lifecycleGeneration: expect.any(String)
     });
     expect(ipc.invokeCommand).toHaveBeenCalledWith(
       'enqueue_download',
@@ -5165,6 +5170,11 @@ describe('useDownloadStore', () => {
 
   it('assigns selected unfinished downloads to a queue without moving completed items', async () => {
     useDownloadStore.setState({
+      queues: [
+        { id: MAIN_QUEUE_ID, name: 'Main Queue', isMain: true },
+        { id: 'old', name: 'Old', isMain: false },
+        { id: 'new', name: 'New', isMain: false }
+      ],
       downloads: [
         { id: 'ready', status: 'ready', queueId: 'old' },
         { id: 'done', status: 'completed', queueId: 'old' },
@@ -5185,6 +5195,11 @@ describe('useDownloadStore', () => {
 
   it('does not reassign an item that completes while queue assignment is awaiting cancellation', async () => {
     useDownloadStore.setState({
+      queues: [
+        { id: MAIN_QUEUE_ID, name: 'Main Queue', isMain: true },
+        { id: 'old', name: 'Old', isMain: false },
+        { id: 'new', name: 'New', isMain: false }
+      ],
       downloads: [
         { id: 'race-ready', status: 'ready', queueId: 'old' },
         { id: 'race-done', status: 'completed', queueId: 'old' }
@@ -5445,6 +5460,11 @@ describe('useDownloadStore', () => {
 
   it('detaches a registered queued item through the backend before reassigning it', async () => {
     useDownloadStore.setState({
+      queues: [
+        { id: MAIN_QUEUE_ID, name: 'Main Queue', isMain: true },
+        { id: 'old', name: 'Old', isMain: false },
+        { id: 'new', name: 'New', isMain: false }
+      ],
       downloads: [{
         id: 'registered-queued',
         url: 'https://example.com/file',
@@ -6690,5 +6710,244 @@ describe('useDownloadStore', () => {
 
     await useDownloadStore.getState().redownload(id);
     expect(useDownloadStore.getState().downloads[0].status).toBe('paused');
+  });
+
+  it('startQueue waits for an in-flight pauseQueue so rapid Pause -> Start restarts items', async () => {
+    useDownloadStore.setState({
+      downloads: [{
+        id: 'rapid-toggle',
+        url: 'https://example.com/file.bin',
+        fileName: 'file.bin',
+        destination: '/tmp',
+        status: 'downloading',
+        category: 'Other',
+        queueId: 'rapid-q',
+        queuePosition: 0,
+        dateAdded: ''
+      }] as any[],
+      backendRegisteredIds: new Set(['rapid-toggle']),
+    });
+
+    let resolvePause!: (value: boolean) => void;
+    const pausePromise = new Promise<boolean>(resolve => {
+      resolvePause = resolve;
+    });
+    vi.mocked(ipc.invokeCommand).mockImplementation(async (command: string) => {
+      if (command === 'pause_download') return pausePromise as never;
+      if (command === 'resume_download') return true as never;
+      if (command === 'begin_queue_dispatch_hold') return 'hold-rapid' as never;
+      if (command === 'end_queue_dispatch_hold') return true as never;
+      return undefined as never;
+    });
+
+    const pausing = useDownloadStore.getState().pauseQueue('rapid-q');
+    await vi.waitFor(() => {
+      expect(ipc.invokeCommand).toHaveBeenCalledWith('pause_download', { id: 'rapid-toggle' });
+    });
+
+    // User immediately clicks Start Queue before pause_download finishes.
+    const starting = useDownloadStore.getState().startQueue('rapid-q');
+    resolvePause(true);
+
+    await expect(pausing).resolves.toBe(1);
+    await expect(starting).resolves.toEqual(['rapid-toggle']);
+    expect(ipc.invokeCommand).toHaveBeenCalledWith(
+      'resume_download',
+      expect.objectContaining({ id: 'rapid-toggle', queueId: 'rapid-q' })
+    );
+  });
+
+  it('pauseQueue rejects when a download fails to pause so callers can surface errors', async () => {
+    useDownloadStore.setState({
+      downloads: [{
+        id: 'pause-fail',
+        url: 'https://example.com/file.bin',
+        fileName: 'file.bin',
+        status: 'downloading',
+        category: 'Other',
+        queueId: 'fail-q',
+        dateAdded: ''
+      }] as any[],
+    });
+    vi.mocked(ipc.invokeCommand).mockImplementation(async (command: string) => {
+      if (command === 'pause_download') throw new Error('aria2 rpc down');
+      return undefined as never;
+    });
+
+    await expect(useDownloadStore.getState().pauseQueue('fail-q')).rejects.toThrow('aria2 rpc down');
+  });
+
+  it('assignToQueue skips items already in the target queue and preserves paused status across moves', async () => {
+    useDownloadStore.setState({
+      queues: [
+        { id: MAIN_QUEUE_ID, name: 'Main Queue', isMain: true },
+        { id: 'q1', name: 'Queue 1', isMain: false },
+        { id: 'q2', name: 'Queue 2', isMain: false }
+      ],
+      downloads: [
+        { id: 'stay-queued', url: 'https://example.com/a', fileName: 'a', status: 'queued', category: 'Other', queueId: 'q1', queuePosition: 0, dateAdded: '' },
+        { id: 'move-paused', url: 'https://example.com/b', fileName: 'b', status: 'paused', category: 'Other', queueId: 'q1', queuePosition: 1, dateAdded: '' }
+      ] as any[],
+      backendRegisteredIds: new Set(['stay-queued']),
+      pendingOrder: ['stay-queued']
+    });
+    vi.mocked(ipc.invokeCommand).mockResolvedValue(undefined as never);
+
+    // Same-queue assignment must be a no-op (must not detach or clobber status).
+    await useDownloadStore.getState().assignToQueue(['stay-queued'], 'q1');
+    expect(ipc.invokeCommand).not.toHaveBeenCalledWith('detach_download_for_reconfigure', expect.anything());
+    expect(useDownloadStore.getState().downloads.find(d => d.id === 'stay-queued')?.status).toBe('queued');
+
+    // Cross-queue assignment preserves paused status instead of clobbering to staged.
+    await useDownloadStore.getState().assignToQueue(['move-paused'], 'q2');
+    expect(useDownloadStore.getState().downloads.find(d => d.id === 'move-paused')).toMatchObject({
+      queueId: 'q2',
+      status: 'paused'
+    });
+  });
+
+  it('manual queue moves keep paused rows in the paused-at-end partition', async () => {
+    useDownloadStore.setState({
+      downloads: [
+        { id: 'q-1', status: 'queued', queueId: 'part-q', queuePosition: 0 },
+        { id: 's-1', status: 'staged', queueId: 'part-q', queuePosition: 1 },
+        { id: 'p-1', status: 'paused', queueId: 'part-q', queuePosition: 2 },
+        { id: 'p-2', status: 'paused', queueId: 'part-q', queuePosition: 3 }
+      ] as any[],
+    });
+
+    // Moving p-1 up cannot cross ahead of non-paused rows.
+    await useDownloadStore.getState().moveInQueue('p-1', 'up');
+    const afterBlockedUp = useDownloadStore.getState().downloads
+      .filter(d => d.queueId === 'part-q')
+      .sort((a, b) => (a.queuePosition ?? 0) - (b.queuePosition ?? 0))
+      .map(d => d.id);
+    expect(afterBlockedUp).toEqual(['q-1', 's-1', 'p-1', 'p-2']);
+
+    // Moving p-2 up within the paused partition succeeds cleanly.
+    await useDownloadStore.getState().moveInQueue('p-2', 'up');
+    const afterPausedReorder = useDownloadStore.getState().downloads
+      .filter(d => d.queueId === 'part-q')
+      .sort((a, b) => (a.queuePosition ?? 0) - (b.queuePosition ?? 0))
+      .map(d => d.id);
+    expect(afterPausedReorder).toEqual(['q-1', 's-1', 'p-2', 'p-1']);
+  });
+
+  it('user-initiated download actions cancel a pending post-queue system action countdown', async () => {
+    const cancelSpy = vi.fn();
+    const unregister = registerPostActionCanceller(cancelSpy);
+    try {
+      useDownloadStore.setState({
+        queues: [{ id: MAIN_QUEUE_ID, name: 'Main Queue', isMain: true }],
+        downloads: []
+      });
+      await useDownloadStore.getState().addDownload({
+        id: 'cancel-post-action-1',
+        url: 'https://example.com/new.bin',
+        fileName: 'new.bin',
+        destination: '/tmp',
+        category: 'Other',
+        dateAdded: ''
+      }, { type: 'add-to-queue', queueId: MAIN_QUEUE_ID });
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      unregister();
+    }
+  });
+
+  it('assignToQueue rejects missing target queues and does not bump lifecycle generation when a queued item becomes active during hold', async () => {
+    useDownloadStore.setState({
+      queues: [
+        { id: MAIN_QUEUE_ID, name: 'Main Queue', isMain: true },
+        { id: 'q-src', name: 'Source', isMain: false },
+        { id: 'q-dst', name: 'Dest', isMain: false }
+      ],
+      downloads: [
+        { id: 'active-race', url: 'https://example.com/r', fileName: 'race.bin', status: 'queued', category: 'Other', queueId: 'q-src', queuePosition: 0, dateAdded: '' }
+      ] as any[],
+      backendRegisteredIds: new Set(['active-race'])
+    });
+
+    await expect(useDownloadStore.getState().assignToQueue(['active-race'], 'missing-queue'))
+      .rejects.toThrow('Queue no longer exists.');
+
+    const generationBefore = currentDownloadLifecycleGeneration('active-race');
+    vi.mocked(ipc.invokeCommand).mockImplementation(async (command: string) => {
+      if (command === 'begin_queue_dispatch_hold') {
+        useDownloadStore.getState().updateDownload('active-race', { status: 'downloading' });
+        return 'hold-race' as never;
+      }
+      return undefined as never;
+    });
+
+    await expect(useDownloadStore.getState().assignToQueue(['active-race'], 'q-dst'))
+      .rejects.toThrow();
+    expect(currentDownloadLifecycleGeneration('active-race')).toBe(generationBefore);
+    expect(ipc.invokeCommand).not.toHaveBeenCalledWith('cancel_enqueue_generation', expect.anything());
+  });
+
+  it('removeQueue ignores rows with pending removalJobs and rolls back on persistence failure', async () => {
+    const originalSettings = useSettingsStore.getState();
+    const setScheduler = vi.fn();
+    vi.mocked(useSettingsStore.getState).mockReturnValue({
+      ...originalSettings,
+      scheduler: { enabled: true, selectedQueueIds: ['q-rem'] },
+      setScheduler
+    } as any);
+    try {
+      useDownloadStore.setState({
+        queues: [
+          { id: MAIN_QUEUE_ID, name: 'Main Queue', isMain: true },
+          { id: 'q-rem', name: 'Removing', isMain: false }
+        ],
+        downloads: [
+          { id: 'removing-row', url: 'https://example.com/x', fileName: 'x.bin', status: 'paused', category: 'Other', queueId: 'q-rem', queuePosition: 0, dateAdded: '' }
+        ] as any[],
+        removalJobs: {
+          'removing-row': { id: 'removing-row', phase: 'pending', deleteAssets: false, revision: 1 } as any
+        }
+      });
+
+      const dispose = initializeDownloadPersistence('main');
+      try {
+        vi.mocked(ipc.invokeCommand).mockImplementation(async (command: string) => {
+          if (command === 'db_commit_download_state') throw new Error('sqlite busy');
+          return undefined as never;
+        });
+
+        await expect(useDownloadStore.getState().removeQueue('q-rem'))
+          .rejects.toThrow('sqlite busy');
+        // Queue and scheduler state must both be rolled back on commit failure.
+        expect(useDownloadStore.getState().queues.some(q => q.id === 'q-rem')).toBe(true);
+        expect(setScheduler).toHaveBeenLastCalledWith({ enabled: true, selectedQueueIds: ['q-rem'] });
+
+        // Once persistence succeeds, removeQueue completes without tripping on removalJobs.
+        vi.mocked(ipc.invokeCommand).mockResolvedValue(undefined as never);
+        await expect(useDownloadStore.getState().removeQueue('q-rem')).resolves.toBeUndefined();
+        expect(useDownloadStore.getState().queues.some(q => q.id === 'q-rem')).toBe(false);
+      } finally {
+        dispose();
+      }
+    } finally {
+      vi.mocked(useSettingsStore.getState).mockReturnValue(originalSettings);
+    }
+  });
+
+  it('pauseAll skips downloads with pending removalJobs', async () => {
+    useDownloadStore.setState({
+      queues: [{ id: MAIN_QUEUE_ID, name: 'Main Queue', isMain: true }],
+      downloads: [
+        { id: 'normal-active', url: 'https://example.com/a', fileName: 'a.bin', status: 'downloading', category: 'Other', queueId: MAIN_QUEUE_ID, queuePosition: 0, dateAdded: '' },
+        { id: 'removing-active', url: 'https://example.com/b', fileName: 'b.bin', status: 'downloading', category: 'Other', queueId: MAIN_QUEUE_ID, queuePosition: 1, dateAdded: '' }
+      ] as any[],
+      removalJobs: {
+        'removing-active': { id: 'removing-active', phase: 'running', deleteAssets: true, revision: 1 } as any
+      }
+    });
+    vi.mocked(ipc.invokeCommand).mockResolvedValue(undefined as never);
+
+    await expect(useDownloadStore.getState().pauseAll()).resolves.toBe(1);
+    expect(useDownloadStore.getState().downloads.find(d => d.id === 'normal-active')?.status).toBe('paused');
+    expect(useDownloadStore.getState().downloads.find(d => d.id === 'removing-active')?.status).toBe('downloading');
   });
 });

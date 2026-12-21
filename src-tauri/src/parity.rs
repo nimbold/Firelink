@@ -984,6 +984,79 @@ pub async fn check_for_updates(
                 );
             }
         }
+    } else {
+        // Query latest.json (served from github.com release downloads rather
+        // than the rate-limited api.github.com REST endpoint) for Portable,
+        // PackageDownload, and ManualOnly installs as well.
+        match crate::updater::check_latest_manifest_metadata(&app_handle, proxy.as_deref()).await {
+            Ok(crate::updater::UpdaterEndpointCheck::UpToDate { latest_version }) => {
+                return Ok(ReleaseCheckOutcome::UpToDate {
+                    local_version: current_version,
+                    latest_version,
+                });
+            }
+            Ok(crate::updater::UpdaterEndpointCheck::UpdateAvailable(update)) => {
+                let latest_version = update.version.trim_start_matches(['v', 'V']).to_string();
+                let package_availability = match install_capability {
+                    crate::updater::UpdateInstallCapability::PortableAutoUpdate => {
+                        crate::updater::has_verified_signed_package_entry(
+                            &app_handle,
+                            &latest_version,
+                            crate::updater::UpdatePackageKind::WindowsPortableZip,
+                            proxy.as_deref(),
+                        )
+                        .await
+                        .map(|has_pkg| (has_pkg, false))
+                    }
+                    crate::updater::UpdateInstallCapability::PackageDownload { package_kind } => {
+                        crate::updater::has_verified_signed_package_entry(
+                            &app_handle,
+                            &latest_version,
+                            package_kind,
+                            proxy.as_deref(),
+                        )
+                        .await
+                        .map(|has_pkg| (false, has_pkg))
+                    }
+                    _ => Ok((false, false)),
+                };
+                match package_availability {
+                    Ok((can_install_in_app, can_download_package)) => {
+                        let tag_name = format!("v{latest_version}");
+                        return Ok(ReleaseCheckOutcome::UpdateAvailable {
+                            update: AvailableReleaseUpdate {
+                                version: latest_version.clone(),
+                                tag_name: tag_name.clone(),
+                                title: format!("Firelink {tag_name}"),
+                                release_notes: update.release_notes.unwrap_or_default(),
+                                release_history: skipped_releases(
+                                    &current_version,
+                                    &latest_version,
+                                    update.history,
+                                ),
+                                release_url: format!(
+                                    "https://github.com/nimbold/Firelink/releases/tag/{tag_name}"
+                                ),
+                                published_at: update.published_at,
+                                can_install_in_app,
+                                can_download_package,
+                                install_capability,
+                            },
+                        });
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "Signed SHA256SUMS check failed for v{latest_version}, falling back to GitHub Releases API: {error}"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                log::warn!(
+                    "Release manifest metadata check failed, falling back to GitHub Releases API: {error}"
+                );
+            }
+        }
     }
 
     let releases: Vec<GitHubRelease> = crate::updater::fetch_release_json(

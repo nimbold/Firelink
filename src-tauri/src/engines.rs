@@ -160,19 +160,8 @@ pub fn ytdlp_internal_dir(binary_path: &Path) -> Option<PathBuf> {
 }
 
 pub fn apply_aria2_environment(command: &mut std::process::Command, binary_path: &Path) {
-    apply_aria2_runtime_environment(command, binary_path);
-}
-
-pub fn apply_aria2_tokio_environment(command: &mut tokio::process::Command, binary_path: &Path) {
-    apply_aria2_runtime_environment(command, binary_path);
-}
-
-fn apply_aria2_runtime_environment<C>(command: &mut C, binary_path: &Path)
-where
-    C: Aria2CommandEnvironment,
-{
     if let Some(modules_dir) = aria2_openssl_modules_dir(binary_path) {
-        command.set_env("OPENSSL_MODULES", &modules_dir);
+        command.env("OPENSSL_MODULES", &modules_dir);
         #[cfg(target_os = "windows")]
         {
             let mut path = modules_dir.as_os_str().to_os_string();
@@ -180,25 +169,28 @@ where
             if let Some(existing) = std::env::var_os("PATH") {
                 path.push(existing);
             }
-            command.set_env("PATH", path);
+            command.env("PATH", path);
         }
     }
 }
 
-trait Aria2CommandEnvironment {
-    fn set_env(&mut self, key: &str, value: impl AsRef<std::ffi::OsStr>);
-}
-
-impl Aria2CommandEnvironment for std::process::Command {
-    fn set_env(&mut self, key: &str, value: impl AsRef<std::ffi::OsStr>) {
-        self.env(key, value);
+pub fn apply_aria2_shell_environment(
+    mut command: tauri_plugin_shell::process::Command,
+    binary_path: &Path,
+) -> tauri_plugin_shell::process::Command {
+    if let Some(modules_dir) = aria2_openssl_modules_dir(binary_path) {
+        command = command.env("OPENSSL_MODULES", modules_dir.to_string_lossy().into_owned());
+        #[cfg(target_os = "windows")]
+        {
+            let mut path = modules_dir.to_string_lossy().into_owned();
+            path.push(';');
+            if let Ok(existing) = std::env::var("PATH") {
+                path.push_str(&existing);
+            }
+            command = command.env("PATH", path);
+        }
     }
-}
-
-impl Aria2CommandEnvironment for tokio::process::Command {
-    fn set_env(&mut self, key: &str, value: impl AsRef<std::ffi::OsStr>) {
-        self.env(key, value);
-    }
+    command
 }
 
 fn aria2_openssl_modules_dir(binary_path: &Path) -> Option<PathBuf> {

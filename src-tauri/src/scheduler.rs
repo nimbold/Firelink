@@ -27,6 +27,43 @@ fn newly_allowed_on_same_day(
     previous == Some((today, false)) && allowed_today
 }
 
+fn should_suppress_overnight_start(
+    in_overnight_window: bool,
+    previous_day_allowed: bool,
+    previous_start_key: &str,
+    last_start_key: &str,
+    just_enabled: bool,
+    start_time_changed: bool,
+    stop_time_changed: bool,
+    stop_time_just_enabled: bool,
+    became_allowed_yesterday: bool,
+) -> bool {
+    in_overnight_window
+        && previous_day_allowed
+        && !previous_start_key.is_empty()
+        && last_start_key != previous_start_key
+        && (just_enabled
+            || start_time_changed
+            || stop_time_changed
+            || stop_time_just_enabled
+            || became_allowed_yesterday)
+}
+
+fn is_stale_unacked_triggered_start(
+    persisted_triggered_start_key: &str,
+    start_key: &str,
+    previous_start_key: &str,
+    in_overnight_window: bool,
+    stop_due: bool,
+    active_snapshot_has_pending_stop: bool,
+) -> bool {
+    !persisted_triggered_start_key.is_empty()
+        && persisted_triggered_start_key != start_key
+        && !(in_overnight_window && persisted_triggered_start_key == previous_start_key)
+        && !stop_due
+        && !active_snapshot_has_pending_stop
+}
+
 fn stop_is_due(
     stop_time_enabled: bool,
     stop_minute: Option<u32>,
@@ -78,13 +115,16 @@ fn overnight_stop_is_due(check: OvernightStopCheck<'_>) -> bool {
         && last_stop_key != stop_key
 }
 
-fn scheduler_run_snapshot(
+pub(crate) fn scheduler_run_snapshot_from_fields(
     start_key: &str,
-    scheduler: &crate::ipc::SchedulerSettings,
+    start_time: &str,
+    stop_time_enabled: bool,
+    stop_time: &str,
+    selected_queue_ids: Vec<String>,
 ) -> crate::ipc::SchedulerRunSnapshot {
-    let stop = if scheduler.stop_time_enabled {
-        let start_minute = minute_of_day(&scheduler.start_time);
-        let stop_minute = minute_of_day(&scheduler.stop_time);
+    let stop = if stop_time_enabled {
+        let start_minute = minute_of_day(start_time);
+        let stop_minute = minute_of_day(stop_time);
         start_minute.zip(stop_minute).and_then(|(start, stop)| {
             let stripped = start_key.strip_suffix("-start")?;
             let (date_str, has_time_tag) = match stripped.split_once('@') {
@@ -94,7 +134,7 @@ fn scheduler_run_snapshot(
             let date = date_str.parse::<jiff::civil::Date>().ok()?;
             let stop_date = if stop < start { date.tomorrow().ok()? } else { date };
             let stop_key = if has_time_tag {
-                format!("{stop_date}@{}-stop", scheduler.stop_time)
+                format!("{stop_date}@{stop_time}-stop")
             } else {
                 format!("{stop_date}-stop")
             };
@@ -108,8 +148,21 @@ fn scheduler_run_snapshot(
         start_key: start_key.to_string(),
         stop_key: stop.as_ref().map(|(key, _)| key.clone()),
         stop_minute: stop.map(|(_, minute)| minute),
-        queue_ids: Some(scheduler.selected_queue_ids.clone()),
+        queue_ids: Some(selected_queue_ids),
     }
+}
+
+pub(crate) fn scheduler_run_snapshot(
+    start_key: &str,
+    scheduler: &crate::ipc::SchedulerSettings,
+) -> crate::ipc::SchedulerRunSnapshot {
+    scheduler_run_snapshot_from_fields(
+        start_key,
+        &scheduler.start_time,
+        scheduler.stop_time_enabled,
+        &scheduler.stop_time,
+        scheduler.selected_queue_ids.clone(),
+    )
 }
 
 fn parse_scheduler_key_date(key: &str, suffix: &str) -> Option<jiff::civil::Date> {
@@ -267,6 +320,64 @@ fn persist_scheduler_start_trigger(
     Ok(())
 }
 
+fn persist_scheduler_suppressed_start_key(
+    app_handle: &tauri::AppHandle,
+    settings_cache: &Arc<RwLock<Option<crate::ipc::PersistedSettings>>>,
+    key: Option<&str>,
+) {
+    if let Err(error) = crate::settings::update_settings_state(app_handle, |state| {
+        if let Some(key) = key {
+            state.insert(
+                "schedulerSuppressedStartKey".to_string(),
+                serde_json::json!(key),
+            );
+        } else {
+            state.remove("schedulerSuppressedStartKey");
+        }
+    }) {
+        log::warn!("Failed to persist scheduler suppressed start key: {error}");
+        return;
+    }
+    if let Ok(mut settings) = settings_cache.write() {
+        if let Some(settings) = settings.as_mut() {
+            settings.scheduler_suppressed_start_key = key.map(ToString::to_string);
+        }
+    }
+}
+
+fn clear_stale_persisted_triggered_start_key(
+    app_handle: &tauri::AppHandle,
+    settings_cache: &Arc<RwLock<Option<crate::ipc::PersistedSettings>>>,
+    expected_key: &str,
+) {
+    if let Err(error) = crate::settings::update_settings_state(app_handle, |state| {
+        if state
+            .get("schedulerTriggeredStartKey")
+            .and_then(serde_json::Value::as_str)
+            == Some(expected_key)
+        {
+            state.insert(
+                "schedulerTriggeredStartKey".to_string(),
+                serde_json::json!(""),
+            );
+        }
+    }) {
+        log::warn!("Failed to clear stale scheduler triggered start key: {error}");
+        return;
+    }
+    if let Ok(mut settings) = settings_cache.write() {
+        if let Some(settings) = settings.as_mut() {
+            if settings.scheduler_triggered_start_key.as_deref() == Some(expected_key) {
+                settings.scheduler_triggered_start_key = None;
+            }
+        }
+    }
+    let _ = app_handle.emit(
+        "schedule-trigger-cleared",
+        serde_json::json!({ "runKey": expected_key }),
+    );
+}
+
 pub fn spawn_scheduler(
     app_handle: tauri::AppHandle,
     settings_cache: Arc<RwLock<Option<crate::ipc::PersistedSettings>>>,
@@ -282,8 +393,13 @@ pub fn spawn_scheduler(
         let mut triggered_start_key = String::new();
         let mut was_enabled: Option<bool> = None;
         let mut last_start_time = String::new();
+        let mut last_stop_time = String::new();
+        let mut last_stop_time_enabled: Option<bool> = None;
         let mut last_day_eligibility = None;
+        let mut last_previous_day_eligibility = None;
         let mut suppressed_start_key: Option<String> = None;
+        let mut trigger_sequence: u64 = 0;
+        let mut active_start_sequence: Option<(String, u64)> = None;
         loop {
             interval.tick().await;
 
@@ -298,6 +414,7 @@ pub fn spawn_scheduler(
                             .unwrap_or_default(),
                         settings.scheduler_last_stop_key.clone(),
                         settings.scheduler_active_run_snapshot.clone(),
+                        settings.scheduler_suppressed_start_key.clone(),
                     )
                 })
             });
@@ -307,14 +424,28 @@ pub fn spawn_scheduler(
                 persisted_triggered_start_key,
                 scheduler_last_stop_key,
                 scheduler_active_run_snapshot,
+                persisted_suppressed_start_key,
             )) = settings
             {
                 if !scheduler.enabled {
                     was_enabled = Some(false);
+                    last_stop_time.clear();
+                    last_stop_time_enabled = None;
                     last_day_eligibility = None;
+                    last_previous_day_eligibility = None;
                     suppressed_start_key = None;
+                    active_start_sequence = None;
                     triggered_start_key.clear();
                     continue;
+                }
+
+                if suppressed_start_key.is_none() {
+                    if let Some(persisted) = persisted_suppressed_start_key
+                        .as_deref()
+                        .filter(|value| !value.is_empty())
+                    {
+                        suppressed_start_key = Some(persisted.to_string());
+                    }
                 }
 
                 let now = jiff::ZonedDateTime::now();
@@ -331,9 +462,20 @@ pub fn spawn_scheduler(
                 let just_enabled = was_enabled == Some(false);
                 let start_time_changed =
                     !last_start_time.is_empty() && last_start_time != scheduler.start_time;
+                let stop_time_changed =
+                    !last_stop_time.is_empty() && last_stop_time != scheduler.stop_time;
+                let stop_time_just_enabled =
+                    last_stop_time_enabled == Some(false) && scheduler.stop_time_enabled;
+                let stop_time_just_disabled =
+                    last_stop_time_enabled == Some(true) && !scheduler.stop_time_enabled;
                 let became_allowed_today =
                     newly_allowed_on_same_day(last_day_eligibility, now.date(), allowed_today);
-                if (just_enabled || start_time_changed || became_allowed_today)
+                let previous_suppressed = suppressed_start_key.clone();
+                if (just_enabled
+                    || start_time_changed
+                    || stop_time_changed
+                    || stop_time_just_disabled
+                    || became_allowed_today)
                     && allowed_today
                     && start_minute.is_some_and(|start| current_minute > start)
                     && scheduler_last_start_key != start_key
@@ -343,7 +485,11 @@ pub fn spawn_scheduler(
                 was_enabled = Some(true);
                 last_day_eligibility = Some((now.date(), allowed_today));
                 last_start_time = scheduler.start_time.clone();
-                if scheduler_last_start_key == start_key {
+                last_stop_time = scheduler.stop_time.clone();
+                last_stop_time_enabled = Some(scheduler.stop_time_enabled);
+                if scheduler_last_start_key == start_key
+                    && suppressed_start_key.as_deref() == Some(start_key.as_str())
+                {
                     suppressed_start_key = None;
                 }
                 let overnight = start_minute
@@ -444,8 +590,53 @@ pub fn spawn_scheduler(
                 });
                 let in_overnight_window = scheduler.stop_time_enabled && overnight
                     && stop_minute.is_some_and(|stop| current_minute < stop);
-                if in_overnight_window && (just_enabled || start_time_changed) {
+                let became_allowed_yesterday = newly_allowed_on_same_day(
+                    last_previous_day_eligibility,
+                    now.date(),
+                    previous_day_allowed,
+                );
+                last_previous_day_eligibility = Some((now.date(), previous_day_allowed));
+                if should_suppress_overnight_start(
+                    in_overnight_window,
+                    previous_day_allowed,
+                    &previous_start_key,
+                    &scheduler_last_start_key,
+                    just_enabled,
+                    start_time_changed,
+                    stop_time_changed,
+                    stop_time_just_enabled,
+                    became_allowed_yesterday,
+                ) {
                     suppressed_start_key = Some(previous_start_key.clone());
+                }
+                if suppressed_start_key != previous_suppressed
+                    && suppressed_start_key != persisted_suppressed_start_key
+                {
+                    persist_scheduler_suppressed_start_key(
+                        &app_handle,
+                        &settings_cache,
+                        suppressed_start_key.as_deref(),
+                    );
+                }
+                let active_snapshot_has_pending_stop = active_snapshot.is_some_and(|snapshot| {
+                    active_snapshot_stop_is_pending(snapshot, &scheduler_last_stop_key)
+                });
+                if is_stale_unacked_triggered_start(
+                    &persisted_triggered_start_key,
+                    &start_key,
+                    &previous_start_key,
+                    in_overnight_window,
+                    stop_due,
+                    active_snapshot_has_pending_stop,
+                ) {
+                    clear_stale_persisted_triggered_start_key(
+                        &app_handle,
+                        &settings_cache,
+                        &persisted_triggered_start_key,
+                    );
+                    if triggered_start_key == persisted_triggered_start_key {
+                        triggered_start_key.clear();
+                    }
                 }
                 let overnight_wake_start_due = in_overnight_window
                     && previous_day_allowed
@@ -516,6 +707,14 @@ pub fn spawn_scheduler(
                             .filter(|snapshot| snapshot.start_key == key)
                             .and_then(|snapshot| snapshot.queue_ids.as_ref())
                             .unwrap_or(&scheduler.selected_queue_ids);
+                        let sequence = match &active_start_sequence {
+                            Some((active_key, seq)) if active_key == &key => *seq,
+                            _ => {
+                                trigger_sequence = trigger_sequence.saturating_add(1);
+                                active_start_sequence = Some((key.clone(), trigger_sequence));
+                                trigger_sequence
+                            }
+                        };
                         if app_handle
                             .emit(
                                 "schedule-trigger",
@@ -523,7 +722,8 @@ pub fn spawn_scheduler(
                                     "action": "start",
                                     "key": key,
                                     "runKey": key,
-                                    "queueIds": queue_ids
+                                    "queueIds": queue_ids,
+                                    "sequence": sequence
                                 }),
                             )
                             .is_ok()
@@ -543,9 +743,9 @@ pub fn spawn_scheduler(
 mod tests {
     use super::{
         active_snapshot_stop_is_due, active_snapshot_stop_is_pending, eligible_start_key,
-        minute_of_day, newly_allowed_on_same_day, next_scheduler_action, overnight_stop_is_due,
-        prior_snapshot_stop_is_pending,
-        scheduler_run_snapshot, scheduler_trigger_matches_state,
+        is_stale_unacked_triggered_start, minute_of_day, newly_allowed_on_same_day,
+        next_scheduler_action, overnight_stop_is_due, prior_snapshot_stop_is_pending,
+        scheduler_run_snapshot, scheduler_trigger_matches_state, should_suppress_overnight_start,
         snapshot_belongs_to_active_scheduler_run, snapshot_stop_is_due, stop_is_due,
         OvernightStopCheck, SchedulerAction,
     };
@@ -943,5 +1143,94 @@ mod tests {
             last_stop_key: "",
             stop_key: "2026-06-23-stop",
         }));
+    }
+
+    #[test]
+    fn overnight_start_suppression_covers_stop_time_and_weekday_edits() {
+        // Legitimate wake inside overnight window without any live edit is NOT suppressed.
+        assert!(!should_suppress_overnight_start(
+            true,
+            true,
+            "2026-06-22@23:00-start",
+            "",
+            false,
+            false,
+            false,
+            false,
+            false,
+        ));
+        // Enabling stop_time, editing stop_time, or adding yesterday's weekday suppresses overnight start.
+        assert!(should_suppress_overnight_start(
+            true,
+            true,
+            "2026-06-22@23:00-start",
+            "",
+            false,
+            false,
+            true,
+            false,
+            false,
+        ));
+        assert!(should_suppress_overnight_start(
+            true,
+            true,
+            "2026-06-22@23:00-start",
+            "",
+            false,
+            false,
+            false,
+            true,
+            false,
+        ));
+        assert!(should_suppress_overnight_start(
+            true,
+            true,
+            "2026-06-22@23:00-start",
+            "",
+            false,
+            false,
+            false,
+            false,
+            true,
+        ));
+    }
+
+    #[test]
+    fn stale_unacked_triggered_start_clears_only_when_no_stop_or_current_window_applies() {
+        // Prior-day unacked trigger with stopTimeEnabled=false is stale next morning.
+        assert!(is_stale_unacked_triggered_start(
+            "2026-06-22@22:00-start",
+            "2026-06-23@22:00-start",
+            "2026-06-22@22:00-start",
+            false,
+            false,
+            false,
+        ));
+        // Pending or due stop keeps the triggered start intact until stop acks.
+        assert!(!is_stale_unacked_triggered_start(
+            "2026-06-22@22:00-start",
+            "2026-06-23@22:00-start",
+            "2026-06-22@22:00-start",
+            false,
+            false,
+            true,
+        ));
+        // Current-day trigger or active overnight window trigger is not stale.
+        assert!(!is_stale_unacked_triggered_start(
+            "2026-06-23@22:00-start",
+            "2026-06-23@22:00-start",
+            "2026-06-22@22:00-start",
+            false,
+            false,
+            false,
+        ));
+        assert!(!is_stale_unacked_triggered_start(
+            "2026-06-22@22:00-start",
+            "2026-06-23@22:00-start",
+            "2026-06-22@22:00-start",
+            true,
+            false,
+            false,
+        ));
     }
 }

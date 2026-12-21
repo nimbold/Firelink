@@ -12,7 +12,7 @@ import { extractValidDownloadUrls } from './utils/url';
 import { takeSettledStartupInputs } from './utils/startupInputs';
 import { readClipboardDownloadUrls, writeClipboardSecret } from './utils/clipboard';
 import { listenEvent as listen, invokeCommand as invoke } from "./ipc";
-import { flushDownloadPersistence, initializeDownloadPersistence, subscribeToAutoStartedDownloads, useDownloadStore, waitForDownloadLifecycleWork, MAIN_QUEUE_ID, type ExtensionDownloadRequest } from './store/useDownloadStore';
+import { flushDownloadPersistence, initializeDownloadPersistence, subscribeToAutoStartedDownloads, subscribeToAutoStartFailures, useDownloadStore, waitForDownloadLifecycleWork, MAIN_QUEUE_ID, type ExtensionDownloadRequest } from './store/useDownloadStore';
 import { closeDownloadWorkAdmission, reopenDownloadWorkAdmission } from './store/downloadWorkBarrier';
 import type { ExtensionMediaDiscoveryUpdate } from './bindings/ExtensionMediaDiscoveryUpdate';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -64,6 +64,7 @@ import {
   handoffSupersededSchedulerIds,
   isSchedulerControlCurrent,
   registerPostActionCanceller,
+  registerSchedulerStartPendingCanceller,
   resolveSchedulerStopOutcome
 } from './utils/schedulerControl';
 import { createSerialTaskQueue } from './utils/serialTaskQueue';
@@ -140,6 +141,7 @@ const PageLoadingFallback = () => {
 };
 
 let automaticUpdateCheckStarted = false;
+let concurrentLimitSync: Promise<void> = Promise.resolve();
 let powerPreferencesSync: Promise<void> = Promise.resolve();
 let trayAndDockPolicySync: Promise<void> = Promise.resolve();
 let frontendExitPreparing = false;
@@ -210,7 +212,9 @@ function App() {
   const [lifecycle, dispatchLifecycle] = useReducer(frontendLifecycle, { startup: 'pending', exitId: null });
   const coreReady = lifecycle.startup === 'ready';
   const exitPreparing = lifecycle.exitId !== null;
-  const [schedulerStartPending, setSchedulerStartPending] = useState(false);
+  const [pendingStartRunKey, setPendingStartRunKey] = useState<string | null>(null);
+  const schedulerStartPending = pendingStartRunKey !== null;
+  const [postActionPending, setPostActionPending] = useState(false);
   const [keychainConsentVersion, setKeychainConsentVersion] = useState('');
 
   useEffect(() => {
@@ -252,6 +256,7 @@ function App() {
     syncStartAtLogin,
     extensionPairingToken,
     showKeychainModal,
+    schedulerEnabled,
     schedulerRunning,
     schedulerActiveDownloadIds,
     maxConcurrentDownloads,
@@ -281,6 +286,7 @@ function App() {
       syncStartAtLogin: state.syncStartAtLogin,
       extensionPairingToken: state.extensionPairingToken,
       showKeychainModal: state.showKeychainModal,
+      schedulerEnabled: state.scheduler.enabled,
       schedulerRunning: state.schedulerRunning,
       schedulerActiveDownloadIds: state.schedulerActiveDownloadIds,
       maxConcurrentDownloads: state.maxConcurrentDownloads,
@@ -411,6 +417,22 @@ function App() {
     });
   }), [addToast, t]);
 
+  useEffect(() => subscribeToAutoStartFailures(({ fileName, error }) => {
+    addToast({
+      message: error
+        ? `${fileName}: ${error}`
+        : t($ => $.addDownloads.backendRejectedStart),
+      variant: 'error',
+      isActionable: true
+    });
+  }), [addToast, t]);
+
+  useEffect(() => {
+    if (showKeychainModal) {
+      invoke('show_main_window').catch(() => undefined);
+    }
+  }, [showKeychainModal]);
+
   const acknowledgePairingTokenChange = () => {
     invoke('acknowledge_pairing_token_change').catch(error => {
       console.error('Failed to acknowledge pairing token migration notice:', error);
@@ -430,6 +452,7 @@ function App() {
       removeToast(pendingForceActionToastId.current);
       pendingForceActionToastId.current = null;
     }
+    setPostActionPending(false);
   }, [removeToast]);
 
   const queueFrontendReadyUpdate = useCallback((ready: boolean) => {
@@ -526,6 +549,7 @@ function App() {
       pendingForceActionToastId.current = addToast({
         variant: 'warning',
         isActionable: true,
+        preventEviction: true,
         duration: 0,
         message: (
           <div className="flex items-center gap-3">
@@ -557,15 +581,23 @@ function App() {
       });
     };
 
+    if (useDownloadStore.getState().downloads.some(download => isActiveDownloadStatus(download.status))) {
+      showForceActionToast();
+      return;
+    }
+
+    const countdownMessage = t($ => $.app.systemActionCountdown, { action: actionLabel });
     const toastId: string = addToast({
       variant: 'warning',
       isActionable: true,
+      preventEviction: true,
+      duration: 0,
       onDismiss: () => {
         if (pendingPostActionToastId.current === toastId) clearPendingPostActionTimer();
       },
       message: (
         <div className="flex items-center gap-3">
-          <span>{t($ => $.app.systemActionCountdown, { action: actionLabel })}</span>
+          <span>{countdownMessage}</span>
           <button
             type="button"
             className="app-button px-2 py-1"
@@ -578,6 +610,21 @@ function App() {
     });
     pendingPostActionToastId.current = toastId;
 
+    // Reveal a hidden/minimized window so the user always sees the 10-second
+    // Cancel countdown before Shutdown/Restart/Sleep executes.
+    if (document.hidden) {
+      invoke('show_main_window').catch(() => undefined);
+      if (useSettingsStore.getState().showNotifications) {
+        void isPermissionGranted()
+          .then(granted => {
+            if (granted) {
+              sendNotification({ title: 'Firelink', body: countdownMessage });
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
+
     timerId = window.setTimeout(() => {
       if (pendingPostActionToastId.current === toastId) {
         removeToast(toastId);
@@ -587,6 +634,7 @@ function App() {
         pendingPostActionTimer.current = null;
       }
       timerId = null;
+      setPostActionPending(false);
 
       const activeTransfers = useDownloadStore.getState().downloads.some(download =>
         isActiveDownloadStatus(download.status)
@@ -598,6 +646,7 @@ function App() {
       perform(false);
     }, 10_000);
     pendingPostActionTimer.current = timerId;
+    setPostActionPending(true);
   }, [addToast, clearPendingPostActionTimer, removeToast, t]);
 
   const startSidebarResize = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -664,6 +713,25 @@ function App() {
       clearPendingPostActionTimer();
     };
   }, [clearPendingPostActionTimer]);
+
+  useEffect(() => {
+    return registerSchedulerStartPendingCanceller(() => {
+      setPendingStartRunKey(null);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!schedulerEnabled) {
+      setPendingStartRunKey(null);
+    }
+  }, [schedulerEnabled]);
+
+  const hasAnyActiveDownload = downloads.some(download => isActiveDownloadStatus(download.status));
+  useEffect(() => {
+    if (hasAnyActiveDownload && postActionPending && pendingPostActionTimer.current !== null) {
+      clearPendingPostActionTimer();
+    }
+  }, [clearPendingPostActionTimer, hasAnyActiveDownload, postActionPending]);
 
   useEffect(() => {
     void initMediaDomains();
@@ -758,8 +826,10 @@ function App() {
         await initializeDownloadState();
         if (!isCurrentExit()) return;
         disposePersistence ??= initializeDownloadPersistence('main');
-        await flushPendingTrayActionsForExit();
-        if (!isCurrentExit()) return;
+        if (event.payload.hasPendingTrayActions !== false) {
+          await flushPendingTrayActionsForExit();
+          if (!isCurrentExit()) return;
+        }
         await Promise.race([
           waitForDownloadLifecycleWork(),
           new Promise<void>(resolve => setTimeout(resolve, 1500))
@@ -1267,7 +1337,19 @@ function App() {
   }, [addToast, autoCheckUpdates, t]);
 
   useEffect(() => {
-    invoke('set_concurrent_limit', { limit: maxConcurrentDownloads }).catch(console.error);
+    const sync = () => {
+      const limit = useSettingsStore.getState().maxConcurrentDownloads;
+      concurrentLimitSync = concurrentLimitSync
+        .catch(() => undefined)
+        .then(() => invoke('set_concurrent_limit', { limit }))
+        .catch(console.error);
+    };
+
+    if (useSettingsStore.persist.hasHydrated()) {
+      sync();
+      return;
+    }
+    return useSettingsStore.persist.onFinishHydration(sync);
   }, [maxConcurrentDownloads]);
 
   useEffect(() => {
@@ -1446,13 +1528,26 @@ function App() {
     const scheduleTriggerQueue = createSerialTaskQueue();
     const initialSchedulerState = useSettingsStore.getState();
     let acknowledgedStartKey = initialSchedulerState.schedulerLastStartKey;
-    setSchedulerStartPending(Boolean(initialSchedulerState.schedulerTriggeredStartKey));
+    const initialPendingStartKey = initialSchedulerState.scheduler.enabled
+      && initialSchedulerState.schedulerTriggeredStartKey
+      && initialSchedulerState.schedulerTriggeredStartKey !== acknowledgedStartKey
+      ? initialSchedulerState.schedulerTriggeredStartKey
+      : null;
+    setPendingStartRunKey(initialPendingStartKey);
     let activeSchedulerRunKey = initialSchedulerState.schedulerTriggeredStartKey
       || initialSchedulerState.schedulerLastStartKey
       || null;
     let latestSchedulerRunKey = activeSchedulerRunKey;
+    let latestSchedulerTriggerSeq = 0;
     let reportedStopFailureKey: string | null = null;
     let listenerActive = true;
+    const clearPendingStartIfMatches = (runKey: string) => {
+      setPendingStartRunKey(current => (current === runKey ? null : current));
+    };
+    const unlistenCleared = listen('schedule-trigger-cleared', (event) => {
+      if (!listenerActive) return;
+      clearPendingStartIfMatches(event.payload.runKey);
+    });
     const unlisten = listen('schedule-trigger', (event) => {
       if (!listenerActive || frontendExitPreparing) return;
       const payload = event.payload;
@@ -1467,20 +1562,37 @@ function App() {
         const state = useSettingsStore.getState();
         try {
           if (payload.action === 'start') {
-            if (!state.scheduler.enabled || acknowledgedStartKey === payload.runKey) return;
+            if (!state.scheduler.enabled) {
+              setPendingStartRunKey(null);
+              return;
+            }
+            if (acknowledgedStartKey === payload.runKey) {
+              clearPendingStartIfMatches(payload.runKey);
+              return;
+            }
             if (!shouldApplySchedulerTriggerToRun(
-              'start', payload.key, payload.runKey, activeSchedulerRunKey,
-              latestSchedulerRunKey
+              'start',
+              payload.key,
+              payload.runKey,
+              activeSchedulerRunKey,
+              latestSchedulerRunKey,
+              payload.sequence,
+              latestSchedulerTriggerSeq
             )) {
-              await invoke('ack_schedule_trigger', {
-                action: 'start', key: payload.key, runKey: payload.runKey
-              });
+              // Never acknowledge a start trigger that the renderer refused to
+              // execute; doing so would move schedulerLastStartKey and arm a
+              // phantom stop for a run that never started. Clear pending state
+              // only if this refused trigger matches the pending run key.
+              clearPendingStartIfMatches(payload.runKey);
               return;
             }
             const retryingStart = activeSchedulerRunKey === payload.runKey;
-            setSchedulerStartPending(true);
+            setPendingStartRunKey(payload.runKey);
             activeSchedulerRunKey = payload.runKey;
             latestSchedulerRunKey = payload.runKey;
+            if (typeof payload.sequence === 'number' && payload.sequence > latestSchedulerTriggerSeq) {
+              latestSchedulerTriggerSeq = payload.sequence;
+            }
             reportedStopFailureKey = null;
             pendingScheduledStopIds.current.clear();
             clearPendingPostActionTimer();
@@ -1498,7 +1610,7 @@ function App() {
                 action: 'start', key: payload.key, runKey: payload.runKey
               });
               acknowledgedStartKey = payload.runKey;
-              setSchedulerStartPending(false);
+              clearPendingStartIfMatches(payload.runKey);
               return;
             }
             const previouslyTrackedIds = new Set(state.schedulerActiveDownloadIds);
@@ -1527,7 +1639,7 @@ function App() {
                 action: 'start', key: payload.key, runKey: payload.runKey
               });
               acknowledgedStartKey = payload.runKey;
-              setSchedulerStartPending(false);
+              clearPendingStartIfMatches(payload.runKey);
               return;
             }
             const scheduledQueueSet = new Set(scheduledQueueIds);
@@ -1549,7 +1661,7 @@ function App() {
               action: 'start', key: payload.key, runKey: payload.runKey
             });
             acknowledgedStartKey = payload.runKey;
-            setSchedulerStartPending(false);
+            clearPendingStartIfMatches(payload.runKey);
           } else if (payload.action === 'stop') {
             if (!state.scheduler.enabled) return;
             if (!shouldApplySchedulerTriggerToRun(
@@ -1615,24 +1727,47 @@ function App() {
               action: 'stop', key: payload.key, runKey: payload.runKey
             });
             if (activeSchedulerRunKey === payload.runKey) activeSchedulerRunKey = null;
-            setSchedulerStartPending(false);
+            clearPendingStartIfMatches(payload.runKey);
             if (reportedStopFailureKey === eventIdentity) reportedStopFailureKey = null;
           }
         } catch (error) {
           // A persistence failure must leave the native trigger unacknowledged so
           // it can be delivered again. The persistence listener reports the
           // user-visible error; log here to avoid an unhandled listener promise.
+          if (payload.action === 'start' && !useSettingsStore.getState().scheduler.enabled) {
+            setPendingStartRunKey(null);
+          }
           console.error('Failed to process scheduler trigger:', error);
         } finally {
           processingScheduleKeys.delete(eventIdentity);
         }
       });
     });
-    
+
+    // Reconcile once after attaching `schedule-trigger-cleared` in case the
+    // backend retired a stale startup `schedulerTriggeredStartKey` between
+    // settings hydration and listener registration.
+    if (initialPendingStartKey) {
+      void Promise.all([unlisten, unlistenCleared])
+        .then(() => invoke('db_load_settings'))
+        .then((raw) => {
+          if (!listenerActive || typeof raw !== 'string') return;
+          const parsed = JSON.parse(raw) as { state?: { schedulerTriggeredStartKey?: unknown } };
+          const currentPersisted = typeof parsed?.state?.schedulerTriggeredStartKey === 'string'
+            ? parsed.state.schedulerTriggeredStartKey
+            : '';
+          if (currentPersisted !== initialPendingStartKey) {
+            clearPendingStartIfMatches(initialPendingStartKey);
+          }
+        })
+        .catch(() => undefined);
+    }
+
     return () => {
       listenerActive = false;
       beginSchedulerControl();
       unlisten.then(f => f()).catch(console.error);
+      unlistenCleared.then(f => f()).catch(console.error);
     };
   }, [addToast, clearPendingPostActionTimer, coreReady]);
 

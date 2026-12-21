@@ -3389,3 +3389,133 @@ async fn prop_queue_moves_are_bijections_and_isolate_other_queues() {
         }
     }
 }
+
+#[tokio::test]
+async fn sync_resumed_lifecycle_generation_advances_generation_and_rejects_superseded() {
+    let (mgr, _spawner) = make_manager(2);
+    let task = sample_task("resume-gen-1");
+    mgr.push(task).await.expect("initial push should succeed");
+    assert_eq!(mgr.registered_lifecycle_generation("resume-gen-1").await, Some(0));
+
+    // Pause cancels generation 0 and advances the UI to generation 1.
+    mgr.cancel_enqueue_generation("resume-gen-1", 0).await;
+    assert_eq!(
+        mgr.sync_resumed_lifecycle_generation("resume-gen-1", Some(0))
+            .await,
+        Err(()),
+        "stale resume from cancelled generation must be rejected"
+    );
+
+    // Same-GID resume with generation 1 must succeed and advance the backend generation.
+    assert_eq!(
+        mgr.sync_resumed_lifecycle_generation("resume-gen-1", Some(1))
+            .await,
+        Ok(1)
+    );
+    assert_eq!(mgr.registered_lifecycle_generation("resume-gen-1").await, Some(1));
+
+    // A newer pause cancelling generation 1 must reject a late retry of generation 1.
+    mgr.cancel_enqueue_generation("resume-gen-1", 1).await;
+    assert_eq!(
+        mgr.sync_resumed_lifecycle_generation("resume-gen-1", Some(1))
+            .await,
+        Err(())
+    );
+}
+
+#[tokio::test]
+async fn queued_aria2_resume_enters_pending_and_obeys_reordering() {
+    let (mgr, _spawner) = make_manager(1);
+    let mgr = Arc::new(mgr);
+    let mgr_for_loop = Arc::clone(&mgr);
+    let handle = tokio::spawn(async move {
+        mgr_for_loop.run_dispatcher().await;
+    });
+
+    // Occupy the single global slot so subsequent resumes wait in QueueManager::pending.
+    let mut blocker = sample_task("blocker");
+    blocker.queue_id = "q-resume".to_string();
+    mgr.push(blocker).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        while !mgr.has_active_permit("blocker").await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("blocker should acquire permit");
+
+    // Seed two paused GIDs registered in QueueManager.
+    for id in ["res-a", "res-b"] {
+        let mut t = sample_task(id);
+        t.queue_id = "q-resume".to_string();
+        mgr.push(t).await.unwrap();
+        mgr.remove_from_pending(id).await;
+    }
+
+    let epoch_a = mgr.next_aria2_control_epoch("res-a").await;
+    let epoch_b = mgr.next_aria2_control_epoch("res-b").await;
+
+    let mgr_a = Arc::clone(&mgr);
+    let task_a = tokio::spawn(async move {
+        mgr_a
+            .enqueue_and_wait_for_aria2_resume_permit("res-a", "q-resume", 0, epoch_a)
+            .await
+    });
+    timeout(Duration::from_secs(2), async {
+        while !mgr.pending_order(Some("q-resume")).await.contains(&"res-a".to_string()) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("res-a should appear in pending_order");
+
+    let mgr_b = Arc::clone(&mgr);
+    let task_b = tokio::spawn(async move {
+        mgr_b
+            .enqueue_and_wait_for_aria2_resume_permit("res-b", "q-resume", 0, epoch_b)
+            .await
+    });
+    timeout(Duration::from_secs(2), async {
+        while mgr.pending_order(Some("q-resume")).await != vec!["res-a".to_string(), "res-b".to_string()] {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("res-a and res-b should both appear in pending_order");
+
+    // Reorder res-b ahead of res-a while both are queued.
+    let reordered = mgr
+        .move_many_in_queue_to(&["res-b".to_string()], "q-resume", 0)
+        .await;
+    assert_eq!(reordered, vec!["res-b".to_string(), "res-a".to_string()]);
+
+    // Releasing blocker must admit res-b first (not res-a).
+    mgr.release_permit("blocker").await;
+    let permit_b = timeout(Duration::from_secs(2), task_b)
+        .await
+        .expect("res-b should be admitted first")
+        .expect("task_b join")
+        .expect("res-b permit");
+    assert!(
+        mgr.park_aria2_permit_if_missing_for_queue("res-b", "q-resume", 0, permit_b)
+            .await
+    );
+    assert!(
+        !task_a.is_finished(),
+        "res-a must remain waiting while res-b holds the single slot"
+    );
+
+    // Releasing res-b admits res-a next.
+    mgr.release_permit("res-b").await;
+    let permit_a = timeout(Duration::from_secs(2), task_a)
+        .await
+        .expect("res-a should be admitted second")
+        .expect("task_a join")
+        .expect("res-a permit");
+    assert!(
+        mgr.park_aria2_permit_if_missing_for_queue("res-a", "q-resume", 0, permit_a)
+            .await
+    );
+    mgr.release_permit("res-a").await;
+    handle.abort();
+}

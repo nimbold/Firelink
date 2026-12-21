@@ -15,6 +15,7 @@ export interface ToastMessage {
   variant?: ToastVariant;
   duration?: number;
   isActionable?: boolean;
+  preventEviction?: boolean;
   onDismiss?: () => void;
 }
 
@@ -32,20 +33,62 @@ const ToastContext = createContext<ToastContextType | undefined>(undefined);
 export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [toasts, setToasts] = useState<ToastState[]>([]);
   const nextToastId = useRef(0);
+  const prevToastsRef = useRef<Map<string, ToastState>>(new Map());
+  const dismissedIdsRef = useRef<Set<string>>(new Set());
+
+  const invokeDismissOnce = useCallback((toast: ToastState) => {
+    if (dismissedIdsRef.current.has(toast.id)) return;
+    dismissedIdsRef.current.add(toast.id);
+    toast.onDismiss?.();
+  }, []);
+
+  useEffect(() => {
+    const currentById = new Map<string, ToastState>();
+    for (const toast of toasts) {
+      currentById.set(toast.id, toast);
+      if (toast.exiting) {
+        invokeDismissOnce(toast);
+      }
+    }
+    for (const [id, previous] of prevToastsRef.current) {
+      if (!currentById.has(id)) {
+        invokeDismissOnce(previous);
+        dismissedIdsRef.current.delete(id);
+      }
+    }
+    prevToastsRef.current = currentById;
+  }, [invokeDismissOnce, toasts]);
 
   const addToast = useCallback((toast: Omit<ToastMessage, 'id'>) => {
     nextToastId.current += 1;
     const id = `toast-${nextToastId.current}`;
     setToasts(prev => {
-      const next = [...prev, { ...toast, id }];
-      if (next.length <= MAX_VISIBLE_TOASTS) return next;
-      const pinned = next.filter(item => item.isActionable || item.duration === 0);
-      const keptPinned = pinned.slice(-MAX_VISIBLE_TOASTS);
-      const transient = next.filter(item => !item.isActionable && item.duration !== 0);
+      const incoming: ToastState = { ...toast, id };
+      const next = [...prev, incoming];
+      const active = next.filter(item => !item.exiting);
+      if (active.length <= MAX_VISIBLE_TOASTS) return next;
+      const protectedActive = active.filter(item => item.preventEviction);
+      const otherPinned = active.filter(item => !item.preventEviction && (item.isActionable || item.duration === 0));
+      const transient = active.filter(item => !item.preventEviction && !item.isActionable && item.duration !== 0);
+      // Reserve at least one slot for an incoming actionable/error toast so
+      // long-lived protected toasts cannot silently swallow critical errors.
+      const incomingIsCritical = !incoming.preventEviction && (incoming.isActionable || incoming.variant === 'error');
+      const maxProtected = incomingIsCritical
+        ? Math.max(0, MAX_VISIBLE_TOASTS - 1)
+        : MAX_VISIBLE_TOASTS;
+      const keptProtected = protectedActive.slice(-maxProtected);
+      const maxOtherPinned = Math.max(0, MAX_VISIBLE_TOASTS - keptProtected.length);
+      const keptPinned = [
+        ...keptProtected,
+        ...(maxOtherPinned > 0 ? otherPinned.slice(-maxOtherPinned) : []),
+      ];
       const remainingSlots = Math.max(0, MAX_VISIBLE_TOASTS - keptPinned.length);
       const keptTransient = remainingSlots > 0 ? transient.slice(-remainingSlots) : [];
       const keptIds = new Set([...keptPinned, ...keptTransient].map(item => item.id));
-      return next.filter(item => keptIds.has(item.id));
+      if (incomingIsCritical) {
+        keptIds.add(incoming.id);
+      }
+      return next.filter(item => item.exiting || keptIds.has(item.id));
     });
     return id;
   }, []);
@@ -82,7 +125,6 @@ const ToastItem: React.FC<{ toast: ToastState; removeToast: (id: string) => void
   const [isHovered, setIsHovered] = useState(false);
   const timerStartedAt = useRef<number | null>(null);
   const remainingDuration = useRef<number | null>(null);
-  const onDismissCalled = useRef(false);
 
   useLayoutEffect(() => {
     const frame = requestAnimationFrame(() => setIsMounted(true));
@@ -111,16 +153,6 @@ const ToastItem: React.FC<{ toast: ToastState; removeToast: (id: string) => void
       }
     };
   }, [toast, isHovered, removeToast]);
-
-  useEffect(() => {
-    const dismiss = () => {
-      if (onDismissCalled.current) return;
-      onDismissCalled.current = true;
-      toast.onDismiss?.();
-    };
-    if (toast.exiting) dismiss();
-    return dismiss;
-  }, [toast.exiting, toast.onDismiss]);
 
   useEffect(() => {
     if (toast.exiting) {

@@ -70,6 +70,8 @@ pub(crate) struct QueueEntry {
     pub file_size_lo: u32,
     pub remaining_size_hi: u32,
     pub remaining_size_lo: u32,
+    #[serde(default, rename = "PostStageProgress")]
+    pub stage_progress: u32,
 }
 
 impl QueueEntry {

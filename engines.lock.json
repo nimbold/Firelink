@@ -21,9 +21,9 @@
             "networkTargetPolicy": "firelink-v1",
             "networkTargetPolicyDigest": "sha256:064503d30f1a043e79113f7e44ddfb517fbf2c578a332896355180743eaf1705"
           },
-          "sha256": "63359b321504459e82fa084a775a71a061dbaf646df77557022becd3a4c70148",
+          "sha256": "a7a6284cc4b522e43be573016c460519ef10a7434a32ab9ae30ae5d8a9f7ff4a",
           "allocationTelemetry": true,
-          "patchSha256": "13115f609b6f645bd182a7f3ec1546df705cd2255b41313d12a92f3ba2138fe4",
+          "patchSha256": "dc0684eb2a2a43555485c7ff0a07647ff8d0c90622eb66c26a0a626ce7ddcf41",
           "url": "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.xz",
           "sourceSha256": "60a420ad7085eb616cb6e2bdf0a7206d68ff3d37fb5a956dc44242eb2f79b66b",
           "buildDependencies": {
@@ -90,7 +90,7 @@
         },
         "aria2-libs": {
           "files": 4,
-          "sha256": "d860388fe45b9af4c0c47ebd3387a93be96bab305e5c81a2911c44ec9b45a16b"
+          "sha256": "40f32f46c525830adadce088742e10a7fac37cc049598e72a22b8394eebc9225"
         }
       }
     }

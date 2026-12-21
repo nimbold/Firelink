@@ -9,7 +9,18 @@ $failureLog = [IO.Path]::Combine($plan.stageDir, 'failure.txt')
 function Remove-UpdateStage {
     for ($attempt = 0; $attempt -lt 10; $attempt++) {
         try {
-            [IO.Directory]::Delete($plan.stageDir, $true)
+            if ([IO.Directory]::Exists($plan.stageDir)) {
+                foreach ($item in [IO.Directory]::EnumerateFileSystemEntries($plan.stageDir, '*', [IO.SearchOption]::AllDirectories)) {
+                    try {
+                        $attrs = [IO.File]::GetAttributes($item)
+                        if ($attrs -band [IO.FileAttributes]::ReadOnly) {
+                            [IO.File]::SetAttributes($item, ($attrs -band (-bnot [IO.FileAttributes]::ReadOnly)))
+                        }
+                    } catch {
+                    }
+                }
+                [IO.Directory]::Delete($plan.stageDir, $true)
+            }
             break
         } catch {
             Start-Sleep -Milliseconds 250
@@ -91,15 +102,23 @@ function Start-Firelink([string]$executable) {
 
 # Open the handle while Firelink is still alive. Firelink waits for this
 # acknowledgement before handing over the stage and exiting.
-$parent = [Diagnostics.Process]::GetProcessById($plan.parentPid)
 try {
-    $null = $parent.Handle
-    [IO.File]::WriteAllText($ready, '')
-    if (-not $parent.WaitForExit(60000)) {
-        throw 'The previous Firelink process did not exit before the update timed out.'
+    $parent = [Diagnostics.Process]::GetProcessById($plan.parentPid)
+    try {
+        $null = $parent.Handle
+        [IO.File]::WriteAllText($ready, '')
+        if (-not $parent.WaitForExit(60000)) {
+            throw 'The previous Firelink process did not exit before the update timed out.'
+        }
+    } finally {
+        $parent.Dispose()
     }
-} finally {
-    $parent.Dispose()
+} catch {
+    try {
+        [IO.File]::WriteAllLines($failureLog, @($_.ToString()), [Text.Encoding]::UTF8)
+    } catch {
+    }
+    exit 1
 }
 
 $backedUp = [Collections.Generic.List[object]]::new()

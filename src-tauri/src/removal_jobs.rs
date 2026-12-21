@@ -46,7 +46,7 @@ pub(crate) fn ensure_not_removing(app: &tauri::AppHandle, id: &str) -> Result<()
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_download_removals(
     caller: tauri::WebviewWindow,
     app: tauri::AppHandle,

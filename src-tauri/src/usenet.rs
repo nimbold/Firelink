@@ -640,8 +640,10 @@ async fn track_job(
     }
     let checkpoint = crate::load_progress_checkpoint_epoch(app, id)?;
     session.resume(job).await?;
+    let resume_grace_until = std::time::Instant::now() + Duration::from_secs(5);
     let mut progress = crate::MediaProgressEmitterState::new();
     let mut reported_status = None;
+    let mut last_processing_stage: Option<String> = None;
     let mut last_total_bytes: u64 = 0;
     loop {
         if *cancel.borrow() {
@@ -661,7 +663,7 @@ async fn track_job(
             if reported_status != Some(status.as_str()) {
                 let _ = app.emit(
                     "download-state",
-                    DownloadStateEvent::new(id, status.clone())
+                    DownloadStateEvent::new(id, status)
                         .with_lifecycle_generation(generation),
                 );
                 reported_status = Some(status.as_str());
@@ -670,7 +672,21 @@ async fn track_job(
             if total > 0 {
                 last_total_bytes = total;
             }
-            let fraction = if total > 0 {
+            let is_processing = matches!(status, DownloadStatus::Processing);
+            if is_processing {
+                if last_processing_stage.as_deref() != Some(entry.status.as_str()) {
+                    // Reset the monotonic download-phase floor when entering
+                    // post-processing or advancing between NZBGet stages so
+                    // PostStageProgress (0..=1000) reflects actual stage work.
+                    progress = crate::MediaProgressEmitterState::new();
+                    last_processing_stage = Some(entry.status.clone());
+                }
+            } else {
+                last_processing_stage = None;
+            }
+            let fraction = if is_processing {
+                (f64::from(entry.stage_progress.min(1000)) / 1000.0).clamp(0.0, 1.0)
+            } else if total > 0 {
                 (downloaded as f64 / total as f64).clamp(0.0, 1.0)
             } else {
                 0.0
@@ -682,8 +698,12 @@ async fn track_job(
                 &checkpoint,
                 crate::MediaProgress {
                     fraction,
-                    speed: String::new(),
-                    eta: String::new(),
+                    speed: if is_processing {
+                        "Processing".to_string()
+                    } else {
+                        "-".to_string()
+                    },
+                    eta: "-".to_string(),
                     size: (total > 0).then(|| crate::download::format_size(total as f64)),
                     downloaded_bytes: Some(downloaded as f64),
                     total_bytes: (total > 0).then_some(total as f64),
@@ -693,7 +713,7 @@ async fn track_job(
                 1.0,
                 &mut progress,
             );
-            if entry.status == "PAUSED" {
+            if entry.status == "PAUSED" && std::time::Instant::now() >= resume_grace_until {
                 return Err("NZBGet paused this job before it could finish.".into());
             }
         } else if let Some(entry) = session

@@ -57,7 +57,7 @@
     "@tauri-apps/plugin-log": "^2.10.2",
     "@tauri-apps/plugin-notification": "^2.8.1",
     "@tauri-apps/plugin-opener": "^2.7.3",
-    "i18next": "^27.2.15",
+    "i18next": "^27.2.16",
     "lucide-react": "^1.94.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -73,7 +73,7 @@
     "semver": "^7.8.6",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.1.2",
-    "vite": "^8.4.4",
+    "vite": "^8.4.5",
     "vitest": "^5.1.2"
   }
 }

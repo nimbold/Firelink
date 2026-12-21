@@ -432,27 +432,87 @@ fn macos_launch_agent_is_firelink_owned(state: MacOSLaunchAgentState) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+const MAX_LAUNCH_AGENT_PLIST_BYTES: u64 = 64 * 1024;
+
+#[cfg(target_os = "macos")]
+enum LaunchAgentRead {
+    Missing,
+    ForeignOrInvalid,
+    Bytes(Vec<u8>),
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_launch_agent_bytes(path: &std::path::Path) -> Result<LaunchAgentRead, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Open with O_NOFOLLOW | O_NONBLOCK to avoid symlink TOCTOU races and
+    // prevent blocking on a FIFO placed at Firelink's LaunchAgent path.
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LaunchAgentRead::Missing);
+        }
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::EOPNOTSUPP)
+            ) =>
+        {
+            return Ok(LaunchAgentRead::ForeignOrInvalid);
+        }
+        Err(error) => {
+            return Err(format!("could not open macOS LaunchAgent plist: {error}"));
+        }
+    };
+
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("could not inspect macOS LaunchAgent plist: {error}"))?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_LAUNCH_AGENT_PLIST_BYTES {
+        return Ok(LaunchAgentRead::ForeignOrInvalid);
+    }
+
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(metadata.len())
+            .unwrap_or(0)
+            .min(MAX_LAUNCH_AGENT_PLIST_BYTES as usize),
+    );
+    file.take(MAX_LAUNCH_AGENT_PLIST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read macOS LaunchAgent plist: {error}"))?;
+    if bytes.len() as u64 > MAX_LAUNCH_AGENT_PLIST_BYTES {
+        return Ok(LaunchAgentRead::ForeignOrInvalid);
+    }
+    Ok(LaunchAgentRead::Bytes(bytes))
+}
+
+#[cfg(all(target_os = "macos", test))]
+fn inspect_macos_launch_agent_at(
+    path: &std::path::Path,
+    executable: &str,
+) -> Result<MacOSLaunchAgentState, String> {
+    match read_macos_launch_agent_bytes(path)? {
+        LaunchAgentRead::Missing => Ok(MacOSLaunchAgentState::Missing),
+        LaunchAgentRead::ForeignOrInvalid => Ok(MacOSLaunchAgentState::ForeignOrInvalid),
+        LaunchAgentRead::Bytes(bytes) => Ok(macos_launch_agent_state(&bytes, executable)),
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn inspect_macos_launch_agent() -> Result<MacOSLaunchAgentState, String> {
     let path = macos_launch_agent_path()?;
-    let metadata = match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(MacOSLaunchAgentState::Missing);
+    match read_macos_launch_agent_bytes(&path)? {
+        LaunchAgentRead::Missing => Ok(MacOSLaunchAgentState::Missing),
+        LaunchAgentRead::ForeignOrInvalid => Ok(MacOSLaunchAgentState::ForeignOrInvalid),
+        LaunchAgentRead::Bytes(bytes) => {
+            let executable = current_executable_path()?;
+            Ok(macos_launch_agent_state(&bytes, &executable))
         }
-        Err(error) => Err(format!(
-            "could not inspect macOS LaunchAgent plist: {error}"
-        ))?,
-    };
-    if !metadata.file_type().is_file() {
-        return Ok(MacOSLaunchAgentState::ForeignOrInvalid);
-    }
-    let executable = current_executable_path()?;
-    match std::fs::read(&path) {
-        Ok(bytes) => Ok(macos_launch_agent_state(&bytes, &executable)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(MacOSLaunchAgentState::Missing)
-        }
-        Err(error) => Err(format!("could not read macOS LaunchAgent plist: {error}")),
     }
 }
 
@@ -721,7 +781,10 @@ mod tests {
     use super::{encode_linux_exec_path, has_autostart_argument, AUTOSTART_ARGUMENT};
 
     #[cfg(target_os = "macos")]
-    use super::{macos_launch_agent_state, macos_launch_agent_value, MacOSLaunchAgentState};
+    use super::{
+        inspect_macos_launch_agent_at, macos_launch_agent_state, macos_launch_agent_value,
+        MacOSLaunchAgentState, MAX_LAUNCH_AGENT_PLIST_BYTES,
+    };
 
     #[cfg(target_os = "macos")]
     use super::{macos_launch_agent_is_firelink_owned, macos_launch_agent_needs_cleanup};
@@ -825,6 +888,149 @@ mod tests {
         foreign.to_writer_xml(&mut foreign_serialized).unwrap();
         assert_eq!(
             macos_launch_agent_state(&foreign_serialized, executable),
+            MacOSLaunchAgentState::ForeignOrInvalid
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launch_agent_plist_handles_deep_nesting_and_xml_cdata_safely() {
+        let executable = "/Applications/Firelink.app/Contents/MacOS/firelink";
+
+        // plist 1.11.0 rejects collection nesting deeper than 128 levels rather
+        // than exhausting the stack.
+        let mut deeply_nested = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0">"#,
+        );
+        for _ in 0..140 {
+            deeply_nested.push_str("<array>");
+        }
+        for _ in 0..140 {
+            deeply_nested.push_str("</array>");
+        }
+        deeply_nested.push_str("</plist>");
+        assert_eq!(
+            macos_launch_agent_state(deeply_nested.as_bytes(), executable),
+            MacOSLaunchAgentState::ForeignOrInvalid
+        );
+
+        // plist 1.11.0 parses CDATA inside <key> and <string>, matching Apple's
+        // PropertyListDecoder.
+        let cdata_plist = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<plist version="1.0"><dict>"#,
+                r#"<key><![CDATA[Label]]></key><string><![CDATA[Firelink]]></string>"#,
+                r#"<key>AssociatedBundleIdentifiers</key><array><string><![CDATA[com.nimbold.firelink]]></string></array>"#,
+                r#"<key>ProgramArguments</key><array><string><![CDATA[{executable}]]></string><string>{AUTOSTART_ARGUMENT}</string></array>"#,
+                r#"<key>RunAtLoad</key><true/>"#,
+                r#"</dict></plist>"#
+            ),
+            executable = executable,
+            AUTOSTART_ARGUMENT = AUTOSTART_ARGUMENT
+        );
+        assert_eq!(
+            macos_launch_agent_state(cdata_plist.as_bytes(), executable),
+            MacOSLaunchAgentState::CurrentFirelink
+        );
+
+        // plist 1.11.0 rejects stray CDATA outside <key> and <string>.
+        let stray_cdata_plist = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<plist version="1.0"><dict>"#,
+                r#"<![CDATA[unexpected]]>"#,
+                r#"<key>Label</key><string>Firelink</string>"#,
+                r#"<key>AssociatedBundleIdentifiers</key><array><string>com.nimbold.firelink</string></array>"#,
+                r#"<key>ProgramArguments</key><array><string>{executable}</string><string>{AUTOSTART_ARGUMENT}</string></array>"#,
+                r#"<key>RunAtLoad</key><true/>"#,
+                r#"</dict></plist>"#
+            ),
+            executable = executable,
+            AUTOSTART_ARGUMENT = AUTOSTART_ARGUMENT
+        );
+        assert_eq!(
+            macos_launch_agent_state(stray_cdata_plist.as_bytes(), executable),
+            MacOSLaunchAgentState::ForeignOrInvalid
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launch_agent_inspection_rejects_symlinks_directories_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = "/Applications/Firelink.app/Contents/MacOS/firelink";
+
+        let missing = dir.path().join("missing.plist");
+        assert_eq!(
+            inspect_macos_launch_agent_at(&missing, executable).unwrap(),
+            MacOSLaunchAgentState::Missing
+        );
+
+        let valid = dir.path().join("valid.plist");
+        let mut valid_bytes = Vec::new();
+        macos_launch_agent_value(executable)
+            .to_writer_xml(&mut valid_bytes)
+            .unwrap();
+        std::fs::write(&valid, &valid_bytes).unwrap();
+        assert_eq!(
+            inspect_macos_launch_agent_at(&valid, executable).unwrap(),
+            MacOSLaunchAgentState::CurrentFirelink
+        );
+
+        let symlink = dir.path().join("symlink.plist");
+        std::os::unix::fs::symlink(&valid, &symlink).unwrap();
+        assert_eq!(
+            inspect_macos_launch_agent_at(&symlink, executable).unwrap(),
+            MacOSLaunchAgentState::ForeignOrInvalid
+        );
+
+        let dangling = dir.path().join("dangling.plist");
+        std::os::unix::fs::symlink(dir.path().join("does-not-exist.plist"), &dangling).unwrap();
+        assert_eq!(
+            inspect_macos_launch_agent_at(&dangling, executable).unwrap(),
+            MacOSLaunchAgentState::ForeignOrInvalid
+        );
+
+        let exact_limit = dir.path().join("exact-limit.plist");
+        let mut padded_valid = valid_bytes.clone();
+        padded_valid.resize(MAX_LAUNCH_AGENT_PLIST_BYTES as usize, b' ');
+        std::fs::write(&exact_limit, &padded_valid).unwrap();
+        assert_eq!(
+            inspect_macos_launch_agent_at(&exact_limit, executable).unwrap(),
+            MacOSLaunchAgentState::CurrentFirelink
+        );
+
+        let subdir = dir.path().join("dir.plist");
+        std::fs::create_dir(&subdir).unwrap();
+        assert_eq!(
+            inspect_macos_launch_agent_at(&subdir, executable).unwrap(),
+            MacOSLaunchAgentState::ForeignOrInvalid
+        );
+
+        let oversized = dir.path().join("oversized.plist");
+        std::fs::write(
+            &oversized,
+            vec![b' '; (MAX_LAUNCH_AGENT_PLIST_BYTES + 1) as usize],
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_macos_launch_agent_at(&oversized, executable).unwrap(),
+            MacOSLaunchAgentState::ForeignOrInvalid
+        );
+
+        let socket_path = dir.path().join("socket.plist");
+        let _socket = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        assert_eq!(
+            inspect_macos_launch_agent_at(&socket_path, executable).unwrap(),
+            MacOSLaunchAgentState::ForeignOrInvalid
+        );
+
+        let fifo_path = dir.path().join("fifo.plist");
+        let fifo_cstr = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            inspect_macos_launch_agent_at(&fifo_path, executable).unwrap(),
             MacOSLaunchAgentState::ForeignOrInvalid
         );
     }

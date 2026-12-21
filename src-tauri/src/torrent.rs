@@ -852,17 +852,33 @@ fn parse_magnet_btih(parsed: &url::Url) -> Result<String, String> {
                 continue;
             }
             primary_btih = Some(hash);
-        } else if value
+        } else if let Some(btmh) = value
             .get(..9)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("urn:btmh:"))
+            .filter(|prefix| prefix.eq_ignore_ascii_case("urn:btmh:"))
+            .map(|_| &value[9..])
         {
-            // Hybrid BEP 52 magnets carry both urn:btih and urn:btmh.
+            // Hybrid BEP 52 magnets carry both urn:btih and urn:btmh:1220<64-hex>.
+            let valid_btmh = btmh.len() == 68
+                && btmh
+                    .get(..4)
+                    .is_some_and(|prefix| prefix == "1220")
+                && btmh[4..].bytes().all(|byte| byte.is_ascii_hexdigit());
+            if !valid_btmh {
+                return Err("magnet URI has no valid BitTorrent info hash".to_string());
+            }
             continue;
         } else {
             return Err("magnet URI has no valid BitTorrent info hash".to_string());
         }
     }
     primary_btih.ok_or_else(|| "magnet URI has no valid BitTorrent info hash".to_string())
+}
+
+pub fn is_valid_magnet_uri(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    validate_magnet_authority(&parsed).is_ok() && parse_magnet_btih(&parsed).is_ok()
 }
 
 fn magnet_metadata(source: &str) -> Result<ParsedTorrent, String> {
@@ -1637,18 +1653,51 @@ fn validate_managed_torrent_path_against_expected(
     expected: &Path,
     path: &str,
 ) -> Result<PathBuf, String> {
-    let candidate = std::fs::canonicalize(path)
-        .map_err(|error| format!("could not access cached torrent metadata: {error}"))?;
     let expected_parent = expected
         .parent()
         .and_then(|parent| std::fs::canonicalize(parent).ok())
         .ok_or_else(|| "cached torrent storage is unavailable".to_string())?;
-    if candidate.parent() != Some(expected_parent.as_path())
-        || candidate.file_name() != expected.file_name()
-    {
-        return Err("cached torrent metadata path is invalid".to_string());
+    if let Ok(candidate) = std::fs::canonicalize(path) {
+        if candidate.parent() == Some(expected_parent.as_path())
+            && candidate.file_name() == expected.file_name()
+        {
+            return Ok(candidate);
+        }
     }
-    Ok(candidate)
+
+    // Support relocated portable folders and legacy-app upgrades where the
+    // persisted absolute `torrentPath` still references `<old-root>/torrents/<id>.torrent`
+    // while the canonical managed copy now lives at `expected`. Never read or
+    // trust the foreign path itself: only resolve to a non-symlink regular file
+    // already stored inside `expected_parent`.
+    let raw_path = Path::new(path);
+    let has_parent_traversal = raw_path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir));
+    let same_managed_leaf = !has_parent_traversal
+        && raw_path.file_name() == expected.file_name()
+        && raw_path.parent().and_then(Path::file_name)
+            == expected.parent().and_then(Path::file_name);
+    if same_managed_leaf {
+        if let Ok(meta) = std::fs::symlink_metadata(expected) {
+            if meta.file_type().is_file() {
+                if let Ok(canonical_expected) = std::fs::canonicalize(expected) {
+                    if canonical_expected.parent() == Some(expected_parent.as_path())
+                        && canonical_expected.file_name() == expected.file_name()
+                    {
+                        return Ok(canonical_expected);
+                    }
+                }
+            }
+        }
+    }
+
+    if std::fs::symlink_metadata(path).is_err() {
+        return Err(
+            "could not access cached torrent metadata: No such file or directory".to_string(),
+        );
+    }
+    Err("cached torrent metadata path is invalid".to_string())
 }
 
 pub async fn remove_managed_torrent<R: tauri::Runtime>(
@@ -2617,5 +2666,35 @@ mod tests {
         payload.push(b'e');
         let err = parse_torrent_bytes(&payload).expect_err("excessive bencode nodes must be rejected");
         assert!(err.contains("too many bencode elements"));
+    }
+
+    #[test]
+    fn resolves_relocated_managed_torrent_path_without_opening_foreign_paths() {
+        let current_root = tempfile::tempdir().unwrap();
+        let torrents_dir = current_root.path().join("torrents");
+        std::fs::create_dir_all(&torrents_dir).unwrap();
+        let expected = torrents_dir.join("dl-123.torrent");
+        std::fs::write(&expected, b"d4:infod6:lengthi5e4:name4:testee").unwrap();
+
+        let relocated = "/Volumes/OldDrive/Firelink/data/torrents/dl-123.torrent";
+        let resolved = validate_managed_torrent_path_against_expected(&expected, relocated)
+            .expect("relocated portable/legacy path should resolve to managed copy");
+        assert_eq!(resolved, std::fs::canonicalize(&expected).unwrap());
+
+        assert!(validate_managed_torrent_path_against_expected(
+            &expected,
+            "/tmp/other/dl-123.torrent"
+        )
+        .is_err());
+        assert!(validate_managed_torrent_path_against_expected(
+            &expected,
+            "/Volumes/OldDrive/Firelink/data/torrents/../torrents/dl-123.torrent"
+        )
+        .is_err());
+        assert!(validate_managed_torrent_path_against_expected(
+            &expected,
+            "/Volumes/OldDrive/Firelink/data/torrents/other-id.torrent"
+        )
+        .is_err());
     }
 }

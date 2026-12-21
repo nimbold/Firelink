@@ -9,6 +9,7 @@ import {
 import type { MediaPlaylistMetadata } from '../bindings/MediaPlaylistMetadata';
 import type { TorrentFile } from '../bindings/TorrentFile';
 import type { TorrentWebSeedDraft } from './downloads';
+import { isValidMagnetUrl } from './url';
 import i18n from '../i18n';
 import { localePluralVariant } from '../i18n/locales';
 
@@ -245,6 +246,22 @@ export const playlistFilePrefix = (
 
 type PlaylistExpansions = Readonly<Record<string, MediaPlaylistMetadata>>;
 
+export const tokenizeAddInputUrls = (rawText: string): string[] => {
+  const tokens: string[] = [];
+  for (const rawLine of rawText.split('\n')) {
+    const trimmedLine = rawLine.trim();
+    if (!trimmedLine) continue;
+    if (isLocalTorrentPath(trimmedLine)) {
+      tokens.push(trimmedLine);
+    } else {
+      tokens.push(
+        ...trimmedLine.split(/\s+(?=(?:https?|ftp|sftp|magnet):)/i).filter(Boolean)
+      );
+    }
+  }
+  return tokens;
+};
+
 const parseInputLines = (
   rawText: string,
   playlistExpansions: PlaylistExpansions,
@@ -254,15 +271,7 @@ const parseInputLines = (
   const seen = new Set<string>();
   const parsed: ParsedInput[] = [];
 
-  for (const rawLine of rawText.split('\n')) {
-    const trimmedLine = rawLine.trim();
-    if (!trimmedLine) continue;
-
-    const lineParts = isLocalTorrentPath(trimmedLine)
-      ? [trimmedLine]
-      : trimmedLine.split(/\s+(?=(?:https?|ftp|sftp|magnet):)/i).filter(Boolean);
-
-    for (const line of lineParts) {
+  for (const line of tokenizeAddInputUrls(rawText)) {
       let sourceUrl = line;
       let valid = false;
       let isTorrent = false;
@@ -275,15 +284,7 @@ const parseInputLines = (
           const url = new URL(line);
           if (ALLOWED_SCHEMES.has(url.protocol)) {
             if (url.protocol === 'magnet:') {
-              valid = !url.username
-                && !url.password
-                && !url.hostname
-                && !url.port
-                && !url.hash
-                && url.searchParams.getAll('xt').some(value =>
-                  /^urn:btih:(?:[0-9a-f]{40}|[a-z2-7]{32})$/i.test(value)
-                  || /^urn:btmh:1220[0-9a-f]{64}$/i.test(value)
-                );
+              valid = isValidMagnetUrl(line);
             } else {
               valid = Boolean(url.hostname);
             }
@@ -347,7 +348,6 @@ const parseInputLines = (
       requestContextVersion: valid ? requestContextVersions[sourceUrl] : undefined,
       selected: selectedBySourceUrl[sourceUrl] !== false
     });
-    }
   }
 
   return parsed;
@@ -648,7 +648,7 @@ export const appendRequestUrlsAfterVersion = (
   requestContexts: Readonly<Record<string, { version: number; replacesUrl?: string }>>,
   observedVersion: number
 ): string => {
-  const lines = rawText.split('\n').map(line => line.trim()).filter(Boolean);
+  const lines = tokenizeAddInputUrls(rawText);
   const seen = new Set(lines.map(comparableUrl));
   const additions = Object.entries(requestContexts)
     .filter(([, context]) => context.version > observedVersion)

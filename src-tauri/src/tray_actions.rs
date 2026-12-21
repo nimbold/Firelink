@@ -302,11 +302,64 @@ pub(crate) struct TrayMenuLabels {
 
 impl Default for TrayMenuLabels {
     fn default() -> Self {
-        Self {
-            show: "Show Firelink".to_string(),
-            pause_all: "Pause All".to_string(),
-            resume_all: "Resume All".to_string(),
-            quit: "Quit Firelink".to_string(),
+        Self::for_language("en")
+    }
+}
+
+impl TrayMenuLabels {
+    pub(crate) fn for_language(language: &str) -> Self {
+        let resolved = if language.trim().eq_ignore_ascii_case("system") {
+            ["LC_ALL", "LC_MESSAGES", "LANG"]
+                .iter()
+                .filter_map(|key| std::env::var(key).ok())
+                .find(|value| !value.is_empty())
+                .unwrap_or_default()
+        } else {
+            language.to_string()
+        };
+        let primary = resolved
+            .trim()
+            .split(['-', '_', '.'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match primary.as_str() {
+            "zh" => Self {
+                show: "显示 Firelink".to_string(),
+                pause_all: "全部暂停".to_string(),
+                resume_all: "全部恢复".to_string(),
+                quit: "退出 Firelink".to_string(),
+            },
+            "he" | "iw" => Self {
+                show: "הצגת Firelink".to_string(),
+                pause_all: "השהיית הכל".to_string(),
+                resume_all: "חידוש הכל".to_string(),
+                quit: "יציאה מ-Firelink".to_string(),
+            },
+            "fa" => Self {
+                show: "نمایش Firelink".to_string(),
+                pause_all: "توقف همه".to_string(),
+                resume_all: "ادامه همه".to_string(),
+                quit: "خروج از Firelink".to_string(),
+            },
+            "uk" => Self {
+                show: "Показати Firelink".to_string(),
+                pause_all: "Призупинити всі".to_string(),
+                resume_all: "Відновити всі".to_string(),
+                quit: "Вийти з Firelink".to_string(),
+            },
+            "ru" => Self {
+                show: "Показать Firelink".to_string(),
+                pause_all: "Приостановить все".to_string(),
+                resume_all: "Возобновить все".to_string(),
+                quit: "Выйти из Firelink".to_string(),
+            },
+            _ => Self {
+                show: "Show Firelink".to_string(),
+                pause_all: "Pause All".to_string(),
+                resume_all: "Resume All".to_string(),
+                quit: "Quit Firelink".to_string(),
+            },
         }
     }
 }

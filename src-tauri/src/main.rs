@@ -6,15 +6,47 @@
 
 fn main() {
     #[cfg(target_os = "linux")]
+    configure_linux_webkit_transport();
+    firelink_lib::run()
+}
+
+#[cfg(target_os = "linux")]
+fn configure_linux_webkit_transport() {
+    let force_shm = std::env::var_os("WEBKIT_DMABUF_RENDERER_FORCE_SHM");
+    let dmabuf = std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER");
+    let compositing = std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE");
     if use_compatible_transport(
-        std::env::var_os("WEBKIT_DMABUF_RENDERER_FORCE_SHM").as_deref(),
-        std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").as_deref(),
-        std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").as_deref(),
+        force_shm.as_deref(),
+        dmabuf.as_deref(),
+        compositing.as_deref(),
     ) {
         // Before Tauri, GTK or any worker threads start.
         std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
+        firelink_lib::mark_synthesized_webkit_force_shm();
+        return;
     }
-    firelink_lib::run()
+
+    // Firelink v1.6.2 unconditionally set WEBKIT_DISABLE_DMABUF_RENDERER=1 and
+    // did not strip it before spawning the updated AppImage. On an immediate
+    // post-1.6.2 AppImage restart, switch to the compatible SHM transport so
+    // WebKitGTK 2.48-2.52 does not open a blank window.
+    let appimage = std::env::var_os("APPIMAGE");
+    let data_dir = linux_standard_data_dir(
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    );
+    if should_override_v162_inherited_dmabuf_disable(
+        force_shm.as_deref(),
+        dmabuf.as_deref(),
+        compositing.as_deref(),
+        appimage.as_deref(),
+        data_dir.as_deref(),
+        std::time::SystemTime::now(),
+    ) {
+        std::env::remove_var("WEBKIT_DISABLE_DMABUF_RENDERER");
+        std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
+        firelink_lib::mark_synthesized_webkit_force_shm();
+    }
 }
 
 // WebKitGTK chooses its buffer transport at process startup. Prefer the
@@ -30,6 +62,78 @@ fn use_compatible_transport(
     compositing: Option<&std::ffi::OsStr>,
 ) -> bool {
     force_shm.is_none() && dmabuf.is_none() && compositing.is_none()
+}
+
+#[cfg(any(target_os = "linux", test))]
+const V162_PRE_UPDATE_BACKUP_PREFIX: &str = "firelink.sqlite.backup-pre-update-v1.6.2-";
+#[cfg(any(target_os = "linux", test))]
+const V162_PRE_UPDATE_BACKUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn linux_standard_data_dir(
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    if let Some(xdg) = xdg_data_home.filter(|value| !value.is_empty()) {
+        let base = std::path::PathBuf::from(xdg);
+        if base.is_absolute() {
+            return Some(base.join("com.nimbold.firelink"));
+        }
+    }
+    let home = home.filter(|value| !value.is_empty())?;
+    let base = std::path::PathBuf::from(home);
+    base.is_absolute()
+        .then(|| base.join(".local/share/com.nimbold.firelink"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn has_recent_v162_pre_update_backup(
+    data_dir: &std::path::Path,
+    now: std::time::SystemTime,
+) -> bool {
+    let Ok(entries) = std::fs::read_dir(data_dir) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            return false;
+        };
+        if !name.starts_with(V162_PRE_UPDATE_BACKUP_PREFIX) {
+            return false;
+        }
+        let Ok(meta) = entry.metadata() else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let Ok(modified) = meta.modified() else {
+            return false;
+        };
+        match now.duration_since(modified) {
+            Ok(age) => age <= V162_PRE_UPDATE_BACKUP_WINDOW,
+            Err(clock_skew) => clock_skew.duration() <= std::time::Duration::from_secs(10),
+        }
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn should_override_v162_inherited_dmabuf_disable(
+    force_shm: Option<&std::ffi::OsStr>,
+    dmabuf: Option<&std::ffi::OsStr>,
+    compositing: Option<&std::ffi::OsStr>,
+    appimage: Option<&std::ffi::OsStr>,
+    data_dir: Option<&std::path::Path>,
+    now: std::time::SystemTime,
+) -> bool {
+    if force_shm.is_some()
+        || compositing.is_some()
+        || dmabuf != Some(std::ffi::OsStr::new("1"))
+        || !appimage.is_some_and(|value| !value.is_empty())
+    {
+        return false;
+    }
+    data_dir.is_some_and(|dir| has_recent_v162_pre_update_backup(dir, now))
 }
 
 #[test]
@@ -49,5 +153,94 @@ fn respects_explicit_webkit_configuration() {
         Some("0".as_ref()),
         Some("1".as_ref()),
         Some("1".as_ref())
+    ));
+}
+
+#[test]
+fn overrides_v162_inherited_dmabuf_disable_only_for_recent_appimage_update() {
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            linux_standard_data_dir(
+                Some(std::ffi::OsStr::new("/xdg/data")),
+                Some(std::ffi::OsStr::new("/home/user")),
+            ),
+            Some(std::path::PathBuf::from("/xdg/data/com.nimbold.firelink"))
+        );
+        assert_eq!(
+            linux_standard_data_dir(None, Some(std::ffi::OsStr::new("/home/user"))),
+            Some(std::path::PathBuf::from(
+                "/home/user/.local/share/com.nimbold.firelink"
+            ))
+        );
+        assert_eq!(
+            linux_standard_data_dir(Some(std::ffi::OsStr::new("relative")), None),
+            None
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let now = std::time::SystemTime::now();
+    let appimage = Some(std::ffi::OsStr::new("/home/user/Firelink.AppImage"));
+
+    assert!(!should_override_v162_inherited_dmabuf_disable(
+        None,
+        Some(std::ffi::OsStr::new("1")),
+        None,
+        appimage,
+        Some(dir.path()),
+        now,
+    ));
+
+    let backup = dir
+        .path()
+        .join("firelink.sqlite.backup-pre-update-v1.6.2-1735000000000-abcdef");
+    std::fs::write(&backup, b"backup").expect("write backup");
+    let backup_mtime = std::fs::metadata(&backup)
+        .expect("meta")
+        .modified()
+        .expect("mtime");
+
+    assert!(should_override_v162_inherited_dmabuf_disable(
+        None,
+        Some(std::ffi::OsStr::new("1")),
+        None,
+        appimage,
+        Some(dir.path()),
+        backup_mtime + std::time::Duration::from_secs(30),
+    ));
+    // Non-AppImage launches and explicit user overrides stay untouched.
+    assert!(!should_override_v162_inherited_dmabuf_disable(
+        None,
+        Some(std::ffi::OsStr::new("1")),
+        None,
+        None,
+        Some(dir.path()),
+        backup_mtime + std::time::Duration::from_secs(30),
+    ));
+    assert!(!should_override_v162_inherited_dmabuf_disable(
+        Some(std::ffi::OsStr::new("0")),
+        Some(std::ffi::OsStr::new("1")),
+        None,
+        appimage,
+        Some(dir.path()),
+        backup_mtime + std::time::Duration::from_secs(30),
+    ));
+    assert!(!should_override_v162_inherited_dmabuf_disable(
+        None,
+        Some(std::ffi::OsStr::new("1")),
+        Some(std::ffi::OsStr::new("1")),
+        appimage,
+        Some(dir.path()),
+        backup_mtime + std::time::Duration::from_secs(30),
+    ));
+    // Stale v1.6.2 backups from days ago must not override manual user env vars.
+    assert!(!should_override_v162_inherited_dmabuf_disable(
+        None,
+        Some(std::ffi::OsStr::new("1")),
+        None,
+        appimage,
+        Some(dir.path()),
+        backup_mtime + std::time::Duration::from_secs(300),
     ));
 }

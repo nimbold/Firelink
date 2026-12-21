@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { classifyCi } from './ci-scope.mjs';
 
-const primary = ['24.22.3'];
-const supported = ['24.22.3', '22.23.5', '26.13.1'];
+const primary = ['24.24.0'];
+const supported = ['24.24.0', '22.24.0', '26.15.1'];
 
 test('docs-only changes skip native builds while keeping the primary checks', () => {
   assert.deepEqual(classifyCi('push', ['README.md', 'scripts/aria2/README.md']), {
@@ -33,7 +33,7 @@ test('dependency and tooling changes run the corresponding extra checks', () => 
 
 test('scheduled checks cover the advisory database and compatibility lines', () => {
   assert.deepEqual(classifyCi('schedule', null), {
-    desktop: false, audit: true, nodes: ['22.23.5', '26.13.1'],
+    desktop: false, audit: true, nodes: ['22.24.0', '26.15.1'],
   });
 });
 

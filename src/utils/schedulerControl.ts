@@ -3,6 +3,7 @@ let latestRunQueueIds: ReadonlySet<string> | null = null;
 const schedulerHandoffs = new Map<number, Set<string>>();
 
 let postActionCanceller: (() => void) | null = null;
+let startPendingCanceller: (() => void) | null = null;
 
 export const registerPostActionCanceller = (canceller: () => void): (() => void) => {
   postActionCanceller = canceller;
@@ -15,6 +16,19 @@ export const registerPostActionCanceller = (canceller: () => void): (() => void)
 
 export const cancelPendingPostAction = (): void => {
   postActionCanceller?.();
+};
+
+export const registerSchedulerStartPendingCanceller = (canceller: () => void): (() => void) => {
+  startPendingCanceller = canceller;
+  return () => {
+    if (startPendingCanceller === canceller) {
+      startPendingCanceller = null;
+    }
+  };
+};
+
+export const clearSchedulerStartPending = (): void => {
+  startPendingCanceller?.();
 };
 
 /**

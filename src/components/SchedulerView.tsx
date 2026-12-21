@@ -15,6 +15,7 @@ import { useTranslation } from 'react-i18next';
 import { formatDateTime } from '../utils/dateTime';
 import {
   beginSchedulerControl,
+  clearSchedulerStartPending,
   consumeSchedulerHandoffIds,
   handoffSupersededSchedulerIds,
   isSchedulerControlCurrent
@@ -171,6 +172,7 @@ export default function SchedulerView() {
       selectedDays: draft.selectedDays,
       selectedQueueIds: effectiveSelectedQueueIds
     };
+    clearSchedulerStartPending();
     setScheduler(normalized);
     setDraft(normalized);
     addToast({ message: t($ => $.scheduler.saved), variant: 'success' });
@@ -178,11 +180,17 @@ export default function SchedulerView() {
 
   const runNow = async () => {
     const generation = beginSchedulerControl(effectiveSelectedQueueIds);
+    clearSchedulerStartPending();
     const previouslyTrackedIds = new Set(useSettingsStore.getState().schedulerActiveDownloadIds);
-    const results = await Promise.all(
+    const settledResults = await Promise.allSettled(
       effectiveSelectedQueueIds.map(queueId => useDownloadStore.getState().startQueue(queueId))
     );
-    const acceptedIds = results.flat();
+    const acceptedIds = settledResults.flatMap(result =>
+      result.status === 'fulfilled' ? result.value : []
+    );
+    const firstFailure = settledResults.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected'
+    );
     if (!isSchedulerControlCurrent(generation)) {
       const handoffIds = handoffSupersededSchedulerIds(
         acceptedIds,
@@ -205,24 +213,34 @@ export default function SchedulerView() {
       )
       .map(download => download.id);
     const activeIds = [...new Set([...acceptedIds, ...trackedIds])];
+    try {
+      await useSettingsStore.getState().persistSchedulerTracking(activeIds, activeIds.length > 0);
+    } catch (error) {
+      console.error('Failed to persist manual scheduler start tracking:', error);
+    }
+    if (!isSchedulerControlCurrent(generation)) return;
+    if (firstFailure) {
+      addToast({
+        message: t($ => $.sidebar.startQueueFailed, { detail: String(firstFailure.reason) }),
+        variant: 'error',
+        isActionable: true
+      });
+    }
     if (activeIds.length > 0) {
-      useSettingsStore.getState().setSchedulerRunning(true);
-      useSettingsStore.getState().setSchedulerActiveDownloadIds(activeIds);
       addToast({
         message: activeIds.length === 1
           ? t($ => $.scheduler.trackingOne)
           : t($ => $.scheduler.trackingMany, { count: activeIds.length }),
         variant: 'success'
       });
-    } else {
-      useSettingsStore.getState().setSchedulerRunning(false);
-      useSettingsStore.getState().setSchedulerActiveDownloadIds([]);
+    } else if (!firstFailure) {
       addToast({ message: t($ => $.scheduler.noStartableDownloads), variant: 'info' });
     }
   };
 
   const pauseNow = async () => {
     const generation = beginSchedulerControl();
+    clearSchedulerStartPending();
     const savedQueueIds = savedSettings.selectedQueueIds
       .filter(queueId => availableQueueIds.has(queueId));
     const targetQueueIds = new Set<string>([
@@ -244,10 +262,10 @@ export default function SchedulerView() {
       return !targetQueueSet.has(queueId);
     });
 
-    const counts = await Promise.all(
+    const pauseQueueResults = await Promise.allSettled(
       targetQueueList.map(queueId => useDownloadStore.getState().pauseQueue(queueId))
     );
-    await Promise.allSettled(
+    const outsidePauseResults = await Promise.allSettled(
       trackedIdsOutsideQueues.map(id => useDownloadStore.getState().pauseDownload(id))
     );
     if (!isSchedulerControlCurrent(generation)) return;
@@ -257,22 +275,44 @@ export default function SchedulerView() {
       const after = downloadsAfterPause.find(download => download.id === id);
       return before && isActiveDownloadStatus(before.status) && after?.status === 'paused';
     }).length;
+    const failedQueueIds = new Set(
+      targetQueueList.filter((_, index) => pauseQueueResults[index]?.status === 'rejected')
+    );
+    const failedOutsideIds = new Set(
+      trackedIdsOutsideQueues.filter((_, index) => outsidePauseResults[index]?.status === 'rejected')
+    );
     const stillActiveTrackedIds = trackedDownloadIds.filter(id => {
       const download = downloadsAfterPause.find(item => item.id === id);
-      return download && isActiveDownloadStatus(download.status);
+      if (!download) return false;
+      if (isActiveDownloadStatus(download.status)) return true;
+      // Preserve tracked IDs whose pause commit rejected even if the row
+      // already flipped to paused in memory.
+      return failedOutsideIds.has(id) || failedQueueIds.has(download.queueId || MAIN_QUEUE_ID);
     });
     const remainingTargetCount = downloadsAfterPause.filter(download => {
       const queueId = download.queueId || MAIN_QUEUE_ID;
       return (targetQueueSet.has(queueId) || trackedDownloadIds.includes(download.id))
         && isActiveDownloadStatus(download.status);
     }).length;
-    await useSettingsStore.getState().persistSchedulerTracking(stillActiveTrackedIds, false);
-    const count = counts.reduce((total, queueCount) => total + queueCount, 0) + directPausedCount;
-    if (remainingTargetCount > 0) {
+    try {
+      await useSettingsStore.getState().persistSchedulerTracking(stillActiveTrackedIds, false);
+    } catch (error) {
+      console.error('Failed to persist manual scheduler pause tracking:', error);
+    }
+    if (!isSchedulerControlCurrent(generation)) return;
+    const fulfilledQueueCount = pauseQueueResults.reduce(
+      (total, result) => total + (result.status === 'fulfilled' ? result.value : 0),
+      0
+    );
+    const failedQueueCount = failedQueueIds.size;
+    const failedOutsideCount = failedOutsideIds.size;
+    const count = fulfilledQueueCount + directPausedCount;
+    if (remainingTargetCount > 0 || failedQueueCount > 0 || failedOutsideCount > 0) {
+      const failureCount = Math.max(remainingTargetCount, failedQueueCount + failedOutsideCount);
       addToast({
-        message: remainingTargetCount === 1
+        message: failureCount === 1
           ? t($ => $.app.schedulerPauseOneFailed)
-          : t($ => $.app.schedulerPauseManyFailed, { count: remainingTargetCount }),
+          : t($ => $.app.schedulerPauseManyFailed, { count: failureCount }),
         variant: 'error',
         isActionable: true
       });

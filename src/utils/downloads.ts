@@ -626,7 +626,7 @@ export const isDirectMediaManifestUrl = (rawUrl: string): boolean => {
     return path.endsWith('.m3u8')
       || path.endsWith('.mpd')
       || path.endsWith('.ism')
-      || path.endsWith('.ism/manifest');
+      || /\.ism\/manifest(?:\([^/]*\))?$/.test(path);
   } catch {
     return false;
   }

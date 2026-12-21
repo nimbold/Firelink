@@ -77,6 +77,8 @@ pub(crate) fn aria2_active_connection_count(status_info: &serde_json::Value) -> 
 }
 
 pub(crate) const ARIA2_CONNECTION_RECOVERY_DELAY: Duration = Duration::from_secs(30);
+pub(crate) const ARIA2_ZERO_PROGRESS_RECOVERY_DELAY: Duration = Duration::from_secs(15);
+pub(crate) const ARIA2_CONNECTION_POOL_RECOVERY_DELAY: Duration = Duration::from_secs(20);
 pub(crate) const ARIA2_CONNECTION_RECOVERY_COOLDOWN: Duration = Duration::from_secs(45);
 pub(crate) const ARIA2_MIN_REMAINING_FOR_CONNECTION_RECOVERY: u64 = 1024 * 1024;
 pub(crate) const ARIA2_MIN_PEAK_SPEED_FOR_DEGRADED_RECOVERY: f64 = 64.0 * 1024.0;
@@ -190,7 +192,7 @@ pub(crate) fn observe_aria2_connections_with_epoch(
             observation.no_progress_since = None;
         } else if speed_bytes <= 0.0 {
             let stalled_since = observation.no_progress_since.get_or_insert(now);
-            if now.duration_since(*stalled_since) >= ARIA2_CONNECTION_RECOVERY_DELAY {
+            if now.duration_since(*stalled_since) >= ARIA2_ZERO_PROGRESS_RECOVERY_DELAY {
                 reason = Some(Aria2RecoveryReason::ZeroProgress);
             }
         } else {
@@ -288,14 +290,13 @@ pub(crate) fn observe_aria2_connections_with_epoch(
             }
             if slow_throughput || connection_pool_collapse {
                 let degraded_since = observation.degraded_since.get_or_insert(now);
-                if now.duration_since(*degraded_since) >= ARIA2_CONNECTION_RECOVERY_DELAY
-                    && reason.is_none()
-                {
-                    reason = Some(if slow_throughput {
-                        Aria2RecoveryReason::SlowThroughput
-                    } else {
-                        Aria2RecoveryReason::ConnectionPoolCollapse
-                    });
+                let elapsed = now.duration_since(*degraded_since);
+                if reason.is_none() {
+                    if connection_pool_collapse && elapsed >= ARIA2_CONNECTION_POOL_RECOVERY_DELAY {
+                        reason = Some(Aria2RecoveryReason::ConnectionPoolCollapse);
+                    } else if slow_throughput && elapsed >= ARIA2_CONNECTION_RECOVERY_DELAY {
+                        reason = Some(Aria2RecoveryReason::SlowThroughput);
+                    }
                 }
             } else {
                 observation.degraded_since = None;

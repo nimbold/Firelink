@@ -34,6 +34,7 @@ import {
   moveSelectedBlockToIndex,
   targetIndexForDesiredOrder
 } from '../utils/queueOrdering';
+import { cancelPendingPostAction } from '../utils/schedulerControl';
 import i18n from '../i18n';
 
 export type { DownloadCategory } from '../utils/downloads';
@@ -68,7 +69,24 @@ const backendDispatchPromises = new Map<string, Promise<boolean>>();
 const downloadLifecycleGenerations = new Map<string, bigint>();
 const queueReorderPromises = new Map<string, Promise<void>>();
 const queueStartPromises = new Map<string, Promise<string[]>>();
+const queuePausePromises = new Map<string, Promise<unknown>>();
+const queueDeletePromises = new Map<string, Promise<void>>();
 const queueControlGenerations = new Map<string, number>();
+const deletingQueueIds = new Set<string>();
+const trackQueuePausePromise = (queueIds: Iterable<string>, operation: Promise<unknown>): void => {
+  for (const queueId of queueIds) {
+    const previous = queuePausePromises.get(queueId);
+    const combined: Promise<unknown> = previous
+      ? Promise.allSettled([previous, operation]).then(() => undefined)
+      : operation.then(() => undefined, () => undefined);
+    const tracked = combined.finally(() => {
+      if (queuePausePromises.get(queueId) === tracked) {
+        queuePausePromises.delete(queueId);
+      }
+    });
+    queuePausePromises.set(queueId, tracked);
+  }
+};
 let queueConfigurationQueue: Promise<void> = Promise.resolve();
 type DownloadLifecycleOperation = {
   kind: string;
@@ -86,6 +104,8 @@ const fallbackExtensionHandoffs = new WeakSet<ExtensionDownloadRequest>();
 let autoStartExtensionQueue = createSerialTaskQueue();
 type AutoStartedDownloadListener = (event: { id: string; fileName: string }) => void;
 const autoStartedDownloadListeners = new Set<AutoStartedDownloadListener>();
+type AutoStartFailureListener = (event: { id: string; fileName: string; error?: string }) => void;
+const autoStartFailureListeners = new Set<AutoStartFailureListener>();
 
 export const subscribeToAutoStartedDownloads = (
   listener: AutoStartedDownloadListener
@@ -96,12 +116,31 @@ export const subscribeToAutoStartedDownloads = (
   };
 };
 
+export const subscribeToAutoStartFailures = (
+  listener: AutoStartFailureListener
+): (() => void) => {
+  autoStartFailureListeners.add(listener);
+  return () => {
+    autoStartFailureListeners.delete(listener);
+  };
+};
+
 const notifyAutoStartedDownload = (event: { id: string; fileName: string }): void => {
   for (const listener of autoStartedDownloadListeners) {
     try {
       listener(event);
     } catch (error) {
       console.error('Auto-started download listener failed:', error);
+    }
+  }
+};
+
+const notifyAutoStartFailure = (event: { id: string; fileName: string; error?: string }): void => {
+  for (const listener of autoStartFailureListeners) {
+    try {
+      listener(event);
+    } catch (error) {
+      console.error('Auto-start failure listener failed:', error);
     }
   }
 };
@@ -224,7 +263,8 @@ const waitForPendingStartupResume = async (): Promise<void> => {
 // start could turn an apparently idle row into a transfer during the flush.
 export const hasPendingTransferOperations = (): boolean =>
   pendingStartupResume !== null || backendDispatchPromises.size > 0 ||
-  downloadLifecycleOperations.size > 0 || queueStartPromises.size > 0;
+  downloadLifecycleOperations.size > 0 || queueStartPromises.size > 0 ||
+  queuePausePromises.size > 0 || queueDeletePromises.size > 0;
 
 export const waitForDownloadLifecycleWork = async (): Promise<void> => {
   // Add-window preflight can await destination inspection or Torrent metadata
@@ -238,6 +278,8 @@ export const waitForDownloadLifecycleWork = async (): Promise<void> => {
       ...Array.from(downloadLifecycleOperations.values(), operation => operation.promise),
       ...queueReorderPromises.values(),
       ...queueStartPromises.values(),
+      ...queuePausePromises.values(),
+      ...queueDeletePromises.values(),
       queueConfigurationQueue
     ];
     if (pending.length === 0) return;
@@ -249,6 +291,8 @@ export const waitForDownloadLifecycleWork = async (): Promise<void> => {
       && downloadLifecycleOperations.size === 0
       && queueReorderPromises.size === 0
       && queueStartPromises.size === 0
+      && queuePausePromises.size === 0
+      && queueDeletePromises.size === 0
     ) {
       const configuration = queueConfigurationQueue;
       await configuration;
@@ -259,6 +303,8 @@ export const waitForDownloadLifecycleWork = async (): Promise<void> => {
         && downloadLifecycleOperations.size === 0
         && queueReorderPromises.size === 0
         && queueStartPromises.size === 0
+        && queuePausePromises.size === 0
+        && queueDeletePromises.size === 0
       ) return;
     }
   }
@@ -1736,6 +1782,7 @@ export const useDownloadStore = create<DownloadState>()(
     id: string,
     options: ResumeDownloadOptions = {}
   ): Promise<boolean> => {
+    cancelPendingPostAction();
     await waitForPendingStartupResume();
     let targetItem = get().downloads.find(d => d.id === id);
     if (!targetItem) return false;
@@ -1900,8 +1947,13 @@ export const useDownloadStore = create<DownloadState>()(
         ? false
         : await invoke('resume_download', {
             id,
-            queueId: currentTargetItem.queueId || MAIN_QUEUE_ID
+            queueId: currentTargetItem.queueId || MAIN_QUEUE_ID,
+            lifecycleGeneration: resumeGeneration.toString()
           });
+      if (currentDownloadLifecycle(id) !== resumeGeneration) {
+        clearDownloadControlIntent(id, 'resume');
+        return false;
+      }
 
       let dispatchSucceeded = resumedExisting;
       let dispatchGeneration = resumeGeneration;
@@ -2042,11 +2094,18 @@ export const useDownloadStore = create<DownloadState>()(
         insertIndex = Math.min(unselectedItems.length, firstSelectedIndex + 1);
       }
 
-      const reordered = [
+      const rawReordered = [
         ...unselectedItems.slice(0, insertIndex),
         ...selectedItems,
         ...unselectedItems.slice(insertIndex)
       ];
+      // Preserve the queue's paused-at-end partition so manual moves never
+      // snap back when a later status update or restart normalizes the queue.
+      const reordered = [
+        ...rawReordered.filter(item => item.status !== 'paused'),
+        ...rawReordered.filter(item => item.status === 'paused')
+      ];
+      if (reordered.every((item, index) => item.id === queueItems[index]?.id)) return;
       set(state => ({ downloads: applyQueueOrder(state.downloads, queueId, reordered) }));
 
       const pendingList = get().pendingOrder;
@@ -2138,13 +2197,20 @@ export const useDownloadStore = create<DownloadState>()(
       const resolvedTargetIndex = anchoredTargetIndex >= 0
         ? anchoredTargetIndex
         : Math.max(0, Math.min(targetIndex, unselectedItems.length));
-      const reordered = normalizedSelectedOrder
+      const rawReordered = normalizedSelectedOrder
         ? [
             ...unselectedItems.slice(0, resolvedTargetIndex),
             ...selectedItems,
             ...unselectedItems.slice(resolvedTargetIndex)
           ]
         : moveSelectedBlockToIndex(queueItems, selectedIds, resolvedTargetIndex);
+      // Preserve the queue's paused-at-end partition so manual drops never
+      // snap back when a later status update or restart normalizes the queue.
+      const reordered = [
+        ...rawReordered.filter(item => item.status !== 'paused'),
+        ...rawReordered.filter(item => item.status === 'paused')
+      ];
+      if (reordered.every((item, index) => item.id === queueItems[index]?.id)) return;
       set(state => ({ downloads: applyQueueOrder(state.downloads, queueId, reordered) }));
 
       const pendingList = get().pendingOrder;
@@ -2686,8 +2752,16 @@ export const useDownloadStore = create<DownloadState>()(
             return;
           }
           if (outcome.outcome === 'persisted-not-started') {
-            if (useSettingsStore.getState().showKeychainModal) {
-              invoke('show_main_window').catch(() => undefined);
+            // The browser already handed off and cancelled its native download;
+            // never leave a failed or blocked auto-start hidden in the tray.
+            invoke('show_main_window').catch(() => undefined);
+            if (!useSettingsStore.getState().showKeychainModal) {
+              const row = get().downloads.find(download => download.id === outcome.id);
+              notifyAutoStartFailure({
+                id: outcome.id,
+                fileName: outcome.fileName,
+                error: row?.lastError
+              });
             }
             return;
           }
@@ -2823,6 +2897,13 @@ export const useDownloadStore = create<DownloadState>()(
   },
   setSelectedPropertiesDownloadId: (id) => set({ selectedPropertiesDownloadId: id }),
   addDownload: async (item, action) => {
+    cancelPendingPostAction();
+    if (
+      action.type === 'add-to-queue'
+      && (deletingQueueIds.has(action.queueId) || !get().queues.some(queue => queue.id === action.queueId))
+    ) {
+      throw new Error('Queue no longer exists.');
+    }
     const settings = useSettingsStore.getState();
     const normalizedItem = {
       ...item,
@@ -2839,7 +2920,10 @@ export const useDownloadStore = create<DownloadState>()(
       category: categoryForFileName(item.fileName, item.isTorrent === true)
     };
     const destPath = await effectiveDestinationForItem(normalizedItem, settings);
-    if (action.type === 'add-to-queue' && !get().queues.some(queue => queue.id === action.queueId)) {
+    if (
+      action.type === 'add-to-queue'
+      && (deletingQueueIds.has(action.queueId) || !get().queues.some(queue => queue.id === action.queueId))
+    ) {
       // The Add window can outlive a queue deletion in another view. Never
       // persist an orphaned staged row under a queue ID that no longer exists.
       throw new Error('Queue no longer exists.');
@@ -2906,6 +2990,7 @@ export const useDownloadStore = create<DownloadState>()(
     id,
     'replace',
     async () => {
+      cancelPendingPostAction();
       const replaceable = () => get().downloads.some(row => row.id === id && row.status !== 'completed');
       if (!replaceable()) return false;
       await applyPropertiesInternal(id, updates, action.type === 'add-to-queue' ? action.queueId : undefined);
@@ -2956,6 +3041,7 @@ export const useDownloadStore = create<DownloadState>()(
     id,
     'resume',
     async () => {
+      cancelPendingPostAction();
       if (assertCurrent) await assertCurrent();
       const item = get().downloads.find(download => download.id === id);
       if (!item || item.isTorrent !== true || !['paused', 'completed', 'failed'].includes(item.status)) {
@@ -2990,6 +3076,7 @@ export const useDownloadStore = create<DownloadState>()(
     id,
     'resume',
     async () => {
+      cancelPendingPostAction();
       if (assertCurrent) await assertCurrent();
       const item = get().downloads.find(download => download.id === id);
       if (!item || item.isTorrent !== true || item.status !== 'completed') {
@@ -3259,6 +3346,7 @@ export const useDownloadStore = create<DownloadState>()(
     }
   }, true, preemptStartSelected),
   redownload: (id) => runDownloadLifecycleOperation(id, 'redownload', async () => {
+    cancelPendingPostAction();
     await waitForPendingStartupResume();
     const targetItem = get().downloads.find(d => d.id === id);
     if (!targetItem) {
@@ -3333,6 +3421,7 @@ export const useDownloadStore = create<DownloadState>()(
     preemptDispatch
   ),
   startSelected: (ids) => {
+    cancelPendingPostAction();
     const orderedIds = [...new Set(ids)].filter(id => !get().removalJobs[id]);
     if (orderedIds.length === 0) return Promise.resolve(0);
 
@@ -3343,15 +3432,19 @@ export const useDownloadStore = create<DownloadState>()(
         const item = get().downloads.find(download => download.id === id);
         if (!item || !canStartDownload(item.status)) continue;
         const queueId = item.queueId || MAIN_QUEUE_ID;
+        if (deletingQueueIds.has(queueId)) continue;
         const queueIds = selectedByQueue.get(queueId) || [];
         queueIds.push(id);
         selectedByQueue.set(queueId, queueIds);
       }
 
+      // Observe (do not advance) each queue's control generation so starting a
+      // selection does not abort an unrelated in-flight startQueue, while a
+      // later pauseQueue still preempts both.
       const selectedQueueGenerations = new Map(
         Array.from(selectedByQueue.keys(), queueId => [
           queueId,
-          advanceQueueControlGeneration(queueId)
+          currentQueueControlGeneration(queueId)
         ] as const)
       );
 
@@ -3392,17 +3485,6 @@ export const useDownloadStore = create<DownloadState>()(
               });
           }
         }, QUEUE_START_BATCH_HOLD_REFRESH_MS);
-
-        // Make the selection's order explicit before any capacity becomes
-        // available. This keeps the frontend projection and backend pending
-        // queue aligned even when the selected rows were not adjacent.
-        for (const [queueId, queueIds] of selectedByQueue) {
-          const generation = selectedQueueGenerations.get(queueId);
-          if (generation === undefined || !isCurrentQueueControlGeneration(queueId, generation)) {
-            continue;
-          }
-          await get().moveManyInQueueToPosition(queueIds, queueId, 0, null, queueIds);
-        }
 
         let startedCount = 0;
         const startedByQueue = new Map<string, string[]>();
@@ -3447,14 +3529,18 @@ export const useDownloadStore = create<DownloadState>()(
         }
 
         // Newly dispatched rows are now visible to the backend pending list.
-        // Reapply the same ordered block so existing pending work cannot remain
-        // ahead of a user-selected start request.
-        for (const [queueId, queueIds] of selectedByQueue) {
+        // Reapply only the rows that actually started so unstarted rows are
+        // never dragged ahead of queued work.
+        for (const [queueId, startedIds] of startedByQueue) {
           const generation = selectedQueueGenerations.get(queueId);
-          if (generation === undefined || !isCurrentQueueControlGeneration(queueId, generation)) {
+          if (
+            startedIds.length === 0
+            || generation === undefined
+            || !isCurrentQueueControlGeneration(queueId, generation)
+          ) {
             continue;
           }
-          await get().moveManyInQueueToPosition(queueIds, queueId, 0, null, queueIds);
+          await get().moveManyInQueueToPosition(startedIds, queueId, 0, null, startedIds);
         }
         return startedCount;
       } finally {
@@ -3470,10 +3556,17 @@ export const useDownloadStore = create<DownloadState>()(
     });
   },
   startQueue: (queueId) => {
+    cancelPendingPostAction();
+    if (deletingQueueIds.has(queueId)) return Promise.resolve([]);
     const requestedGeneration = currentQueueControlGeneration(queueId);
-    const previousOperation = queueStartPromises.get(queueId) ?? Promise.resolve([]);
-    const operation = previousOperation.catch(() => []).then(async () => {
+    const previousStart = queueStartPromises.get(queueId) ?? Promise.resolve([]);
+    const previousPause = queuePausePromises.get(queueId);
+    const operation = previousStart
+      .catch(() => [])
+      .then(() => previousPause?.catch(() => 0))
+      .then(async () => {
       await waitForPendingStartupResume();
+      if (deletingQueueIds.has(queueId)) return [];
       const runnable = get().downloads
         .filter(item =>
           !get().removalJobs[item.id] && (item.queueId || MAIN_QUEUE_ID) === queueId &&
@@ -3690,34 +3783,44 @@ export const useDownloadStore = create<DownloadState>()(
       )
       .map(item => item.id);
   },
-  pauseQueue: async (queueId) => {
+  pauseQueue: (queueId) => {
     const activeIds = get().prepareQueuePause(new Set([queueId]));
 
-    if (activeIds.length === 0) return 0;
+    const operation = (async () => {
+      if (activeIds.length === 0) return 0;
 
-    const results = await Promise.allSettled(activeIds.map(id => get().pauseDownload(id)));
-    const pausedCount = activeIds.filter(id =>
-      get().downloads.some(download => download.id === id && download.status === 'paused')
-    ).length;
-    const failedCount = results.filter(result => result.status === 'rejected').length;
-    if (failedCount > 0) {
-      console.error(`Failed to pause ${failedCount} downloads in queue ${queueId}`);
-    }
-    info(`Queue ${queueId} paused, ${pausedCount} items paused`);
-    syncSystemIntegrations();
-    return pausedCount;
+      const results = await Promise.allSettled(activeIds.map(id => get().pauseDownload(id)));
+      const pausedCount = activeIds.filter(id =>
+        get().downloads.some(download => download.id === id && download.status === 'paused')
+      ).length;
+      const rejected = results.filter(
+        (result): result is PromiseRejectedResult => result.status === 'rejected'
+      );
+      if (rejected.length > 0) {
+        console.error(`Failed to pause ${rejected.length} downloads in queue ${queueId}`);
+        syncSystemIntegrations();
+        throw new Error(errorMessage(rejected[0].reason));
+      }
+      info(`Queue ${queueId} paused, ${pausedCount} items paused`);
+      syncSystemIntegrations();
+      return pausedCount;
+    })();
+    trackQueuePausePromise([queueId], operation);
+    return operation;
   },
   startAllWithOutcomes: async () => {
+    cancelPendingPostAction();
     const queueIds = prepareStartAllQueueIds();
     const results = await Promise.allSettled(queueIds.map(queueId => get().startQueue(queueId)));
     return results.flatMap(result => result.status === 'fulfilled' ? result.value : []);
   },
   startAll: async () => {
+    cancelPendingPostAction();
     const queueIds = prepareStartAllQueueIds();
     const results = await Promise.all(queueIds.map(queueId => get().startQueue(queueId)));
     return results.reduce((total, ids) => total + ids.length, 0);
   },
-  pauseAll: async () => {
+  pauseAll: () => {
     const queueIds = new Set(
       get().downloads.map(item => item.queueId || MAIN_QUEUE_ID)
     );
@@ -3726,66 +3829,178 @@ export const useDownloadStore = create<DownloadState>()(
       advanceQueueControlGeneration(queueId);
     }
     const activeIds = get().downloads
-      .filter(item => canPauseDownload(item.status) || backendDispatchPromises.has(item.id))
+      .filter(item =>
+        !get().removalJobs[item.id]
+        && (canPauseDownload(item.status) || backendDispatchPromises.has(item.id))
+      )
       .map(item => item.id);
-    if (activeIds.length === 0) return 0;
+    const operation = (async () => {
+      if (activeIds.length === 0) return 0;
 
-    await Promise.allSettled(activeIds.map(id => get().pauseDownload(id)));
-    const pausedCount = activeIds.filter(id =>
-      get().downloads.some(download => download.id === id && download.status === 'paused')
-    ).length;
-    syncSystemIntegrations();
-    return pausedCount;
+      const results = await Promise.allSettled(activeIds.map(id => get().pauseDownload(id)));
+      const pausedCount = activeIds.filter(id =>
+        get().downloads.some(download => download.id === id && download.status === 'paused')
+      ).length;
+      const rejected = results.filter(
+        (result): result is PromiseRejectedResult => result.status === 'rejected'
+      );
+      syncSystemIntegrations();
+      if (rejected.length > 0) {
+        throw new Error(errorMessage(rejected[0].reason));
+      }
+      return pausedCount;
+    })();
+    trackQueuePausePromise(queueIds, operation);
+    return operation;
   },
   assignToQueue: async (ids, queueId) => {
     await waitForPendingStartupResume();
-    const lockedIds = [...new Set(ids)].filter(id =>
-      !get().removalJobs[id] && get().downloads.some(item => item.id === id)
-    );
+    if (deletingQueueIds.has(queueId) || !get().queues.some(queue => queue.id === queueId)) {
+      throw new Error('Queue no longer exists.');
+    }
+    const lockedIds = [...new Set(ids)].filter(id => {
+      if (get().removalJobs[id]) return false;
+      const item = get().downloads.find(download => download.id === id);
+      return Boolean(item && (item.queueId || MAIN_QUEUE_ID) !== queueId);
+    });
     if (lockedIds.length === 0) return;
     return runDownloadLifecycleOperations(lockedIds, 'assign-to-queue', async () => {
+      if (deletingQueueIds.has(queueId) || !get().queues.some(queue => queue.id === queueId)) {
+        throw new Error('Queue no longer exists.');
+      }
       const selectedIds = new Set(lockedIds);
-      const selected = get().downloads.filter(item => selectedIds.has(item.id));
+      const selected = get().downloads.filter(item =>
+        selectedIds.has(item.id) && (item.queueId || MAIN_QUEUE_ID) !== queueId
+      );
       const locked = selected.find(item => isActiveDownloadStatus(item.status) && item.status !== 'queued');
       if (locked) {
         throw new Error(i18n.t($ => $.downloadTable.pauseBeforeMove, { file: locked.fileName }));
       }
 
       const movableSelected = selected.filter(item => item.status !== 'completed');
+      if (movableSelected.length === 0) return;
       const movableIds = new Set(movableSelected.map(item => item.id));
-      await Promise.all(movableSelected.map(item => invalidateAndWaitForDispatch(item.id)));
-
-      for (const item of get().downloads.filter(item => movableIds.has(item.id))) {
-        if (!get().backendRegisteredIds.has(item.id)) continue;
-        // The UI can still say queued while a dispatch has already reached
-        // Aria2/media. Detach through the backend lifecycle owner for every
-        // registered item; remove_from_queue only handles the pending list.
-        await invoke('detach_download_for_reconfigure', { id: item.id });
-        get().unregisterBackendIds([item.id]);
-        set(state => ({ pendingOrder: state.pendingOrder.filter(value => value !== item.id) }));
-      }
-
-      const queueItems = get().downloads.filter(item =>
-        !movableIds.has(item.id) &&
-        (item.queueId || MAIN_QUEUE_ID) === queueId
+      const sourceQueueIds = [...new Set(movableSelected.map(item => item.queueId || MAIN_QUEUE_ID))];
+      const sourceQueuesWithQueuedItems = new Set(
+        movableSelected
+          .filter(item => item.status === 'queued' || get().backendRegisteredIds.has(item.id))
+          .map(item => item.queueId || MAIN_QUEUE_ID)
       );
-      const maxPos = queueItems.reduce((max, d) => Math.max(max, d.queuePosition ?? 0), -1);
-      const nextPosition = maxPos + 1;
-      set(state => {
-        const downloads = state.downloads.map(item =>
-          movableIds.has(item.id) && item.status !== 'completed'
-            ? {
-                ...item,
-                queueId,
-                queuePosition: nextPosition + movableSelected.findIndex(selectedItem => selectedItem.id === item.id),
-                status: 'staged' as const,
-                hasBeenDispatched: false
-              }
-            : item
+      const holds = new Map<string, string>();
+      const detachedIds = new Set<string>();
+      try {
+        // Hold source queues so the Rust dispatcher cannot promote a queued
+        // item to downloading while we validate and detach the batch.
+        for (const sourceQueueId of sourceQueueIds) {
+          let token: string | null = null;
+          try {
+            const response = await invoke('begin_queue_dispatch_hold', { queueId: sourceQueueId });
+            token = typeof response === 'string' && response.length > 0 ? response : null;
+          } catch (error) {
+            if (sourceQueuesWithQueuedItems.has(sourceQueueId)) {
+              throw error;
+            }
+          }
+          if (token) {
+            holds.set(sourceQueueId, token);
+          }
+        }
+
+        // Wait for any in-flight dispatches to settle BEFORE bumping lifecycle
+        // generations so an item that already became active is not zombified
+        // when the move aborts with `pauseBeforeMove`.
+        await Promise.all(
+          movableSelected.map(item => backendDispatchPromises.get(item.id)?.catch(() => undefined))
         );
-        return { downloads: reorderQueueWithPausedAtEnd(downloads, queueId) };
-      });
-      await commitDownloadState();
+
+        const currentMovable = get().downloads.filter(
+          item => movableIds.has(item.id) && item.status !== 'completed'
+        );
+        const becameActive = currentMovable.find(
+          item => isActiveDownloadStatus(item.status) && item.status !== 'queued'
+        );
+        if (becameActive) {
+          throw new Error(i18n.t($ => $.downloadTable.pauseBeforeMove, { file: becameActive.fileName }));
+        }
+
+        for (const item of currentMovable) {
+          const latest = get().downloads.find(download => download.id === item.id);
+          if (!latest || latest.status === 'completed') continue;
+          if (isActiveDownloadStatus(latest.status) && latest.status !== 'queued') {
+            throw new Error(i18n.t($ => $.downloadTable.pauseBeforeMove, { file: latest.fileName }));
+          }
+          if (get().backendRegisteredIds.has(latest.id)) {
+            // The UI can still say queued while a dispatch has already reached
+            // Aria2/media. Detach through the backend lifecycle owner BEFORE
+            // bumping the lifecycle generation so a rejected detach leaves an
+            // active transfer intact.
+            await invoke('detach_download_for_reconfigure', { id: latest.id });
+            await invalidateAndWaitForDispatch(latest.id);
+            get().unregisterBackendIds([latest.id]);
+            detachedIds.add(latest.id);
+            set(state => ({
+              pendingOrder: state.pendingOrder.filter(value => value !== latest.id),
+              downloads: state.downloads.map(download =>
+                download.id === latest.id && download.status === 'queued'
+                  ? { ...download, status: 'staged' as const, hasBeenDispatched: false }
+                  : download
+              )
+            }));
+          } else {
+            await invalidateAndWaitForDispatch(latest.id);
+          }
+        }
+
+        if (deletingQueueIds.has(queueId) || !get().queues.some(queue => queue.id === queueId)) {
+          throw new Error('Queue no longer exists.');
+        }
+
+        const lateActive = get().downloads.find(
+          item => movableIds.has(item.id) && isActiveDownloadStatus(item.status) && item.status !== 'queued'
+        );
+        if (lateActive) {
+          throw new Error(i18n.t($ => $.downloadTable.pauseBeforeMove, { file: lateActive.fileName }));
+        }
+
+        const queueItems = get().downloads.filter(item =>
+          !movableIds.has(item.id) &&
+          (item.queueId || MAIN_QUEUE_ID) === queueId
+        );
+        const maxPos = queueItems.reduce((max, d) => Math.max(max, d.queuePosition ?? 0), -1);
+        const nextPosition = maxPos + 1;
+        const previousDownloads = get().downloads;
+        set(state => {
+          const downloads = state.downloads.map(item =>
+            movableIds.has(item.id)
+              && item.status !== 'completed'
+              && (!isActiveDownloadStatus(item.status) || item.status === 'queued')
+              ? {
+                  ...item,
+                  queueId,
+                  queuePosition: nextPosition + movableSelected.findIndex(selectedItem => selectedItem.id === item.id),
+                  status: item.status === 'paused' ? 'paused' as const : 'staged' as const,
+                  hasBeenDispatched: false
+                }
+              : item
+          );
+          return { downloads: reorderQueueWithPausedAtEnd(downloads, queueId) };
+        });
+        try {
+          await commitDownloadState();
+        } catch (error) {
+          set({ downloads: previousDownloads });
+          throw error;
+        }
+      } catch (error) {
+        if (detachedIds.size > 0) {
+          await commitDownloadState().catch(() => undefined);
+        }
+        throw error;
+      } finally {
+        await Promise.all(Array.from(holds, async ([sourceQueueId, token]) => {
+          await invoke('end_queue_dispatch_hold', { queueId: sourceQueueId, token }).catch(() => undefined);
+        }));
+      }
     });
   },
   setDownloadSpeedLimit: (id, limit) => runDownloadLifecycleOperation(
@@ -3971,37 +4186,86 @@ export const useDownloadStore = create<DownloadState>()(
     }));
     return true;
   },
-  removeQueue: async (id) => {
-    if (id === MAIN_QUEUE_ID) return;
-    await waitForPendingStartupResume();
-    advanceQueueControlGeneration(id);
-    const pendingStart = queueStartPromises.get(id);
-    if (pendingStart) {
-      await pendingStart.catch(() => undefined);
-    }
-    const unfinishedIds = get().downloads
-      .filter(download => download.queueId === id && download.status !== 'completed')
-      .map(download => download.id);
-    if (unfinishedIds.length > 0) {
-      await get().assignToQueue(unfinishedIds, MAIN_QUEUE_ID);
-    }
-    set((state) => ({
-      queues: state.queues.filter(q => q.id !== id),
-      downloads: state.downloads.map(d => 
-        d.queueId === id ? { ...d, queueId: MAIN_QUEUE_ID } : d
-      )
-    }));
-    const settings = useSettingsStore.getState();
-    if (settings.scheduler.selectedQueueIds.includes(id)) {
-      const selectedQueueIds = settings.scheduler.selectedQueueIds.filter(queueId => queueId !== id);
-      settings.setScheduler({
-        ...settings.scheduler,
-        enabled: selectedQueueIds.length > 0 ? settings.scheduler.enabled : false,
-        selectedQueueIds
-      });
-    }
-    await commitDownloadState();
-    await synchronizeQueueConcurrencyLimits(get().queues).catch(() => undefined);
+  removeQueue: (id) => {
+    if (id === MAIN_QUEUE_ID) return Promise.resolve();
+    const existing = queueDeletePromises.get(id);
+    if (existing) return existing;
+    deletingQueueIds.add(id);
+    let operation!: Promise<void>;
+    operation = (async () => {
+      try {
+        await waitForPendingStartupResume();
+        advanceQueueControlGeneration(id);
+        const pendingOperations: Promise<unknown>[] = [
+          queueStartPromises.get(id),
+          queuePausePromises.get(id),
+          queueReorderPromises.get(id),
+        ].filter((promise): promise is NonNullable<typeof promise> => promise !== undefined);
+        if (pendingOperations.length > 0) {
+          await Promise.allSettled(pendingOperations);
+        }
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          const unfinishedIds = get().downloads
+            .filter(download =>
+              !get().removalJobs[download.id]
+              && download.queueId === id
+              && download.status !== 'completed'
+            )
+            .map(download => download.id);
+          if (unfinishedIds.length === 0) break;
+          await get().assignToQueue(unfinishedIds, MAIN_QUEUE_ID);
+        }
+        const stranded = get().downloads.find(
+          download =>
+            !get().removalJobs[download.id]
+            && download.queueId === id
+            && download.status !== 'completed'
+        );
+        if (stranded) {
+          throw new Error(i18n.t($ => $.downloadTable.pauseBeforeMove, { file: stranded.fileName }));
+        }
+        const previousQueues = get().queues;
+        const previousDownloads = get().downloads;
+        const settings = useSettingsStore.getState();
+        const previousScheduler = settings.scheduler;
+        const schedulerChanged = previousScheduler.selectedQueueIds.includes(id);
+        set((state) => ({
+          queues: state.queues.filter(q => q.id !== id),
+          downloads: state.downloads.map(d =>
+            d.queueId === id ? { ...d, queueId: MAIN_QUEUE_ID } : d
+          )
+        }));
+        if (schedulerChanged) {
+          const selectedQueueIds = previousScheduler.selectedQueueIds.filter(queueId => queueId !== id);
+          settings.setScheduler({
+            ...previousScheduler,
+            enabled: selectedQueueIds.length > 0 ? previousScheduler.enabled : false,
+            selectedQueueIds
+          });
+        }
+        try {
+          await commitDownloadState();
+        } catch (error) {
+          set({ queues: previousQueues, downloads: previousDownloads });
+          if (schedulerChanged) {
+            useSettingsStore.getState().setScheduler(previousScheduler);
+          }
+          throw error;
+        }
+        const syncLimits = queueConfigurationQueue.then(() =>
+          synchronizeQueueConcurrencyLimits(get().queues).catch(() => undefined)
+        );
+        queueConfigurationQueue = syncLimits.then(() => undefined, () => undefined);
+        await syncLimits;
+      } finally {
+        deletingQueueIds.delete(id);
+        if (queueDeletePromises.get(id) === operation) {
+          queueDeletePromises.delete(id);
+        }
+      }
+    })();
+    queueDeletePromises.set(id, operation);
+    return operation;
   },
   resumePendingDownloads: () => {
     if (pendingStartupResume) return pendingStartupResume;
@@ -4459,6 +4723,7 @@ export const useDownloadStore = create<DownloadState>()(
             : d
         ))
       }));
+      hydrateDurableProgressCheckpoints(get().downloads);
       // Only skip the initial write for an exact match. Normalization,
       // redaction or removal events during startup can all change the rows.
       const hydrated = persistenceSnapshotForState(get());
@@ -4630,7 +4895,7 @@ const observeDownloadProgressForPersistence = (
   }
   for (const download of state.downloads) {
     const previous = previousById.get(download.id);
-    if (download.isMedia === true && download.status === 'processing') {
+    if ((download.isMedia === true || isUsenetReference(download.url)) && download.status === 'processing') {
       continue;
     }
     if ((download.status as string) === 'verifying') {
@@ -4810,7 +5075,10 @@ export const resetDownloadStoreModuleStateForTests = (): void => {
   downloadLifecycleGenerations.clear();
   queueReorderPromises.clear();
   queueStartPromises.clear();
+  queuePausePromises.clear();
+  queueDeletePromises.clear();
   queueControlGenerations.clear();
+  deletingQueueIds.clear();
   queueConfigurationQueue = Promise.resolve();
   downloadLifecycleOperations.clear();
   pendingStartupResume = null;
@@ -4818,6 +5086,7 @@ export const resetDownloadStoreModuleStateForTests = (): void => {
   claimedExtensionRequestIds.clear();
   autoStartExtensionQueue = createSerialTaskQueue();
   autoStartedDownloadListeners.clear();
+  autoStartFailureListeners.clear();
   downloadControlIntents.clear();
   persistenceRevision = 0;
   committedPersistenceRevision = 0;
@@ -4864,6 +5133,21 @@ const hasDurableDownloadChange = (
   return false;
 };
 
+const hydrateDurableProgressCheckpoints = (downloads: DownloadItem[]): void => {
+  for (const checkpoint of durableProgressCheckpoints.values()) {
+    clearProgressCheckpointTimer(checkpoint);
+  }
+  durableProgressCheckpoints.clear();
+  for (const download of downloads) {
+    setPersistedProgressCheckpoint(
+      download.id,
+      (download.isMedia === true || isUsenetReference(download.url)) && download.status === 'processing'
+        ? null
+        : progressCheckpointForDownload(download)
+    );
+  }
+};
+
 /**
  * Persistence is a main-webview service. Properties windows import the
  * download types and bridge helpers but must never install this subscription
@@ -4873,18 +5157,7 @@ export const initializeDownloadPersistence = (windowLabel: string): (() => void)
   if (windowLabel !== 'main') return () => undefined;
   if (downloadPersistenceUnsubscribe) return downloadPersistenceDisposer ?? (() => undefined);
 
-  for (const checkpoint of durableProgressCheckpoints.values()) {
-    clearProgressCheckpointTimer(checkpoint);
-  }
-  durableProgressCheckpoints.clear();
-  for (const download of useDownloadStore.getState().downloads) {
-    setPersistedProgressCheckpoint(
-      download.id,
-      download.isMedia === true && download.status === 'processing'
-        ? null
-        : progressCheckpointForDownload(download)
-    );
-  }
+  hydrateDurableProgressCheckpoints(useDownloadStore.getState().downloads);
 
   downloadPersistenceUnsubscribe = useDownloadStore.subscribe((state, prevState) => {
     if (!downloadPersistenceReady) return;

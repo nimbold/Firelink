@@ -13,6 +13,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+static SYNTHESIZED_WEBKIT_FORCE_SHM: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_synthesized_webkit_force_shm() {
+    SYNTHESIZED_WEBKIT_FORCE_SHM.store(true, Ordering::Release);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn synthesized_webkit_force_shm() -> bool {
+    SYNTHESIZED_WEBKIT_FORCE_SHM.load(Ordering::Acquire)
+}
+
 use base64::Engine;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -144,11 +155,15 @@ pub struct PendingAppUpdateState {
     appimage: Option<AppImageTarget>,
     downloaded_package: Mutex<Option<VerifiedPackage>>,
     in_progress: Arc<AtomicBool>,
+    self_update_in_progress: Arc<AtomicBool>,
 }
 
 impl PendingAppUpdateState {
+    /// True only while an in-app self-update or portable swap is in flight
+    /// (not during passive `.dmg`/`.deb`/`.rpm` package downloads, which do not
+    /// trigger an in-app restart).
     pub(crate) fn is_in_progress(&self) -> bool {
-        self.in_progress.load(Ordering::Acquire)
+        self.self_update_in_progress.load(Ordering::Acquire)
     }
 }
 
@@ -159,6 +174,7 @@ impl Default for PendingAppUpdateState {
             appimage: running_appimage(),
             downloaded_package: Mutex::default(),
             in_progress: Arc::default(),
+            self_update_in_progress: Arc::default(),
         }
     }
 }
@@ -166,6 +182,11 @@ impl Default for PendingAppUpdateState {
 impl UpdateAtExit {
     pub(crate) fn should_restart_after_apply(&self) -> bool {
         self.restart_after_apply
+    }
+
+    pub(crate) fn is_windows_nsis(&self) -> bool {
+        cfg!(target_os = "windows")
+            && matches!(self.payload, Some(UpdateAtExitPayload::TauriUpdate(_, _)))
     }
 
     #[cfg(target_os = "linux")]
@@ -204,7 +225,14 @@ impl UpdateAtExit {
                             .map(Some)
                             .map_err(|error| format!("Could not replace the running AppImage: {error}"));
                     }
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(target_os = "windows")]
+                    {
+                        update
+                            .verify(&bytes)
+                            .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
+                        return launch_windows_nsis_installer(&bytes).map(|()| None::<PathBuf>);
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
                     update
                         .install(bytes)
                         .map(|()| None::<PathBuf>)
@@ -248,6 +276,7 @@ impl UpdateAtExit {
 
 struct InstallInProgressGuard {
     flag: Arc<AtomicBool>,
+    self_update_flag: Option<Arc<AtomicBool>>,
 }
 
 impl InstallInProgressGuard {
@@ -260,12 +289,23 @@ impl InstallInProgressGuard {
         }
         Ok(Self {
             flag: Arc::clone(flag),
+            self_update_flag: None,
         })
+    }
+
+    fn try_acquire_self_update(state: &PendingAppUpdateState) -> Result<Self, String> {
+        let mut guard = Self::try_acquire(&state.in_progress)?;
+        state.self_update_in_progress.store(true, Ordering::Release);
+        guard.self_update_flag = Some(Arc::clone(&state.self_update_in_progress));
+        Ok(guard)
     }
 }
 
 impl Drop for InstallInProgressGuard {
     fn drop(&mut self) {
+        if let Some(self_update) = &self.self_update_flag {
+            self_update.store(false, Ordering::Release);
+        }
         self.flag.store(false, Ordering::SeqCst);
     }
 }
@@ -391,21 +431,31 @@ fn detect_macos_capability_with_ro_check(
     }
 }
 
-#[cfg(target_os = "macos")]
-fn detect_macos_capability_for_exe(exe_path: Option<&Path>) -> UpdateInstallCapability {
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn detect_macos_capability_for_exe_with_ro_check(
+    exe_path: Option<&Path>,
+    is_read_only: impl FnOnce(&Path) -> bool,
+) -> UpdateInstallCapability {
     if let Some(exe) = exe_path {
         let exe_is_symlink = fs::symlink_metadata(exe)
             .is_ok_and(|meta| meta.file_type().is_symlink());
         let bundle_is_symlink = find_enclosing_app_bundle(exe)
             .and_then(|bundle| fs::symlink_metadata(bundle).ok())
             .is_some_and(|meta| meta.file_type().is_symlink());
-        if exe_is_symlink || bundle_is_symlink {
+        if exe_is_symlink || bundle_is_symlink || crate::path_has_symbolic_link_component(exe) {
             return UpdateInstallCapability::PackageDownload {
                 package_kind: UpdatePackageKind::MacOsDmg,
             };
         }
     }
-    detect_macos_capability_with_ro_check(exe_path, |dir| !dir.is_dir() || is_mount_read_only(dir))
+    detect_macos_capability_with_ro_check(exe_path, is_read_only)
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_capability_for_exe(exe_path: Option<&Path>) -> UpdateInstallCapability {
+    detect_macos_capability_for_exe_with_ro_check(exe_path, |dir| {
+        !dir.is_dir() || is_mount_read_only(dir)
+    })
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -573,8 +623,12 @@ pub(crate) fn detect_install_capability(app_handle: &tauri::AppHandle) -> Update
 
     #[cfg(target_os = "macos")]
     {
-        let exe = std::env::current_exe().ok();
-        return detect_macos_capability_for_exe(exe.as_deref());
+        let Ok(exe) = tauri::utils::platform::current_exe() else {
+            return UpdateInstallCapability::PackageDownload {
+                package_kind: UpdatePackageKind::MacOsDmg,
+            };
+        };
+        return detect_macos_capability_for_exe(Some(exe.as_path()));
     }
 
     #[cfg(target_os = "windows")]
@@ -614,19 +668,22 @@ pub(crate) fn detect_install_capability(app_handle: &tauri::AppHandle) -> Update
     }
 }
 
-async fn load_update(
-    app: &tauri::AppHandle,
-    proxy: Option<&str>,
-) -> Result<(Option<Update>, semver::Version), String> {
-    let endpoint = app
-        .config()
+fn configured_updater_endpoint(app: &tauri::AppHandle) -> Result<&str, String> {
+    app.config()
         .plugins
         .0
         .get("updater")
         .and_then(|config| config.get("endpoints"))
         .and_then(|endpoints| endpoints.get(0))
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "No update manifest endpoint is configured.".to_string())?;
+        .ok_or_else(|| "No update manifest endpoint is configured.".to_string())
+}
+
+async fn load_update(
+    app: &tauri::AppHandle,
+    proxy: Option<&str>,
+) -> Result<(Option<Update>, semver::Version), String> {
+    let endpoint = configured_updater_endpoint(app)?;
     let metadata: serde_json::Value = fetch_release_json(endpoint, proxy).await?;
     let version = metadata.get("version").and_then(serde_json::Value::as_str)
         .and_then(|value| semver::Version::parse(value.trim_start_matches('v')).ok())
@@ -647,6 +704,55 @@ async fn load_update(
 pub(crate) enum UpdaterEndpointCheck {
     UpdateAvailable(AvailableUpdaterRelease),
     UpToDate { latest_version: String },
+}
+
+fn parse_latest_manifest_metadata(
+    metadata: &serde_json::Value,
+    current: &semver::Version,
+) -> Result<UpdaterEndpointCheck, String> {
+    let version = metadata
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|value| semver::Version::parse(value.trim_start_matches(['v', 'V'])).ok())
+        .filter(|version| version.pre.is_empty() && version.build.is_empty())
+        .ok_or("Invalid stable release version in the update manifest.")?;
+    if !version.cmp_precedence(current).is_gt() {
+        return Ok(UpdaterEndpointCheck::UpToDate {
+            latest_version: version.to_string(),
+        });
+    }
+    let release_notes = metadata
+        .get("notes")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let published_at = metadata
+        .get("pub_date")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let history = metadata
+        .get("history")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(v, body)| Some((v.clone(), body.as_str()?.to_owned())))
+        .collect();
+    Ok(UpdaterEndpointCheck::UpdateAvailable(
+        AvailableUpdaterRelease {
+            version: version.to_string(),
+            release_notes,
+            history,
+            published_at,
+        },
+    ))
+}
+
+pub(crate) async fn check_latest_manifest_metadata(
+    app_handle: &tauri::AppHandle,
+    proxy: Option<&str>,
+) -> Result<UpdaterEndpointCheck, String> {
+    let endpoint = configured_updater_endpoint(app_handle)?;
+    let metadata: serde_json::Value = fetch_release_json(endpoint, proxy).await?;
+    parse_latest_manifest_metadata(&metadata, &app_handle.package_info().version)
 }
 
 pub(crate) async fn check_updater_endpoint(
@@ -857,14 +963,11 @@ fn update_progress(channel: &UpdateProgress) -> impl FnMut(u64, Option<u64>) + '
     }
 }
 
-async fn download_verified_release_asset(
+async fn fetch_verified_sha256sums(
     app: &tauri::AppHandle,
     version: &str,
-    name: &str,
-    destination: &Path,
-    channel: &UpdateProgress,
     proxy: Option<&str>,
-) -> Result<(String, File), String> {
+) -> Result<HashMap<String, String>, String> {
     let pubkey = read_updater_pubkey(app)
         .ok_or_else(|| "Updater public key is not configured.".to_string())?;
     let metadata = update_http_client(proxy, Duration::from_secs(15))?;
@@ -887,7 +990,30 @@ async fn download_verified_release_asset(
     }
     let signature = std::str::from_utf8(&signature)
         .map_err(|_| "SHA256SUMS signature is not valid UTF-8.".to_string())?;
-    let expected = verify_signed_sha256sums(&sums, signature, &pubkey, version)?
+    verify_signed_sha256sums(&sums, signature, &pubkey, version)
+}
+
+pub(crate) async fn has_verified_signed_package_entry(
+    app: &tauri::AppHandle,
+    version: &str,
+    package_kind: UpdatePackageKind,
+    proxy: Option<&str>,
+) -> Result<bool, String> {
+    let filename = release_asset_filename_for_package(version, package_kind);
+    let sums = fetch_verified_sha256sums(app, version, proxy).await?;
+    Ok(sums.contains_key(&filename))
+}
+
+async fn download_verified_release_asset(
+    app: &tauri::AppHandle,
+    version: &str,
+    name: &str,
+    destination: &Path,
+    channel: &UpdateProgress,
+    proxy: Option<&str>,
+) -> Result<(String, File), String> {
+    let expected = fetch_verified_sha256sums(app, version, proxy)
+        .await?
         .remove(name)
         .ok_or_else(|| format!("Release checksums do not contain an entry for '{name}'."))?;
     let directory = destination.parent().expect("package directory");
@@ -1069,6 +1195,7 @@ fn is_running_inside_appdir() -> bool {
 fn sanitize_appimage_restart_env(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
     appdirs: &[&Path],
+    strip_synthesized_webkit_force_shm: bool,
 ) -> Vec<(OsString, OsString)> {
     const ALWAYS_REMOVE: &[&str] = &["APPDIR", "APPIMAGE", "ARGV0", "OWD"];
     const PATH_LIST_VARS: &[&str] = &[
@@ -1113,6 +1240,9 @@ fn sanitize_appimage_restart_env(
             continue;
         };
         if ALWAYS_REMOVE.contains(&name) {
+            continue;
+        }
+        if strip_synthesized_webkit_force_shm && name == "WEBKIT_DMABUF_RENDERER_FORCE_SHM" {
             continue;
         }
         if SINGLE_PATH_VARS.contains(&name) && inside_appdir(Path::new(&value)) {
@@ -1168,7 +1298,11 @@ pub(crate) fn restart_updated_appimage(app: &tauri::AppHandle, target: AppImageT
             }
 
             let appdir_refs: Vec<&Path> = appdir_roots.iter().map(PathBuf::as_path).collect();
-            let sanitized_env = sanitize_appimage_restart_env(std::env::vars_os(), &appdir_refs);
+            let sanitized_env = sanitize_appimage_restart_env(
+                std::env::vars_os(),
+                &appdir_refs,
+                synthesized_webkit_force_shm(),
+            );
 
             // Release Tauri resources (including the single-instance D-Bus lock)
             // before spawning the updated AppImage so it starts as primary.
@@ -1194,6 +1328,102 @@ fn running_appimage() -> Option<AppImageTarget> {
         return None;
     }
     AppImageTarget::open(path).ok()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn has_pe_executable_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && bytes.starts_with(b"MZ")
+}
+
+#[cfg(target_os = "windows")]
+fn encode_windows_wide(value: impl AsRef<OsStr>) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    value
+        .as_ref()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_shell_execute_error_message(code: isize) -> String {
+    use windows_sys::Win32::{
+        Foundation::ERROR_BAD_FORMAT,
+        UI::Shell::{
+            SE_ERR_ACCESSDENIED, SE_ERR_ASSOCINCOMPLETE, SE_ERR_DDEBUSY, SE_ERR_DDEFAIL,
+            SE_ERR_DDETIMEOUT, SE_ERR_DLLNOTFOUND, SE_ERR_FNF, SE_ERR_NOASSOC, SE_ERR_OOM,
+            SE_ERR_PNF, SE_ERR_SHARE,
+        },
+    };
+
+    match u32::try_from(code) {
+        Ok(0) => "the system is out of memory or resources".to_string(),
+        Ok(SE_ERR_ACCESSDENIED) => {
+            "access was denied or elevation was declined".to_string()
+        }
+        Ok(
+            code @ (SE_ERR_FNF | SE_ERR_PNF | SE_ERR_OOM | ERROR_BAD_FORMAT),
+        ) => std::io::Error::from_raw_os_error(code as i32).to_string(),
+        Ok(SE_ERR_SHARE) => "a sharing violation occurred".to_string(),
+        Ok(SE_ERR_ASSOCINCOMPLETE | SE_ERR_NOASSOC) => {
+            "no application is associated with the installer".to_string()
+        }
+        Ok(SE_ERR_DDEBUSY | SE_ERR_DDEFAIL | SE_ERR_DDETIMEOUT) => {
+            "Windows ShellExecute DDE transaction failed".to_string()
+        }
+        Ok(SE_ERR_DLLNOTFOUND) => "a required Windows DLL was not found".to_string(),
+        _ => format!("ShellExecuteW failed with code {code}"),
+    }
+}
+
+/// Launch the verified NSIS installer without `/ARGS` (avoiding replaying
+/// `--firelink-autostart`, `.torrent`, or deep-link arguments) and without
+/// calling `std::process::exit(0)` so Firelink completes WAL checkpointing,
+/// power cleanup, and tray teardown via `finish_app_exit`.
+#[cfg(target_os = "windows")]
+fn launch_windows_nsis_installer(bytes: &[u8]) -> Result<(), String> {
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOW};
+
+    if !has_pe_executable_header(bytes) {
+        return Err("Invalid Windows installer payload.".to_string());
+    }
+    let mut staged = tempfile::Builder::new()
+        .prefix("firelink-update-")
+        .suffix(".exe")
+        .tempfile_in(std::env::temp_dir())
+        .map_err(|error| format!("Failed to stage the Windows update installer: {error}"))?;
+    staged
+        .write_all(bytes)
+        .and_then(|()| staged.as_file().sync_all())
+        .map_err(|error| format!("Failed to write the Windows update installer: {error}"))?;
+    // Close the file handle before handing the installer path to ShellExecuteW.
+    let installer_path = staged
+        .into_temp_path()
+        .keep()
+        .map_err(|error| format!("Failed to finalize the Windows update installer: {error}"))?;
+
+    let operation = encode_windows_wide("open");
+    let file = encode_windows_wide(installer_path.as_os_str());
+    let parameters = encode_windows_wide("/P /UPDATE /R");
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            parameters.as_ptr(),
+            std::ptr::null(),
+            SW_SHOW,
+        )
+    };
+    if (result as isize) <= 32 {
+        let _ = fs::remove_file(&installer_path);
+        return Err(format!(
+            "Failed to launch the Windows update installer: {}",
+            windows_shell_execute_error_message(result as isize)
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1729,6 +1959,9 @@ fn launch_portable_swap_helper(
         ])
         .arg(&script_path)
         .arg(&plan_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|error| format!("Failed to launch portable update helper: {error}"))?;
@@ -1768,7 +2001,7 @@ pub async fn install_app_update(
     match capability {
         UpdateInstallCapability::SelfUpdate => {
             let state = app_handle.state::<PendingAppUpdateState>();
-            let operation = InstallInProgressGuard::try_acquire(&state.in_progress)?;
+            let operation = InstallInProgressGuard::try_acquire_self_update(&state)?;
             let current = &app_handle.package_info().version;
             let expected = newer_stable_version(&version, current)?;
             let (update, _) = load_update(&app_handle, proxy.as_deref()).await?;
@@ -1815,7 +2048,9 @@ pub async fn install_app_update(
                 Some(UpdateAtExit {
                     progress: on_progress,
                     payload: Some(UpdateAtExitPayload::TauriUpdate(update, bytes)),
-                    restart_after_apply: true,
+                    // Windows NSIS `/P /UPDATE /R` relaunches Firelink after
+                    // the current process exits cleanly.
+                    restart_after_apply: !cfg!(target_os = "windows"),
                     #[cfg(target_os = "linux")]
                     replaced_appimage: None,
                     result,
@@ -1829,7 +2064,7 @@ pub async fn install_app_update(
         #[cfg(target_os = "windows")]
         UpdateInstallCapability::PortableAutoUpdate => {
             let state = app_handle.state::<PendingAppUpdateState>();
-            let operation = InstallInProgressGuard::try_acquire(&state.in_progress)?;
+            let operation = InstallInProgressGuard::try_acquire_self_update(&state)?;
             let clean_version =
                 newer_stable_version(&version, &app_handle.package_info().version)?.to_string();
             let exe_path = std::env::current_exe()
@@ -2343,11 +2578,41 @@ mod tests {
             ("LD_LIBRARY_PATH".into(), ":/opt/lib;/old/usr/lib::/usr/lib;".into()),
             ("GI_TYPELIB_PATH".into(), "/opt/with;semicolon:/old/lib".into()),
         ];
-        let clean: HashMap<_, _> = sanitize_appimage_restart_env(vars, &[Path::new("/old")])
+        let clean: HashMap<_, _> = sanitize_appimage_restart_env(vars, &[Path::new("/old")], false)
             .into_iter()
             .collect();
         assert_eq!(clean[OsStr::new("LD_LIBRARY_PATH")], "/opt/lib:/usr/lib");
         assert_eq!(clean[OsStr::new("GI_TYPELIB_PATH")], "/opt/with;semicolon");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn appimage_restart_env_strips_only_synthesized_webkit_force_shm() {
+        let vars: Vec<(OsString, OsString)> = vec![
+            ("WEBKIT_DMABUF_RENDERER_FORCE_SHM".into(), "1".into()),
+            ("HOME".into(), "/home/user".into()),
+        ];
+        let stripped: HashMap<String, OsString> =
+            sanitize_appimage_restart_env(vars.clone(), &[], true)
+                .into_iter()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v))
+                .collect();
+        assert!(!stripped.contains_key("WEBKIT_DMABUF_RENDERER_FORCE_SHM"));
+        assert_eq!(
+            stripped.get("HOME").map(OsString::as_os_str),
+            Some(OsStr::new("/home/user"))
+        );
+
+        let preserved: HashMap<String, OsString> = sanitize_appimage_restart_env(vars, &[], false)
+            .into_iter()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v))
+            .collect();
+        assert_eq!(
+            preserved
+                .get("WEBKIT_DMABUF_RENDERER_FORCE_SHM")
+                .map(OsString::as_os_str),
+            Some(OsStr::new("1"))
+        );
     }
 
     #[cfg(unix)]
@@ -2400,7 +2665,7 @@ mod tests {
 
         // A bogus "/" entry must never strip unrelated absolute paths.
         let sanitized: HashMap<String, OsString> =
-            sanitize_appimage_restart_env(vars, &[Path::new("/"), appdir])
+            sanitize_appimage_restart_env(vars, &[Path::new("/"), appdir], false)
                 .into_iter()
                 .map(|(k, v)| (k.to_string_lossy().into_owned(), v))
                 .collect();
@@ -2906,5 +3171,75 @@ mod tests {
             guard.disarm();
         }
         assert!(disarmed_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_capability_falls_back_to_dmg_when_ancestor_directory_is_symlinked() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let canonical_root = fs::canonicalize(temp.path()).expect("canonicalize tempdir");
+        let real_apps = canonical_root.join("RealApplications");
+        let real_exe = real_apps.join("Firelink.app/Contents/MacOS/firelink");
+        fs::create_dir_all(real_exe.parent().expect("parent")).expect("mkdir");
+        fs::write(&real_exe, b"binary").expect("write exe");
+
+        assert_eq!(
+            detect_macos_capability_for_exe_with_ro_check(Some(&real_exe), |_| false),
+            UpdateInstallCapability::SelfUpdate
+        );
+
+        let linked_apps = canonical_root.join("LinkedApplications");
+        symlink(&real_apps, &linked_apps).expect("symlink ancestor");
+        let linked_exe = linked_apps.join("Firelink.app/Contents/MacOS/firelink");
+        assert_eq!(
+            detect_macos_capability_for_exe_with_ro_check(Some(&linked_exe), |_| false),
+            UpdateInstallCapability::PackageDownload {
+                package_kind: UpdatePackageKind::MacOsDmg
+            }
+        );
+    }
+
+    #[test]
+    fn parse_latest_manifest_metadata_handles_up_to_date_and_available_releases() {
+        let current = semver::Version::parse("1.6.2").unwrap();
+        let up_to_date = serde_json::json!({
+            "version": "1.6.2",
+            "notes": "Current notes",
+            "pub_date": "2026-01-01T00:00:00Z"
+        });
+        assert!(matches!(
+            parse_latest_manifest_metadata(&up_to_date, &current).unwrap(),
+            UpdaterEndpointCheck::UpToDate { latest_version } if latest_version == "1.6.2"
+        ));
+
+        let newer = serde_json::json!({
+            "version": "1.7.0",
+            "notes": "Release 1.7.0 notes",
+            "pub_date": "2026-06-01T12:00:00Z",
+            "history": {
+                "1.6.3": "Bug fixes"
+            }
+        });
+        match parse_latest_manifest_metadata(&newer, &current).unwrap() {
+            UpdaterEndpointCheck::UpdateAvailable(release) => {
+                assert_eq!(release.version, "1.7.0");
+                assert_eq!(release.release_notes.as_deref(), Some("Release 1.7.0 notes"));
+                assert_eq!(release.published_at.as_deref(), Some("2026-06-01T12:00:00Z"));
+                assert_eq!(release.history, vec![("1.6.3".to_string(), "Bug fixes".to_string())]);
+            }
+            UpdaterEndpointCheck::UpToDate { .. } => panic!("expected newer release"),
+        }
+
+        let prerelease = serde_json::json!({ "version": "1.7.0-beta.1" });
+        assert!(parse_latest_manifest_metadata(&prerelease, &current).is_err());
+    }
+
+    #[test]
+    fn pe_executable_header_requires_mz_magic() {
+        assert!(has_pe_executable_header(b"MZ\x90\x00"));
+        assert!(!has_pe_executable_header(b"PK\x03\x04"));
+        assert!(!has_pe_executable_header(b"M"));
     }
 }

@@ -3,8 +3,8 @@ import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const primaryNode = '24.22.3';
-const compatibilityNodes = ['22.23.5', '26.13.1'];
+const primaryNode = '24.24.0';
+const compatibilityNodes = ['22.24.0', '26.15.1'];
 const documentation = new Set([
   'README.md',
   'CHANGELOG.md',

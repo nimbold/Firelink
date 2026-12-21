@@ -29,6 +29,7 @@ import {
   selectExactMediaSelection,
   selectExactMediaQuality,
   selectYtDlpDefaultMediaFormat,
+  tokenizeAddInputUrls,
   updateRowIfCurrent,
   type AddDownloadDraftRow
 } from './addDownloadMetadata';
@@ -1394,5 +1395,21 @@ describe('add download metadata workflow', () => {
     } finally {
       await changeAppLocale(originalLanguage === 'uk' || originalLanguage === 'ru' ? originalLanguage : 'en');
     }
+  });
+
+  it('tokenizes space-separated playlist and file URLs consistently and rejects v2-only/conflicting/non-empty-path magnets', () => {
+    const raw = 'https://www.youtube.com/playlist?list=PL123 https://example.com/file.zip';
+    expect(tokenizeAddInputUrls(raw)).toEqual([
+      'https://www.youtube.com/playlist?list=PL123',
+      'https://example.com/file.zip'
+    ]);
+
+    const rows = reconcileDownloadRows([
+      `magnet:?xt=urn:btmh:1220${'a'.repeat(64)}`,
+      `magnet:foo?xt=urn:btih:${'1'.repeat(40)}`,
+      `magnet:?xt=urn:btih:${'1'.repeat(40)}&xt=urn:btih:${'2'.repeat(40)}`,
+      `magnet:?xt=urn:btih:${'a'.repeat(40)}&xt=urn:btmh:1220${'b'.repeat(64)}`
+    ].join('\n'), []);
+    expect(rows.map(r => r.status)).toEqual(['invalid', 'invalid', 'invalid', 'ready']);
   });
 });

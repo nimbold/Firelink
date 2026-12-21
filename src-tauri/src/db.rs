@@ -184,6 +184,7 @@ struct LegacyData {
     downloads: Vec<String>,
     queues: Vec<String>,
     ownership: Vec<(String, String)>,
+    owned_paths: Vec<(String, String)>,
     pairing_token: Option<String>,
 }
 
@@ -488,17 +489,21 @@ fn import_legacy_data(
             // not leave raw transfer credentials in the portable database.
             sanitize_download_strings(&mut legacy.downloads)?;
         }
-        merge_legacy_data(connection, legacy)?;
         if let Some(legacy_root) = candidate.parent() {
             let legacy_torrents_dir = legacy_root.join("torrents");
-            if legacy_torrents_dir.is_dir() {
-                let target_torrents_dir = app_data_dir.join("torrents");
+            let target_torrents_dir = app_data_dir.join("torrents");
+            if std::fs::symlink_metadata(&legacy_torrents_dir)
+                .is_ok_and(|meta| meta.file_type().is_dir())
+            {
                 if let Err(error) = std::fs::create_dir_all(&target_torrents_dir) {
                     log::warn!("could not create migrated torrents directory: {error}");
                 } else if let Ok(entries) = std::fs::read_dir(&legacy_torrents_dir) {
                     for entry in entries.flatten() {
                         let src = entry.path();
-                        if src.is_file() && src.extension().and_then(|e| e.to_str()) == Some("torrent") {
+                        if std::fs::symlink_metadata(&src)
+                            .is_ok_and(|meta| meta.file_type().is_file())
+                            && src.extension().and_then(|e| e.to_str()) == Some("torrent")
+                        {
                             if let Some(name) = src.file_name() {
                                 let dst = target_torrents_dir.join(name);
                                 if !dst.exists() {
@@ -509,7 +514,77 @@ fn import_legacy_data(
                     }
                 }
             }
+            let legacy_usenet_dir = legacy_root.join("usenet");
+            if std::fs::symlink_metadata(&legacy_usenet_dir)
+                .is_ok_and(|meta| meta.file_type().is_dir())
+            {
+                let target_usenet_dir = app_data_dir.join("usenet");
+                if let Err(error) = std::fs::create_dir_all(&target_usenet_dir) {
+                    log::warn!("could not create migrated usenet directory: {error}");
+                } else {
+                    let legacy_usenet_settings = legacy_usenet_dir.join("settings.json");
+                    if std::fs::symlink_metadata(&legacy_usenet_settings)
+                        .is_ok_and(|meta| meta.file_type().is_file())
+                    {
+                        let dst = target_usenet_dir.join("settings.json");
+                        if !dst.exists() {
+                            let _ = std::fs::copy(&legacy_usenet_settings, &dst);
+                        }
+                    }
+                    let legacy_jobs_dir = legacy_usenet_dir.join("jobs");
+                    if std::fs::symlink_metadata(&legacy_jobs_dir)
+                        .is_ok_and(|meta| meta.file_type().is_dir())
+                    {
+                        if let Ok(entries) = std::fs::read_dir(&legacy_jobs_dir) {
+                            for entry in entries.flatten() {
+                                let job_dir = entry.path();
+                                if !std::fs::symlink_metadata(&job_dir)
+                                    .is_ok_and(|meta| meta.file_type().is_dir())
+                                {
+                                    continue;
+                                }
+                                let src = job_dir.join("source.nzb");
+                                if !std::fs::symlink_metadata(&src)
+                                    .is_ok_and(|meta| meta.file_type().is_file())
+                                {
+                                    continue;
+                                }
+                                if let Some(job_id) = job_dir.file_name() {
+                                    let dst_job_dir = target_usenet_dir.join("jobs").join(job_id);
+                                    let dst = dst_job_dir.join("source.nzb");
+                                    if !dst.exists() && std::fs::create_dir_all(&dst_job_dir).is_ok() {
+                                        let _ = std::fs::copy(&src, &dst);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Rewrite legacy torrentPath pointers to the copied managed file inside app_data_dir/torrents.
+            for raw_download in &mut legacy.downloads {
+                if let Ok(mut value) = serde_json::from_str::<Value>(raw_download) {
+                    if let Some(object) = value.as_object_mut() {
+                        if let Some(old_path) = object.get("torrentPath").and_then(Value::as_str) {
+                            let old = Path::new(old_path);
+                            if let Some(file_name) = old.file_name() {
+                                let candidate_new = target_torrents_dir.join(file_name);
+                                if candidate_new.is_file() {
+                                    object.insert(
+                                        "torrentPath".to_string(),
+                                        Value::String(candidate_new.to_string_lossy().to_string()),
+                                    );
+                                    if let Ok(rewritten) = serde_json::to_string(&value) {
+                                        *raw_download = rewritten;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
+        merge_legacy_data(connection, legacy)?;
         if let Some(token) = pending_pairing_token {
             if load_pairing_token_from_settings(connection)?.is_none() {
                 save_pairing_token_to_settings(connection, &token, true)?;
@@ -1110,6 +1185,15 @@ fn merge_legacy_data(connection: &mut Connection, legacy: LegacyData) -> Result<
             .map_err(|error| format!("failed to import download ownership: {error}"))?;
     }
 
+    for (id, paths) in legacy.owned_paths {
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO download_owned_paths (id, paths) VALUES (?1, ?2)",
+                params![id, paths],
+            )
+            .map_err(|error| format!("failed to import download owned paths: {error}"))?;
+    }
+
     transaction
         .commit()
         .map_err(|error| format!("failed to commit legacy import: {error}"))?;
@@ -1177,6 +1261,30 @@ fn read_legacy_database(path: &Path, force_migrate: bool) -> Result<LegacyData, 
     }
     if table_exists(&connection, "queues")? {
         data.queues = query_string_column(&connection, "SELECT data FROM queues")?;
+    }
+    if table_exists(&connection, "download_ownership")? {
+        let mut statement = connection
+            .prepare("SELECT id, primary_path FROM download_ownership")
+            .map_err(|error| format!("failed to prepare legacy ownership query: {error}"))?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|error| format!("failed to read legacy ownership: {error}"))?;
+        for row in rows {
+            data.ownership
+                .push(row.map_err(|error| format!("failed to decode legacy ownership: {error}"))?);
+        }
+    }
+    if table_exists(&connection, "download_owned_paths")? {
+        let mut statement = connection
+            .prepare("SELECT id, paths FROM download_owned_paths")
+            .map_err(|error| format!("failed to prepare legacy owned paths query: {error}"))?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|error| format!("failed to read legacy owned paths: {error}"))?;
+        for row in rows {
+            data.owned_paths
+                .push(row.map_err(|error| format!("failed to decode legacy owned paths: {error}"))?);
+        }
     }
     Ok(data)
 }
@@ -1635,6 +1743,20 @@ pub fn load_downloads(connection: &Connection) -> Result<Vec<String>, String> {
     query_string_column(connection, "SELECT data FROM downloads ORDER BY rowid")
 }
 
+/// Narrow startup query for Torrent metadata retention so non-Torrent HTTP
+/// rows are not deserialized during cold startup.
+pub fn load_torrent_download_records(connection: &Connection) -> Result<Vec<String>, String> {
+    query_string_column(
+        connection,
+        "SELECT data FROM downloads \
+         WHERE data LIKE '%\"isTorrent\"%' \
+            OR data LIKE '%\"torrentPath\"%' \
+            OR data LIKE '%\"torrentInfoHash\"%' \
+            OR data LIKE '%magnet:%' \
+         ORDER BY rowid",
+    )
+}
+
 /// Confirm that both the indexed status and the canonical download document
 /// durably describe a terminal completion. This is used only when the
 /// shutdown journal could not commit and a final frontend flush is the
@@ -1773,6 +1895,18 @@ fn recover_shutdown_terminal_journal(connection: &mut Connection) -> Result<usiz
             .as_object_mut()
             .ok_or_else(|| format!("persisted download '{id}' is not an object"))?;
         object.insert("status".to_string(), Value::String("completed".to_string()));
+        object.insert("fraction".to_string(), serde_json::json!(1.0));
+        object.insert("speed".to_string(), Value::String("0 B/s".to_string()));
+        object.insert("eta".to_string(), Value::String("-".to_string()));
+        if let Some(total_bytes) = object
+            .get("totalBytes")
+            .filter(|value| value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0))
+            .cloned()
+        {
+            object.insert("downloadedBytes".to_string(), total_bytes);
+        }
+        object.remove("lastError");
+        object.remove("lastErrorKind");
         let data = serde_json::to_string(&value)
             .map_err(|error| format!("failed to encode recovered completion '{id}': {error}"))?;
         let changed = transaction
@@ -1996,7 +2130,12 @@ pub fn invalidate_media_progress_checkpoint(
     portable: bool,
 ) -> Result<Option<String>, String> {
     mutate_download(connection, id, portable, |object| {
-        if object.get("isMedia").and_then(Value::as_bool) != Some(true)
+        let is_media_or_usenet = object.get("isMedia").and_then(Value::as_bool) == Some(true)
+            || object
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(crate::usenet::is_nzb_reference);
+        if !is_media_or_usenet
             || object.get("status").and_then(Value::as_str) == Some("completed")
         {
             return Ok(None);
@@ -2607,7 +2746,7 @@ fn replace_downloads_tx(transaction: &Transaction<'_>, downloads: &[String]) -> 
 
     let mut existing_media_epochs = HashMap::new();
     for row in &existing_rows {
-        if !row.data.contains("\"isMedia\"") {
+        if !row.data.contains("\"isMedia\"") && !row.data.contains("nzb://") {
             continue;
         }
         // A malformed pre-existing record must not block the renderer's
@@ -2615,7 +2754,12 @@ fn replace_downloads_tx(transaction: &Transaction<'_>, downloads: &[String]) -> 
         let Ok(value) = serde_json::from_str::<Value>(&row.data) else {
             continue;
         };
-        if value.get("isMedia").and_then(Value::as_bool) == Some(true) {
+        let is_media_or_usenet = value.get("isMedia").and_then(Value::as_bool) == Some(true)
+            || value
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(crate::usenet::is_nzb_reference);
+        if is_media_or_usenet {
             existing_media_epochs.insert(
                 row.id.clone(),
                 parse_progress_checkpoint_epoch(value.get("progressCheckpointEpoch")).unwrap_or(1),
@@ -2642,7 +2786,12 @@ fn replace_downloads_tx(transaction: &Transaction<'_>, downloads: &[String]) -> 
         let status = required_string(&value, "status")?.to_string();
         let queue_id = value.get("queueId").and_then(Value::as_str).map(str::to_owned);
         let mut mutated = false;
-        if value.get("isMedia").and_then(Value::as_bool) == Some(true) {
+        let is_media_or_usenet = value.get("isMedia").and_then(Value::as_bool) == Some(true)
+            || value
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(crate::usenet::is_nzb_reference);
+        if is_media_or_usenet {
             let persisted_epoch = existing_media_epochs.get(&id).copied().unwrap_or(0);
             if parse_progress_checkpoint_epoch(value.get("progressCheckpointEpoch"))
                 != Some(persisted_epoch)
@@ -3384,6 +3533,63 @@ pub fn migrate_legacy_pairing_token(connection: &Connection) -> Result<(), Strin
                 return Err(format!(
                     "failed to remove the legacy pairing token after credential-store migration: {error}; credential-store rollback also failed: {rollback_error}"
                 ));
+            }
+        }
+        return Err(format!(
+            "failed to remove the legacy pairing token after credential-store migration: {error}"
+        ));
+    }
+
+    Ok(())
+}
+
+/// Migrate a legacy settings-stored pairing token into the OS credential store
+/// without nesting `DbState` and `KEYRING_OPERATION_LOCK` (preventing AB-BA
+/// deadlocks with commands that lock `DbState` before Keychain operations).
+pub fn migrate_legacy_pairing_token_without_holding_db(database: &DbState) -> Result<(), String> {
+    let legacy_token = {
+        let connection = database.lock()?;
+        read_pairing_token_from_settings(&connection)?
+    };
+    let Some(legacy_token) = legacy_token else {
+        return Ok(());
+    };
+
+    let (previous_token, wrote_legacy_token) = {
+        let _keyring_guard = lock_keyring_operations()?;
+        let previous_token = get_keychain_password_if_present_unlocked(PAIRING_TOKEN_KEYCHAIN_ID)?;
+        let wrote_legacy_token = previous_token
+            .as_deref()
+            .is_none_or(|token| token.trim().is_empty());
+        if wrote_legacy_token {
+            set_keychain_password_unlocked(PAIRING_TOKEN_KEYCHAIN_ID, &legacy_token)?;
+        }
+        (previous_token, wrote_legacy_token)
+    };
+
+    let remove_result = {
+        let connection = database.lock()?;
+        remove_pairing_token_from_settings(&connection)
+    };
+    if let Err(error) = remove_result {
+        if wrote_legacy_token {
+            let _keyring_guard = lock_keyring_operations()?;
+            // Only roll back if no concurrent regeneration replaced the token
+            // after we dropped `_keyring_guard`.
+            let current_token =
+                get_keychain_password_if_present_unlocked(PAIRING_TOKEN_KEYCHAIN_ID)?;
+            if current_token.as_deref() == Some(legacy_token.as_str()) {
+                let rollback = match previous_token {
+                    Some(token) => {
+                        set_keychain_password_unlocked(PAIRING_TOKEN_KEYCHAIN_ID, &token)
+                    }
+                    None => delete_keychain_password_unlocked(PAIRING_TOKEN_KEYCHAIN_ID),
+                };
+                if let Err(rollback_error) = rollback {
+                    return Err(format!(
+                        "failed to remove the legacy pairing token after credential-store migration: {error}; credential-store rollback also failed: {rollback_error}"
+                    ));
+                }
             }
         }
         return Err(format!(
@@ -4465,7 +4671,11 @@ mod tests {
         let rows = load_downloads(&connection).unwrap();
         let row: Value = serde_json::from_str(&rows[0]).unwrap();
         assert_eq!(row["status"], "completed");
-        assert_eq!(row["downloadedBytes"], 900);
+        assert_eq!(row["downloadedBytes"], 1000);
+        assert_eq!(row["fraction"], 1.0);
+        assert_eq!(row["speed"], "0 B/s");
+        assert_eq!(row["eta"], "-");
+        assert!(row.get("lastError").is_none());
         let journal_entries: i64 = connection
             .query_row("SELECT COUNT(*) FROM shutdown_terminal_journal", [], |row| row.get(0))
             .unwrap();

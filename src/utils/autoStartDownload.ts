@@ -237,13 +237,17 @@ const hasActiveDuplicate = (
   const normalizedIncomingUrl = normalizeComparableUrl(downloadUrl);
   const normalizedIncomingHash = infoHash?.trim().toLowerCase();
   return downloads.some(download => {
-    if (download.status === 'failed' || download.status === 'completed') return false;
-    if (normalizeComparableUrl(download.url) === normalizedIncomingUrl) return true;
+    if (download.status === 'failed') return false;
+    // Completed torrents still own their destination folder/file and cannot be
+    // auto-renamed like single HTTP files, so fall back to the Add Modal for
+    // explicit duplicate resolution instead of failing silently at enqueue.
     if (normalizedIncomingHash && download.isTorrent === true) {
       const existingHash = download.torrentInfoHash?.trim().toLowerCase()
         || extractMagnetInfoHash(download.url);
       if (existingHash && existingHash === normalizedIncomingHash) return true;
     }
+    if (download.status === 'completed') return false;
+    if (normalizeComparableUrl(download.url) === normalizedIncomingUrl) return true;
     return false;
   });
 };

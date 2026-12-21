@@ -107,4 +107,40 @@ describe('i18n runtime', () => {
       await changeAppLocale(resolveAppLocale(originalLanguage));
     }
   });
+
+  it('does not expand nested keys or placeholders inside interpolated values (GHSA-5xg9-f724-hv46)', async () => {
+    await i18nReady;
+    const probe = i18n.cloneInstance({ forkResourceStore: true, lng: DEFAULT_LOCALE });
+    probe.addResource(
+      DEFAULT_LOCALE,
+      'common',
+      '__firelink_nested_default_probe',
+      '$t(__firelink_missing_probe, { "defaultValue": "{{untrusted}}" })',
+    );
+    probe.addResource(
+      DEFAULT_LOCALE,
+      'common',
+      '__firelink_nested_join_probe',
+      '$t(__firelink_list_probe, { "joinArrays": "{{sep}}" })',
+    );
+    probe.addResource(DEFAULT_LOCALE, 'common', '__firelink_list_probe', ['a', 'b'] as unknown as string);
+    probe.addResource(DEFAULT_LOCALE, 'common', '__firelink_secret_probe', 'LEAKED_SECRET');
+
+    const untrustedPayload = '$t(__firelink_secret_probe)';
+    expect(
+      probe.t($ => $.app.downloadCompleteBody, { fileName: untrustedPayload }),
+    ).toBe(`${untrustedPayload} has finished downloading.`);
+
+    const nestedDefault = (probe.t as (key: string, options?: Record<string, unknown>) => string)(
+      '__firelink_nested_default_probe',
+      { untrusted: untrustedPayload },
+    );
+    expect(nestedDefault).not.toContain('LEAKED_SECRET');
+
+    const nestedJoin = (probe.t as (key: string, options?: Record<string, unknown>) => string)(
+      '__firelink_nested_join_probe',
+      { sep: '{{- __firelink_secret_probe}}' },
+    );
+    expect(nestedJoin).not.toContain('LEAKED_SECRET');
+  });
 });

@@ -52,11 +52,48 @@ pub(crate) async fn run_metadata_probe<C: RpcClient + 'static>(
     .await
 }
 
+async fn wait_for_probe_cancel(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    while cancel_rx.changed().await.is_ok() {
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
 /// Run one metadata probe with separate metadata and cleanup deadlines.
 ///
 /// The split keeps metadata polling bounded while reserving a separate window
 /// for cleanup of any GID that Aria2 accepted before the probe failed.
+#[cfg(test)]
 pub(crate) async fn run_metadata_probe_with_deadlines<C: RpcClient + 'static>(
+    client: Arc<C>,
+    source: &str,
+    options: Map<String, Value>,
+    metadata_path: &Path,
+    metadata_deadline: Instant,
+    cleanup_deadline: Instant,
+    poll_interval: Duration,
+) -> Result<Vec<u8>, ProbeFailure> {
+    let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    run_metadata_probe_with_deadlines_cancellable(
+        client,
+        source,
+        options,
+        metadata_path,
+        metadata_deadline,
+        cleanup_deadline,
+        poll_interval,
+        &mut cancel_rx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_metadata_probe_with_deadlines_cancellable<C: RpcClient + 'static>(
     client: Arc<C>,
     source: &str,
     mut options: Map<String, Value>,
@@ -64,7 +101,12 @@ pub(crate) async fn run_metadata_probe_with_deadlines<C: RpcClient + 'static>(
     metadata_deadline: Instant,
     cleanup_deadline: Instant,
     poll_interval: Duration,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<Vec<u8>, ProbeFailure> {
+    const CANCELED_MESSAGE: &str = "magnet metadata probe canceled for download start";
+    if *cancel_rx.borrow() {
+        return Err(ProbeFailure::Metadata(CANCELED_MESSAGE.to_string()));
+    }
     // This probe only resolves magnet metadata. It must never allow Aria2 to
     // interpret a downloaded metadata file as another child download because
     // the probe cleanup guard owns the complete addUri lifecycle. The caller
@@ -90,13 +132,24 @@ pub(crate) async fn run_metadata_probe_with_deadlines<C: RpcClient + 'static>(
                 .await
         }
     }));
-    let add_result = tokio::time::timeout(
-        metadata_deadline.saturating_duration_since(Instant::now()),
-        cleanup_guard
-            .pending_add_mut()
-            .expect("metadata probe add task should be armed"),
-    )
-    .await;
+    let add_result = tokio::select! {
+        biased;
+        _ = wait_for_probe_cancel(cancel_rx) => {
+            let cancel_cleanup_deadline = cleanup_deadline.min(Instant::now() + Duration::from_secs(5));
+            return finish_failed_probe(
+                &mut cleanup_guard,
+                cancel_cleanup_deadline,
+                CANCELED_MESSAGE.to_string(),
+            )
+            .await;
+        }
+        result = tokio::time::timeout(
+            metadata_deadline.saturating_duration_since(Instant::now()),
+            cleanup_guard
+                .pending_add_mut()
+                .expect("metadata probe add task should be armed"),
+        ) => result,
+    };
     let result = match add_result {
         Err(_) => {
             return finish_failed_probe(
@@ -151,45 +204,57 @@ pub(crate) async fn run_metadata_probe_with_deadlines<C: RpcClient + 'static>(
 
     let metadata_result = async {
         loop {
-            let status = match tokio::time::timeout(
-                metadata_deadline.saturating_duration_since(Instant::now()),
-                client.call(
-                    "aria2.tellStatus",
-                    json!([&gid, ["status", "errorCode", "errorMessage"]]),
-                ),
-            )
-            .await
-            {
-                Err(_) => {
-                    return Err(ProbeFailure::Metadata(
-                        "Aria2 magnet metadata resolution timed out".to_string(),
-                    ));
+            if *cancel_rx.borrow() {
+                return Err(ProbeFailure::Metadata(CANCELED_MESSAGE.to_string()));
+            }
+            let status = tokio::select! {
+                biased;
+                _ = wait_for_probe_cancel(cancel_rx) => {
+                    return Err(ProbeFailure::Metadata(CANCELED_MESSAGE.to_string()));
                 }
-                Ok(Ok(status)) => status,
-                Ok(Err(error)) if crate::aria2_gid_not_found(&error) => {
-                    return Err(ProbeFailure::Metadata(
-                        "Aria2 removed the magnet metadata probe before metadata was saved"
-                            .to_string(),
-                    ));
-                }
-                Ok(Err(error)) if crate::retry::is_transient_network_error(&error) => {
-                    if Instant::now() >= metadata_deadline {
+                result = tokio::time::timeout(
+                    metadata_deadline.saturating_duration_since(Instant::now()),
+                    client.call(
+                        "aria2.tellStatus",
+                        json!([&gid, ["status", "errorCode", "errorMessage"]]),
+                    ),
+                ) => match result {
+                    Err(_) => {
+                        return Err(ProbeFailure::Metadata(
+                            "Aria2 magnet metadata resolution timed out".to_string(),
+                        ));
+                    }
+                    Ok(Ok(status)) => status,
+                    Ok(Err(error)) if crate::aria2_gid_not_found(&error) => {
+                        return Err(ProbeFailure::Metadata(
+                            "Aria2 removed the magnet metadata probe before metadata was saved"
+                                .to_string(),
+                        ));
+                    }
+                    Ok(Err(error)) if crate::retry::is_transient_network_error(&error) => {
+                        if Instant::now() >= metadata_deadline {
+                            return Err(ProbeFailure::Metadata(format!(
+                                "Aria2 metadata resolution status failed: {}",
+                                crate::redact_sensitive_text(&error)
+                            )));
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_probe_cancel(cancel_rx) => {
+                                return Err(ProbeFailure::Metadata(CANCELED_MESSAGE.to_string()));
+                            }
+                            _ = tokio::time::sleep(
+                                poll_interval.min(metadata_deadline.saturating_duration_since(Instant::now())),
+                            ) => {}
+                        }
+                        continue;
+                    }
+                    Ok(Err(error)) => {
                         return Err(ProbeFailure::Metadata(format!(
                             "Aria2 metadata resolution status failed: {}",
                             crate::redact_sensitive_text(&error)
                         )));
                     }
-                    tokio::time::sleep(
-                        poll_interval.min(metadata_deadline.saturating_duration_since(Instant::now())),
-                    )
-                    .await;
-                    continue;
-                }
-                Ok(Err(error)) => {
-                    return Err(ProbeFailure::Metadata(format!(
-                        "Aria2 metadata resolution status failed: {}",
-                        crate::redact_sensitive_text(&error)
-                    )));
                 }
             };
             match status.get("status").and_then(Value::as_str) {
@@ -230,10 +295,19 @@ pub(crate) async fn run_metadata_probe_with_deadlines<C: RpcClient + 'static>(
                     "Aria2 magnet metadata resolution timed out".to_string(),
                 ));
             }
-            tokio::time::sleep(
-                poll_interval.min(metadata_deadline.saturating_duration_since(Instant::now())),
-            )
-            .await;
+            tokio::select! {
+                biased;
+                _ = wait_for_probe_cancel(cancel_rx) => {
+                    return Err(ProbeFailure::Metadata(CANCELED_MESSAGE.to_string()));
+                }
+                _ = tokio::time::sleep(
+                    poll_interval.min(metadata_deadline.saturating_duration_since(Instant::now())),
+                ) => {}
+            }
+        }
+
+        if *cancel_rx.borrow() {
+            return Err(ProbeFailure::Metadata(CANCELED_MESSAGE.to_string()));
         }
 
         let remaining = metadata_deadline.saturating_duration_since(Instant::now());
@@ -258,7 +332,12 @@ pub(crate) async fn run_metadata_probe_with_deadlines<C: RpcClient + 'static>(
     }
     .await;
 
-    let cleanup_budget = cleanup_deadline.saturating_duration_since(Instant::now());
+    let effective_cleanup_deadline = if *cancel_rx.borrow() {
+        cleanup_deadline.min(Instant::now() + Duration::from_secs(5))
+    } else {
+        cleanup_deadline
+    };
+    let cleanup_budget = effective_cleanup_deadline.saturating_duration_since(Instant::now());
     let cleanup_result = match tokio::time::timeout(
         cleanup_budget,
         cleanup_metadata_probe(client.as_ref(), &gid),
@@ -298,6 +377,7 @@ async fn finish_failed_probe<C: RpcClient + 'static>(
 /// absolute deadline for deterministic GID cleanup. Resolver selection is
 /// explicit in `options`; this function never starts a second route or hides a
 /// cleanup failure behind a retry.
+#[cfg(test)]
 pub(crate) async fn run_bounded_metadata_probe<C: RpcClient + 'static>(
     client: Arc<C>,
     source: &str,
@@ -305,6 +385,28 @@ pub(crate) async fn run_bounded_metadata_probe<C: RpcClient + 'static>(
     metadata_path: &Path,
     resolver_mode: &'static str,
     schedule: MetadataProbeSchedule,
+) -> Result<Vec<u8>, ProbeFailure> {
+    let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    run_bounded_metadata_probe_cancellable(
+        client,
+        source,
+        options,
+        metadata_path,
+        resolver_mode,
+        schedule,
+        &mut cancel_rx,
+    )
+    .await
+}
+
+pub(crate) async fn run_bounded_metadata_probe_cancellable<C: RpcClient + 'static>(
+    client: Arc<C>,
+    source: &str,
+    options: Map<String, Value>,
+    metadata_path: &Path,
+    resolver_mode: &'static str,
+    schedule: MetadataProbeSchedule,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<Vec<u8>, ProbeFailure> {
     let operation_started = Instant::now();
     let operation_deadline = operation_started + schedule.total_timeout;
@@ -319,7 +421,7 @@ pub(crate) async fn run_bounded_metadata_probe<C: RpcClient + 'static>(
         "magnet metadata probe [resolver_mode={resolver_mode} outcome=started error_class=none elapsed_ms=0]"
     );
     let probe_started = Instant::now();
-    let result = run_metadata_probe_with_deadlines(
+    let result = run_metadata_probe_with_deadlines_cancellable(
         client,
         source,
         options,
@@ -327,6 +429,7 @@ pub(crate) async fn run_bounded_metadata_probe<C: RpcClient + 'static>(
         metadata_deadline,
         operation_deadline,
         schedule.poll_interval,
+        cancel_rx,
     )
     .await;
     log_probe_result(resolver_mode, probe_started, &result);

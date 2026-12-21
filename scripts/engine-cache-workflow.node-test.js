@@ -36,9 +36,9 @@ test('frontend CI covers the supported Node lines and native builds use the curr
   assert.match(ciWorkflow, /uses: actions\/setup-node@v7(?:\.\d+){0,2}/);
   assert.match(frontendJob, /node: \$\{\{ fromJSON\(needs\.scope\.outputs\.node-versions\) \}\}/);
   assert.match(frontendJob, /node-version: \$\{\{ matrix\.node \}\}/);
-  assert.match(desktopJob, /node-version: 24\.22\.3/);
-  assert.match(releaseWorkflow, /node-version: 24\.22\.3/);
-  assert.doesNotMatch(`${ciWorkflow}\n${releaseWorkflow}`, /node-version: 24\.22\.0/);
+  assert.match(desktopJob, /node-version: 24\.24\.0/);
+  assert.match(releaseWorkflow, /node-version: 24\.24\.0/);
+  assert.doesNotMatch(`${ciWorkflow}\n${releaseWorkflow}`, /node-version: 24\.22\.[03]/);
   assert.doesNotMatch(`${ciWorkflow}\n${releaseWorkflow}`, /node-version: 22\.12(?:\D|$)/);
 });
 

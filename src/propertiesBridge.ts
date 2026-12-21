@@ -409,6 +409,13 @@ const copyWithoutSecrets = (
   }
   if (item.isTorrent === true) delete safeItem.connections;
   const lastErrorKind = item.lastErrorKind ?? classifyDownloadError(item.lastError);
+  const liveProgress = live?.progress
+    && (item.status === 'downloading'
+      || item.status === 'processing'
+      || item.status === 'verifying'
+      || item.status === 'seeding')
+    ? live.progress
+    : undefined;
   return {
     ...safeItem,
     appearance,
@@ -417,50 +424,52 @@ const copyWithoutSecrets = (
     ...(context?.queueName ? { queueName: context.queueName } : {}),
     ...(context?.removalPhase ? { removalPhase: context.removalPhase } : {}),
     ...(context?.allocationPending === true ? { allocationPending: true } : {}),
-    ...(live?.progress ? {
-      fraction: live.progress.fraction,
+    ...(liveProgress ? {
+      fraction: liveProgress.fraction,
       speed: item.status === 'seeding'
-        ? live.progress.upload_speed ?? live.progress.speed
-        : live.progress.speed,
-      eta: item.status === 'seeding' ? '-' : live.progress.eta,
-      ...(live.progress.size ? { size: live.progress.size } : {}),
-      ...(live.progress.downloaded_bytes !== undefined
-        ? { downloadedBytes: live.progress.downloaded_bytes }
+        ? liveProgress.upload_speed ?? liveProgress.speed
+        : liveProgress.speed,
+      eta: item.status === 'seeding' ? '-' : liveProgress.eta,
+      ...(liveProgress.size && (!item.isMedia || liveProgress.size_is_final)
+        ? { size: liveProgress.size }
         : {}),
-      ...(live.progress.total_bytes !== undefined
-        ? { totalBytes: live.progress.total_bytes }
+      ...(item.status !== 'verifying' && liveProgress.downloaded_bytes !== undefined
+        ? { downloadedBytes: liveProgress.downloaded_bytes }
         : {}),
-      ...(live.progress.total_is_estimate !== undefined
-        ? { totalIsEstimate: live.progress.total_is_estimate }
+      ...(liveProgress.total_bytes !== undefined
+        ? { totalBytes: liveProgress.total_bytes }
         : {}),
-      ...(live.progress.active_connections !== undefined
+      ...(liveProgress.total_is_estimate !== undefined
+        ? { totalIsEstimate: liveProgress.total_is_estimate }
+        : {}),
+      ...(liveProgress.active_connections !== undefined
         ? item.isTorrent === true
-          ? { torrentConnectedPeers: live.progress.active_connections }
+          ? { torrentConnectedPeers: liveProgress.active_connections }
           : item.isMedia !== true
-            ? { activeConnections: live.progress.active_connections }
+            ? { activeConnections: liveProgress.active_connections }
             : {}
         : {}),
       ...(item.isTorrent !== true
         && item.isMedia !== true
-        && live.progress.requested_connections !== undefined
-        ? { requestedConnections: live.progress.requested_connections }
+        && liveProgress.requested_connections !== undefined
+        ? { requestedConnections: liveProgress.requested_connections }
         : {}),
       ...(item.isTorrent !== true
         && item.isMedia !== true
-        && live.progress.effective_connections !== undefined
-        ? { effectiveConnections: live.progress.effective_connections }
+        && liveProgress.effective_connections !== undefined
+        ? { effectiveConnections: liveProgress.effective_connections }
         : {}),
-      ...(live.progress.uploaded_bytes !== undefined
-        ? { torrentUploadedBytes: live.progress.uploaded_bytes }
+      ...(liveProgress.uploaded_bytes !== undefined
+        ? { torrentUploadedBytes: liveProgress.uploaded_bytes }
         : {}),
-      ...(live.progress.upload_speed !== undefined
-        ? { uploadSpeed: live.progress.upload_speed }
+      ...(liveProgress.upload_speed !== undefined
+        ? { uploadSpeed: liveProgress.upload_speed }
         : {}),
-      ...(live.progress.num_seeders !== undefined && item.isTorrent === true
-        ? { torrentConnectedSeeders: live.progress.num_seeders }
+      ...(liveProgress.num_seeders !== undefined && item.isTorrent === true
+        ? { torrentConnectedSeeders: liveProgress.num_seeders }
         : {}),
-      ...(live.progress.torrent_seeded_seconds !== undefined
-        ? { torrentSeededSeconds: live.progress.torrent_seeded_seconds }
+      ...(liveProgress.torrent_seeded_seconds !== undefined
+        ? { torrentSeededSeconds: liveProgress.torrent_seeded_seconds }
         : {}),
     } : {}),
     ...(live?.moveProgress !== undefined ? { moveProgress: live.moveProgress } : {}),

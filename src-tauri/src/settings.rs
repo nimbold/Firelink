@@ -320,23 +320,151 @@ pub fn preserve_scheduler_runtime_keys(
         "schedulerTriggeredStartKey",
         "schedulerLastStopKey",
         "schedulerActiveRunSnapshot",
+        "schedulerSuppressedStartKey",
     ] {
         if let Some(value) = existing_state.get(key) {
             incoming_state.insert(key.to_string(), value.clone());
         }
     }
-    // Cancel the captured stop durably when the user disables scheduling.
-    // Retain the last start identity to prevent replay and legacy stop inference.
-    if incoming_state.get("scheduler").and_then(|value| value.get("enabled")) == Some(&Value::Bool(false)) {
-        incoming_state.remove("schedulerTriggeredStartKey");
-        let last_start = incoming_state.get("schedulerLastStartKey")
-            .and_then(Value::as_str).unwrap_or_default().to_string();
-        if last_start.is_empty() {
-            incoming_state.remove("schedulerActiveRunSnapshot");
+    // Cancel the captured stop durably when the user disables scheduling,
+    // edits the active schedule configuration, or ends a scheduled run via
+    // pause/completion. Retain the last start identity to prevent replay and
+    // legacy stop inference while ensuring stale stops cannot fire later or
+    // block an edited schedule for 24h.
+    let scheduler_disabled = incoming_state
+        .get("scheduler")
+        .and_then(|value| value.get("enabled"))
+        == Some(&Value::Bool(false));
+    let start_time_changed = matches!(
+        (existing_state.get("scheduler"), incoming_state.get("scheduler")),
+        (Some(Value::Object(prev)), Some(Value::Object(next)))
+            if prev.get("startTime") != next.get("startTime")
+    );
+    let scheduler_config_changed = matches!(
+        (existing_state.get("scheduler"), incoming_state.get("scheduler")),
+        (Some(Value::Object(prev)), Some(Value::Object(next)))
+            if ["startTime", "stopTime", "stopTimeEnabled", "everyday", "selectedDays", "selectedQueueIds"]
+                .iter()
+                .any(|field| prev.get(*field) != next.get(*field))
+    );
+    let is_running = incoming_state
+        .get("schedulerRunning")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let scheduler_run_ended = existing_state
+        .get("schedulerRunning")
+        .and_then(Value::as_bool)
+        == Some(true)
+        && !is_running;
+    let retire_stop_snapshot = |state: &mut serde_json::Map<String, Value>, start_key: &str| {
+        if start_key.is_empty() {
+            state.remove("schedulerActiveRunSnapshot");
         } else {
-            incoming_state.insert("schedulerActiveRunSnapshot".into(), serde_json::json!({
-                "startKey": last_start, "stopKey": null, "stopMinute": null, "queueIds": null
-            }));
+            state.insert(
+                "schedulerActiveRunSnapshot".into(),
+                serde_json::json!({
+                    "startKey": start_key,
+                    "stopKey": null,
+                    "stopMinute": null,
+                    "queueIds": null
+                }),
+            );
+        }
+    };
+    if scheduler_disabled {
+        incoming_state.remove("schedulerSuppressedStartKey");
+        incoming_state.remove("schedulerTriggeredStartKey");
+        let last_start = incoming_state
+            .get("schedulerLastStartKey")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        retire_stop_snapshot(incoming_state, &last_start);
+    } else {
+        if scheduler_config_changed {
+            let last_start = incoming_state
+                .get("schedulerLastStartKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let triggered_start = incoming_state
+                .get("schedulerTriggeredStartKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if start_time_changed || !is_running {
+                if start_time_changed {
+                    incoming_state.remove("schedulerTriggeredStartKey");
+                }
+                retire_stop_snapshot(incoming_state, &last_start);
+            } else if let Some(Value::Object(scheduler_obj)) = incoming_state.get("scheduler") {
+                let start_time = scheduler_obj
+                    .get("startTime")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let stop_time_enabled = scheduler_obj
+                    .get("stopTimeEnabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let stop_time = scheduler_obj
+                    .get("stopTime")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let selected_queue_ids = scheduler_obj
+                    .get("selectedQueueIds")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let active_start_key = incoming_state
+                    .get("schedulerActiveRunSnapshot")
+                    .and_then(|value| value.get("startKey"))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| (!triggered_start.is_empty()).then_some(triggered_start))
+                    .unwrap_or(last_start);
+                if !active_start_key.is_empty() {
+                    let updated_snapshot = crate::scheduler::scheduler_run_snapshot_from_fields(
+                        &active_start_key,
+                        &start_time,
+                        stop_time_enabled,
+                        &stop_time,
+                        selected_queue_ids,
+                    );
+                    if let Ok(encoded) = serde_json::to_value(updated_snapshot) {
+                        incoming_state.insert("schedulerActiveRunSnapshot".into(), encoded);
+                    }
+                }
+            }
+        }
+        if scheduler_run_ended {
+            // Never strip `schedulerTriggeredStartKey` on a run-ended save:
+            // the renderer persists `schedulerRunning: false` before calling
+            // `ack_schedule_trigger`, which requires `schedulerTriggeredStartKey`
+            // to match the pending trigger. Only retire a snapshot belonging to
+            // the already-acknowledged run when no newer trigger is in flight.
+            let last_start = incoming_state
+                .get("schedulerLastStartKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let triggered_start = incoming_state
+                .get("schedulerTriggeredStartKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let has_distinct_unacked_trigger =
+                !triggered_start.is_empty() && triggered_start != last_start;
+            if !has_distinct_unacked_trigger {
+                retire_stop_snapshot(incoming_state, &last_start);
+            }
         }
     }
     serde_json::to_string(&incoming_document)
@@ -1112,6 +1240,7 @@ pub(crate) fn default_settings() -> PersistedSettings {
         scheduler_triggered_start_key: None,
         scheduler_last_stop_key: String::new(),
         scheduler_active_run_snapshot: None,
+        scheduler_suppressed_start_key: None,
         last_custom_speed_limit_ki_b: 1024,
         last_custom_speed_limit_unit: "MB/s".to_string(),
         per_server_connections: 16,
@@ -1192,6 +1321,113 @@ mod tests {
         assert!(state.get("schedulerTriggeredStartKey").is_none());
         assert_eq!(state["schedulerActiveRunSnapshot"]["startKey"], "2026-06-22-start");
         assert!(state["schedulerActiveRunSnapshot"]["stopKey"].is_null());
+    }
+
+    #[test]
+    fn editing_schedule_or_ending_run_retires_stale_stop_snapshot() {
+        let existing = json!({"state": {
+            "scheduler": {
+                "enabled": true,
+                "startTime": "08:00",
+                "stopTimeEnabled": true,
+                "stopTime": "18:00",
+                "everyday": true,
+                "selectedDays": [],
+                "selectedQueueIds": ["q1"]
+            },
+            "schedulerRunning": true,
+            "schedulerLastStartKey": "2026-06-22@08:00-start",
+            "schedulerTriggeredStartKey": "2026-06-22@08:00-start",
+            "schedulerActiveRunSnapshot": {
+                "startKey": "2026-06-22@08:00-start",
+                "stopKey": "2026-06-22@18:00-stop",
+                "stopMinute": 1080
+            },
+            "schedulerSuppressedStartKey": "2026-06-22@08:00-start"
+        }}).to_string();
+
+        // Editing startTime/stopTime retires the captured stop snapshot while keeping startKey.
+        let edited = json!({"state": {
+            "scheduler": {
+                "enabled": true,
+                "startTime": "10:00",
+                "stopTimeEnabled": true,
+                "stopTime": "12:00",
+                "everyday": true,
+                "selectedDays": [],
+                "selectedQueueIds": ["q1"]
+            },
+            "schedulerRunning": true
+        }}).to_string();
+        let edited_result: Value =
+            serde_json::from_str(&preserve_scheduler_runtime_keys(Some(&existing), &edited).unwrap())
+                .unwrap();
+        assert!(edited_result["state"].get("schedulerTriggeredStartKey").is_none());
+        assert_eq!(
+            edited_result["state"]["schedulerActiveRunSnapshot"]["startKey"],
+            "2026-06-22@08:00-start"
+        );
+        assert!(edited_result["state"]["schedulerActiveRunSnapshot"]["stopKey"].is_null());
+        assert_eq!(
+            edited_result["state"]["schedulerSuppressedStartKey"],
+            "2026-06-22@08:00-start"
+        );
+
+        // Editing stopTime/selectedQueueIds while startTime is unchanged and
+        // schedulerRunning is true recomputes the active run's stop snapshot
+        // instead of disabling stop time for the rest of the day.
+        let edited_stop_only = json!({"state": {
+            "scheduler": {
+                "enabled": true,
+                "startTime": "08:00",
+                "stopTimeEnabled": true,
+                "stopTime": "12:00",
+                "everyday": true,
+                "selectedDays": [],
+                "selectedQueueIds": ["q1", "q2"]
+            },
+            "schedulerRunning": true
+        }}).to_string();
+        let edited_stop_result: Value = serde_json::from_str(
+            &preserve_scheduler_runtime_keys(Some(&existing), &edited_stop_only).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            edited_stop_result["state"]["schedulerTriggeredStartKey"],
+            "2026-06-22@08:00-start"
+        );
+        assert_eq!(
+            edited_stop_result["state"]["schedulerActiveRunSnapshot"]["stopKey"],
+            "2026-06-22@12:00-stop"
+        );
+        assert_eq!(
+            edited_stop_result["state"]["schedulerActiveRunSnapshot"]["stopMinute"],
+            720
+        );
+
+        // Transitioning schedulerRunning true -> false retires the finished
+        // run's stop snapshot while preserving `schedulerTriggeredStartKey` so
+        // an in-flight `ack_schedule_trigger` still matches.
+        let ended = json!({"state": {
+            "scheduler": {
+                "enabled": true,
+                "startTime": "08:00",
+                "stopTimeEnabled": true,
+                "stopTime": "18:00",
+                "everyday": true,
+                "selectedDays": [],
+                "selectedQueueIds": ["q1"]
+            },
+            "schedulerRunning": false
+        }}).to_string();
+        let ended_result: Value =
+            serde_json::from_str(&preserve_scheduler_runtime_keys(Some(&existing), &ended).unwrap())
+                .unwrap();
+        assert!(ended_result["state"]["schedulerActiveRunSnapshot"]["stopKey"].is_null());
+        assert_eq!(
+            ended_result["state"]["schedulerTriggeredStartKey"],
+            "2026-06-22@08:00-start"
+        );
     }
 
     #[test]

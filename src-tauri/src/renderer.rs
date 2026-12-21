@@ -395,19 +395,17 @@ pub(super) fn monitor(window: &WebviewWindow, surface: SurfaceRevision) {
             } else {
                 20
             };
-            let timer = tokio::time::sleep(Duration::from_secs(delay));
-            #[cfg(target_os = "linux")]
             {
-                let state = app.state::<crate::MainWindowRestoreState>();
-                // Wake promptly on initial mount and restore. Coalesce repeated
-                // requests and keep the debounce interval between failures.
+                #[cfg(target_os = "linux")]
+                let restore_state = app.state::<crate::MainWindowRestoreState>();
+                // On Linux, wake promptly on initial mount and restore while
+                // coalescing repeated requests and keeping the retry backoff.
                 tokio::select! {
-                    _ = timer => {},
-                    _ = state.frame_requested.notified(), if !child && !health.needs_retry() => {},
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
+                    #[cfg(target_os = "linux")]
+                    _ = restore_state.frame_requested.notified(), if !child && !health.needs_retry() => {},
                 }
             }
-            #[cfg(not(target_os = "linux"))]
-            timer.await;
             let Some(window) = app.get_webview_window(&label) else {
                 break;
             };
@@ -802,5 +800,36 @@ mod tests {
         assert!(!diag.contains("wayland-0"));
         assert!(!diag.contains("secret"));
         assert!(!diag.contains("token"));
+    }
+
+    #[tokio::test]
+    async fn monitor_wait_select_honors_cfg_branch_and_retry_guard() {
+        let notify = tokio::sync::Notify::new();
+        notify.notify_one();
+
+        let mut woke_from_notify = false;
+        let child = false;
+        let needs_retry = false;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+            #[cfg(all())]
+            _ = notify.notified(), if !child && !needs_retry => {
+                woke_from_notify = true;
+            },
+        }
+        assert!(woke_from_notify);
+
+        notify.notify_one();
+        let mut woke_from_timer = false;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(1)) => {
+                woke_from_timer = true;
+            },
+            #[cfg(all())]
+            _ = notify.notified(), if !child && !true => {},
+            #[cfg(any())]
+            _ = nonexistent_branch_compiles_out() => {},
+        }
+        assert!(woke_from_timer);
     }
 }

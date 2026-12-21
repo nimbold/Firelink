@@ -756,6 +756,9 @@ pub struct PersistedSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(skip)]
     pub scheduler_active_run_snapshot: Option<SchedulerRunSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub scheduler_suppressed_start_key: Option<String>,
     pub last_custom_speed_limit_ki_b: u32,
     #[serde(default = "default_speed_limit_unit")]
     pub last_custom_speed_limit_unit: String,

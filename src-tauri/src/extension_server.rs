@@ -129,6 +129,7 @@ pub struct ServerState {
     pub extension_acks: SharedExtensionAcks,
     pub media_handoffs: SharedMediaHandoffs,
     pub replay_cache: ReplayCache,
+    pub last_unready_wake: Arc<Mutex<Option<Instant>>>,
     pub server_session: String,
     pub bound_port: u16,
 }
@@ -241,6 +242,7 @@ pub async fn start_server(
         extension_acks,
         media_handoffs,
         replay_cache: Arc::new(Mutex::new(HashMap::new())),
+        last_unready_wake: Arc::new(Mutex::new(None)),
         server_session: uuid::Uuid::new_v4().simple().to_string(),
         bound_port: port,
     };
@@ -316,6 +318,64 @@ async fn add_server_identity(request: Request<Body>, next: Next) -> Response {
     response
 }
 
+fn has_structural_extension_signature(headers: &HeaderMap) -> bool {
+    let has_valid_sig = headers
+        .get("x-firelink-signature")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|sig| sig.len() == 64 && sig.bytes().all(|b| b.is_ascii_hexdigit()));
+    let has_valid_ts = headers
+        .get("x-firelink-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ts| ts.parse::<i64>().ok())
+        .is_some_and(|ts| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            (now - ts).abs() <= 300
+        });
+    let has_valid_nonce = required_client_nonce(headers).is_some();
+    has_valid_sig && has_valid_ts && has_valid_nonce
+}
+
+fn wake_hidden_main_window_if_unready(state: &ServerState, headers: &HeaderMap) {
+    if !has_structural_extension_signature(headers) {
+        return;
+    }
+    if state
+        .app_handle
+        .try_state::<crate::Aria2DaemonGuard>()
+        .is_some_and(|guard| guard.is_shutting_down())
+    {
+        return;
+    }
+    // Never queue a startup restore while the native window host is still
+    // initializing (which would defeat hidden login autostart).
+    if state
+        .app_handle
+        .try_state::<crate::MainWindowRestoreState>()
+        .is_some_and(|restore| !restore.startup_complete.load(std::sync::atomic::Ordering::Acquire))
+    {
+        return;
+    }
+    let is_hidden = state
+        .app_handle
+        .get_webview_window("main")
+        .is_some_and(|window| {
+            !window.is_visible().unwrap_or(true) || window.is_minimized().unwrap_or(false)
+        });
+    if !is_hidden {
+        return;
+    }
+    if let Ok(mut last_wake) = state.last_unready_wake.lock() {
+        if last_wake.is_some_and(|instant| instant.elapsed() < Duration::from_secs(3)) {
+            return;
+        }
+        *last_wake = Some(Instant::now());
+    }
+    crate::restore_main_window(&state.app_handle);
+}
+
 fn require_frontend_ready(frontend_ready: &SharedFrontendReady) -> Result<(), StatusCode> {
     // Startup intentionally seeds the server with a per-launch token while
     // the frontend decides whether credential-store access is allowed. Do
@@ -325,6 +385,18 @@ fn require_frontend_ready(frontend_ready: &SharedFrontendReady) -> Result<(), St
     } else {
         Err(StatusCode::SERVICE_UNAVAILABLE)
     }
+}
+
+fn require_frontend_ready_or_wake(
+    state: &ServerState,
+    headers: &HeaderMap,
+) -> Result<(), StatusCode> {
+    require_frontend_ready(&state.frontend_ready).inspect_err(|_| {
+        // Wake a hidden/minimized autostart window (e.g., throttled by App Nap
+        // or WebView2 occlusion, or paused on the interactive Keychain prompt)
+        // when a signed browser handoff arrives after startup completes.
+        wake_hidden_main_window_if_unready(state, headers);
+    })
 }
 
 async fn bind_extension_listener() -> Result<(u16, tokio::net::TcpListener), String> {
@@ -353,6 +425,8 @@ async fn ping_handler(
     if !has_allowed_request_origin(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
+    // Passive /ping discovery probes must never unhide or focus-steal a
+    // hidden autostart window before the frontend finishes mounting.
     require_frontend_ready(&state.frontend_ready)?;
 
     let signature = match headers
@@ -432,7 +506,7 @@ async fn download_handler(
     if !has_allowed_request_origin(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
-    require_frontend_ready(&state.frontend_ready)?;
+    require_frontend_ready_or_wake(&state, &headers)?;
 
     let nonce = required_client_nonce(&headers).ok_or(StatusCode::FORBIDDEN)?;
 
@@ -541,12 +615,6 @@ async fn download_handler(
             // otherwise the IPC event emitted immediately after is dropped.
             tokio::time::sleep(HIDDEN_WAKE_SETTLE_DELAY).await;
         }
-    } else if is_hidden && !*state.frontend_ready.borrow() {
-        // A hidden autostart window whose renderer has not finished mounting
-        // needs to be woken before waiting for readiness.
-        crate::restore_main_window(&state.app_handle);
-        restored_window = true;
-        tokio::time::sleep(HIDDEN_WAKE_SETTLE_DELAY).await;
     }
 
     if !wait_for_frontend(&state.frontend_ready).await {
@@ -661,7 +729,7 @@ async fn media_discovery_handler(
     if !has_allowed_request_origin(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
-    require_frontend_ready(&state.frontend_ready)?;
+    require_frontend_ready_or_wake(&state, &headers)?;
 
     let _nonce = required_client_nonce(&headers).ok_or(StatusCode::FORBIDDEN)?;
     let signature = headers
@@ -1588,34 +1656,7 @@ fn normalize_url(raw_url: &str) -> Option<String> {
             .host_str()
             .filter(|host| !host.is_empty())
             .map(|_| url.to_string()),
-        "magnet" => {
-            if !url.username().is_empty()
-                || url.password().is_some()
-                || url.host_str().is_some_and(|host| !host.is_empty())
-                || url.port().is_some()
-                || url.fragment().is_some()
-            {
-                return None;
-            }
-            let valid_xt = url.query_pairs().any(|(key, value)| {
-                if key != "xt" {
-                    return false;
-                }
-                let lower = value.to_ascii_lowercase();
-                if let Some(hash) = lower.strip_prefix("urn:btih:") {
-                    (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-                        || (hash.len() == 32
-                            && hash
-                                .bytes()
-                                .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7')))
-                } else if let Some(hash) = lower.strip_prefix("urn:btmh:1220") {
-                    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
-                } else {
-                    false
-                }
-            });
-            valid_xt.then(|| url.to_string())
-        }
+        "magnet" => crate::torrent::is_valid_magnet_uri(url.as_str()).then(|| url.to_string()),
         _ => None,
     }
 }

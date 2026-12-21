@@ -204,14 +204,12 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
   }, [isActionVisible, updateActionPosition]);
 
   const progressFraction = download.status === 'moving'
-    ? moveProgress ?? download.fraction
+    ? moveProgress ?? 0
     : download.status === 'downloading' || download.status === 'processing' || download.status === 'verifying' || download.status === 'seeding'
     ? liveProgress?.fraction ?? download.fraction
     : download.fraction;
-  const displayFraction = download.status === 'moving' && moveProgress !== undefined
-    ? Math.max(0, Math.min(1, moveProgress))
-    : download.status === 'moving'
-    ? resolveDownloadFraction({ fraction: progressFraction, status: download.status })
+  const displayFraction = download.status === 'moving'
+    ? Math.max(0, Math.min(1, moveProgress ?? 0))
     : resolveDownloadFraction({
       fraction: progressFraction,
       downloadedBytes: liveProgress?.downloaded_bytes ?? download.downloadedBytes,

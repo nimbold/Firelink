@@ -14,6 +14,15 @@ export type DocumentAppearance = {
 
 const DARK_THEMES: ReadonlySet<Theme> = new Set(['dark', 'dracula', 'nord']);
 const THEME_CLASSES = ['theme-dark', 'theme-light', 'theme-dracula', 'theme-nord', 'dark'] as const;
+let interFontRequested = false;
+
+const ensureInterFontLoaded = (): void => {
+  if (interFontRequested || typeof document === 'undefined') return;
+  interFontRequested = true;
+  void import('@fontsource-variable/inter/wght.css').catch(() => {
+    interFontRequested = false;
+  });
+};
 
 export const applyDocumentAppearance = (
   document: Document,
@@ -34,6 +43,9 @@ export const applyDocumentAppearance = (
   root.dataset.resolvedTheme = resolvedTheme;
   root.style.colorScheme = resolvedTheme;
   root.dataset.fontFamily = appearance.fontFamily;
+  if (appearance.fontFamily === 'inter') {
+    ensureInterFontLoaded();
+  }
   root.dataset.fontSize = appearance.appFontSize;
   root.dataset.listDensity = appearance.listRowDensity;
 

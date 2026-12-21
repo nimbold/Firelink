@@ -22,14 +22,27 @@ const decodeBase32ToHex = (input: string): string | undefined => {
 
 export function extractMagnetInfoHash(rawUrl: string): string | undefined {
   try {
-    const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol !== 'magnet:' || parsed.host || parsed.pathname || rawUrl.includes('#')) {
+    const trimmed = rawUrl.trim();
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== 'magnet:'
+      || parsed.username
+      || parsed.password
+      || parsed.host
+      || parsed.port
+      || parsed.pathname
+      || parsed.hash
+      || trimmed.includes('#')
+    ) {
       return undefined;
     }
     let infoHash: string | undefined;
     for (const xt of parsed.searchParams.getAll('xt')) {
       const lower = xt.toLowerCase();
-      if (lower.startsWith('urn:btmh:')) continue;
+      if (lower.startsWith('urn:btmh:')) {
+        if (!/^urn:btmh:1220[0-9a-f]{64}$/.test(lower)) return undefined;
+        continue;
+      }
       if (!lower.startsWith('urn:btih:')) return undefined;
       const rawHash = lower.slice(9).trim();
       const hash = /^[0-9a-f]{40}$/.test(rawHash) ? rawHash : decodeBase32ToHex(rawHash);
@@ -40,6 +53,10 @@ export function extractMagnetInfoHash(rawUrl: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+export function isValidMagnetUrl(rawUrl: string): boolean {
+  return extractMagnetInfoHash(rawUrl) !== undefined;
 }
 
 export function extractValidDownloadUrls(text: string): string[] {
@@ -55,17 +72,7 @@ export function extractValidDownloadUrls(text: string): string[] {
     for (const part of parts) {
       try {
         const url = new URL(part);
-        const isValidMagnet = url.protocol !== 'magnet:' || (
-          !url.username
-          && !url.password
-          && !url.hostname
-          && !url.port
-          && !url.hash
-          && url.searchParams.getAll('xt').some(value =>
-            /^urn:btih:(?:[0-9a-f]{40}|[a-z2-7]{32})$/i.test(value)
-            || /^urn:btmh:1220[0-9a-f]{64}$/i.test(value)
-          )
-        );
+        const isValidMagnet = url.protocol !== 'magnet:' || isValidMagnetUrl(part);
         const isValidNetworkHost = url.protocol === 'magnet:' || Boolean(url.hostname);
         if ((url.protocol === 'http:' || url.protocol === 'https:' || url.protocol === 'ftp:' || url.protocol === 'sftp:' || url.protocol === 'magnet:') && isValidMagnet && isValidNetworkHost) {
           urls.push(url.toString());

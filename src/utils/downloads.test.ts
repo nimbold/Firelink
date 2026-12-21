@@ -477,4 +477,11 @@ describe('download filename matching', () => {
     expect(matchesDownloadSearch(item, 'ubuntu 503')).toBe(true);
     expect(matchesDownloadSearch(item, 'ubuntu 404')).toBe(false);
   });
+
+  it('classifies parameterized Smooth Streaming manifests as direct media manifests', () => {
+    expect(isDirectMediaManifestUrl('https://cdn.example/video.ism/manifest')).toBe(true);
+    expect(isDirectMediaManifestUrl('https://cdn.example/video.ism/manifest(format=m3u8-aapl)')).toBe(true);
+    expect(isDirectMediaManifestUrl('https://cdn.example/video.ism/manifest(format=mpd-time-csf)')).toBe(true);
+    expect(isDirectMediaManifestUrl('https://cdn.example/video.ism/manifest(format=a)/other')).toBe(false);
+  });
 });

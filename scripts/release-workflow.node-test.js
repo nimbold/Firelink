@@ -69,16 +69,16 @@ test('release workflow scopes write permissions to publish and bounds all jobs',
 
 test('CI covers the declared Node floor and current runtimes while native jobs use Node 24 LTS', () => {
   assert.match(ciWorkflow, /node: \$\{\{ fromJSON\(needs\.scope\.outputs\.node-versions\) \}\}/);
-  assert.equal((ciWorkflow.match(/node-version: 24\.22\.3/g) || []).length, 1);
-  assert.equal((releaseWorkflow.match(/node-version: 24\.22\.3/g) || []).length, 3);
-  assert.doesNotMatch(`${ciWorkflow}\n${releaseWorkflow}`, /node-version: 24\.22\.0/);
+  assert.equal((ciWorkflow.match(/node-version: 24\.24\.0/g) || []).length, 1);
+  assert.equal((releaseWorkflow.match(/node-version: 24\.24\.0/g) || []).length, 3);
+  assert.doesNotMatch(`${ciWorkflow}\n${releaseWorkflow}`, /node-version: 24\.22\.[03]/);
 });
 
 test('Tauri CI and release workflows pin stable explicitly and Windows support floor is consistent', () => {
   const workflows = `${ciWorkflow}\n${releaseWorkflow}`;
-  assert.equal((workflows.match(/dtolnay\/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca/g) || []).length, 3);
+  assert.equal((workflows.match(/dtolnay\/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1/g) || []).length, 3);
   assert.equal((workflows.match(/toolchain: stable/g) || []).length, 3);
-  assert.doesNotMatch(workflows, /dtolnay\/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec/);
+  assert.doesNotMatch(workflows, /dtolnay\/rust-toolchain@(?:b725eda525362e7cf34af9a7243cac1e3f01a7ec|39008827e6b4319a349e9a42dfc90579dd25f1ca)/);
   assert.match(readme, /Windows 10 22H2 or newer/);
   assert.match(releaseGuide, /Windows 10 22H2\+ target/);
   assert.match(releaseGuide, /clean Windows 10 22H2\s+client \(OS build 19045\.x\)/);
@@ -116,4 +116,13 @@ test('release workflow configures Ed25519 updater signing and verifies macOS/Win
   assert.ok(repackIndex > 0 && signAppImageIndex > repackIndex, 'Linux AppImage must be signed AFTER engine repacking');
   assert.match(releaseWorkflow, /node node_modules\/@tauri-apps\/cli\/tauri\.js signer sign --app-version "\$VERSION" release-assets\/SHA256SUMS/);
   assert.match(releaseWorkflow, /node scripts\/release-updater-manifest\.js --verify-file release-assets\/SHA256SUMS/);
+  const draftUploadIndex = releaseWorkflow.indexOf('id: upload_draft');
+  const publishAtomicIndex = releaseWorkflow.indexOf('gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"');
+  assert.ok(
+    draftUploadIndex > 0 && publishAtomicIndex > draftUploadIndex,
+    'release assets must be uploaded to a draft release before publishing atomically by release ID',
+  );
+  assert.match(releaseWorkflow, /-F draft=false/);
+  assert.match(releaseWorkflow, /-F prerelease=false/);
+  assert.match(releaseWorkflow, /-f make_latest=true/);
 });
