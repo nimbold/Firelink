@@ -5,6 +5,39 @@ All notable changes to Firelink will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.3] - 2026-12-22
+
+Update directly in-app from Firelink 1.6.2. This release adds opt-in automatic start for browser-captured downloads, macOS menu-bar-only mode, cross-distro Linux Aria2 and WebKitGTK fixes, steadier multi-connection download speeds, and faster app shutdown.
+
+### New features
+
+- **Automatic start for browser-captured downloads** (addressing [#51](https://github.com/nimbold/Firelink/issues/51))
+  - Turn on **Auto-start captured downloads** in **Settings → Downloads** to start single browser-captured files, `.torrent` files, and magnet links directly without opening the Add window or stealing focus.
+  - Automatically rename files on destination collisions and fall back safely to the Add window for media links, batches, SFTP transfers, active duplicates, or proxy and authentication prompts.
+  - Pair with [Firelink Companion `2.2.10`](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.10) to also filter which browser downloads are captured by minimum file size, file extensions, or source domains (addressing [Firelink-Extension#4](https://github.com/nimbold/Firelink-Extension/issues/4)).
+- **Menu-bar-only mode on macOS** (addressing [#52](https://github.com/nimbold/Firelink/issues/52))
+  - Turn on **Hide Dock icon when windows are closed** in **Settings → Look & Feel → OS Integration** to keep Firelink running quietly in the menu bar when no windows are open.
+  - Automatically restore the Dock icon and active download badge whenever you open the main window or a Properties window, and start directly in the menu bar on hidden login startup.
+  - Prevent accidentally disabling the menu bar icon while menu-bar-only mode is active.
+
+### Improvements
+
+- **Steadier, faster segmented downloads:** Improved Aria2 segment stealing and connection pooling so HTTP/HTTPS transfers keep using your configured connections through completion, with smarter slow-speed and dropped-connection recovery.
+- **Faster app quit and tray shutdown:** Cancel background helper tasks immediately on exit, skip unnecessary shutdown writes when idle, and prevent background update downloads from delaying quit.
+- **Polished Add window, notifications, and accessibility:** Keep partially failed entries visible in the Add window for retry, use non-blocking confirmation dialogs with keyboard focus and `Escape` support, cap notification toasts cleanly, and use platform-neutral folder wording on Linux and Windows.
+- **Updated dependencies and Rust 2024 baseline:** Upgraded Vite, Lucide, Zustand, i18next, Tokio, and other packages, migrated the desktop backend to Rust edition 2024, and refreshed bundled macOS Aria2 runtime libraries.
+
+### Fixes
+
+- **Cross-distro Linux Aria2 startup and TLS certificates** (addressing [#49](https://github.com/nimbold/Firelink/issues/49)): Built Linux `aria2c` with self-contained OpenSSL providers (fixing `OSSL_PROVIDER_load 'legacy' failed` crashes on Fedora and other non-Ubuntu distributions), automatically discover host system CA certificates across Fedora/RHEL, openSUSE, Arch, and Debian/Ubuntu, and surface permanent engine startup errors immediately instead of leaving downloads stuck in **Queued**.
+- **Linux WebKitGTK blank window prevention** (addressing [#49](https://github.com/nimbold/Firelink/issues/49)): Switched Linux's default rendering transport to WebKitGTK shared memory (`WEBKIT_DMABUF_RENDERER_FORCE_SHM=1`) for better compatibility with WebKitGTK 2.44–2.52, exit unhealthy blank windows cleanly instead of hiding them to the tray, and documented Fontconfig cache recovery in the README.
+- **Smoother in-app updates across platforms:** Improved Windows NSIS update handoff and exit handling, cleaned up stale staged installers and portable swap folders on startup, prevented restarts from `1.6.0–1.6.2` from replaying old launch arguments, and isolated Linux AppImage launcher paths during updates.
+- **Queue, scheduler, and browser handoff reliability:** Fixed shutdown, resume, pause, and deletion races in the download queue, stabilized scheduled stop actions and post-queue countdown cancellation, fixed hidden-window extension wake deadlocks, and improved redirect cookie retries and completed-torrent duplicate checks.
+
+### Compatibility
+
+- Use the [latest Firelink Companion (`2.2.10`)](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension) with Firelink `1.6.3`.
+
 ## [1.6.2] - 2026-12-20
 
 Update directly in-app from Firelink 1.6.1. This release adds Linux AppImage update metadata and `.zsync` support, prevents blank Linux WebKitGTK windows with automatic renderer recovery, and hardens transfer reliability, browser handoffs, and in-app updates.

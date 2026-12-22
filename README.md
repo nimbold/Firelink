@@ -48,9 +48,9 @@ The app bundles its core download and media engines, so you can start downloadin
 ### Desktop & integration
 
 - 🔄 **In-app updates** — Ed25519-verified updates with skipped-release notes, automatic transfer pausing, database backups, and Linux AppImage `.zsync` metadata.
-- 🧩 **Browser handoff** — Capture downloads, media, and Torrents from Firefox, Edge, Chromium, and Safari (macOS preview) through local pairing.
+- 🧩 **Browser handoff** — Capture downloads, media, and Torrents from Firefox, Edge, Chromium, and Safari (macOS preview) with optional capture rules and auto-start.
 - 🎨 **Customizable display** — Sortable and reorderable columns, window styles, multilingual fonts, localized dates, and RTL support.
-- 🖥️ **Desktop controls** — Launch at login, tray management, notifications, sounds, sleep prevention, SOCKS5/HTTP proxies, and secure credential storage.
+- 🖥️ **Desktop controls** — Launch at login, tray and macOS menu-bar-only mode, notifications, sounds, sleep prevention, SOCKS5/HTTP proxies, and secure credential storage.
 
 <details>
 <summary><strong>Optional Usenet setup</strong></summary>
@@ -66,13 +66,13 @@ Disabling Usenet keeps your provider settings and download records. When Usenet 
 
 ## Status
 
-Firelink `1.6.2` adds Linux AppImage update metadata and `.zsync` support, prevents Linux WebKitGTK blank windows with automatic renderer recovery, and hardens transfer ownership, browser handoffs, and in-app updates.
+Firelink `1.6.3` adds opt-in auto-start for browser-captured downloads, macOS menu-bar-only mode, self-contained cross-distro Linux Aria2 and WebKitGTK SHM fixes, sustained segmented download speeds, and faster shutdown.
 
-Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.6.2 pairs with [Companion 2.2.9](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.9).
+Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.6.3 pairs with [Companion 2.2.10](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.10).
 
 Current stack and engine baseline:
 
-- **Desktop**: Tauri 2.13, Rust, React 19, TypeScript, Zustand, and SQLite.
+- **Desktop**: Tauri 2.13, Rust (Edition 2024), React 19, TypeScript, Zustand, and SQLite.
 - **Bundled engines**: `aria2 1.37.0` (Firelink native-async DNS and network target policy patch set), `yt-dlp 2026.12.12`, `QuickJS-ng 0.18.0`, and `FFmpeg 9.1`.
 - **Platforms & CI**: Maintained for macOS Apple silicon, Windows 10 22H2+ x64, and Linux x64, with frontend checks on Node 22, 24, and 26.
 
@@ -162,7 +162,7 @@ Only use these steps for Firelink downloaded from the [official GitHub release p
 
 Firelink Companion sends browser downloads, links, detected media, magnets, and Torrent files to Firelink across Firefox, Edge, Chromium, and Safari (macOS preview). Get the [latest Companion release](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension).
 
-Captured links open Firelink's Add window for review before they are started or queued.
+Captured links open Firelink's Add window for review by default, or start automatically when enabled in **Settings → Downloads**.
 
 The Add window recognizes direct `.m3u8`, `.mpd`, `.ism`, and `.ism/manifest` URLs for media routing.
 Clear or non-DRM encrypted HLS (such as AES-128) is supported when accessible; DRM and protected-key workflows are unsupported.
