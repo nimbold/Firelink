@@ -454,4 +454,48 @@ describe('executeAutoStartExtensionDownload', () => {
 
     expect(removeTorrentMetadata).toHaveBeenCalledWith('auto-auto-download-id');
   });
+
+  it('aborts cleanly without surfacing fallback or leaking torrent cache when isShuttingDown flips during probes', async () => {
+    let shuttingDown = false;
+    let resolveInspect!: (value: TorrentMetadata) => void;
+    const removeTorrentMetadata = vi.fn(async () => undefined);
+    const addDownload = vi.fn(async () => true);
+
+    const immediateDeps = makeDeps({
+      isShuttingDown: () => true,
+      addDownload
+    });
+    await expect(executeAutoStartExtensionDownload(makeRequest(), immediateDeps))
+      .resolves.toEqual({ outcome: 'shutdown-aborted' });
+    expect(addDownload).not.toHaveBeenCalled();
+
+    const inflightDeps = makeDeps({
+      isShuttingDown: () => shuttingDown,
+      inspectTorrent: vi.fn(() => new Promise<TorrentMetadata>(resolve => { resolveInspect = resolve; })),
+      removeTorrentMetadata,
+      addDownload,
+      torrentInspectTimeoutMs: 500
+    });
+    const pending = executeAutoStartExtensionDownload(makeRequest({
+      urls: ['https://example.com/shutdown-race.torrent'],
+      torrent: true,
+      torrent_path: undefined,
+      filename: 'shutdown-race.torrent'
+    }), inflightDeps);
+
+    await Promise.resolve();
+    await Promise.resolve();
+    shuttingDown = true;
+    resolveInspect({
+      name: 'shutdown-race.iso',
+      infoHash: '0123456789abcdef0123456789abcdef01234567',
+      totalBytes: 1_000_000,
+      files: [{ index: 1, path: 'shutdown-race.iso', length: 1_000_000 }],
+      torrentPath: '/tmp/auto-auto-download-id.torrent'
+    });
+
+    await expect(pending).resolves.toEqual({ outcome: 'shutdown-aborted' });
+    expect(addDownload).not.toHaveBeenCalled();
+    expect(removeTorrentMetadata).toHaveBeenCalledWith('auto-auto-download-id');
+  });
 });

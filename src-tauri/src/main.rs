@@ -20,17 +20,20 @@ fn configure_linux_webkit_transport() {
         dmabuf.as_deref(),
         compositing.as_deref(),
     ) {
-        // Before Tauri, GTK or any worker threads start.
-        std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
+        // SAFETY: Called at the top of main() before Tauri, GTK, or any worker
+        // threads start, so mutating the process environment cannot race with
+        // concurrent readers.
+        unsafe {
+            std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
+        }
         firelink_lib::mark_synthesized_webkit_force_shm();
         return;
     }
 
     // Firelink v1.6.2 unconditionally set WEBKIT_DISABLE_DMABUF_RENDERER=1 and
-    // did not strip it before spawning the updated AppImage. On an immediate
-    // post-1.6.2 AppImage restart, switch to the compatible SHM transport so
-    // WebKitGTK 2.48-2.52 does not open a blank window.
-    let appimage = std::env::var_os("APPIMAGE");
+    // did not strip it before spawning the updated AppImage or package installer.
+    // On an immediate post-1.6.2 update restart, switch to the compatible SHM
+    // transport so WebKitGTK 2.48-2.52 does not open a blank window.
     let data_dir = linux_standard_data_dir(
         std::env::var_os("XDG_DATA_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
@@ -39,12 +42,16 @@ fn configure_linux_webkit_transport() {
         force_shm.as_deref(),
         dmabuf.as_deref(),
         compositing.as_deref(),
-        appimage.as_deref(),
         data_dir.as_deref(),
         std::time::SystemTime::now(),
     ) {
-        std::env::remove_var("WEBKIT_DISABLE_DMABUF_RENDERER");
-        std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
+        // SAFETY: Called at the top of main() before Tauri, GTK, or any worker
+        // threads start, so mutating the process environment cannot race with
+        // concurrent readers.
+        unsafe {
+            std::env::remove_var("WEBKIT_DISABLE_DMABUF_RENDERER");
+            std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
+        }
         firelink_lib::mark_synthesized_webkit_force_shm();
     }
 }
@@ -66,8 +73,10 @@ fn use_compatible_transport(
 
 #[cfg(any(target_os = "linux", test))]
 const V162_PRE_UPDATE_BACKUP_PREFIX: &str = "firelink.sqlite.backup-pre-update-v1.6.2-";
+// Generous enough for slow disks, FUSE/NFS home directories, and
+// APPIMAGE_EXTRACT_AND_RUN=1 extraction while still bounded to a recent v1.6.2 update.
 #[cfg(any(target_os = "linux", test))]
-const V162_PRE_UPDATE_BACKUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+const V162_PRE_UPDATE_BACKUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
 
 #[cfg(any(target_os = "linux", all(unix, test)))]
 fn linux_standard_data_dir(
@@ -101,12 +110,15 @@ fn has_recent_v162_pre_update_backup(
         if !name.starts_with(V162_PRE_UPDATE_BACKUP_PREFIX) {
             return false;
         }
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        if !file_type.is_file() {
+            return false;
+        }
         let Ok(meta) = entry.metadata() else {
             return false;
         };
-        if !meta.is_file() {
-            return false;
-        }
         let Ok(modified) = meta.modified() else {
             return false;
         };
@@ -122,14 +134,12 @@ fn should_override_v162_inherited_dmabuf_disable(
     force_shm: Option<&std::ffi::OsStr>,
     dmabuf: Option<&std::ffi::OsStr>,
     compositing: Option<&std::ffi::OsStr>,
-    appimage: Option<&std::ffi::OsStr>,
     data_dir: Option<&std::path::Path>,
     now: std::time::SystemTime,
 ) -> bool {
     if force_shm.is_some()
         || compositing.is_some()
         || dmabuf != Some(std::ffi::OsStr::new("1"))
-        || !appimage.is_some_and(|value| !value.is_empty())
     {
         return false;
     }
@@ -181,13 +191,11 @@ fn overrides_v162_inherited_dmabuf_disable_only_for_recent_appimage_update() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let now = std::time::SystemTime::now();
-    let appimage = Some(std::ffi::OsStr::new("/home/user/Firelink.AppImage"));
 
     assert!(!should_override_v162_inherited_dmabuf_disable(
         None,
         Some(std::ffi::OsStr::new("1")),
         None,
-        appimage,
         Some(dir.path()),
         now,
     ));
@@ -201,28 +209,19 @@ fn overrides_v162_inherited_dmabuf_disable_only_for_recent_appimage_update() {
         .modified()
         .expect("mtime");
 
+    // Covers both AppImage and .deb/.rpm restarts within the 10-minute window.
     assert!(should_override_v162_inherited_dmabuf_disable(
         None,
         Some(std::ffi::OsStr::new("1")),
         None,
-        appimage,
         Some(dir.path()),
-        backup_mtime + std::time::Duration::from_secs(30),
+        backup_mtime + std::time::Duration::from_secs(300),
     ));
-    // Non-AppImage launches and explicit user overrides stay untouched.
-    assert!(!should_override_v162_inherited_dmabuf_disable(
-        None,
-        Some(std::ffi::OsStr::new("1")),
-        None,
-        None,
-        Some(dir.path()),
-        backup_mtime + std::time::Duration::from_secs(30),
-    ));
+    // Explicit user overrides stay untouched.
     assert!(!should_override_v162_inherited_dmabuf_disable(
         Some(std::ffi::OsStr::new("0")),
         Some(std::ffi::OsStr::new("1")),
         None,
-        appimage,
         Some(dir.path()),
         backup_mtime + std::time::Duration::from_secs(30),
     ));
@@ -230,17 +229,15 @@ fn overrides_v162_inherited_dmabuf_disable_only_for_recent_appimage_update() {
         None,
         Some(std::ffi::OsStr::new("1")),
         Some(std::ffi::OsStr::new("1")),
-        appimage,
         Some(dir.path()),
         backup_mtime + std::time::Duration::from_secs(30),
     ));
-    // Stale v1.6.2 backups from days ago must not override manual user env vars.
+    // Stale v1.6.2 backups past the 10-minute window must not override manual user env vars.
     assert!(!should_override_v162_inherited_dmabuf_disable(
         None,
         Some(std::ffi::OsStr::new("1")),
         None,
-        appimage,
         Some(dir.path()),
-        backup_mtime + std::time::Duration::from_secs(300),
+        backup_mtime + std::time::Duration::from_secs(700),
     ));
 }

@@ -50,11 +50,13 @@ export type AutoStartFallbackReason =
 export type AutoStartOutcome =
   | { outcome: 'started'; id: string; fileName: string }
   | { outcome: 'persisted-not-started'; id: string; fileName: string }
+  | { outcome: 'shutdown-aborted' }
   | { outcome: 'fallback'; reason: AutoStartFallbackReason };
 
 export interface AutoStartDependencies {
   getSettings: () => SettingsState;
   getDownloads: () => DownloadItem[];
+  isShuttingDown?: () => boolean;
   getPlatformOs: () => Promise<string>;
   getProxyArgs: (settings: SettingsState) => Promise<string | null>;
   getSiteLogin: (url: string, settings: SettingsState) => { id: string; username: string } | null;
@@ -315,6 +317,9 @@ export const executeAutoStartExtensionDownload = async (
   deps: AutoStartDependencies
 ): Promise<AutoStartOutcome> => {
   const initialSettings = deps.getSettings();
+  if (deps.isShuttingDown?.()) {
+    return { outcome: 'shutdown-aborted' };
+  }
   if (!isEligibleForAutoStart(request, initialSettings)) {
     return { outcome: 'fallback', reason: 'ineligible' };
   }
@@ -458,7 +463,12 @@ export const executeAutoStartExtensionDownload = async (
     }
   }
 
-  // Re-check eligibility after async probes in case settings changed mid-flight.
+  // Re-check shutdown and eligibility after async probes in case exit began or
+  // settings changed mid-flight. Never surface the Add modal on an exiting app.
+  if (deps.isShuttingDown?.()) {
+    await cleanupStagingIfOwned();
+    return { outcome: 'shutdown-aborted' };
+  }
   const currentSettings = deps.getSettings();
   if (!currentSettings.autoStartDownloads || currentSettings.askWhereToSaveEachFile) {
     await cleanupStagingIfOwned();

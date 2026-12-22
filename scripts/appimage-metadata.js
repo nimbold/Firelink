@@ -7,7 +7,9 @@ export const APPIMAGE_HOMEPAGE = `https://github.com/${APPIMAGE_REPOSITORY}`;
 export const APPIMAGE_NAME = 'Firelink';
 export const APPRUN_ENV_SANITIZER_MARKER = '# firelink:sanitize-stale-appimage-env';
 
-const APPRUN_THIS_DIR_LINE = /^this_dir="\$\(readlink -f "\$\(dirname "\$0"\)"\)"$/m;
+const APPRUN_THIS_DIR_RAW_LINE = /^this_dir="\$\(readlink -f "\$\(dirname "\$0"\)"\)"$/m;
+const APPRUN_THIS_DIR_SAFE_LINE_TEXT = 'this_dir="$(LD_LIBRARY_PATH= command -p readlink -f "$(LD_LIBRARY_PATH= command -p dirname "$0")")"';
+const APPRUN_THIS_DIR_SAFE_LINE = /^this_dir="\$\(LD_LIBRARY_PATH= command -p readlink -f "\$\(LD_LIBRARY_PATH= command -p dirname "\$0"\)"\)"$/m;
 const APPRUN_GTK_HOOK_LINE = /^[\t ]*source[\t ]+"\$this_dir"\/apprun-hooks\/"linuxdeploy-plugin-gtk\.sh"(?=[\t ]|$)/m;
 const APPRUN_WRAPPED_EXEC_LINE = /^[\t ]*exec[\t ]+"?\$this_dir"?\/AppRun\.wrapped(?=[\t ]|$)/m;
 
@@ -102,7 +104,9 @@ unset _firelink_old_appdir _firelink_tmp _firelink_this_dir _firelink_var
 export APPDIR="$this_dir"`;
 
 function validateAppRunSanitizerPlacement(normalized) {
-  const thisDirMatch = APPRUN_THIS_DIR_LINE.exec(normalized);
+  const safeThisDirMatch = APPRUN_THIS_DIR_SAFE_LINE.exec(normalized);
+  const rawThisDirMatch = APPRUN_THIS_DIR_RAW_LINE.exec(normalized);
+  const thisDirMatch = safeThisDirMatch ?? rawThisDirMatch;
   if (!thisDirMatch) {
     throw new Error('AppRun is missing the expected this_dir assignment.');
   }
@@ -124,6 +128,7 @@ function validateAppRunSanitizerPlacement(normalized) {
     : -1;
   return {
     thisDirMatch,
+    hasSafeThisDir: Boolean(safeThisDirMatch),
     hookMatch,
     markerIndex,
     secondMarkerIndex,
@@ -134,12 +139,15 @@ function validateAppRunSanitizerPlacement(normalized) {
 /**
  * Injects the stale-APPDIR environment sanitizer into a linuxdeploy `AppRun`
  * script before it sources `linuxdeploy-plugin-gtk.sh` or executes
- * `AppRun.wrapped`. Idempotent when already patched with the current block.
+ * `AppRun.wrapped`. Also isolates `dirname`/`readlink` from any inherited
+ * stale `LD_LIBRARY_PATH` or `PATH` (such as an unmounting v1.6.0/v1.6.1
+ * AppImage FUSE mount). Idempotent when already patched with the current block.
  */
 export function sanitizeAppRunScript(content) {
   const normalized = String(content).replace(/\r\n/g, '\n');
   const {
     thisDirMatch,
+    hasSafeThisDir,
     hookMatch,
     markerIndex,
     secondMarkerIndex,
@@ -147,7 +155,8 @@ export function sanitizeAppRunScript(content) {
   } = validateAppRunSanitizerPlacement(normalized);
   if (markerIndex >= 0) {
     if (
-      blockIndex < 0
+      !hasSafeThisDir
+      || blockIndex < 0
       || secondMarkerIndex >= 0
       || blockIndex <= thisDirMatch.index
       || blockIndex >= hookMatch.index
@@ -156,8 +165,9 @@ export function sanitizeAppRunScript(content) {
     }
     return normalized;
   }
-  const insertAt = thisDirMatch.index + thisDirMatch[0].length;
-  return `${normalized.slice(0, insertAt)}\n\n${APPRUN_ENV_SANITIZER_BLOCK}${normalized.slice(insertAt)}`;
+  const before = normalized.slice(0, thisDirMatch.index);
+  const after = normalized.slice(thisDirMatch.index + thisDirMatch[0].length);
+  return `${before}${APPRUN_THIS_DIR_SAFE_LINE_TEXT}\n\n${APPRUN_ENV_SANITIZER_BLOCK}${after}`;
 }
 
 function readRegularAppRun(appDir) {
@@ -181,12 +191,14 @@ export function verifyAppDirAppRunSanitizer(appDir) {
   const normalized = content.replace(/\r\n/g, '\n');
   const {
     thisDirMatch,
+    hasSafeThisDir,
     hookMatch,
     secondMarkerIndex,
     blockIndex,
   } = validateAppRunSanitizerPlacement(normalized);
   if (
-    blockIndex < 0
+    !hasSafeThisDir
+    || blockIndex < 0
     || secondMarkerIndex >= 0
     || blockIndex <= thisDirMatch.index
     || blockIndex >= hookMatch.index

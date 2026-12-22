@@ -21,6 +21,13 @@ use tauri::{AppHandle, Manager};
 use tokio::sync::{Mutex, Notify, OnceCell, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use ts_rs::TS;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkAria2PermitOutcome {
+    Parked,
+    DeferredBySystemAction,
+    Stale,
+}
+
 /// Default capacity when no setting is read yet.
 pub const DEFAULT_MAX_CONCURRENT: usize = 3;
 pub const MAX_QUEUE_CONCURRENT: usize = 12;
@@ -1906,16 +1913,22 @@ impl<R: tauri::Runtime> QueueManager<R> {
     }
 
     pub(crate) fn close_aria2_handoffs_for_shutdown(&self) {
-        *self
+        // Hold `aria2_handoff_accepting` while clearing pending resume waiters
+        // so `enqueue_and_wait_for_aria2_resume_permit` cannot insert a new
+        // waiter after shutdown begins and deadlock shutdown waiting for its
+        // Aria2HandoffGuard to drop.
+        let mut accepting = self
             .aria2_handoff_accepting
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = false;
+            .unwrap_or_else(|error| error.into_inner());
+        *accepting = false;
         // Drop every pending paused-GID resume waiter so blocked resume tasks
         // unwind immediately and release their Aria2HandoffGuard before exit.
         self.aria2_pending_resume_waiters
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
+        drop(accepting);
         self.aria2_handoff_notify.notify_waiters();
         self.notify.notify_waiters();
     }
@@ -4470,13 +4483,34 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 });
                 pending.push_back(task);
             }
-            {
-                let mut waiters = self
-                    .aria2_pending_resume_waiters
+            let inserted = {
+                let accepting = self
+                    .aria2_handoff_accepting
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                waiters.retain(|(download_id, _), _| download_id != id);
-                waiters.insert((id.to_string(), control_epoch), tx);
+                let daemon_shutting_down = self
+                    .app_handle
+                    .try_state::<crate::Aria2DaemonGuard>()
+                    .is_some_and(|guard| guard.is_shutting_down());
+                if !*accepting || daemon_shutting_down {
+                    false
+                } else {
+                    let mut waiters = self
+                        .aria2_pending_resume_waiters
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    waiters.retain(|(download_id, _), _| download_id != id);
+                    waiters.insert((id.to_string(), control_epoch), tx);
+                    true
+                }
+            };
+            if !inserted {
+                let mut pending = self.pending.lock().await;
+                pending.retain(|existing| {
+                    !(existing.id == id
+                        && matches!(existing.kind, TaskKind::Aria2Resume { control_epoch: epoch } if epoch == control_epoch))
+                });
+                return None;
             }
             rx
         };
@@ -4931,6 +4965,18 @@ impl<R: tauri::Runtime> QueueManager<R> {
         lifecycle_generation: u64,
         permit: OwnedSemaphorePermit,
     ) -> bool {
+        self.park_aria2_permit_for_resume(id, queue_id, lifecycle_generation, permit)
+            .await
+            == ParkAria2PermitOutcome::Parked
+    }
+
+    pub async fn park_aria2_permit_for_resume(
+        &self,
+        id: &str,
+        queue_id: &str,
+        lifecycle_generation: u64,
+        permit: OwnedSemaphorePermit,
+    ) -> ParkAria2PermitOutcome {
         let _admission_gate = self.admission_gate.lock().await;
         if self.aria2_shutdown_requested() {
             let remove_reservation = self
@@ -4947,7 +4993,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 self.queue_permit_ownership.lock().await.remove(id);
                 self.notify.notify_waiters();
             }
-            return false;
+            return ParkAria2PermitOutcome::Stale;
         }
         let registered_generation = self
             .registered_lifecycle_generations
@@ -4966,7 +5012,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 ownership.remove(id);
                 self.notify.notify_waiters();
             }
-            return false;
+            return ParkAria2PermitOutcome::DeferredBySystemAction;
         }
         let has_matching_reservation = ownership.get(id).is_some_and(|entry| {
             entry.queue_id == queue_id
@@ -4983,16 +5029,16 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 ownership.remove(id);
                 self.notify.notify_waiters();
             }
-            return false;
+            return ParkAria2PermitOutcome::Stale;
         }
         if ownership.get(id).is_none()
             && registered_generation.is_some_and(|current| current != lifecycle_generation)
         {
-            return false;
+            return ParkAria2PermitOutcome::Stale;
         }
         let mut permits = self.active_permits.lock().await;
         if permits.contains_key(id) {
-            return false;
+            return ParkAria2PermitOutcome::Stale;
         }
         permits.insert(id.to_string(), permit);
         drop(permits);
@@ -5018,7 +5064,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             .await
             .insert(id.to_string(), TaskKind::Aria2);
         self.sync_power_activity().await;
-        true
+        ParkAria2PermitOutcome::Parked
     }
 
     pub async fn release_aria2_permit_candidate(&self, id: &str, lifecycle_generation: u64) {
@@ -8314,6 +8360,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 &current_payload,
             )
             .await;
+            let recovery_epoch_before = this.aria2_recovery_epoch();
             match this
                 .spawner
                 .add_uri(&id_for_task, &current_payload)
@@ -8396,46 +8443,133 @@ impl<R: tauri::Runtime> QueueManager<R> {
                             .is_aria2_control_epoch_current(&id_for_task, retry_epoch)
                             .await;
                     if !stale {
-                        let route_contract_available = this
+                        let permanent_startup_error = this
                             .app_handle
                             .try_state::<crate::Aria2DaemonGuard>()
-                            .is_some_and(|guard| guard.route_contract_available());
-                        let mut probe_flags = this
-                            .aria2_fallback_flags
-                            .lock()
-                            .await
-                            .get(&id_for_task)
-                            .cloned()
-                            .unwrap_or_default();
-                        let next_action = aria2_retry_action_with_fallbacks(
-                            &current_payload,
-                            &retry_error,
-                            strike + 1,
-                            route_contract_available,
-                            &mut probe_flags,
-                        );
-                        if next_action != Aria2RetryAction::Terminal {
-                            this.aria2_retry_strikes
-                                .lock()
-                                .await
-                                .insert(id_for_task.clone(), strike + 1);
+                            .and_then(|guard| {
+                                let (message, permanent) = guard.startup_failure_snapshot();
+                                permanent.then(|| {
+                                    message
+                                        .as_deref()
+                                        .map(|detail| {
+                                            format!(
+                                                "aria2 failed to start: {}",
+                                                crate::redact_sensitive_text(detail)
+                                            )
+                                        })
+                                        .unwrap_or_else(|| "aria2 failed to start".to_string())
+                                })
+                            });
+                        let mut permanent_startup_failure =
+                            is_aria2_permanent_startup_failure(&retry_error)
+                                || permanent_startup_error.is_some();
+                        let daemon_unavailable = !permanent_startup_failure
+                            && is_aria2_daemon_recovery_required(&retry_error);
+                        if daemon_unavailable
+                            && this.try_hold_aria2_dispatch_for_recovery(recovery_epoch_before)
+                                == Aria2RecoveryHoldOutcome::PermanentStartupFailure
+                        {
+                            permanent_startup_failure = true;
+                        }
+                        if permanent_startup_failure {
+                            let terminal_error = if !is_aria2_permanent_startup_failure(&retry_error)
+                            {
+                                permanent_startup_error.unwrap_or(retry_error)
+                            } else {
+                                retry_error
+                            };
+                            this.apply_completion_locked_with_progress_unfenced(
+                                &id_for_task,
+                                PendingOutcome::Error(terminal_error),
+                                progress_for_retry,
+                            )
+                            .await;
+                        } else if daemon_unavailable {
+                            // Do not burn a retry strike while the Aria2 daemon
+                            // itself is recovering; wait until recovery releases
+                            // the hold (or this lifecycle is cancelled/shutting down)
+                            // and then re-enter the retry handler against the same
+                            // observed GID mapping.
+                            let expected_mapping = this.aria2_gid_mapping(&retry_gid);
                             drop(control_guard);
                             this.finish_aria2_retry(&id_for_task, &retry_gid, retry_epoch)
                                 .await;
-                            this.handle_aria2_event_with_progress_under_terminal_lease(
-                                &retry_gid,
+                            loop {
+                                let notified = this.notify.notified();
+                                if !this.aria2_dispatch_held()
+                                    || this.aria2_shutdown_requested()
+                                    || this.is_aria2_retry_cancelled(&id_for_task).await
+                                    || !this
+                                        .is_aria2_control_epoch_current(&id_for_task, retry_epoch)
+                                        .await
+                                {
+                                    break;
+                                }
+                                notified.await;
+                            }
+                            if !this.aria2_shutdown_requested()
+                                && !this.is_aria2_retry_cancelled(&id_for_task).await
+                                && this
+                                    .is_aria2_control_epoch_current(&id_for_task, retry_epoch)
+                                    .await
+                            {
+                                if let Some(mapping) = expected_mapping {
+                                    this.handle_observed_aria2_event_under_terminal_lease(
+                                        &retry_gid,
+                                        &mapping,
+                                        PendingOutcome::Error(retry_error),
+                                        progress_for_retry,
+                                    )
+                                    .await;
+                                }
+                            }
+                            return;
+                        } else {
+                            let route_contract_available = this
+                                .app_handle
+                                .try_state::<crate::Aria2DaemonGuard>()
+                                .is_some_and(|guard| guard.route_contract_available());
+                            let mut probe_flags = this
+                                .aria2_fallback_flags
+                                .lock()
+                                .await
+                                .get(&id_for_task)
+                                .cloned()
+                                .unwrap_or_default();
+                            let next_action = aria2_retry_action_with_fallbacks(
+                                &current_payload,
+                                &retry_error,
+                                strike + 1,
+                                route_contract_available,
+                                &mut probe_flags,
+                            );
+                            if next_action != Aria2RetryAction::Terminal {
+                                this.aria2_retry_strikes
+                                    .lock()
+                                    .await
+                                    .insert(id_for_task.clone(), strike + 1);
+                                let expected_mapping = this.aria2_gid_mapping(&retry_gid);
+                                drop(control_guard);
+                                this.finish_aria2_retry(&id_for_task, &retry_gid, retry_epoch)
+                                    .await;
+                                if let Some(mapping) = expected_mapping {
+                                    this.handle_observed_aria2_event_under_terminal_lease(
+                                        &retry_gid,
+                                        &mapping,
+                                        PendingOutcome::Error(retry_error),
+                                        progress_for_retry,
+                                    )
+                                    .await;
+                                }
+                                return;
+                            }
+                            this.apply_completion_locked_with_progress_unfenced(
+                                &id_for_task,
                                 PendingOutcome::Error(retry_error),
                                 progress_for_retry,
                             )
                             .await;
-                            return;
                         }
-                        this.apply_completion_locked_with_progress_unfenced(
-                            &id_for_task,
-                            PendingOutcome::Error(retry_error),
-                            progress_for_retry,
-                        )
-                        .await;
                     }
                     drop(control_guard);
                     this.finish_aria2_retry(&id_for_task, &retry_gid, retry_epoch)
@@ -17270,5 +17404,103 @@ mod tests {
         );
         assert!(flags.range_fallback_used);
         assert!(!is_fatal_range_probe_error("range probe redirect limit exceeded"));
+    }
+
+    #[tokio::test]
+    async fn close_aria2_handoffs_unblocks_waiting_and_rejects_late_resume_permits() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let manager = Arc::new(QueueManager::test_new(
+            app.handle().clone(),
+            1,
+            Arc::new(TestSpawner),
+        ));
+        let mgr_for_loop = Arc::clone(&manager);
+        let handle = tokio::spawn(async move {
+            mgr_for_loop.run_dispatcher().await;
+        });
+
+        // Occupy the single global slot so the resume waiter stays parked.
+        let mut blocker = QueuedTask {
+            id: "blocker-close".to_string(),
+            queue_id: "q-close".to_string(),
+            kind: TaskKind::Aria2,
+            payload: SpawnPayload::default(),
+            lifecycle_generation: 0,
+        };
+        blocker.payload.url = "https://example.com/blocker.bin".to_string();
+        manager.push(blocker).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !manager.has_active_permit("blocker-close").await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("blocker should be admitted");
+
+        // Seed waiter and late downloads as registered before resuming.
+        for id in ["waiter-close", "late-close"] {
+            let mut seeded = QueuedTask {
+                id: id.to_string(),
+                queue_id: "q-close".to_string(),
+                kind: TaskKind::Aria2,
+                payload: SpawnPayload::default(),
+                lifecycle_generation: 0,
+            };
+            seeded.payload.url = format!("https://example.com/{id}.bin");
+            manager.push(seeded).await.unwrap();
+            manager.remove_from_pending(id).await;
+        }
+
+        let epoch = manager.next_aria2_control_epoch("waiter-close").await;
+        let waiter_mgr = Arc::clone(&manager);
+        let waiter = tokio::spawn(async move {
+            waiter_mgr
+                .enqueue_and_wait_for_aria2_resume_permit("waiter-close", "q-close", 0, epoch)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !manager
+                .pending_order(Some("q-close"))
+                .await
+                .contains(&"waiter-close".to_string())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiter should be enqueued");
+
+        // Closing handoffs for shutdown must wake the waiter with None.
+        manager.close_aria2_handoffs_for_shutdown();
+        let waited = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter should wake immediately on shutdown close")
+            .expect("waiter task join");
+        assert!(waited.is_none());
+
+        // Late resume calls after shutdown close must immediately return None
+        // and leave no dangling Aria2Resume entry in the pending queue.
+        let late_epoch = manager.next_aria2_control_epoch("late-close").await;
+        let late = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.enqueue_and_wait_for_aria2_resume_permit(
+                "late-close",
+                "q-close",
+                0,
+                late_epoch,
+            ),
+        )
+        .await
+        .expect("late resume after shutdown close must not block");
+        assert!(late.is_none());
+        assert!(!manager
+            .pending_order(Some("q-close"))
+            .await
+            .contains(&"late-close".to_string()));
+
+        manager.release_permit("blocker-close").await;
+        handle.abort();
     }
 }

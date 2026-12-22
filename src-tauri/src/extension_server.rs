@@ -59,6 +59,8 @@ const MAX_PENDING_EXTENSION_ACKS: usize = 64;
 const EXTENSION_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const SILENT_ACK_WAKE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 const HIDDEN_WAKE_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+const PING_UNREADY_WAKE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+const EXPLICIT_WAKE_HEADER: &str = "x-firelink-wake";
 
 type HmacSha256 = Hmac<Sha256>;
 pub type SharedExtensionToken = Arc<RwLock<String>>;
@@ -196,6 +198,9 @@ pub struct ExtensionDownload {
     phase: Option<MediaHandoffPhase>,
     #[ts(optional)]
     torrent_path: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    window_restored: Option<bool>,
     #[serde(skip)]
     #[ts(skip)]
     torrent_bytes: Option<Vec<u8>>,
@@ -319,6 +324,13 @@ async fn add_server_identity(request: Request<Body>, next: Next) -> Response {
 }
 
 fn has_structural_extension_signature(headers: &HeaderMap) -> bool {
+    let Some(now_ms) = current_time_millis() else {
+        return false;
+    };
+    has_structural_extension_signature_at(headers, now_ms)
+}
+
+fn has_structural_extension_signature_at(headers: &HeaderMap, now_ms: u64) -> bool {
     let has_valid_sig = headers
         .get("x-firelink-signature")
         .and_then(|v| v.to_str().ok())
@@ -326,19 +338,17 @@ fn has_structural_extension_signature(headers: &HeaderMap) -> bool {
     let has_valid_ts = headers
         .get("x-firelink-timestamp")
         .and_then(|v| v.to_str().ok())
-        .and_then(|ts| ts.parse::<i64>().ok())
-        .is_some_and(|ts| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            (now - ts).abs() <= 300
-        });
+        .and_then(|ts| ts.parse::<u64>().ok())
+        .is_some_and(|ts| now_ms.abs_diff(ts) < SIGNATURE_MAX_AGE_MS);
     let has_valid_nonce = required_client_nonce(headers).is_some();
     has_valid_sig && has_valid_ts && has_valid_nonce
 }
 
-fn wake_hidden_main_window_if_unready(state: &ServerState, headers: &HeaderMap) {
+fn wake_hidden_main_window_if_unready(
+    state: &ServerState,
+    headers: &HeaderMap,
+    min_startup_grace: Duration,
+) {
     if !has_structural_extension_signature(headers) {
         return;
     }
@@ -351,12 +361,13 @@ fn wake_hidden_main_window_if_unready(state: &ServerState, headers: &HeaderMap) 
     }
     // Never queue a startup restore while the native window host is still
     // initializing (which would defeat hidden login autostart).
-    if state
-        .app_handle
-        .try_state::<crate::MainWindowRestoreState>()
-        .is_some_and(|restore| !restore.startup_complete.load(std::sync::atomic::Ordering::Acquire))
-    {
-        return;
+    if let Some(restore) = state.app_handle.try_state::<crate::MainWindowRestoreState>() {
+        let Some(elapsed) = restore.startup_complete_elapsed() else {
+            return;
+        };
+        if elapsed < min_startup_grace {
+            return;
+        }
     }
     let is_hidden = state
         .app_handle
@@ -390,12 +401,13 @@ fn require_frontend_ready(frontend_ready: &SharedFrontendReady) -> Result<(), St
 fn require_frontend_ready_or_wake(
     state: &ServerState,
     headers: &HeaderMap,
+    min_startup_grace: Duration,
 ) -> Result<(), StatusCode> {
     require_frontend_ready(&state.frontend_ready).inspect_err(|_| {
         // Wake a hidden/minimized autostart window (e.g., throttled by App Nap
         // or WebView2 occlusion, or paused on the interactive Keychain prompt)
         // when a signed browser handoff arrives after startup completes.
-        wake_hidden_main_window_if_unready(state, headers);
+        wake_hidden_main_window_if_unready(state, headers, min_startup_grace);
     })
 }
 
@@ -425,9 +437,21 @@ async fn ping_handler(
     if !has_allowed_request_origin(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
-    // Passive /ping discovery probes must never unhide or focus-steal a
-    // hidden autostart window before the frontend finishes mounting.
-    require_frontend_ready(&state.frontend_ready)?;
+    // Passive /ping discovery probes must not unhide a hidden autostart window
+    // during normal startup mounting. However, browser extensions always run
+    // GET /ping before POST /download, so if a hidden window remains unready
+    // well past startup (e.g., App Nap / WebView2 occlusion / Keychain consent)
+    // or the caller explicitly requests a wake, restore it so handoffs succeed.
+    let wake_grace = if headers
+        .get(EXPLICIT_WAKE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        == Some("1")
+    {
+        Duration::ZERO
+    } else {
+        PING_UNREADY_WAKE_GRACE
+    };
+    require_frontend_ready_or_wake(&state, &headers, wake_grace)?;
 
     let signature = match headers
         .get("x-firelink-signature")
@@ -506,7 +530,7 @@ async fn download_handler(
     if !has_allowed_request_origin(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
-    require_frontend_ready_or_wake(&state, &headers)?;
+    require_frontend_ready_or_wake(&state, &headers, Duration::ZERO)?;
 
     let nonce = required_client_nonce(&headers).ok_or(StatusCode::FORBIDDEN)?;
 
@@ -598,7 +622,13 @@ async fn download_handler(
     }
     let cached_torrent = download.torrent_path.is_some();
 
-    let persisted_settings = crate::settings::load_settings(&state.app_handle).ok();
+    let app_for_settings = state.app_handle.clone();
+    let persisted_settings = tokio::task::spawn_blocking(move || {
+        crate::settings::load_settings(&app_for_settings).ok()
+    })
+    .await
+    .ok()
+    .flatten();
     let skip_window_restore = should_skip_window_restore(&download, persisted_settings.as_ref());
     let is_hidden = state
         .app_handle
@@ -656,8 +686,12 @@ async fn download_handler(
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     };
     download.request_id = Some(request_id.clone());
-    let retry_download =
-        (skip_window_restore && is_hidden && !restored_window).then(|| download.clone());
+    download.window_restored = Some(restored_window);
+    let retry_download = (skip_window_restore && is_hidden && !restored_window).then(|| {
+        let mut retry_payload = download.clone();
+        retry_payload.window_restored = Some(true);
+        retry_payload
+    });
 
     if state
         .app_handle
@@ -729,7 +763,7 @@ async fn media_discovery_handler(
     if !has_allowed_request_origin(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
-    require_frontend_ready_or_wake(&state, &headers)?;
+    require_frontend_ready_or_wake(&state, &headers, Duration::ZERO)?;
 
     let _nonce = required_client_nonce(&headers).ok_or(StatusCode::FORBIDDEN)?;
     let signature = headers
@@ -1478,6 +1512,7 @@ fn normalize_download(mut payload: ExtensionRequest) -> Option<ExtensionDownload
         handoff_id,
         phase,
         torrent_path: None,
+        window_restored: None,
         torrent_bytes,
     })
 }
@@ -3472,6 +3507,7 @@ mod tests {
                 handoff_id: None,
                 phase: None,
                 torrent_path: None,
+                window_restored: None,
                 torrent_bytes: None,
             }
         };
@@ -3563,5 +3599,44 @@ mod tests {
 
         assert!(!acked);
         assert!(wake_called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn structural_extension_signature_uses_millisecond_timestamps() {
+        let now_ms: u64 = 1_798_000_000_000;
+        let make_headers = |ts: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-firelink-signature",
+                HeaderValue::from_static(
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                ),
+            );
+            headers.insert("x-firelink-timestamp", HeaderValue::from_str(ts).unwrap());
+            headers.insert(
+                super::CLIENT_NONCE_HEADER,
+                HeaderValue::from_static("0123456789abcdef0123456789abcdef"),
+            );
+            headers
+        };
+
+        assert!(super::has_structural_extension_signature_at(
+            &make_headers(&now_ms.to_string()),
+            now_ms,
+        ));
+        assert!(super::has_structural_extension_signature_at(
+            &make_headers(&(now_ms - (super::SIGNATURE_MAX_AGE_MS - 1)).to_string()),
+            now_ms,
+        ));
+        // Seconds-based timestamps must never match millisecond windows, and
+        // timestamps at or past SIGNATURE_MAX_AGE_MS must be rejected.
+        assert!(!super::has_structural_extension_signature_at(
+            &make_headers(&(now_ms / 1_000).to_string()),
+            now_ms,
+        ));
+        assert!(!super::has_structural_extension_signature_at(
+            &make_headers(&(now_ms - super::SIGNATURE_MAX_AGE_MS).to_string()),
+            now_ms,
+        ));
     }
 }

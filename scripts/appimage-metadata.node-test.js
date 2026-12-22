@@ -397,8 +397,45 @@ test('sanitizeAppRunScript strips stale v1.6.0/v1.6.1 AppImage env vars before G
     assert.equal(clean.LD_LIBRARY_PATH, '/opt/lib:/usr/lib');
     assert.equal(clean.GI_TYPELIB_PATH, '/opt/with;semicolon');
 
-    // Verify via bash check that verifyAppDirAppRunSanitizer rejects tampered/duplicate markers.
+    // Verify that `this_dir` ignores poisoned PATH entries (e.g. an unmounting
+    // v1.6.0/v1.6.1 AppImage mount) before the sanitizer runs.
+    const poisonedBinDir = path.join(root, 'poisoned-bin');
+    fs.mkdirSync(poisonedBinDir, { recursive: true });
+    for (const cmd of ['dirname', 'readlink']) {
+      fs.writeFileSync(
+        path.join(poisonedBinDir, cmd),
+        '#!/usr/bin/env bash\necho "poisoned binary should not run" >&2\nexit 99\n',
+        { mode: 0o755 },
+      );
+    }
+    const poisoned = spawnSync('/usr/bin/env', ['bash', path.join(appDir, 'AppRun')], {
+      encoding: 'utf8',
+      env: {
+        HOME: '/home/tester',
+        APPDIR: '/tmp/.mount_FireliOLD',
+        APPIMAGE: '/home/tester/Apps/Firelink.AppImage',
+        LD_LIBRARY_PATH: '/tmp/.mount_FireliOLD/usr/lib:/opt/user/lib',
+        PATH: `${poisonedBinDir}:/tmp/.mount_FireliOLD/usr/bin:/usr/bin:/bin`,
+      },
+    });
+    assert.equal(poisoned.status, 0, poisoned.stderr);
+    const poisonedEnv = parseEnv(poisoned.stdout);
+    assert.equal(poisonedEnv.APPDIR, expectedAppDir);
+    assert.equal(poisonedEnv.LD_LIBRARY_PATH, '/opt/user/lib');
+    assert.equal(poisonedEnv.PATH, `${poisonedBinDir}:/usr/bin:/bin`);
+
+    // Verify via bash check that verifyAppDirAppRunSanitizer rejects tampered/duplicate markers
+    // and unhardened `this_dir` lines.
     fs.writeFileSync(path.join(appDir, 'AppRun'), patched.replace('export APPDIR="$this_dir"', 'export APPDIR="tampered"'), { mode: 0o755 });
+    assert.throws(() => verifyAppDirAppRunSanitizer(appDir), /missing a valid stale AppImage environment sanitizer/);
+    fs.writeFileSync(
+      path.join(appDir, 'AppRun'),
+      patched.replace(
+        'this_dir="$(LD_LIBRARY_PATH= command -p readlink -f "$(LD_LIBRARY_PATH= command -p dirname "$0")")"',
+        'this_dir="$(readlink -f "$(dirname "$0")")"',
+      ),
+      { mode: 0o755 },
+    );
     assert.throws(() => verifyAppDirAppRunSanitizer(appDir), /missing a valid stale AppImage environment sanitizer/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

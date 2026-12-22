@@ -25,7 +25,8 @@ pub(crate) struct Aria2ConnectionObservation {
     pub(crate) healthy_speed_samples: u8,
     pub(crate) healthy_samples_since_recovery: u8,
     pub(crate) recovery_attempts: u8,
-    pub(crate) degraded_since: Option<Instant>,
+    pub(crate) slow_throughput_since: Option<Instant>,
+    pub(crate) connection_pool_collapse_since: Option<Instant>,
     pub(crate) no_progress_since: Option<Instant>,
     pub(crate) last_refreshed_at: Option<Instant>,
     pub(crate) peak_speed_bytes: f64,
@@ -166,7 +167,8 @@ pub(crate) fn observe_aria2_connections_with_epoch(
     // therefore unaffected by this transfer-kind gate.
     if is_torrent || file_allocation_pending {
         observation.started_at.get_or_insert(now);
-        observation.degraded_since = None;
+        observation.slow_throughput_since = None;
+        observation.connection_pool_collapse_since = None;
         observation.no_progress_since = None;
         observation.last_active_connections = None;
         observation.connection_decline_steps = 0;
@@ -288,26 +290,34 @@ pub(crate) fn observe_aria2_connections_with_epoch(
                     observation.healthy_samples_since_recovery = 0;
                 }
             }
-            if slow_throughput || connection_pool_collapse {
-                let degraded_since = observation.degraded_since.get_or_insert(now);
-                let elapsed = now.duration_since(*degraded_since);
-                if reason.is_none() {
-                    if connection_pool_collapse && elapsed >= ARIA2_CONNECTION_POOL_RECOVERY_DELAY {
-                        reason = Some(Aria2RecoveryReason::ConnectionPoolCollapse);
-                    } else if slow_throughput && elapsed >= ARIA2_CONNECTION_RECOVERY_DELAY {
-                        reason = Some(Aria2RecoveryReason::SlowThroughput);
-                    }
+            if slow_throughput {
+                let since = observation.slow_throughput_since.get_or_insert(now);
+                if reason.is_none() && now.duration_since(*since) >= ARIA2_CONNECTION_RECOVERY_DELAY
+                {
+                    reason = Some(Aria2RecoveryReason::SlowThroughput);
                 }
             } else {
-                observation.degraded_since = None;
+                observation.slow_throughput_since = None;
+            }
+            if connection_pool_collapse {
+                let since = observation.connection_pool_collapse_since.get_or_insert(now);
+                if reason.is_none()
+                    && now.duration_since(*since) >= ARIA2_CONNECTION_POOL_RECOVERY_DELAY
+                {
+                    reason = Some(Aria2RecoveryReason::ConnectionPoolCollapse);
+                }
+            } else {
+                observation.connection_pool_collapse_since = None;
             }
         } else {
-            observation.degraded_since = None;
+            observation.slow_throughput_since = None;
+            observation.connection_pool_collapse_since = None;
             observation.last_active_connections = None;
             observation.connection_decline_steps = 0;
         }
     } else {
-        observation.degraded_since = None;
+        observation.slow_throughput_since = None;
+        observation.connection_pool_collapse_since = None;
         observation.no_progress_since = None;
         observation.last_active_connections = None;
         observation.connection_decline_steps = 0;
@@ -336,13 +346,96 @@ pub(crate) fn observe_aria2_connections_with_epoch(
         // tick or indefinitely repeating against a host-side connection cap.
         match reason {
             Aria2RecoveryReason::ZeroProgress => observation.no_progress_since = Some(now),
-            Aria2RecoveryReason::SlowThroughput
-            | Aria2RecoveryReason::ConnectionPoolCollapse => {
-                observation.degraded_since = Some(now)
+            Aria2RecoveryReason::SlowThroughput => observation.slow_throughput_since = Some(now),
+            Aria2RecoveryReason::ConnectionPoolCollapse => {
+                observation.connection_pool_collapse_since = Some(now)
             }
         }
         Some(reason)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_throughput_window_does_not_bleed_into_connection_pool_collapse() {
+        let mut observation = Aria2ConnectionObservation::default();
+        let total = 200 * 1024 * 1024;
+        let t0 = Instant::now();
+
+        // Warm up with healthy multi-connection samples (8 connections @ 10 MB/s).
+        for step in 0..4u64 {
+            let reason = observe_aria2_connections(
+                &mut observation,
+                "gid-iso",
+                "active",
+                total,
+                (step + 1) * 10 * 1024 * 1024,
+                10.0 * 1024.0 * 1024.0,
+                8,
+                8,
+                false,
+                t0 + Duration::from_secs(step),
+            );
+            assert_eq!(reason, None);
+        }
+
+        // Run 25 seconds of slow throughput while all 8 connections stay alive.
+        let slow_start = t0 + Duration::from_secs(4);
+        for offset in 0..=25u64 {
+            let reason = observe_aria2_connections(
+                &mut observation,
+                "gid-iso",
+                "active",
+                total,
+                40 * 1024 * 1024 + (offset + 1) * 512 * 1024,
+                512.0 * 1024.0,
+                8,
+                8,
+                false,
+                slow_start + Duration::from_secs(offset),
+            );
+            assert_eq!(reason, None);
+        }
+
+        // At +26s, connections suddenly dip to 1 for a single poll tick.
+        // Because connection_pool_collapse_since is tracked independently of
+        // slow_throughput_since, this first collapsed tick must NOT trigger
+        // ConnectionPoolCollapse prematurely.
+        let collapse_start = slow_start + Duration::from_secs(26);
+        let first_collapse_tick = observe_aria2_connections(
+            &mut observation,
+            "gid-iso",
+            "active",
+            total,
+            60 * 1024 * 1024,
+            512.0 * 1024.0,
+            1,
+            8,
+            false,
+            collapse_start,
+        );
+        assert_eq!(first_collapse_tick, None);
+        assert_eq!(observation.connection_pool_collapse_since, Some(collapse_start));
+
+        // Once slow_throughput reaches its own 30s delay, SlowThroughput fires
+        // (while connection_pool_collapse has only been active for 4s < 20s).
+        let at_30s = observe_aria2_connections(
+            &mut observation,
+            "gid-iso",
+            "active",
+            total,
+            62 * 1024 * 1024,
+            512.0 * 1024.0,
+            1,
+            8,
+            false,
+            slow_start + ARIA2_CONNECTION_RECOVERY_DELAY,
+        );
+        assert_eq!(at_30s, Some(Aria2RecoveryReason::SlowThroughput));
     }
 }

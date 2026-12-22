@@ -173,12 +173,14 @@ type SubmissionOptionsSnapshot = {
 };
 
 const AddModalConfirmDialog = ({
+  title,
   message,
   cancelLabel,
   continueLabel,
   onCancel,
   onConfirm,
 }: {
+  title: string;
   message: string;
   cancelLabel: string;
   continueLabel: string;
@@ -186,6 +188,7 @@ const AddModalConfirmDialog = ({
   onConfirm: () => void;
 }) => {
   const dialogRef = useModalFocus(true);
+  const titleId = useId();
   const descriptionId = useId();
 
   useEffect(() => {
@@ -213,9 +216,11 @@ const AddModalConfirmDialog = ({
         tabIndex={-1}
         role="alertdialog"
         aria-modal="true"
+        aria-labelledby={titleId}
         aria-describedby={descriptionId}
         className="w-full max-w-md rounded-xl border border-border-color bg-surface-overlay p-5 shadow-2xl backdrop-blur-xl outline-none"
       >
+        <h2 id={titleId} className="mb-2 text-base font-semibold text-text-primary">{title}</h2>
         <p id={descriptionId} className="text-sm leading-relaxed text-text-primary">{message}</p>
         <div className="mt-5 flex justify-end gap-2">
           <button
@@ -2362,6 +2367,7 @@ export const AddDownloadsModal = () => {
 
       let addedCount = 0;
       const failures: string[] = [];
+      const failedSourceUrls = new Set<string>();
 
       for (const [itemIndex, item] of itemsToAdd.entries()) {
         if (!item) continue;
@@ -2501,6 +2507,7 @@ export const AddDownloadsModal = () => {
             });
           }
           console.error("Invalid URL or failed to add:", e);
+          failedSourceUrls.add(normalizeComparableUrl(item.playlistSourceUrl || item.sourceUrl));
           failures.push(`${item.file}: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
@@ -2523,6 +2530,7 @@ export const AddDownloadsModal = () => {
           sourceItems
             .filter(item => item.selected !== false)
             .map(item => normalizeComparableUrl(item.playlistSourceUrl || item.sourceUrl))
+            .filter(url => !failedSourceUrls.has(url))
         );
         const latestStore = useDownloadStore.getState();
         for (const [contextUrl, context] of Object.entries(latestStore.pendingAddRequestContexts)) {
@@ -2551,6 +2559,8 @@ export const AddDownloadsModal = () => {
             }
             return {
               pendingAddUrls: remainingTokens.join('\n'),
+              pendingAddMediaUrls: state.pendingAddMediaUrls.filter(url => seenRemaining.has(normalizeComparableUrl(url))),
+              pendingAddTorrentUrls: state.pendingAddTorrentUrls.filter(url => seenRemaining.has(normalizeComparableUrl(url))),
               pendingAddRequestContexts: nextContexts
             };
           });
@@ -2930,6 +2940,11 @@ export const AddDownloadsModal = () => {
     <>
       {pendingConfirmDialog && (
         <AddModalConfirmDialog
+          title={
+            pendingConfirmDialog.kind === 'discard'
+              ? t($ => $.properties.discardChanges)
+              : t($ => $.addDownloads.torrentRemoveUnselectedFile)
+          }
           message={pendingConfirmDialog.message}
           cancelLabel={t($ => $.actions.cancel)}
           continueLabel={t($ => $.actions.continue)}

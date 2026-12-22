@@ -14,13 +14,21 @@ export type DocumentAppearance = {
 
 const DARK_THEMES: ReadonlySet<Theme> = new Set(['dark', 'dracula', 'nord']);
 const THEME_CLASSES = ['theme-dark', 'theme-light', 'theme-dracula', 'theme-nord', 'dark'] as const;
-let interFontRequested = false;
+const FONT_LOADERS: Partial<Record<FontFamily, () => Promise<unknown>>> = {
+  inter: () => import('@fontsource-variable/inter/wght.css'),
+  outfit: () => import('@fontsource-variable/outfit/wght.css'),
+  roboto: () => import('@fontsource-variable/roboto/wght.css'),
+  vazirmatn: () => import('@fontsource-variable/vazirmatn/wght.css'),
+  'noto-sans-hebrew': () => import('@fontsource-variable/noto-sans-hebrew/wght.css'),
+};
+const requestedFonts = new Set<FontFamily>();
 
-const ensureInterFontLoaded = (): void => {
-  if (interFontRequested || typeof document === 'undefined') return;
-  interFontRequested = true;
-  void import('@fontsource-variable/inter/wght.css').catch(() => {
-    interFontRequested = false;
+const ensureFontLoaded = (fontFamily: FontFamily): void => {
+  const load = FONT_LOADERS[fontFamily];
+  if (!load || requestedFonts.has(fontFamily) || typeof document === 'undefined') return;
+  requestedFonts.add(fontFamily);
+  void load().catch(() => {
+    requestedFonts.delete(fontFamily);
   });
 };
 
@@ -43,9 +51,7 @@ export const applyDocumentAppearance = (
   root.dataset.resolvedTheme = resolvedTheme;
   root.style.colorScheme = resolvedTheme;
   root.dataset.fontFamily = appearance.fontFamily;
-  if (appearance.fontFamily === 'inter') {
-    ensureInterFontLoaded();
-  }
+  ensureFontLoaded(appearance.fontFamily);
   root.dataset.fontSize = appearance.appFontSize;
   root.dataset.listDensity = appearance.listRowDensity;
 

@@ -6950,4 +6950,121 @@ describe('useDownloadStore', () => {
     expect(useDownloadStore.getState().downloads.find(d => d.id === 'normal-active')?.status).toBe('paused');
     expect(useDownloadStore.getState().downloads.find(d => d.id === 'removing-active')?.status).toBe('downloading');
   });
+
+  it('preserves auto-start fallback queued during pendingAddModalBusy even when flushed as a cloned payload', async () => {
+    const originalSettings = useSettingsStore.getState();
+    vi.mocked(useSettingsStore.getState).mockReturnValue({
+      ...originalSettings,
+      autoStartDownloads: true,
+      askWhereToSaveEachFile: false
+    } as never);
+    try {
+      let resolveMetadata!: (value: unknown) => void;
+      const invokeMock = vi.mocked(ipc.invokeCommand);
+      invokeMock.mockImplementation(async (command: string) => {
+        if (command === 'get_platform_info') {
+          return { os: 'macos', arch: 'aarch64', targetTriple: 'aarch64-apple-darwin', portable: false } as never;
+        }
+        if (command === 'fetch_metadata') {
+          return new Promise(resolve => { resolveMetadata = resolve; }) as never;
+        }
+        if (command === 'show_main_window') return undefined as never;
+        return undefined as never;
+      });
+
+      const request = {
+        request_id: 'f'.repeat(32),
+        urls: ['https://example.com/fallback-race.zip'],
+        referer: null,
+        silent: true,
+        filename: 'fallback-race.zip',
+        headers: null,
+        cookies: null,
+        cookie_scopes: null,
+        media: false,
+        torrent: false,
+        batch: false,
+        batch_name: null,
+        window_restored: false
+      };
+
+      // Claim and start auto-start while modal is idle.
+      await expect(useDownloadStore.getState().handleExtensionDownload(request)).resolves.toBe(true);
+
+      // Modal becomes busy while metadata probe is in flight, then probe triggers SSRF fallback.
+      useDownloadStore.getState().setPendingAddModalBusy(true);
+      resolveMetadata(Promise.reject(new Error('SSRF blocked: private address')));
+      await waitForDownloadLifecycleWork();
+
+      expect(useDownloadStore.getState().pendingAddHandoffs).toHaveLength(1);
+      const released = useDownloadStore.getState().releasePendingAddHandoffs();
+      expect(released.handoffs).toHaveLength(1);
+
+      // Replay a shallow-cloned copy (simulating normalization across queue hops):
+      // fallbackExtensionRequestIds must ensure it opens the Add modal instead of being dropped.
+      await useDownloadStore.getState().handleExtensionDownload({ ...released.handoffs[0] });
+      expect(useDownloadStore.getState().isAddModalOpen).toBe(true);
+      expect(useDownloadStore.getState().pendingAddUrls).toBe('https://example.com/fallback-race.zip');
+    } finally {
+      vi.mocked(useSettingsStore.getState).mockReturnValue(originalSettings);
+    }
+  });
+
+  it('assignToQueue and removeQueue persistence rollbacks preserve concurrent updates to unrelated downloads', async () => {
+    const dispose = initializeDownloadPersistence('main');
+    try {
+      useDownloadStore.setState({
+        queues: [
+          { id: MAIN_QUEUE_ID, name: 'Main Queue', isMain: true },
+          { id: 'q-src', name: 'Source', isMain: false },
+          { id: 'q-dst', name: 'Dest', isMain: false }
+        ],
+        downloads: [
+          { id: 'move-me', url: 'https://example.com/a', fileName: 'a.bin', status: 'paused', category: 'Other', queueId: 'q-src', queuePosition: 0, dateAdded: '' },
+          { id: 'unrelated-active', url: 'https://example.com/b', fileName: 'b.bin', status: 'downloading', category: 'Other', queueId: MAIN_QUEUE_ID, queuePosition: 0, dateAdded: '' }
+        ] as any[]
+      });
+
+      vi.mocked(ipc.invokeCommand).mockImplementation(async (command: string) => {
+        if (command === 'db_commit_download_state') {
+          // Concurrent completion and new row arrive while persistence is in flight.
+          useDownloadStore.getState().updateDownload('unrelated-active', { status: 'completed' });
+          useDownloadStore.setState(state => ({
+            downloads: [
+              ...state.downloads,
+              { id: 'concurrent-new', url: 'https://example.com/c', fileName: 'c.bin', status: 'queued', category: 'Other', queueId: MAIN_QUEUE_ID, queuePosition: 1, dateAdded: '' } as any
+            ]
+          }));
+          throw new Error('sqlite locked');
+        }
+        return undefined as never;
+      });
+
+      await expect(useDownloadStore.getState().assignToQueue(['move-me'], 'q-dst'))
+        .rejects.toThrow('sqlite locked');
+
+      const afterAssignRollback = useDownloadStore.getState().downloads;
+      expect(afterAssignRollback.find(d => d.id === 'move-me')?.queueId).toBe('q-src');
+      expect(afterAssignRollback.find(d => d.id === 'unrelated-active')?.status).toBe('completed');
+      expect(afterAssignRollback.some(d => d.id === 'concurrent-new')).toBe(true);
+
+      // Now verify removeQueue rollback similarly preserves concurrent mutations.
+      vi.mocked(ipc.invokeCommand).mockImplementation(async (command: string) => {
+        if (command === 'db_commit_download_state') {
+          useDownloadStore.getState().updateDownload('concurrent-new', { status: 'completed' });
+          throw new Error('sqlite locked remove');
+        }
+        return undefined as never;
+      });
+
+      await expect(useDownloadStore.getState().removeQueue('q-src'))
+        .rejects.toThrow('sqlite locked remove');
+
+      expect(useDownloadStore.getState().queues.some(q => q.id === 'q-src')).toBe(true);
+      expect(useDownloadStore.getState().downloads.find(d => d.id === 'move-me')?.queueId).toBe('q-src');
+      expect(useDownloadStore.getState().downloads.find(d => d.id === 'concurrent-new')?.status).toBe('completed');
+    } finally {
+      dispose();
+    }
+  });
 });

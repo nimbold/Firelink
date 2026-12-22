@@ -346,7 +346,8 @@ type EventMap = {
       | 'media-shutdown-deadline-expired'
       | 'aria2-handoff-drain-failed'
       | 'aria2-shutdown-deadline-expired'
-      | 'terminal-journal-failed';
+      | 'terminal-journal-failed'
+      | 'update-install-failed';
     interruptedMediaIds: string[];
   };
   'app-exit-media-recovery-complete': { requestId: string; interruptedMediaIds: string[] };

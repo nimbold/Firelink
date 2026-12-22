@@ -92,6 +92,7 @@ vi.mock('react', async importOriginal => {
     useRef: testState.useRef,
     useCallback: testState.useCallback,
     useEffect: testState.useEffect,
+    useId: () => 'test-id',
     useMemo: (factory: () => unknown) => factory(),
   };
 });
@@ -704,5 +705,38 @@ describe('AddDownloadsModal link review and dispatch', () => {
       element.type === 'textarea' && element.props?.['aria-label'] === 'addDownloads.mirrors'
     );
     expect(batchMirrorsTextarea).toBeUndefined();
+  });
+
+  it('gives the discard confirmation alertdialog an accessible title via aria-labelledby', async () => {
+    await enterLink('https://cdn1.example.test/archive.zip');
+    expect(previewRows()).toHaveLength(1);
+
+    const cancelButton = chooseButton('addDownloads.cancel');
+    expect(cancelButton).toBeDefined();
+    cancelButton.props.onClick();
+    renderUntilStable();
+
+    const confirmElement = elements(tree).find(element =>
+      typeof element.type === 'function' && element.type.name === 'AddModalConfirmDialog'
+    );
+    expect(confirmElement).toBeDefined();
+    expect(confirmElement.props.title).toBe('properties.discardChanges');
+
+    // Render the dialog component directly in an isolated hook pass to verify its ARIA attributes.
+    testState.resetHooks();
+    testState.beginRender();
+    const dialogTree = (confirmElement.type as (props: unknown) => unknown)(confirmElement.props);
+    testState.finishRender();
+
+    const alertDialog = elements(dialogTree).find(element => element.props?.role === 'alertdialog');
+    expect(alertDialog).toBeDefined();
+    expect(alertDialog.props['aria-modal']).toBe('true');
+    const labelledBy = alertDialog.props['aria-labelledby'];
+    expect(typeof labelledBy).toBe('string');
+    expect(labelledBy.length).toBeGreaterThan(0);
+
+    const heading = elements(alertDialog).find(element => element.props?.id === labelledBy);
+    expect(heading).toBeDefined();
+    expect(textOf(heading)).toContain('properties.discardChanges');
   });
 });

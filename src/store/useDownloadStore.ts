@@ -16,7 +16,11 @@ import type { ExtensionCookieScope } from '../bindings/ExtensionCookieScope';
 import type { Queue } from '../bindings/Queue';
 import { useSettingsStore } from './useSettingsStore';
 import { useDownloadProgressStore } from './downloadProgressStore';
-import { beginDownloadWork, waitForPendingDownloadWork } from './downloadWorkBarrier';
+import {
+  beginDownloadWork,
+  isDownloadWorkAdmissionClosed,
+  waitForPendingDownloadWork
+} from './downloadWorkBarrier';
 import { isUsenetReference, canonicalizeDownloadFileName, categoryForDownload, categoryForFileName, hasCredentialBearingHeaders, headerNameHasCredentialMaterial, headersWithoutCredentialMaterial, isActiveDownloadStatus, isDirectMediaManifestUrl, isMediaUrl, isTransferActiveStatus, isValidTorrentExcludeTrackerList, isValidTorrentTrackerList, MAX_TORRENT_STOP_TIMEOUT, normalizeSpeedLimitForBackend, normalizeTorrentEncryptionPolicy, normalizeTorrentFileAllocation, normalizeTorrentPrioritizePiece, normalizeTorrentTrackerInterval, normalizeTorrentTrackerTimeout, redactDownloadForPersistence, resolveDownloadConnections } from '../utils/downloads';
 import type { MediaMode } from '../utils/downloads';
 import {
@@ -101,6 +105,7 @@ const pendingAddHandoffWaiters = new Map<string, PendingAddHandoffWaiter[]>();
 const MAX_CLAIMED_EXTENSION_REQUEST_IDS = 256;
 const claimedExtensionRequestIds = new Set<string>();
 const fallbackExtensionHandoffs = new WeakSet<ExtensionDownloadRequest>();
+const fallbackExtensionRequestIds = new Set<string>();
 let autoStartExtensionQueue = createSerialTaskQueue();
 type AutoStartedDownloadListener = (event: { id: string; fileName: string }) => void;
 const autoStartedDownloadListeners = new Set<AutoStartedDownloadListener>();
@@ -2631,7 +2636,8 @@ export const useDownloadStore = create<DownloadState>()(
     if (urls.length === 0) return true;
 
     const requestId = request.request_id?.trim();
-    const isFallbackHandoff = fallbackExtensionHandoffs.has(request);
+    const isFallbackHandoff = fallbackExtensionHandoffs.has(request)
+      || Boolean(requestId && fallbackExtensionRequestIds.has(requestId));
     if (requestId && !isFallbackHandoff && claimedExtensionRequestIds.has(requestId)) {
       resolvePendingAddHandoff(request.request_id);
       return true;
@@ -2669,12 +2675,19 @@ export const useDownloadStore = create<DownloadState>()(
     };
 
     const queueFallbackInAddModal = (targetRequest: ExtensionDownloadRequest, targetUrls: string[]) => {
+      if (isDownloadWorkAdmissionClosed()) {
+        return;
+      }
       if (get().pendingAddModalBusy) {
         const fallbackRequest: ExtensionDownloadRequest = {
           ...targetRequest,
           silent: false
         };
         fallbackExtensionHandoffs.add(fallbackRequest);
+        const fallbackRequestId = fallbackRequest.request_id?.trim();
+        if (fallbackRequestId) {
+          fallbackExtensionRequestIds.add(fallbackRequestId);
+        }
         set(state => ({
           pendingAddHandoffs: [
             ...state.pendingAddHandoffs,
@@ -2688,10 +2701,13 @@ export const useDownloadStore = create<DownloadState>()(
     };
 
     const normalizedRequest: ExtensionDownloadRequest = { ...request, urls };
+    if (isFallbackHandoff) {
+      fallbackExtensionHandoffs.add(normalizedRequest);
+    }
 
     // Add-window submission and duplicate resolution are asynchronous. Keep
-    // incoming browser handoffs behind that mutation instead of racing with
-    // disk target checks or appending to rows the submitter already snapshotted.
+    // incoming captures behind that short busy critical section instead of
+    // racing with modal disk target checks or appending to snapshotted rows.
     if (get().pendingAddModalBusy) {
       const delivery = waitForPendingAddHandoff(request.request_id);
       set(state => {
@@ -2710,13 +2726,6 @@ export const useDownloadStore = create<DownloadState>()(
     }
 
     const settings = useSettingsStore.getState();
-    const mayHaveSkippedRestore = settings.autoStartDownloads
-      && !settings.askWhereToSaveEachFile
-      && normalizedRequest.silent === true
-      && normalizedRequest.media !== true
-      && normalizedRequest.batch !== true
-      && urls.length === 1;
-
     if (!isFallbackHandoff && isEligibleForAutoStart(normalizedRequest, settings)) {
       const releaseWork = beginDownloadWork();
       if (!releaseWork) {
@@ -2735,6 +2744,7 @@ export const useDownloadStore = create<DownloadState>()(
           const outcome = await executeAutoStartExtensionDownload(normalizedRequest, {
             getSettings: () => useSettingsStore.getState(),
             getDownloads: () => get().downloads,
+            isShuttingDown: isDownloadWorkAdmissionClosed,
             getPlatformOs: async () => (await getPlatformInfo()).os,
             getProxyArgs,
             getSiteLogin,
@@ -2747,11 +2757,15 @@ export const useDownloadStore = create<DownloadState>()(
             addDownload: (draft) => get().addDownload(draft, { type: 'start-now' })
           });
 
+          if (outcome.outcome === 'shutdown-aborted') {
+            return;
+          }
           if (outcome.outcome === 'started') {
             notifyAutoStartedDownload({ id: outcome.id, fileName: outcome.fileName });
             return;
           }
           if (outcome.outcome === 'persisted-not-started') {
+            if (isDownloadWorkAdmissionClosed()) return;
             // The browser already handed off and cancelled its native download;
             // never leave a failed or blocked auto-start hidden in the tray.
             invoke('show_main_window').catch(() => undefined);
@@ -2777,6 +2791,20 @@ export const useDownloadStore = create<DownloadState>()(
       return true;
     }
 
+    const mayHaveSkippedRestore = typeof normalizedRequest.window_restored === 'boolean'
+      ? !normalizedRequest.window_restored
+      : (
+          settings.autoStartDownloads
+          && !settings.askWhereToSaveEachFile
+          && normalizedRequest.silent === true
+          && normalizedRequest.media !== true
+          && normalizedRequest.batch !== true
+          && urls.length === 1
+        );
+
+    if (requestId) {
+      fallbackExtensionRequestIds.delete(requestId);
+    }
     claimExtensionRequestId(requestId);
     openInAddModal(normalizedRequest, urls, isFallbackHandoff || mayHaveSkippedRestore);
     // App-level acknowledgement is intentionally delayed until a queued
@@ -3968,27 +3996,62 @@ export const useDownloadStore = create<DownloadState>()(
         );
         const maxPos = queueItems.reduce((max, d) => Math.max(max, d.queuePosition ?? 0), -1);
         const nextPosition = maxPos + 1;
-        const previousDownloads = get().downloads;
+        const previousFieldsById = new Map<
+          string,
+          Pick<DownloadItem, 'queueId' | 'queuePosition' | 'status' | 'hasBeenDispatched'>
+        >();
         set(state => {
-          const downloads = state.downloads.map(item =>
-            movableIds.has(item.id)
+          const downloads = state.downloads.map(item => {
+            if (
+              movableIds.has(item.id)
               && item.status !== 'completed'
               && (!isActiveDownloadStatus(item.status) || item.status === 'queued')
-              ? {
-                  ...item,
-                  queueId,
-                  queuePosition: nextPosition + movableSelected.findIndex(selectedItem => selectedItem.id === item.id),
-                  status: item.status === 'paused' ? 'paused' as const : 'staged' as const,
-                  hasBeenDispatched: false
-                }
-              : item
-          );
+            ) {
+              previousFieldsById.set(item.id, {
+                queueId: item.queueId,
+                queuePosition: item.queuePosition,
+                status: item.status,
+                hasBeenDispatched: item.hasBeenDispatched
+              });
+              return {
+                ...item,
+                queueId,
+                queuePosition: nextPosition + movableSelected.findIndex(selectedItem => selectedItem.id === item.id),
+                status: item.status === 'paused' ? 'paused' as const : 'staged' as const,
+                hasBeenDispatched: false
+              };
+            }
+            return item;
+          });
+          // Track any target-queue position adjustments made by reorderQueueWithPausedAtEnd.
+          for (const item of state.downloads) {
+            if (!previousFieldsById.has(item.id) && (item.queueId || MAIN_QUEUE_ID) === queueId) {
+              previousFieldsById.set(item.id, {
+                queueId: item.queueId,
+                queuePosition: item.queuePosition,
+                status: item.status,
+                hasBeenDispatched: item.hasBeenDispatched
+              });
+            }
+          }
           return { downloads: reorderQueueWithPausedAtEnd(downloads, queueId) };
         });
         try {
           await commitDownloadState();
         } catch (error) {
-          set({ downloads: previousDownloads });
+          set(state => ({
+            downloads: state.downloads.map(item => {
+              const previous = previousFieldsById.get(item.id);
+              if (!previous) return item;
+              return {
+                ...item,
+                queueId: previous.queueId,
+                queuePosition: previous.queuePosition,
+                status: previous.status,
+                hasBeenDispatched: previous.hasBeenDispatched
+              };
+            })
+          }));
           throw error;
         }
       } catch (error) {
@@ -4224,16 +4287,21 @@ export const useDownloadStore = create<DownloadState>()(
         if (stranded) {
           throw new Error(i18n.t($ => $.downloadTable.pauseBeforeMove, { file: stranded.fileName }));
         }
-        const previousQueues = get().queues;
-        const previousDownloads = get().downloads;
+        const removedQueueIndex = get().queues.findIndex(q => q.id === id);
+        const removedQueue = removedQueueIndex >= 0 ? get().queues[removedQueueIndex] : undefined;
+        const reassignedIds = new Set<string>();
         const settings = useSettingsStore.getState();
         const previousScheduler = settings.scheduler;
         const schedulerChanged = previousScheduler.selectedQueueIds.includes(id);
         set((state) => ({
           queues: state.queues.filter(q => q.id !== id),
-          downloads: state.downloads.map(d =>
-            d.queueId === id ? { ...d, queueId: MAIN_QUEUE_ID } : d
-          )
+          downloads: state.downloads.map(d => {
+            if (d.queueId === id) {
+              reassignedIds.add(d.id);
+              return { ...d, queueId: MAIN_QUEUE_ID };
+            }
+            return d;
+          })
         }));
         if (schedulerChanged) {
           const selectedQueueIds = previousScheduler.selectedQueueIds.filter(queueId => queueId !== id);
@@ -4246,7 +4314,23 @@ export const useDownloadStore = create<DownloadState>()(
         try {
           await commitDownloadState();
         } catch (error) {
-          set({ queues: previousQueues, downloads: previousDownloads });
+          set(state => {
+            const restoredQueues = removedQueue && !state.queues.some(q => q.id === removedQueue.id)
+              ? [
+                  ...state.queues.slice(0, Math.min(removedQueueIndex, state.queues.length)),
+                  removedQueue,
+                  ...state.queues.slice(Math.min(removedQueueIndex, state.queues.length))
+                ]
+              : state.queues;
+            return {
+              queues: restoredQueues,
+              downloads: state.downloads.map(d =>
+                reassignedIds.has(d.id) && d.queueId === MAIN_QUEUE_ID
+                  ? { ...d, queueId: id }
+                  : d
+              )
+            };
+          });
           if (schedulerChanged) {
             useSettingsStore.getState().setScheduler(previousScheduler);
           }

@@ -11,7 +11,7 @@ use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 static SYNTHESIZED_WEBKIT_FORCE_SHM: AtomicBool = AtomicBool::new(false);
 
@@ -1377,10 +1377,49 @@ fn windows_shell_execute_error_message(code: isize) -> String {
     }
 }
 
+#[cfg(target_os = "windows")]
+struct ComStaGuard {
+    should_uninitialize: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl ComStaGuard {
+    fn init() -> Self {
+        use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+
+        // SAFETY: Initializes COM in STA mode on this blocking worker thread
+        // before calling ShellExecuteW, as required by Win32 Shell documentation.
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        Self {
+            should_uninitialize: hr == S_OK || hr == S_FALSE,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.should_uninitialize {
+            // SAFETY: Paired with a successful CoInitializeEx on the same thread.
+            unsafe {
+                windows_sys::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
 /// Launch the verified NSIS installer without `/ARGS` (avoiding replaying
 /// `--firelink-autostart`, `.torrent`, or deep-link arguments) and without
 /// calling `std::process::exit(0)` so Firelink completes WAL checkpointing,
-/// power cleanup, and tray teardown via `finish_app_exit`.
+/// power cleanup, and main-thread singleton teardown via `finish_immediate_app_exit`.
 #[cfg(target_os = "windows")]
 fn launch_windows_nsis_installer(bytes: &[u8]) -> Result<(), String> {
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOW};
@@ -1403,6 +1442,7 @@ fn launch_windows_nsis_installer(bytes: &[u8]) -> Result<(), String> {
         .keep()
         .map_err(|error| format!("Failed to finalize the Windows update installer: {error}"))?;
 
+    let _com_guard = ComStaGuard::init();
     let operation = encode_windows_wide("open");
     let file = encode_windows_wide(installer_path.as_os_str());
     let parameters = encode_windows_wide("/P /UPDATE /R");
@@ -1424,6 +1464,147 @@ fn launch_windows_nsis_installer(bytes: &[u8]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Older v1.6.x updaters (v1.6.0/v1.6.1 on macOS/Linux/Windows and v1.6.2 on
+/// Windows NSIS) forward the prior session's CLI arguments (`--firelink-autostart`,
+/// `.torrent`, deep links) into the restarted updated binary. Detect an
+/// immediate post-update restart from those versions via the timestamped SQLite
+/// pre-update backup written right before replacing the binary.
+pub(crate) const LEGACY_CLI_REPLAY_VERSIONS: &[&str] = &["1.6.0", "1.6.1", "1.6.2"];
+pub(crate) const LEGACY_PRE_UPDATE_RESTART_WINDOW: Duration = Duration::from_secs(600);
+
+pub(crate) fn has_recent_pre_update_backup_for_versions(
+    database_dir: &Path,
+    versions: &[&str],
+    now: SystemTime,
+    max_age: Duration,
+) -> bool {
+    let Ok(entries) = fs::read_dir(database_dir) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        if !file_type.is_file() {
+            return false;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            return false;
+        };
+        let matches_version = versions.iter().any(|version| {
+            name.starts_with(&format!("firelink.sqlite.backup-pre-update-v{version}-"))
+        });
+        if !matches_version {
+            return false;
+        }
+        let Ok(meta) = entry.metadata() else {
+            return false;
+        };
+        let Ok(modified) = meta.modified() else {
+            return false;
+        };
+        match now.duration_since(modified) {
+            Ok(age) => age <= max_age,
+            Err(clock_skew) => clock_skew.duration() <= Duration::from_secs(10),
+        }
+    })
+}
+
+const STALE_UPDATE_INSTALLER_AGE: Duration = Duration::from_secs(60 * 60);
+const STALE_PORTABLE_FAILED_STAGE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn is_older_than(modified: SystemTime, now: SystemTime, min_age: Duration) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|age| age >= min_age)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn cleanup_stale_staged_installers_in(temp_dir: &Path, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(temp_dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("firelink-update-") || !name_str.ends_with(".exe") {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        if is_older_than(modified, now, STALE_UPDATE_INSTALLER_AGE) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn cleanup_stale_portable_stages_in(portable_root: &Path, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(portable_root) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".firelink-update-stage-") {
+            continue;
+        }
+        let path = entry.path();
+        let has_failure_report = path.join("failure.txt").is_file();
+        let min_age = if has_failure_report {
+            STALE_PORTABLE_FAILED_STAGE_AGE
+        } else {
+            STALE_UPDATE_INSTALLER_AGE
+        };
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        if !is_older_than(modified, now, min_age) {
+            continue;
+        }
+        if has_failure_report {
+            if let Ok(report) = fs::read_to_string(path.join("failure.txt")) {
+                let first_line = report.lines().next().unwrap_or("").trim();
+                log::warn!(
+                    "Pruning stale failed portable update stage {}: {}",
+                    name_str,
+                    first_line
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&path);
+    }
+}
+
+/// Best-effort startup cleanup for leftover Windows NSIS installers in `%TEMP%`
+/// and orphaned Windows Portable `.firelink-update-stage-*` directories (e.g.
+/// left behind by v1.6.0/v1.6.1 or interrupted swaps).
+pub(crate) fn cleanup_stale_update_artifacts(app: &tauri::AppHandle) {
+    let now = SystemTime::now();
+    #[cfg(target_os = "windows")]
+    cleanup_stale_staged_installers_in(&std::env::temp_dir(), now);
+    if let Some(layout) = app.try_state::<crate::storage::StorageLayout>() {
+        if let Some(portable_root) = layout.portable_root() {
+            cleanup_stale_portable_stages_in(portable_root, now);
+        }
+    }
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -3241,5 +3422,89 @@ mod tests {
         assert!(has_pe_executable_header(b"MZ\x90\x00"));
         assert!(!has_pe_executable_header(b"PK\x03\x04"));
         assert!(!has_pe_executable_header(b"M"));
+    }
+
+    #[test]
+    fn detects_recent_legacy_v16x_pre_update_backups_and_ignores_stale_or_other_versions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = SystemTime::now();
+        assert!(!has_recent_pre_update_backup_for_versions(
+            dir.path(),
+            LEGACY_CLI_REPLAY_VERSIONS,
+            now,
+            LEGACY_PRE_UPDATE_RESTART_WINDOW,
+        ));
+
+        let v163_backup = dir
+            .path()
+            .join("firelink.sqlite.backup-pre-update-v1.6.3-1735000000000-aaa");
+        fs::write(&v163_backup, b"backup").expect("write v1.6.3 backup");
+        assert!(!has_recent_pre_update_backup_for_versions(
+            dir.path(),
+            LEGACY_CLI_REPLAY_VERSIONS,
+            now,
+            LEGACY_PRE_UPDATE_RESTART_WINDOW,
+        ));
+
+        for version in LEGACY_CLI_REPLAY_VERSIONS {
+            let scoped = tempfile::tempdir().expect("scoped tempdir");
+            let backup = scoped
+                .path()
+                .join(format!("firelink.sqlite.backup-pre-update-v{version}-1735000000000-bbb"));
+            fs::write(&backup, b"backup").expect("write legacy backup");
+            let mtime = fs::metadata(&backup).unwrap().modified().unwrap();
+            assert!(has_recent_pre_update_backup_for_versions(
+                scoped.path(),
+                LEGACY_CLI_REPLAY_VERSIONS,
+                mtime + Duration::from_secs(300),
+                LEGACY_PRE_UPDATE_RESTART_WINDOW,
+            ));
+            assert!(!has_recent_pre_update_backup_for_versions(
+                scoped.path(),
+                LEGACY_CLI_REPLAY_VERSIONS,
+                mtime + Duration::from_secs(700),
+                LEGACY_PRE_UPDATE_RESTART_WINDOW,
+            ));
+        }
+    }
+
+    #[test]
+    fn cleans_stale_staged_installers_and_portable_stages_only_after_age_threshold() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let staged_installer = temp.path().join("firelink-update-abc123.exe");
+        let unrelated_exe = temp.path().join("other-installer.exe");
+        fs::write(&staged_installer, b"MZ").expect("write staged installer");
+        fs::write(&unrelated_exe, b"MZ").expect("write unrelated exe");
+        let mtime = fs::metadata(&staged_installer).unwrap().modified().unwrap();
+
+        cleanup_stale_staged_installers_in(temp.path(), mtime + Duration::from_secs(30));
+        assert!(staged_installer.exists(), "fresh installer must be retained");
+        assert!(unrelated_exe.exists());
+
+        cleanup_stale_staged_installers_in(temp.path(), mtime + Duration::from_secs(3700));
+        assert!(!staged_installer.exists(), "stale installer should be pruned");
+        assert!(unrelated_exe.exists(), "unrelated files must stay untouched");
+
+        let portable = tempfile::tempdir().expect("portable root");
+        let normal_stage = portable.path().join(".firelink-update-stage-normal");
+        let failed_stage = portable.path().join(".firelink-update-stage-failed");
+        let data_dir = portable.path().join("data");
+        fs::create_dir_all(&normal_stage).unwrap();
+        fs::create_dir_all(&failed_stage).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(failed_stage.join("failure.txt"), "swap rolled back").unwrap();
+        let stage_mtime = fs::metadata(&normal_stage).unwrap().modified().unwrap();
+
+        cleanup_stale_portable_stages_in(portable.path(), stage_mtime + Duration::from_secs(3700));
+        assert!(!normal_stage.exists(), "stale normal stage should be pruned");
+        assert!(failed_stage.exists(), "failed stage with failure.txt stays for 24h");
+        assert!(data_dir.exists(), "portable data directory must never be touched");
+
+        cleanup_stale_portable_stages_in(
+            portable.path(),
+            stage_mtime + Duration::from_secs(25 * 60 * 60),
+        );
+        assert!(!failed_stage.exists(), "old failed stage should eventually be pruned");
+        assert!(data_dir.exists());
     }
 }

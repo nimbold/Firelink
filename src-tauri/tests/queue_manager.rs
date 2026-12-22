@@ -3519,3 +3519,70 @@ async fn queued_aria2_resume_enters_pending_and_obeys_reordering() {
     mgr.release_permit("res-a").await;
     handle.abort();
 }
+
+#[tokio::test]
+async fn park_aria2_permit_for_resume_defers_while_system_action_pending() {
+    use firelink_lib::queue::ParkAria2PermitOutcome;
+
+    let (mgr, _spawner) = make_manager(1);
+    let mgr = Arc::new(mgr);
+    let mgr_for_loop = Arc::clone(&mgr);
+    let handle = tokio::spawn(async move {
+        mgr_for_loop.run_dispatcher().await;
+    });
+
+    // Seed res-sys as a registered paused download before requesting a resume permit.
+    let mut blocker = sample_task("blocker-sys");
+    blocker.queue_id = "q-sys".to_string();
+    mgr.push(blocker).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        while !mgr.has_active_permit("blocker-sys").await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("blocker should acquire permit");
+
+    let mut seeded = sample_task("res-sys");
+    seeded.queue_id = "q-sys".to_string();
+    mgr.push(seeded).await.unwrap();
+    mgr.remove_from_pending("res-sys").await;
+    mgr.release_permit("blocker-sys").await;
+
+    let epoch = mgr.next_aria2_control_epoch("res-sys").await;
+    let permit = timeout(
+        Duration::from_secs(2),
+        mgr.enqueue_and_wait_for_aria2_resume_permit("res-sys", "q-sys", 0, epoch),
+    )
+    .await
+    .expect("resume permit acquisition should succeed")
+    .expect("resume permit");
+
+    // Enter system-action pause state: parking the resume permit must defer
+    // instead of reporting Stale or clobbering active permits.
+    mgr.begin_system_action(true)
+        .await
+        .expect("begin_system_action should succeed");
+    let deferred = mgr
+        .park_aria2_permit_for_resume("res-sys", "q-sys", 0, permit)
+        .await;
+    assert_eq!(deferred, ParkAria2PermitOutcome::DeferredBySystemAction);
+
+    // Clearing system action allows a subsequent resume permit to park cleanly.
+    mgr.end_system_action();
+    let epoch_after = mgr.next_aria2_control_epoch("res-sys").await;
+    let permit_after = timeout(
+        Duration::from_secs(2),
+        mgr.enqueue_and_wait_for_aria2_resume_permit("res-sys", "q-sys", 0, epoch_after),
+    )
+    .await
+    .expect("resume permit after system action should succeed")
+    .expect("resume permit after system action");
+    let parked = mgr
+        .park_aria2_permit_for_resume("res-sys", "q-sys", 0, permit_after)
+        .await;
+    assert_eq!(parked, ParkAria2PermitOutcome::Parked);
+
+    mgr.release_permit("res-sys").await;
+    handle.abort();
+}

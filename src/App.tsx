@@ -900,14 +900,10 @@ function App() {
       const isCurrentExit = () => active && activeExitRequestId === event.payload.requestId;
       try {
         const lifecycleWork = waitForDownloadLifecycleWork();
-        if (event.payload.isUpdate) {
-          await lifecycleWork;
-        } else {
-          await Promise.race([
-            lifecycleWork,
-            new Promise<void>(resolve => setTimeout(resolve, 1500))
-          ]);
-        }
+        await Promise.race([
+          lifecycleWork,
+          new Promise<void>(resolve => setTimeout(resolve, event.payload.isUpdate ? 4000 : 1500))
+        ]);
         if (!isCurrentExit()) return;
         await flushSettingsPersistence({ allowReadOnlyExit: true });
         if (!isCurrentExit()) return;
@@ -1276,11 +1272,6 @@ function App() {
   }, [addToast, lifecycle, showKeychainModal]);
 
   useLayoutEffect(() => {
-    if (fontFamily === 'outfit') {
-      void import('@fontsource-variable/outfit/wght.css');
-    } else if (fontFamily === 'roboto') {
-      void import('@fontsource-variable/roboto/wght.css');
-    }
     return synchronizeDocumentAppearance(window, {
       theme,
       fontFamily,
@@ -1416,6 +1407,8 @@ function App() {
     t
   ]);
 
+  const suppressNextTrayErrorAfterDockRollback = useRef(false);
+
   useEffect(() => {
     if (!coreReady) return;
     if (platform.os === 'unknown' && hideDockIconWhenClosed) return;
@@ -1426,11 +1419,13 @@ function App() {
       const trayRequested = showMenuBarIcon || startAtLogin || hideDockEnabled;
 
       if (hideDockEnabled) {
+        suppressNextTrayErrorAfterDockRollback.current = false;
         try {
           await invoke('toggle_tray_icon', { show: true });
         } catch (error) {
           console.warn('System tray icon is unavailable:', error);
           if (active) {
+            suppressNextTrayErrorAfterDockRollback.current = true;
             useSettingsStore.getState().setHideDockIconWhenClosed(false);
             showTrayUnavailableNotice();
           }
@@ -1441,12 +1436,15 @@ function App() {
         } catch (error) {
           console.warn('Could not enable menu-bar-only Dock policy:', error);
           if (active) {
+            suppressNextTrayErrorAfterDockRollback.current = true;
             useSettingsStore.getState().setHideDockIconWhenClosed(false);
             showTrayUnavailableNotice();
           }
           return;
         }
       } else {
+        const rolledBackFromDockFailure = suppressNextTrayErrorAfterDockRollback.current;
+        suppressNextTrayErrorAfterDockRollback.current = false;
         if (platform.os === 'macos') {
           try {
             await invoke('set_hide_dock_icon_when_closed', { enabled: false });
@@ -1455,6 +1453,7 @@ function App() {
           }
         }
         if (trayRequested) {
+          if (rolledBackFromDockFailure) return;
           try {
             await invoke('toggle_tray_icon', { show: true });
           } catch (error) {

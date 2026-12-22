@@ -19,8 +19,41 @@ export interface ToastMessage {
   onDismiss?: () => void;
 }
 
-interface ToastState extends ToastMessage {
+export interface ToastState extends ToastMessage {
   exiting?: boolean;
+}
+
+export function applyToastEviction(prev: ToastState[], incoming: ToastState): ToastState[] {
+  const next = [...prev, incoming];
+  const active = next.filter(item => !item.exiting);
+  if (active.length <= MAX_VISIBLE_TOASTS) return next;
+  const protectedActive = active.filter(item => item.preventEviction);
+  const otherPinned = active.filter(item => !item.preventEviction && (item.isActionable || item.duration === 0));
+  const transient = active.filter(item => !item.preventEviction && !item.isActionable && item.duration !== 0);
+  // Reserve at least one slot for an incoming actionable/error toast so
+  // long-lived protected or pinned toasts cannot silently swallow critical
+  // errors, while still keeping total visible toasts capped at MAX_VISIBLE_TOASTS.
+  const incomingIsCritical = !incoming.preventEviction && (incoming.isActionable || incoming.variant === 'error');
+  const incomingIsTransientCritical = incomingIsCritical && !incoming.isActionable && incoming.duration !== 0;
+  const pinnedBudget = incomingIsTransientCritical
+    ? Math.max(0, MAX_VISIBLE_TOASTS - 1)
+    : MAX_VISIBLE_TOASTS;
+  const maxProtected = incomingIsCritical
+    ? Math.max(0, MAX_VISIBLE_TOASTS - 1)
+    : MAX_VISIBLE_TOASTS;
+  const keptProtected = protectedActive.slice(-maxProtected);
+  const maxOtherPinned = Math.max(0, pinnedBudget - keptProtected.length);
+  const keptPinned = [
+    ...keptProtected,
+    ...(maxOtherPinned > 0 ? otherPinned.slice(-maxOtherPinned) : []),
+  ];
+  const remainingSlots = Math.max(0, MAX_VISIBLE_TOASTS - keptPinned.length);
+  const keptTransient = remainingSlots > 0 ? transient.slice(-remainingSlots) : [];
+  const keptIds = new Set([...keptPinned, ...keptTransient].map(item => item.id));
+  if (incomingIsCritical) {
+    keptIds.add(incoming.id);
+  }
+  return next.filter(item => item.exiting || keptIds.has(item.id));
 }
 
 interface ToastContextType {
@@ -62,34 +95,7 @@ export const ToastProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   const addToast = useCallback((toast: Omit<ToastMessage, 'id'>) => {
     nextToastId.current += 1;
     const id = `toast-${nextToastId.current}`;
-    setToasts(prev => {
-      const incoming: ToastState = { ...toast, id };
-      const next = [...prev, incoming];
-      const active = next.filter(item => !item.exiting);
-      if (active.length <= MAX_VISIBLE_TOASTS) return next;
-      const protectedActive = active.filter(item => item.preventEviction);
-      const otherPinned = active.filter(item => !item.preventEviction && (item.isActionable || item.duration === 0));
-      const transient = active.filter(item => !item.preventEviction && !item.isActionable && item.duration !== 0);
-      // Reserve at least one slot for an incoming actionable/error toast so
-      // long-lived protected toasts cannot silently swallow critical errors.
-      const incomingIsCritical = !incoming.preventEviction && (incoming.isActionable || incoming.variant === 'error');
-      const maxProtected = incomingIsCritical
-        ? Math.max(0, MAX_VISIBLE_TOASTS - 1)
-        : MAX_VISIBLE_TOASTS;
-      const keptProtected = protectedActive.slice(-maxProtected);
-      const maxOtherPinned = Math.max(0, MAX_VISIBLE_TOASTS - keptProtected.length);
-      const keptPinned = [
-        ...keptProtected,
-        ...(maxOtherPinned > 0 ? otherPinned.slice(-maxOtherPinned) : []),
-      ];
-      const remainingSlots = Math.max(0, MAX_VISIBLE_TOASTS - keptPinned.length);
-      const keptTransient = remainingSlots > 0 ? transient.slice(-remainingSlots) : [];
-      const keptIds = new Set([...keptPinned, ...keptTransient].map(item => item.id));
-      if (incomingIsCritical) {
-        keptIds.add(incoming.id);
-      }
-      return next.filter(item => item.exiting || keptIds.has(item.id));
-    });
+    setToasts(prev => applyToastEviction(prev, { ...toast, id }));
     return id;
   }, []);
 

@@ -6794,6 +6794,7 @@ impl Drop for ShutdownTerminalLease {
 struct MainWindowRestoreState {
     requested: AtomicBool,
     startup_complete: AtomicBool,
+    startup_complete_at: std::sync::Mutex<Option<Instant>>,
     hide_main_window_at_startup: AtomicBool,
     tray_startup_warning: AtomicBool,
     main_renderer_unhealthy: AtomicBool,
@@ -6802,6 +6803,19 @@ struct MainWindowRestoreState {
     #[cfg(target_os = "linux")]
     frame_requested: tokio::sync::Notify,
     pending_opened_torrent_paths: std::sync::Mutex<PendingOpenedTorrentPaths>,
+}
+
+impl MainWindowRestoreState {
+    pub(crate) fn startup_complete_elapsed(&self) -> Option<Duration> {
+        if !self.startup_complete.load(Ordering::Acquire) {
+            return None;
+        }
+        let completed_at = self
+            .startup_complete_at
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        Some(completed_at.map_or(Duration::ZERO, |instant| instant.elapsed()))
+    }
 }
 
 #[derive(Default)]
@@ -7199,6 +7213,9 @@ pub(crate) fn restore_main_window(app_handle: &tauri::AppHandle) {
 
 fn mark_main_window_startup_complete(app_handle: &tauri::AppHandle) {
     if let Some(state) = app_handle.try_state::<MainWindowRestoreState>() {
+        if let Ok(mut completed_at) = state.startup_complete_at.lock() {
+            completed_at.get_or_insert_with(Instant::now);
+        }
         state.startup_complete.store(true, Ordering::Release);
     }
 }
@@ -9566,7 +9583,6 @@ async fn resume_download(
             );
 
             let queue_manager = state.queue_manager.clone();
-            let aria2_port = state.aria2_port.load(std::sync::atomic::Ordering::Relaxed);
             let aria2_secret = state.aria2_secret.clone();
             let id_clone = id.clone();
             let gid_clone = gid.clone();
@@ -9576,118 +9592,137 @@ async fn resume_download(
             drop(control_guard);
             tauri::async_runtime::spawn(async move {
                 let _handoff_guard = handoff_guard;
-                let had_permit = queue_manager.has_active_permit(&id_clone).await;
-                let permit_candidate = if had_permit {
-                    None
-                } else {
-                    queue_manager
-                        .enqueue_and_wait_for_aria2_resume_permit(
+                loop {
+                    let had_permit = queue_manager.has_active_permit(&id_clone).await;
+                    let permit_candidate = if had_permit {
+                        None
+                    } else {
+                        queue_manager
+                            .enqueue_and_wait_for_aria2_resume_permit(
+                                &id_clone,
+                                &queue_id,
+                                lifecycle_generation,
+                                control_epoch,
+                            )
+                            .await
+                    };
+                    if permit_candidate.is_none() && !had_permit {
+                        return;
+                    }
+                    let Ok(_terminal_work) = queue_manager.enter_shutdown_terminal_work().await else {
+                        if permit_candidate.is_some() {
+                            queue_manager
+                                .release_aria2_permit_candidate(&id_clone, lifecycle_generation)
+                                .await;
+                        }
+                        return;
+                    };
+                    let _control_guard = queue_manager.acquire_aria2_control(&id_clone).await;
+                    let current_epoch = queue_manager
+                        .is_aria2_control_epoch_current(&id_clone, control_epoch)
+                        .await;
+                    if queue_manager.is_aria2_retry_cancelled(&id_clone).await
+                        || !current_epoch
+                        || queue_manager.aria2_gid_for_download(&id_clone).as_deref()
+                            != Some(gid_clone.as_str())
+                        || !queue_manager.is_registered(&id_clone).await
+                    {
+                        if permit_candidate.is_some() {
+                            queue_manager
+                                .release_aria2_permit_candidate(&id_clone, lifecycle_generation)
+                                .await;
+                        }
+                        return;
+                    }
+                    if !queue_manager
+                        .rebind_aria2_gid_epoch(
                             &id_clone,
-                            &queue_id,
-                            lifecycle_generation,
+                            &gid_clone,
                             control_epoch,
+                            owner_revision,
                         )
                         .await
-                };
-                if permit_candidate.is_none() && !had_permit {
-                    return;
-                }
-                let Ok(_terminal_work) = queue_manager.enter_shutdown_terminal_work().await else {
-                    if permit_candidate.is_some() {
-                        queue_manager
-                            .release_aria2_permit_candidate(&id_clone, lifecycle_generation)
-                            .await;
-                    }
-                    return;
-                };
-                let _control_guard = queue_manager.acquire_aria2_control(&id_clone).await;
-                let current_epoch = queue_manager
-                    .is_aria2_control_epoch_current(&id_clone, control_epoch)
-                    .await;
-                if queue_manager.is_aria2_retry_cancelled(&id_clone).await
-                    || !current_epoch
-                    || queue_manager.aria2_gid_for_download(&id_clone).as_deref()
-                        != Some(gid_clone.as_str())
-                    || !queue_manager.is_registered(&id_clone).await
-                {
-                    if permit_candidate.is_some() {
-                        queue_manager
-                            .release_aria2_permit_candidate(&id_clone, lifecycle_generation)
-                            .await;
-                    }
-                    return;
-                }
-                if !queue_manager
-                    .rebind_aria2_gid_epoch(
-                        &id_clone,
-                        &gid_clone,
-                        control_epoch,
-                        owner_revision,
-                    )
-                    .await
-                {
-                    if permit_candidate.is_some() {
-                        queue_manager
-                            .release_aria2_permit_candidate(&id_clone, lifecycle_generation)
-                            .await;
-                    }
-                    log::warn!(
-                        "aria2 resume [{}]: gid {} disappeared before lifecycle rebind",
-                        id_clone,
-                        gid_clone
-                    );
-                    return;
-                }
-                if let Some(permit) = permit_candidate {
-                    let parked = queue_manager
-                        .park_aria2_permit_if_missing_for_queue(
-                            &id_clone,
-                            &queue_id,
-                            lifecycle_generation,
-                            permit,
-                        )
-                        .await;
-                    if !parked {
-                        queue_manager
-                            .release_aria2_permit_candidate(&id_clone, lifecycle_generation)
-                            .await;
+                    {
+                        if permit_candidate.is_some() {
+                            queue_manager
+                                .release_aria2_permit_candidate(&id_clone, lifecycle_generation)
+                                .await;
+                        }
                         log::warn!(
-                            "aria2 resume [{}]: permit ownership was not established before unpause; leaving gid {} paused",
+                            "aria2 resume [{}]: gid {} disappeared before lifecycle rebind",
                             id_clone,
                             gid_clone
                         );
                         return;
                     }
-                }
-                let unpause_error = match rpc_call(
-                    aria2_port,
-                    &aria2_secret,
-                    "aria2.unpause",
-                    serde_json::json!([gid_clone]),
-                )
-                .await
-                {
-                    Ok(result) => ensure_aria2_gid_result("unpause", &gid_clone, &result)
-                        .err()
-                        .map(|error| error.to_string()),
-                    Err(error) => Some(format!("failed to resume aria2 gid {gid_clone}: {error}")),
-                };
-                if let Some(unpause_error) = unpause_error {
-                    match verify_aria2_resume_status_snapshot(
+                    if let Some(permit) = permit_candidate {
+                        match queue_manager
+                            .park_aria2_permit_for_resume(
+                                &id_clone,
+                                &queue_id,
+                                lifecycle_generation,
+                                permit,
+                            )
+                            .await
+                        {
+                            queue::ParkAria2PermitOutcome::Parked => {}
+                            queue::ParkAria2PermitOutcome::DeferredBySystemAction => {
+                                // A system-action fence arrived between admission
+                                // and parking. Re-enter the resume queue instead
+                                // of stranding a zombie Queued row.
+                                queue_manager
+                                    .release_aria2_permit_candidate(&id_clone, lifecycle_generation)
+                                    .await;
+                                continue;
+                            }
+                            queue::ParkAria2PermitOutcome::Stale => {
+                                queue_manager
+                                    .release_aria2_permit_candidate(&id_clone, lifecycle_generation)
+                                    .await;
+                                log::warn!(
+                                    "aria2 resume [{}]: permit ownership was not established before unpause; leaving gid {} paused",
+                                    id_clone,
+                                    gid_clone
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    let aria2_port = app_handle_clone
+                        .state::<AppState>()
+                        .aria2_port
+                        .load(Ordering::Acquire);
+                    let unpause_error = match rpc_call(
                         aria2_port,
                         &aria2_secret,
-                        &gid_clone,
+                        "aria2.unpause",
+                        serde_json::json!([gid_clone]),
                     )
                     .await
                     {
-                        Ok((status, _)) if matches!(status.as_str(), "active" | "waiting") => {
-                            let still_current = queue_manager
-                                .is_aria2_control_epoch_current(&id_clone, control_epoch)
-                                .await
-                                && queue_manager.aria2_gid_for_download(&id_clone).as_deref()
-                                    == Some(gid_clone.as_str());
-                            if !still_current {
-                                let _ = rpc_call(
+                        Ok(result) => ensure_aria2_gid_result("unpause", &gid_clone, &result)
+                            .err()
+                            .map(|error| error.to_string()),
+                        Err(error) => {
+                            Some(format!("failed to resume aria2 gid {gid_clone}: {error}"))
+                        }
+                    };
+                    if let Some(unpause_error) = unpause_error {
+                        match verify_aria2_resume_status_snapshot(
+                            aria2_port,
+                            &aria2_secret,
+                            &gid_clone,
+                        )
+                        .await
+                        {
+                            Ok((status, _)) if matches!(status.as_str(), "active" | "waiting") => {
+                                let still_current = queue_manager
+                                    .is_aria2_control_epoch_current(&id_clone, control_epoch)
+                                    .await
+                                    && queue_manager.aria2_gid_for_download(&id_clone).as_deref()
+                                        == Some(gid_clone.as_str());
+                                if !still_current {
+                                    let _ = rpc_call(
                                     aria2_port,
                                     &aria2_secret,
                                     "aria2.forcePause",
@@ -9958,6 +9993,8 @@ async fn resume_download(
                     )
                     .await;
                 log::info!("aria2 resume [{}]: unpaused gid {}", id_clone, gid_clone);
+                return;
+                }
             });
             Ok(true)
         }
@@ -12772,33 +12809,30 @@ where
     dispatch(operation)
 }
 
-fn run_system_power_command(program: &str, args: &[&str]) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    let resolved_program = {
-        let system_root = std::env::var_os("SystemRoot")
-            .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
-        let candidate = std::path::PathBuf::from(system_root)
-            .join("System32")
-            .join(program);
-        if candidate.exists() {
-            candidate
-        } else if program.eq_ignore_ascii_case("powershell.exe") {
-            let ps_candidate = std::path::PathBuf::from(
-                std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows")),
-            )
-            .join("System32")
+#[cfg(target_os = "windows")]
+fn resolve_windows_system_program(program: &str) -> std::path::PathBuf {
+    let system_root = std::env::var_os("SystemRoot")
+        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    let system32 = std::path::PathBuf::from(&system_root).join("System32");
+    let candidate = system32.join(program);
+    if candidate.exists() {
+        return candidate;
+    }
+    if program.eq_ignore_ascii_case("powershell.exe") {
+        let ps_candidate = system32
             .join("WindowsPowerShell")
             .join("v1.0")
             .join("powershell.exe");
-            if ps_candidate.exists() {
-                ps_candidate
-            } else {
-                std::path::PathBuf::from(program)
-            }
-        } else {
-            std::path::PathBuf::from(program)
+        if ps_candidate.exists() {
+            return ps_candidate;
         }
-    };
+    }
+    std::path::PathBuf::from(program)
+}
+
+fn run_system_power_command(program: &str, args: &[&str]) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let resolved_program = resolve_windows_system_program(program);
     #[cfg(not(target_os = "windows"))]
     let resolved_program = std::path::PathBuf::from(program);
 
@@ -12881,7 +12915,8 @@ fn run_windows_sleep_command() -> Result<(), String> {
     // `SetSuspendState` blocks inside PowerShell until the system resumes from
     // sleep (potentially hours later). Wait only for a quick startup failure
     // (2s); if the child is still running, Windows accepted the sleep request.
-    let mut command = std::process::Command::new("powershell.exe");
+    let resolved_powershell = resolve_windows_system_program("powershell.exe");
+    let mut command = std::process::Command::new(&resolved_powershell);
     crate::platform::hide_child_console(&mut command);
     let mut child = command
         .args([
@@ -13040,9 +13075,10 @@ async fn perform_system_action(
             let _held_guard = system_action_guard;
             tokio::time::sleep(Duration::from_secs(6)).await;
             if !recovery_app.state::<Aria2DaemonGuard>().is_shutting_down() {
-                drop(_held_guard);
+                // Reopen media/auxiliary admission and restart Aria2 BEFORE
+                // releasing the system-action fence so queued tasks cannot
+                // dispatch into a closed coordinator or zero Aria2 port.
                 recovery_app.state::<AppState>().auxiliary_sidecars.reopen();
-                recovery_app.state::<AppState>().queue_manager.sync_power_activity().await;
                 let _ = recovery_app
                     .state::<AppState>()
                     .download_coordinator
@@ -13051,6 +13087,12 @@ async fn perform_system_action(
                 if recovery_app.state::<AppState>().aria2_port.load(Ordering::Acquire) == 0 {
                     let _ = restart_aria2_daemon(&recovery_app, None).await;
                 }
+                drop(_held_guard);
+                recovery_app
+                    .state::<AppState>()
+                    .queue_manager
+                    .sync_power_activity()
+                    .await;
             }
         });
     }
@@ -20941,14 +20983,15 @@ mod tests {
         // fallback. That self-claim must not block cleanup of the row's own
         // exact replacement target.
         let database = app.handle().state::<crate::db::DbState>();
-        let mut connection = database.lock().unwrap();
-        crate::db::replace_downloads(
-            &mut connection,
-            &serde_json::to_string(&[item.clone()]).unwrap(),
-            false,
-        )
-        .unwrap();
-        drop(connection);
+        {
+            let mut connection = database.lock().unwrap();
+            crate::db::replace_downloads(
+                &mut connection,
+                &serde_json::to_string(std::slice::from_ref(&item)).unwrap(),
+                false,
+            )
+            .unwrap();
+        }
         assert!(
             inspect_unowned_replacement_target(app.handle(), &item, false)
                 .await
@@ -26911,6 +26954,9 @@ fn sync_macos_activation_policy_with_overrides(
         let Some(policy_state) = app_handle.try_state::<DockIconPolicyState>() else {
             return;
         };
+        let Ok(mut current_accessory) = policy_state.is_accessory.lock() else {
+            return;
+        };
         let tray_available = app_handle.tray_by_id("main").is_some();
         let has_visible = has_visible_firelink_window(
             app_handle,
@@ -26922,9 +26968,6 @@ fn sync_macos_activation_policy_with_overrides(
             tray_available,
             has_visible,
         );
-        let Ok(mut current_accessory) = policy_state.is_accessory.lock() else {
-            return;
-        };
         if *current_accessory == desired_accessory {
             return;
         }
@@ -27071,6 +27114,7 @@ async fn cleanup_startup_torrent_artifacts(
             if let Err(error) = crate::torrent::remove_orphaned_probe_dirs(&app_for_blocking) {
                 log::warn!("could not remove orphaned torrent probes: {error}");
             }
+            crate::updater::cleanup_stale_update_artifacts(&app_for_blocking);
             let probe_elapsed = phase_started_at.elapsed();
 
             let retention_started_at = Instant::now();
@@ -27148,6 +27192,20 @@ async fn cleanup_startup_torrent_artifacts(
     }
 }
 
+fn finish_immediate_app_exit(app: &tauri::AppHandle, code: i32) {
+    let cleanup = app.clone();
+    if app
+        .run_on_main_thread(move || {
+            cleanup.cleanup_before_exit();
+            std::process::exit(code);
+        })
+        .is_ok()
+    {
+        return;
+    }
+    app.exit(code);
+}
+
 fn finish_app_exit(app: &tauri::AppHandle, code: i32) {
     #[cfg(target_os = "macos")]
     {
@@ -27156,18 +27214,12 @@ fn finish_app_exit(app: &tauri::AppHandle, code: i32) {
         // still be tracking in a nested loop. The download state and
         // sidecars are already finalized, so clean up Tauri's resources on
         // the main thread and finish the process without waiting on that loop.
-        let cleanup = app.clone();
-        if app
-            .run_on_main_thread(move || {
-                cleanup.cleanup_before_exit();
-                std::process::exit(code);
-            })
-            .is_ok()
-        {
-            return;
-        }
+        finish_immediate_app_exit(app, code);
     }
-    app.exit(code);
+    #[cfg(not(target_os = "macos"))]
+    {
+        app.exit(code);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -27784,9 +27836,13 @@ fn request_app_shutdown_with_recovery(
             .notify_aria2_exit_allowed();
         if is_windows_nsis_update {
             // WAL and OS power assertions were already flushed before
-            // ShellExecuteW launched NSIS; drop singleton lock and exit right
-            // away so NSIS does not race `firelink.exe`.
-            tauri_plugin_single_instance::destroy(&app);
+            // ShellExecuteW launched NSIS. Do NOT call
+            // `tauri_plugin_single_instance::destroy(&app)` from this Tokio
+            // worker thread: on Windows `InstanceLock::drop` calls
+            // `ReleaseMutex`/`DestroyWindow` which require the owning Win32
+            // main thread. `finish_immediate_app_exit` below runs
+            // `cleanup_before_exit()` on the main thread and terminates
+            // immediately before NSIS Restart Manager races `firelink.exe`.
             let _ = extension_server_shutdown.send(true);
         } else {
             let pm = Arc::clone(&app.state::<AppState>().power_manager);
@@ -27862,6 +27918,8 @@ fn request_app_shutdown_with_recovery(
                     }
                 }
                 app.request_restart();
+            } else if is_windows_nsis_update {
+                finish_immediate_app_exit(&app, 0);
             } else {
                 finish_app_exit(&app, 0);
             }
@@ -27935,16 +27993,21 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .manage(Aria2DaemonGuard::new())
         .setup(move |app| {
-            let started_at_login = crate::login_start::is_login_launch(
-                std::env::args_os().skip(1),
-            );
-
             let storage_started = Instant::now();
             let storage_layout = crate::storage::StorageLayout::resolve(
                 app.handle(),
                 setup_storage_mode.clone(),
             )?;
             log_startup_phase("storage", storage_started, app_startup_started_at);
+            let suppress_legacy_update_cli_replay = !storage_layout.is_portable()
+                && updater::has_recent_pre_update_backup_for_versions(
+                    storage_layout.data_dir(),
+                    updater::LEGACY_CLI_REPLAY_VERSIONS,
+                    std::time::SystemTime::now(),
+                    updater::LEGACY_PRE_UPDATE_RESTART_WINDOW,
+                );
+            let started_at_login = !suppress_legacy_update_cli_replay
+                && crate::login_start::is_login_launch(std::env::args_os().skip(1));
             let main_window_config = app
                 .config()
                 .app
@@ -28461,10 +28524,12 @@ pub fn run() {
             restore_pending_main_window(app.handle());
 
             #[cfg(any(target_os = "windows", target_os = "linux"))]
-            dispatch_opened_torrent_paths(
-                app.handle().clone(),
-                collect_opened_torrent_paths(std::env::args_os().skip(1)),
-            );
+            if !suppress_legacy_update_cli_replay {
+                dispatch_opened_torrent_paths(
+                    app.handle().clone(),
+                    collect_opened_torrent_paths(std::env::args_os().skip(1)),
+                );
+            }
 
             let deep_link_app = app.handle().clone();
             #[cfg(target_os = "linux")]
@@ -28479,10 +28544,12 @@ pub fn run() {
             app.deep_link().on_open_url(move |event| {
                 dispatch_deep_links(deep_link_app.clone(), event.urls());
             });
-            match app.deep_link().get_current() {
-                Ok(Some(urls)) => dispatch_deep_links(app.handle().clone(), urls),
-                Ok(None) => {}
-                Err(error) => eprintln!("Failed to read startup deep link: {error}"),
+            if !suppress_legacy_update_cli_replay {
+                match app.deep_link().get_current() {
+                    Ok(Some(urls)) => dispatch_deep_links(app.handle().clone(), urls),
+                    Ok(None) => {}
+                    Err(error) => eprintln!("Failed to read startup deep link: {error}"),
+                }
             }
             crate::scheduler::spawn_scheduler(app.handle().clone(), scheduler_settings);
 
@@ -28747,8 +28814,21 @@ pub fn run() {
                                     let mut last_err = String::new();
                                     let start = std::time::Instant::now();
                                     let mut ready = false;
+                                    let mut exited_early: Option<std::process::ExitStatus> = None;
                                     while start.elapsed() < std::time::Duration::from_secs(5) {
                                         if guard.is_shutting_down() {
+                                            break;
+                                        }
+                                        if let Ok(Some(status)) = guard
+                                            .child
+                                            .lock()
+                                            .unwrap_or_else(|error| error.into_inner())
+                                            .as_mut()
+                                            .map(|child| child.try_wait())
+                                            .transpose()
+                                            .map(Option::flatten)
+                                        {
+                                            exited_early = Some(status);
                                             break;
                                         }
                                         let result = match early_version.take() {
@@ -28800,6 +28880,23 @@ pub fn run() {
                                         }
                                     }
                                     if !ready {
+                                        if guard.is_shutting_down() {
+                                            aria2_port_clone.store(
+                                                0,
+                                                std::sync::atomic::Ordering::Release,
+                                            );
+                                            drop(startup_guard);
+                                            return;
+                                        }
+                                        if let Some(status) = exited_early {
+                                            if aria2_rpc_port_is_occupied(attempt_port) {
+                                                *guard.child.lock().unwrap_or_else(|error| error.into_inner()) = None;
+                                                continue;
+                                            }
+                                            last_err = format!(
+                                                "aria2 exited before becoming ready on RPC port {attempt_port} with status {status}"
+                                            );
+                                        }
                                         let err = if last_err.is_empty() { "aria2 daemon did not become ready within 5 seconds".to_string() } else { format!("aria2 did not become ready: {last_err}") };
                                         log::error!("{}", err);
                                         guard.mark_permanent_startup_failure(err);

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 fn minute_of_day(value: &str) -> Option<u32> {
     let bytes = value.as_bytes();
@@ -402,6 +402,12 @@ pub fn spawn_scheduler(
         let mut active_start_sequence: Option<(String, u64)> = None;
         loop {
             interval.tick().await;
+            if app_handle
+                .try_state::<crate::Aria2DaemonGuard>()
+                .is_some_and(|guard| guard.is_shutting_down())
+            {
+                continue;
+            }
 
             let settings = settings_cache.read().ok().and_then(|settings| {
                 settings.as_ref().map(|settings| {

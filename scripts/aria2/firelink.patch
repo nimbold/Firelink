@@ -41,7 +41,7 @@ index 14b340f..ffc8ecf 100644
    # Creating dll needs this
    EXTRALDFLAGS="$EXTRALDFLAGS -no-undefined"
 diff --git a/src/AbstractCommand.cc b/src/AbstractCommand.cc
-index 1502d57..4925dc8 100644
+index 1502d57..15681ed 100644
 --- a/src/AbstractCommand.cc
 +++ b/src/AbstractCommand.cc
 @@ -67,6 +67,7 @@
@@ -71,7 +71,7 @@ index 1502d57..4925dc8 100644
            }
            segments_.push_back(segment);
          }
-+        if (segments_.empty() && req_ &&
++        if (segments_.empty() && !requestGroup_->p2pInvolved() &&
 +            getDownloadContext()->getFileEntries().size() == 1 &&
 +            e_->getRequestGroupMan()->getMaxOverallDownloadSpeedLimit() == 0 &&
 +            requestGroup_->getMaxDownloadSpeedLimit() == 0) {
@@ -856,6 +856,20 @@ index 5d1566b..909a4e7 100644
    chain_->run(this, getDownloadEngine());
    return true;
  }
+diff --git a/src/CreateRequestCommand.cc b/src/CreateRequestCommand.cc
+index 2b4bf51..d17e8a6 100644
+--- a/src/CreateRequestCommand.cc
++++ b/src/CreateRequestCommand.cc
+@@ -109,6 +109,9 @@ bool CreateRequestCommand::executeInternal()
+   }
+   else if (getRequest()->getWakeTime() > global::wallclock()) {
+     A2_LOG_DEBUG("This request object is still sleeping.");
++    if (getSegmentMan()) {
++      getSegmentMan()->cancelSegment(getCuid());
++    }
+     getFileEntry()->poolRequest(getRequest());
+     // Reset request of this command. Without this, request is doubly
+     // counted (1 for pooled and another one in this command) and
 diff --git a/src/DHTEntryPointNameResolveCommand.cc b/src/DHTEntryPointNameResolveCommand.cc
 index 35ceee0..93b08df 100644
 --- a/src/DHTEntryPointNameResolveCommand.cc
@@ -3822,7 +3836,7 @@ index c224920..8f622ad 100644
  }
  } // namespace
 diff --git a/src/SegmentMan.cc b/src/SegmentMan.cc
-index 1e7acf9..f3b6593 100644
+index 1e7acf9..bf16ef8 100644
 --- a/src/SegmentMan.cc
 +++ b/src/SegmentMan.cc
 @@ -59,7 +59,7 @@
@@ -3834,7 +3848,7 @@ index 1e7acf9..f3b6593 100644
  {
  }
  
-@@ -282,6 +282,113 @@ std::shared_ptr<Segment> SegmentMan::getCleanSegmentIfOwnerIsIdle(cuid_t cuid,
+@@ -282,6 +282,121 @@ std::shared_ptr<Segment> SegmentMan::getCleanSegmentIfOwnerIsIdle(cuid_t cuid,
    return nullptr;
  }
  
@@ -3859,8 +3873,9 @@ index 1e7acf9..f3b6593 100644
 +    }
 +  }
 +  if (auto callerPs = getPeerStat(cuid)) {
-+    if (callerPs->getDownloadStartTime().difference(now) >=
-+        std::chrono::seconds(3)) {
++    if (callerPs->getStatus() == NetStat::IDLE ||
++        callerPs->getDownloadStartTime().difference(now) >=
++            std::chrono::seconds(3)) {
 +      int callerSpeed = std::max(callerPs->calculateNewestDownloadSpeed(3),
 +                                 callerPs->calculateDownloadSpeed());
 +      if (callerSpeed > fastestActiveSpeed) {
@@ -3868,7 +3883,14 @@ index 1e7acf9..f3b6593 100644
 +      }
 +    }
 +  }
-+  if (fastestActiveSpeed < 32 * 1024) {
++  bool hasFastCompletedPeer = false;
++  for (const auto& fps : fastestPeerStats_) {
++    if (fps && fps->getAvgDownloadSpeed() >= 32 * 1024) {
++      hasFastCompletedPeer = true;
++      break;
++    }
++  }
++  if (fastestActiveSpeed < 32 * 1024 && !hasFastCompletedPeer) {
 +    return nullptr;
 +  }
 +
@@ -3901,10 +3923,7 @@ index 1e7acf9..f3b6593 100644
 +      continue;
 +    }
 +    std::shared_ptr<PeerStat> ps = getPeerStat(entry->cuid);
-+    if (!ps) {
-+      continue;
-+    }
-+    if (ps->getStatus() == NetStat::IDLE) {
++    if (!ps || ps->getStatus() == NetStat::IDLE) {
 +      if (entry->checkoutTime.difference(now) < std::chrono::seconds(5)) {
 +        continue;
 +      }
@@ -3912,6 +3931,9 @@ index 1e7acf9..f3b6593 100644
 +      targetSegment = entry->segment;
 +      targetIndex = idx;
 +      break;
++    }
++    if (fastestActiveSpeed < 32 * 1024) {
++      continue;
 +    }
 +    if (ps->getDownloadStartTime().difference(now) < std::chrono::seconds(3)) {
 +      continue;
@@ -3948,7 +3970,7 @@ index 1e7acf9..f3b6593 100644
  void SegmentMan::cancelSegmentInternal(cuid_t cuid,
                                         const std::shared_ptr<Segment>& segment)
  {
-@@ -404,6 +511,14 @@ int64_t SegmentMan::getDownloadLength() const
+@@ -404,6 +519,14 @@ int64_t SegmentMan::getDownloadLength() const
  
  void SegmentMan::registerPeerStat(const std::shared_ptr<PeerStat>& peerStat)
  {
@@ -5405,6 +5427,106 @@ index 44bae5f..d4dbd49 100644
    const List* followedByRes = downcast<List>(entry->get("followedBy"));
    CPPUNIT_ASSERT_EQUAL(GroupId::toHex(3),
                         downcast<String>(followedByRes->get(0))->s());
+diff --git a/test/SegmentManTest.cc b/test/SegmentManTest.cc
+index 762e111..84cf882 100644
+--- a/test/SegmentManTest.cc
++++ b/test/SegmentManTest.cc
+@@ -10,6 +10,7 @@
+ #include "PieceSelector.h"
+ #include "FileEntry.h"
+ #include "PeerStat.h"
++#include "wallclock.h"
+ 
+ namespace aria2 {
+ 
+@@ -23,6 +24,7 @@ class SegmentManTest : public CppUnit::TestFixture {
+   CPPUNIT_TEST(testCancelAllSegments);
+   CPPUNIT_TEST(testGetPeerStat);
+   CPPUNIT_TEST(testGetCleanSegmentIfOwnerIsIdle);
++  CPPUNIT_TEST(testStealSlowSegment);
+   CPPUNIT_TEST_SUITE_END();
+ 
+ private:
+@@ -49,6 +51,7 @@ public:
+   void testCancelAllSegments();
+   void testGetPeerStat();
+   void testGetCleanSegmentIfOwnerIsIdle();
++  void testStealSlowSegment();
+ };
+ 
+ CPPUNIT_TEST_SUITE_REGISTRATION(SegmentManTest);
+@@ -195,4 +198,71 @@ void SegmentManTest::testGetCleanSegmentIfOwnerIsIdle()
+   CPPUNIT_ASSERT(!segmentMan_->getCleanSegmentIfOwnerIsIdle(5, 1));
+ }
+ 
++void SegmentManTest::testStealSlowSegment()
++{
++  struct WallclockResetGuard {
++    ~WallclockResetGuard() { global::wallclock().reset(); }
++  } guard;
++  global::wallclock().reset();
++
++  // Case 1: Owner stalled before DownloadCommand (no PeerStat yet).
++  std::shared_ptr<Segment> stalledNoPs = segmentMan_->getSegmentWithIndex(1, 0);
++  CPPUNIT_ASSERT(stalledNoPs);
++
++  // Completed fast peer establishes download capability via fastestPeerStats_.
++  auto fastCompleted = std::make_shared<PeerStat>(2, "example.com", "http");
++  fastCompleted->downloadStart();
++  fastCompleted->updateDownload(512 * 1024);
++  global::wallclock().advance(1_s);
++  fastCompleted->downloadStop();
++  segmentMan_->registerPeerStat(fastCompleted);
++  segmentMan_->updateFastestPeerStat(fastCompleted);
++
++  // Too early (< 5s since checkoutTime): must not steal yet.
++  CPPUNIT_ASSERT(!segmentMan_->stealSlowSegment(3));
++
++  // After >= 5s checkoutTime, stalled !ps segment is stolen by a fresh CUID.
++  global::wallclock().advance(4_s);
++  std::shared_ptr<Segment> stolenNoPs = segmentMan_->stealSlowSegment(3);
++  CPPUNIT_ASSERT(stolenNoPs);
++  CPPUNIT_ASSERT_EQUAL((size_t)0, stolenNoPs->getIndex());
++
++  // Anti-ping-pong cooldown prevents immediate re-steal within 5s.
++  CPPUNIT_ASSERT(!segmentMan_->stealSlowSegment(4));
++
++  // Case 2: Slow ACTIVE owner stolen when a fast ACTIVE peer exists,
++  // preserving writtenLength, while an active peer is NOT stolen when
++  // fastestActiveSpeed is below threshold (even with fast completed history).
++  global::wallclock().advance(15_s);
++  segmentMan_->cancelAllSegments();
++
++  std::shared_ptr<Segment> slowSeg = segmentMan_->getSegmentWithIndex(10, 1);
++  CPPUNIT_ASSERT(slowSeg);
++  slowSeg->updateWrittenLength(128 * 1024);
++  auto slowPs = std::make_shared<PeerStat>(10, "example.com", "http");
++  slowPs->downloadStart();
++  slowPs->updateDownload(10 * 1024);
++  segmentMan_->registerPeerStat(slowPs);
++
++  global::wallclock().advance(4_s);
++  // No fast active peer right now -> must not steal active peer using stale
++  // fastestPeerStats_ history.
++  CPPUNIT_ASSERT(!segmentMan_->stealSlowSegment(11));
++
++  // Add a fast ACTIVE peer -> now slow active owner is stolen with written
++  // bytes preserved.
++  std::shared_ptr<Segment> fastSeg = segmentMan_->getSegmentWithIndex(12, 2);
++  CPPUNIT_ASSERT(fastSeg);
++  auto fastActivePs = std::make_shared<PeerStat>(12, "example.com", "http");
++  fastActivePs->downloadStart();
++  global::wallclock().advance(3_s);
++  fastActivePs->updateDownload(600 * 1024);
++  segmentMan_->registerPeerStat(fastActivePs);
++
++  std::shared_ptr<Segment> stolenSlow = segmentMan_->stealSlowSegment(11);
++  CPPUNIT_ASSERT(stolenSlow);
++  CPPUNIT_ASSERT_EQUAL((size_t)1, stolenSlow->getIndex());
++  CPPUNIT_ASSERT_EQUAL((int64_t)(128 * 1024), stolenSlow->getWrittenLength());
++}
++
+ } // namespace aria2
 diff --git a/test/UDPTrackerClientTest.cc b/test/UDPTrackerClientTest.cc
 index fc2f34e..5416824 100644
 --- a/test/UDPTrackerClientTest.cc

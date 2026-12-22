@@ -34,6 +34,8 @@ export const reopenDownloadWorkAdmission = (): void => {
   admissionOpen = true;
 };
 
+export const isDownloadWorkAdmissionClosed = (): boolean => !admissionOpen;
+
 export const waitForPendingDownloadWork = async (): Promise<void> => {
   while (activeWork.size > 0) {
     await new Promise<void>(resolve => idleWaiters.add(resolve));

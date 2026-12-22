@@ -107,6 +107,13 @@ impl StorageLayout {
         matches!(self.mode, StorageMode::Portable { .. })
     }
 
+    pub fn portable_root(&self) -> Option<&Path> {
+        match &self.mode {
+            StorageMode::Portable { root } => Some(root.as_path()),
+            StorageMode::Standard => None,
+        }
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }

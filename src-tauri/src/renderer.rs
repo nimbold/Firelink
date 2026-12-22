@@ -417,6 +417,7 @@ pub(super) fn monitor(window: &WebviewWindow, surface: SurfaceRevision) {
                     .awaiting_reveal(&label)
             {
                 // JS may have stalled before installing its own reveal timer.
+                crate::ensure_macos_regular_activation_policy(&app);
                 let _ = window.show();
             }
             let current = owner(&window, &surface);
