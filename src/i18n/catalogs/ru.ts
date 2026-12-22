@@ -534,7 +534,7 @@ const ru = {
     nonResumableMany: '{{count}} загрузок не поддерживают возобновление. Если вы приостановите их, позже придётся начинать скачивание заново. Вы действительно хотите приостановить?',
     interactionError: '{{message}}: {{detail}}',
     openFileFailed: 'Не удалось открыть скачанный файл',
-    revealFileFailed: 'Не удалось показать файл в Finder',
+    revealFileFailed: 'Не удалось показать файл в папке',
     pauseFailed: 'Не удалось приостановить загрузку',
     resumeFailed: 'Не удалось возобновить {{fileName}}',
     resumeSelectedFailed: 'Не удалось возобновить выбранные загрузки',

@@ -534,7 +534,7 @@ const common = {
     nonResumableMany: '{{count}} downloads do not support resuming. If you pause them, you will have to start over again later. Are you sure you want to pause?',
     interactionError: '{{message}}: {{detail}}',
     openFileFailed: 'Could not open downloaded file',
-    revealFileFailed: 'Could not show download in Finder',
+    revealFileFailed: 'Could not show download in folder',
     pauseFailed: 'Could not pause download',
     resumeFailed: 'Could not resume {{fileName}}',
     resumeSelectedFailed: 'Could not resume selected downloads',

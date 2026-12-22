@@ -262,7 +262,15 @@ async function listen(server) {
 
 function daemonEnvironment() {
   const libraries = path.join(path.dirname(binaryPath), 'aria2-libs');
-  if (!fs.existsSync(libraries)) return process.env;
+  if (!fs.existsSync(libraries)) {
+    if (process.platform === 'linux') {
+      return {
+        ...process.env,
+        OPENSSL_MODULES: path.join(runtimeTempRoot || path.dirname(binaryPath), '.firelink-no-openssl-modules'),
+      };
+    }
+    return process.env;
+  }
   const pathKey = Object.keys(process.env).find(key => key.toLowerCase() === 'path') || 'PATH';
   return {
     ...process.env,

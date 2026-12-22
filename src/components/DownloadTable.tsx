@@ -1467,7 +1467,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
     try {
       await invoke('reveal_in_file_manager', { path: pathToReveal });
     } catch (error) {
-      console.error("Failed to show in Finder:", error);
+      console.error("Failed to show in file manager:", error);
       showInteractionError(t($ => $.downloadTable.revealFileFailed), error);
     }
   }, [getDownloadPath, openProperties, showInteractionError]);

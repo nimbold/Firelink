@@ -93,6 +93,44 @@ copy_darwin_runtime_dependencies() {
   done <<< "$dependencies"
 }
 
+if command -v nproc >/dev/null 2>&1; then
+  JOBS="$(nproc 2>/dev/null || echo 4)"
+elif [[ -n "${NUMBER_OF_PROCESSORS:-}" ]]; then
+  JOBS="$NUMBER_OF_PROCESSORS"
+elif command -v sysctl >/dev/null 2>&1; then
+  JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+else
+  JOBS=4
+fi
+JOBS="${JOBS//$'\r'/}"
+JOBS="${JOBS// /}"
+if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
+  JOBS=4
+fi
+
+resolve_file_path() {
+  local target="$1"
+  local dir base
+  dir="$(cd "$(dirname "$target")" && pwd)"
+  base="$(basename "$target")"
+  printf '%s/%s\n' "$dir" "$base"
+}
+
+linux_openssl_source=""
+if [[ "$host_os" == Linux ]]; then
+  linux_openssl_source="${FIRELINK_LINUX_OPENSSL_SOURCE:?Linux Aria2 builds require FIRELINK_LINUX_OPENSSL_SOURCE (pinned OpenSSL source root).}"
+  linux_openssl_source="$(cd "$linux_openssl_source" && pwd)"
+  if [[ ! -f "$linux_openssl_source/Configure" ]]; then
+    echo "Linux Aria2 OpenSSL source root is missing Configure: $linux_openssl_source" >&2
+    exit 1
+  fi
+fi
+
+source_root="$(cd "$source_root" && pwd)"
+patch_file="$(resolve_file_path "$patch_file")"
+if [[ -n "$test_patch" ]]; then
+  test_patch="$(resolve_file_path "$test_patch")"
+fi
 cd "$source_root"
 patch --batch --forward -p1 < "$patch_file"
 if [[ -n "$test_patch" ]]; then
@@ -107,13 +145,77 @@ configure_args=(
   --without-libgmp --without-libnettle --without-libgcrypt
   --with-libssh2 --with-libcares
 )
+make_args=()
 if [[ "$host_os" == Darwin ]]; then
   export LDFLAGS="-Wl,-headerpad_max_install_names ${LDFLAGS:-}"
   configure_args+=(--without-openssl --with-appletls)
 elif [[ "$host_os" == Linux ]]; then
-  # Aria2 asks libtool for -all-static. -static alone only selects its own
-  # static libraries and can still produce an executable with a loader.
-  configure_args+=(ARIA2_STATIC=yes --with-openssl)
+  # Build OpenSSL from the checksum-pinned source with no-shared and no-module
+  # so the legacy provider (loaded at startup by aria2/src/Platform.cc for
+  # BitTorrent MSE RC4) is compiled into libcrypto.a instead of dlopen()ing
+  # Ubuntu's hardcoded /usr/lib/x86_64-linux-gnu/ossl-modules/legacy.so.
+  # Link third-party libraries and GCC/C++ runtimes statically while keeping
+  # baseline glibc dynamic so getaddrinfo()/NSS never mixes static glibc 2.35
+  # with a newer host distribution's libnss_*.so modules.
+  case "$(uname -m)" in
+    x86_64|amd64) openssl_target="linux-x86_64" ;;
+    aarch64|arm64) openssl_target="linux-aarch64" ;;
+    *)
+      echo "Unsupported Linux architecture for Aria2 OpenSSL build: $(uname -m)" >&2
+      exit 1
+      ;;
+  esac
+  openssl_prefix="$source_root/firelink-openssl"
+  openssl_build="$source_root/firelink-openssl-build"
+  mkdir -p "$openssl_build"
+  (
+    cd "$openssl_build"
+    "$linux_openssl_source/Configure" "$openssl_target" \
+      --prefix="$openssl_prefix" \
+      --libdir=lib \
+      --openssldir=/etc/ssl \
+      no-shared \
+      no-module \
+      no-apps \
+      no-docs \
+      no-tests
+    make -j"$JOBS" build_libs
+    make install_dev
+  )
+
+  static_lib_dir="$source_root/firelink-static-libs"
+  mkdir -p "$static_lib_dir"
+  linux_static_archives=(
+    libcares.a
+    libssh2.a
+    libgcrypt.a
+    libgpg-error.a
+    libexpat.a
+    libsqlite3.a
+    libz.a
+  )
+  if [[ "$run_tests" == "--check" ]]; then
+    linux_static_archives+=(libcppunit.a)
+  fi
+  for name in "${linux_static_archives[@]}"; do
+    archive="$(${CC:-cc} -print-file-name="$name")"
+    if [[ ! -f "$archive" ]]; then
+      echo "Required static Aria2 library not found: $name" >&2
+      exit 1
+    fi
+    ln -sf "$archive" "$static_lib_dir/$name"
+  done
+
+  export PKG_CONFIG="pkg-config --static"
+  export PKG_CONFIG_PATH="$openssl_prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+  if [[ "$(pkg-config --variable=prefix openssl)" != "$openssl_prefix" ]]; then
+    echo "Expected pkg-config to resolve private OpenSSL prefix '$openssl_prefix', got '$(pkg-config --variable=prefix openssl)'." >&2
+    exit 1
+  fi
+  export CPPFLAGS="-I$openssl_prefix/include ${CPPFLAGS:-}"
+  export LDFLAGS="-L$openssl_prefix/lib -L$static_lib_dir ${LDFLAGS:-}"
+  make_args+=(LDFLAGS="$LDFLAGS -Wc,-static-libstdc++ -Wc,-static-libgcc")
+  configure_args+=(--with-openssl)
 else
   export LDFLAGS="-static ${LDFLAGS:-}"
   export PKG_CONFIG="pkg-config --static"
@@ -129,28 +231,36 @@ elif [[ "$host_os" != Darwin ]]; then
 fi
 printf '%s\n' "${configure_args[@]}" > firelink-configure-args.txt
 ../configure "${configure_args[@]}"
-if command -v nproc >/dev/null 2>&1; then
-  JOBS="$(nproc 2>/dev/null || echo 4)"
-elif [[ -n "${NUMBER_OF_PROCESSORS:-}" ]]; then
-  JOBS="$NUMBER_OF_PROCESSORS"
-elif command -v sysctl >/dev/null 2>&1; then
-  JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
-else
-  JOBS=4
-fi
-JOBS="${JOBS//$'\r'/}"
-JOBS="${JOBS// /}"
-if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
-  JOBS=4
-fi
-make -j"$JOBS"
+make -j"$JOBS" ${make_args[@]+"${make_args[@]}"}
 if [[ "$run_tests" == "--check" ]]; then
-  if ! make -j"$JOBS" check; then
+  check_env=()
+  if [[ "$host_os" == Linux ]]; then
+    check_env=(OPENSSL_MODULES="$source_root/firelink-no-openssl-modules")
+  fi
+  if ! env ${check_env[@]+"${check_env[@]}"} make -j"$JOBS" ${make_args[@]+"${make_args[@]}"} check; then
     if [[ -f test/test-suite.log ]]; then
       tail -n 80 test/test-suite.log >&2
     fi
     exit 1
   fi
+fi
+
+if [[ "$host_os" == Linux ]]; then
+  linux_binary="$source_root/firelink-build/src/aria2c"
+  dynamic_section="$(readelf -d "$linux_binary")"
+  needed_libs="$(printf '%s\n' "$dynamic_section" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')"
+  if ! printf '%s\n' "$needed_libs" | grep -qx 'libc\.so\.6'; then
+    echo "Linux Aria2 must link glibc dynamically (missing libc.so.6 in DT_NEEDED)." >&2
+    exit 1
+  fi
+  while IFS= read -r lib; do
+    [[ -z "$lib" ]] && continue
+    if ! [[ "$lib" =~ ^(lib(c|m|dl|pthread|rt|resolv)\.so\.[0-9]+|ld-linux-(x86-64\.so\.2|aarch64\.so\.1))$ ]]; then
+      echo "Linux Aria2 depends on unexpected shared library: $lib" >&2
+      exit 1
+    fi
+  done <<< "$needed_libs"
+  OPENSSL_MODULES="$source_root/firelink-no-openssl-modules" "$linux_binary" --version >/dev/null
 fi
 
 if [[ "$host_os" == Darwin ]]; then

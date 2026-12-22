@@ -548,7 +548,12 @@ const environment = fs.existsSync(libraryPath)
         ? { [pathKey]: `${libraryPath}${path.delimiter}${process.env[pathKey] || ''}` }
         : {}),
     }
-  : process.env;
+  : process.platform === 'linux'
+    ? {
+        ...process.env,
+        OPENSSL_MODULES: path.join(tempRoot, '.firelink-no-openssl-modules'),
+      }
+    : process.env;
 const daemonArgs = [
   '--enable-rpc=true',
   `--conf-path=${configPath}`,

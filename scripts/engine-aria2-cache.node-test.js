@@ -201,3 +201,93 @@ test('getAria2BuildScriptSha256 reads and hashes build.sh with normalized line e
   assert.equal(typeof hash, 'string');
   assert.equal(hash.length, 64);
 });
+
+test('Linux Aria2 cache binds pinned OpenSSL checksum and restores openssl-LICENSE.txt', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'firelink-aria2-linux-cache-test-'));
+  try {
+    const target = 'x86_64-unknown-linux-gnu';
+    const payloadDir = path.join(root, 'payload');
+    const cacheRoot = path.join(root, 'cache', target);
+    const restoreDir = path.join(root, 'restored');
+    fs.mkdirSync(payloadDir, { recursive: true });
+    fs.mkdirSync(restoreDir, { recursive: true });
+
+    const linuxSource = {
+      ...ARIA2_SOURCE,
+      openssl: {
+        version: '3.5.10',
+        url: 'https://example.invalid/openssl.tar.gz',
+        sha256: 'd'.repeat(64),
+      },
+    };
+    const exeName = `aria2c-${target}`;
+    fs.writeFileSync(path.join(payloadDir, exeName), 'linux-aria2-binary');
+    fs.writeFileSync(path.join(payloadDir, 'openssl-LICENSE.txt'), 'Apache License 2.0');
+
+    const buildScriptSha = 'c'.repeat(64);
+    await saveAria2Cache({
+      aria2CacheRoot: cacheRoot,
+      payloadDestination: payloadDir,
+      target,
+      aria2Source: linuxSource,
+      buildScriptSha256: buildScriptSha,
+      extraFiles: ['openssl-LICENSE.txt'],
+      isWindows: false,
+    });
+
+    const valid = validateAria2Cache({
+      aria2CacheRoot: cacheRoot,
+      target,
+      aria2Source: linuxSource,
+      buildScriptSha256: buildScriptSha,
+    });
+    assert.equal(valid.valid, true);
+
+    const changedOpenssl = validateAria2Cache({
+      aria2CacheRoot: cacheRoot,
+      target,
+      aria2Source: {
+        ...linuxSource,
+        openssl: { ...linuxSource.openssl, sha256: 'e'.repeat(64) },
+      },
+      buildScriptSha256: buildScriptSha,
+    });
+    assert.equal(changedOpenssl.valid, false);
+    assert.equal(changedOpenssl.reason, 'manifest-metadata-mismatch');
+
+    restoreAria2Cache({
+      aria2CacheRoot: cacheRoot,
+      payloadDestination: restoreDir,
+      manifest: valid.manifest,
+      target,
+      isWindows: false,
+    });
+    assert.equal(
+      fs.readFileSync(path.join(restoreDir, 'openssl-LICENSE.txt'), 'utf8'),
+      'Apache License 2.0',
+    );
+    assert.equal(
+      sha256(path.join(restoreDir, exeName)),
+      sha256(path.join(payloadDir, exeName)),
+    );
+
+    // Crafted manifest paths ('.', '..', backslash) must fail closed.
+    const manifestPath = path.join(cacheRoot, 'aria2-build-manifest.json');
+    const savedManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    for (const badPath of ['.', '../escape.txt', 'sub\\file.txt']) {
+      const badManifest = structuredClone(savedManifest);
+      badManifest.files[badPath] = '0'.repeat(64);
+      fs.writeFileSync(manifestPath, JSON.stringify(badManifest));
+      const invalid = validateAria2Cache({
+        aria2CacheRoot: cacheRoot,
+        target,
+        aria2Source: linuxSource,
+        buildScriptSha256: buildScriptSha,
+      });
+      assert.equal(invalid.valid, false);
+      assert.equal(invalid.reason, 'invalid-path');
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

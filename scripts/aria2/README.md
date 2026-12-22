@@ -28,9 +28,11 @@ binary. The resolver check requires the Firelink route contract and allocation
 telemetry. macOS uses AppleTLS and copies its linked Homebrew libraries and
 OpenSSL providers into the adjacent `aria2-libs` directory. The script
 rewrites those load paths and ad-hoc signs the binary and copied libraries.
-Linux uses Aria2's fully static link mode and verifies the resulting ELF has
-no interpreter or shared library dependencies. Windows uses the UCRT64 runtime
-collection from the production recipe.
+Linux builds OpenSSL from the checksum-pinned source in `engine-sources.lock.json`
+with `no-shared` and `no-module` (embedding the legacy provider directly in
+`libcrypto.a`), statically links third-party dependencies and the GCC/C++ runtimes,
+and verifies that the resulting ELF dynamically links only baseline glibc. Windows
+uses the UCRT64 runtime collection from the production recipe.
 
 Review each `aria2-comparison.json` for the exact source pin, source and
 patch hashes, configure options, compiler and dependency versions, library

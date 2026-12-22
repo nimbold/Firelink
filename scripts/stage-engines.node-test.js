@@ -23,9 +23,12 @@ test('staging rejects a source replaced during copying and preserves the publish
     fs.writeFileSync(file, engine);
     return [name, sha256(file)];
   }));
-  const notice = 'libxml2-COPYRIGHT.txt';
-  fs.writeFileSync(path.join(source, notice), 'libxml2 license');
-  files[notice] = sha256(path.join(source, notice));
+  const xmlNotice = 'libxml2-COPYRIGHT.txt';
+  fs.writeFileSync(path.join(source, xmlNotice), 'libxml2 license');
+  files[xmlNotice] = sha256(path.join(source, xmlNotice));
+  const opensslNotice = 'openssl-LICENSE.txt';
+  fs.writeFileSync(path.join(source, opensslNotice), 'Apache License 2.0');
+  files[opensslNotice] = sha256(path.join(source, opensslNotice));
   fs.writeFileSync(path.join(source, 'payload-manifest.json'), JSON.stringify({
     schemaVersion: 1,
     target,
@@ -46,19 +49,25 @@ test('staging rejects a source replaced during copying and preserves the publish
   });
   const first = runStage([]);
   assert.equal(first.status, 0, first.stderr);
-  assert.equal(fs.readFileSync(path.join(output, target, notice), 'utf8'), 'libxml2 license');
+  assert.equal(fs.readFileSync(path.join(output, target, xmlNotice), 'utf8'), 'libxml2 license');
+  assert.equal(fs.readFileSync(path.join(output, target, opensslNotice), 'utf8'), 'Apache License 2.0');
 
-  // Even a self-consistent manifest must include the private XML build's notice.
+  // Even a self-consistent manifest must include the private XML and OpenSSL notices.
   const manifestPath = path.join(source, 'payload-manifest.json');
   const original = fs.readFileSync(manifestPath);
-  const incomplete = JSON.parse(original);
-  delete incomplete.files[notice];
-  fs.unlinkSync(path.join(source, notice));
-  fs.writeFileSync(manifestPath, JSON.stringify(incomplete));
-  assert.match(runStage([]).stderr, /Missing required libxml2-COPYRIGHT/);
-  assert.equal(fs.readFileSync(path.join(output, target, notice), 'utf8'), 'libxml2 license');
-  fs.writeFileSync(manifestPath, original);
-  fs.writeFileSync(path.join(source, notice), 'libxml2 license');
+  for (const [notice, content, pattern] of [
+    [xmlNotice, 'libxml2 license', /Missing required libxml2-COPYRIGHT/],
+    [opensslNotice, 'Apache License 2.0', /Missing required openssl-LICENSE/],
+  ]) {
+    const incomplete = JSON.parse(original);
+    delete incomplete.files[notice];
+    fs.unlinkSync(path.join(source, notice));
+    fs.writeFileSync(manifestPath, JSON.stringify(incomplete));
+    assert.match(runStage([]).stderr, pattern);
+    assert.equal(fs.readFileSync(path.join(output, target, notice), 'utf8'), content);
+    fs.writeFileSync(manifestPath, original);
+    fs.writeFileSync(path.join(source, notice), content);
+  }
 
   const sourceFfmpeg = path.join(source, `ffmpeg-${target}`);
   const switchSource = `

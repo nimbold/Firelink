@@ -231,6 +231,12 @@ if (isMacOS) {
 if (sourceTargetLock) {
   try {
     const manifest = readAndValidatePayloadManifest(binariesDir, sourceTargetLock, targetTriple);
+    if (sourceTargetLock.ffmpeg?.libxml2 && !manifest.files['libxml2-COPYRIGHT.txt']) {
+      throw new Error('Missing required libxml2-COPYRIGHT.txt in the FFmpeg payload.');
+    }
+    if (sourceTargetLock.aria2c?.openssl && !manifest.files['openssl-LICENSE.txt']) {
+      throw new Error('Missing required openssl-LICENSE.txt in the Aria2 payload.');
+    }
     if (manifest.generatedFrom?.aria2c?.firelinkRouteContract) {
       assertAria2RouteSource(manifest.generatedFrom.aria2c, targetTriple);
     }
@@ -285,6 +291,15 @@ function engineEnv(engine) {
 
   const modulesDir = path.join(binariesDir, 'aria2-libs');
   if (!fs.existsSync(modulesDir)) {
+    if (isLinux) {
+      // Isolate Linux Aria2 from host distro OpenSSL provider modules (such as
+      // Ubuntu's /usr/lib/x86_64-linux-gnu/ossl-modules/legacy.so) so CI proves
+      // the legacy provider is compiled directly into libcrypto.a.
+      return {
+        ...process.env,
+        OPENSSL_MODULES: path.join(binariesDir, '.firelink-no-openssl-modules'),
+      };
+    }
     return process.env;
   }
 
@@ -357,22 +372,28 @@ for (const eng of requiredEngines) {
 }
 
 if (targetTriple.includes('linux') && os.platform() === 'linux') {
-  try {
-    const dynamic = execFileSync('readelf', ['-d', binPath('ffmpeg')], {
-      encoding: 'utf8',
-      timeout: 5000,
-    });
-    const libraries = Array.from(dynamic.matchAll(/\(NEEDED\).*?\[([^\]]+)\]/g), match => match[1]);
-    const unexpectedLibraries = libraries.filter(library =>
-      !/^(?:lib(?:c|m|dl|pthread|rt|resolv)\.so\.[0-9]+|ld-linux-x86-64\.so\.2)$/.test(library)
-    );
-    if (unexpectedLibraries.length > 0) {
-      fail(`Linux FFmpeg depends on unbundled libraries: ${unexpectedLibraries.join(', ')}`);
-    } else {
-      ok('Linux FFmpeg shared dependencies are limited to glibc');
+  for (const [label, engine] of [['Linux FFmpeg', 'ffmpeg'], ['Linux Aria2', 'aria2c']]) {
+    try {
+      const dynamic = execFileSync('readelf', ['-d', binPath(engine)], {
+        encoding: 'utf8',
+        timeout: 5000,
+      });
+      const libraries = Array.from(dynamic.matchAll(/\(NEEDED\).*?\[([^\]]+)\]/g), match => match[1]);
+      if (!libraries.includes('libc.so.6')) {
+        fail(`${label} must dynamically link glibc (missing libc.so.6 in DT_NEEDED)`);
+        continue;
+      }
+      const unexpectedLibraries = libraries.filter(library =>
+        !/^(?:lib(?:c|m|dl|pthread|rt|resolv)\.so\.[0-9]+|ld-linux-(?:x86-64\.so\.2|aarch64\.so\.1))$/.test(library)
+      );
+      if (unexpectedLibraries.length > 0) {
+        fail(`${label} depends on unbundled libraries: ${unexpectedLibraries.join(', ')}`);
+      } else {
+        ok(`${label} shared dependencies are limited to glibc`);
+      }
+    } catch (error) {
+      fail(`Could not verify ${label} linkage: ${error.message}`);
     }
-  } catch (error) {
-    fail(`Could not verify Linux FFmpeg linkage: ${error.message}`);
   }
 }
 

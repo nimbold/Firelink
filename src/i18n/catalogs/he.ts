@@ -534,7 +534,7 @@ const he = {
     nonResumableMany: '{{count}} הורדות אינן תומכות בחידוש. אם תשהה אותן, תצטרך להתחיל מהתחלה מאוחר יותר. האם ברצונך להשהות?',
     interactionError: '{{message}}: {{detail}}',
     openFileFailed: 'לא ניתן לפתוח את הקובץ שהורד',
-    revealFileFailed: 'לא ניתן להציג את הקובץ ב-Finder',
+    revealFileFailed: 'לא ניתן להציג את הקובץ בתיקייה',
     pauseFailed: 'לא ניתן להשהות את ההורדה',
     resumeFailed: 'לא ניתן לחדש את {{fileName}}',
     resumeSelectedFailed: 'לא ניתן לחדש את ההורדות שנבחרו',

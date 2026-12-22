@@ -66,6 +66,7 @@ if (targetSources.aria2c?.firelinkRouteContract) {
 
 const destination = path.join(repoRoot, 'src-tauri', 'provisioned-engines', target);
 const isWindows = target.includes('windows');
+const isLinux = target.includes('linux');
 const executableSuffix = isWindows ? '.exe' : '';
 const provisioningAbortController = new AbortController();
 const signalNames = process.platform === 'win32'
@@ -94,9 +95,10 @@ function throwIfProvisioningAborted() {
 async function download(name, source) {
   throwIfProvisioningAborted();
   const sourcePath = new URL(source.url).pathname;
-  const isArchive = sourcePath.endsWith('.tar.xz') || sourcePath.endsWith('.zip');
+  const archiveExtension = ['.tar.xz', '.tar.gz', '.tgz', '.zip'].find(ext => sourcePath.endsWith(ext));
+  const isArchive = Boolean(archiveExtension);
   const fileName = isArchive
-    ? `${name}${sourcePath.endsWith('.tar.xz') ? '.tar.xz' : '.zip'}`
+    ? `${name}${archiveExtension}`
     : path.basename(sourcePath) || name;
   const archive = path.join(temporary, fileName);
   await downloadEngineArchive({
@@ -145,9 +147,9 @@ function findFile(root, names) {
   return matches[0];
 }
 
-function findConfigureSourceRoot(directory, name) {
+function findConfigureSourceRoot(directory, name, marker = 'configure') {
   const roots = fs.readdirSync(directory, { withFileTypes: true })
-    .filter(entry => entry.isDirectory() && fs.existsSync(path.join(directory, entry.name, 'configure')))
+    .filter(entry => entry.isDirectory() && fs.existsSync(path.join(directory, entry.name, marker)))
     .map(entry => path.join(directory, entry.name));
   if (roots.length !== 1) throw new Error(`${name} archive must contain exactly one source root`);
   return roots[0];
@@ -213,7 +215,7 @@ try {
   if (targetSources.ffmpeg.buildFromSource === true) {
     const ffmpegSourceRoot = findConfigureSourceRoot(ffmpeg, 'FFmpeg');
     const sources = [ffmpegSourceRoot];
-    if (!isWindows) {
+    if (isLinux) {
       const xmlSource = targetSources.ffmpeg.libxml2;
       if (!xmlSource) throw new Error('Linux FFmpeg requires a pinned libxml2 source archive.');
       const libxml2 = await download('libxml2', xmlSource);
@@ -274,10 +276,24 @@ try {
       .map(entry => path.join(aria2, entry.name));
     if (sourceRoots.length !== 1) throw new Error('Aria2 archive must contain exactly one source root');
     const [sourceRoot] = sourceRoots;
+    const aria2Env = { ...process.env, ...(isWindows ? { MSYSTEM: 'UCRT64' } : {}) };
+    const extraCacheFiles = [];
+    if (isLinux) {
+      const opensslSource = aria2Source.openssl;
+      if (!opensslSource) throw new Error('Linux Aria2 requires a pinned OpenSSL source archive.');
+      const openssl = await download('openssl', opensslSource);
+      const opensslSourceRoot = findConfigureSourceRoot(openssl, 'OpenSSL', 'Configure');
+      aria2Env.FIRELINK_LINUX_OPENSSL_SOURCE = opensslSourceRoot;
+      fs.copyFileSync(
+        path.join(opensslSourceRoot, 'LICENSE.txt'),
+        path.join(payloadDestination, 'openssl-LICENSE.txt'),
+      );
+      extraCacheFiles.push('openssl-LICENSE.txt');
+    }
     const bash = isWindows ? path.join(process.env.FIRELINK_MSYS2_ROOT || 'C:/msys64', 'usr/bin/bash.exe') : 'bash';
     await execFileAsync(bash, [path.join(repoRoot, 'scripts/aria2/build.sh').replaceAll('\\', '/'), sourceRoot, patchFile], {
       signal: provisioningAbortController.signal,
-      env: { ...process.env, ...(isWindows ? { MSYSTEM: 'UCRT64' } : {}) },
+      env: aria2Env,
       maxBuffer: 32 * 1024 * 1024,
       timeout: 30 * 60 * 1000,
     });
@@ -300,6 +316,7 @@ try {
         toolchainFingerprint,
         executableSuffix,
         aria2Runtime,
+        extraFiles: extraCacheFiles,
         isWindows,
       });
       console.log(`Saved built Aria2 cache to ${aria2CacheRoot}`);

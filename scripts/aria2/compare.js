@@ -40,7 +40,17 @@ async function compare() {
   assertOutputAbsent(output);
 
   const pins = readJSON('scripts/aria2/comparison-sources.json');
-  const source = pins[base];
+  const sourceLock = readJSON('engine-sources.lock.json');
+  const linuxOpenssl = process.platform === 'linux'
+    ? sourceLock.targets?.[target]?.aria2c?.openssl
+    : null;
+  if (process.platform === 'linux' && !linuxOpenssl) {
+    throw new Error(`engine-sources.lock.json is missing Linux OpenSSL provenance for ${target}`);
+  }
+  const source = {
+    ...pins[base],
+    ...(linuxOpenssl ? { openssl: linuxOpenssl } : {}),
+  };
   const msysRoot = process.env.FIRELINK_MSYS2_ROOT || 'C:/msys64';
   const bash = isWindows ? path.join(msysRoot, 'usr', 'bin', 'bash.exe') : 'bash';
   const env = {
@@ -74,7 +84,27 @@ async function compare() {
       .filter(root => fs.existsSync(path.join(root, 'configure.ac')));
     if (roots.length !== 1) throw new Error('Expected exactly one Aria2 source root');
     const [root] = roots;
-    run(bash, [buildScript.replaceAll('\\', '/'), root, patch, '--check', testPatch], { env });
+    const buildEnv = { ...env };
+    let opensslLicensePath = null;
+    if (linuxOpenssl) {
+      const opensslArchive = path.join(work, 'openssl.tar.gz');
+      await downloadEngineArchive({
+        name: 'OpenSSL',
+        url: linuxOpenssl.url,
+        archive: opensslArchive,
+        expectedSha256: linuxOpenssl.sha256,
+      });
+      const opensslExtraction = path.join(work, 'openssl');
+      fs.mkdirSync(opensslExtraction);
+      run('tar', ['-xf', opensslArchive, '-C', opensslExtraction]);
+      const opensslRoots = fs.readdirSync(opensslExtraction).map(name => path.join(opensslExtraction, name))
+        .filter(dir => fs.existsSync(path.join(dir, 'Configure')));
+      if (opensslRoots.length !== 1) throw new Error('Expected exactly one OpenSSL source root');
+      const [opensslRoot] = opensslRoots;
+      buildEnv.FIRELINK_LINUX_OPENSSL_SOURCE = opensslRoot;
+      opensslLicensePath = path.join(opensslRoot, 'LICENSE.txt');
+    }
+    run(bash, [buildScript.replaceAll('\\', '/'), root, patch, '--check', testPatch], { env: buildEnv });
 
     const executableSuffix = isWindows ? '.exe' : '';
     const executable = `aria2c-${target}${executableSuffix}`;
@@ -90,6 +120,11 @@ async function compare() {
     fs.mkdirSync(built);
     fs.mkdirSync(restored);
     fs.copyFileSync(path.join(build, 'src', `aria2c${executableSuffix}`), path.join(built, executable));
+    const extraCacheFiles = [];
+    if (opensslLicensePath) {
+      fs.copyFileSync(opensslLicensePath, path.join(built, 'openssl-LICENSE.txt'));
+      extraCacheFiles.push('openssl-LICENSE.txt');
+    }
     const cache = {
       aria2CacheRoot,
       target,
@@ -99,7 +134,12 @@ async function compare() {
       executableSuffix,
       isWindows,
     };
-    await saveAria2Cache({ ...cache, payloadDestination: built, aria2Runtime: path.join(root, 'aria2-libs') });
+    await saveAria2Cache({
+      ...cache,
+      payloadDestination: built,
+      aria2Runtime: path.join(root, 'aria2-libs'),
+      extraFiles: extraCacheFiles,
+    });
     const validation = validateAria2Cache(cache);
     if (!validation.valid) throw new Error(`Aria2 build cache verification failed: ${validation.reason}`);
     restoreAria2Cache({ ...cache, payloadDestination: restored, manifest: validation.manifest });
@@ -111,9 +151,16 @@ async function compare() {
         run('codesign', ['--verify', '--strict', path.join(restored, relative)]);
       }
     } else if (process.platform === 'linux') {
-      const elf = run('readelf', ['--program-headers', '--dynamic', binary], { stdio: ['ignore', 'pipe', 'inherit'] });
-      if (/^\s*INTERP\s|\(NEEDED\)/m.test(elf)) {
-        throw new Error('The Linux Aria2 comparison build requires a dynamic loader or shared library');
+      const dynamic = run('readelf', ['-d', binary], { stdio: ['ignore', 'pipe', 'inherit'] });
+      const libraries = Array.from(dynamic.matchAll(/\(NEEDED\).*?\[([^\]]+)\]/g), match => match[1]);
+      if (!libraries.includes('libc.so.6')) {
+        throw new Error('The Linux Aria2 comparison build must dynamically link glibc (missing libc.so.6)');
+      }
+      const unexpectedLibraries = libraries.filter(library =>
+        !/^(?:lib(?:c|m|dl|pthread|rt|resolv)\.so\.[0-9]+|ld-linux-(?:x86-64\.so\.2|aarch64\.so\.1))$/.test(library),
+      );
+      if (unexpectedLibraries.length > 0) {
+        throw new Error(`The Linux Aria2 comparison build depends on unbundled libraries: ${unexpectedLibraries.join(', ')}`);
       }
     }
 
@@ -133,7 +180,12 @@ async function compare() {
           OPENSSL_MODULES: runtime,
           ...(isWindows ? { [pathKey]: `${runtime}${path.delimiter}${env[pathKey] || ''}` } : {}),
         }
-      : env;
+      : process.platform === 'linux'
+        ? {
+            ...env,
+            OPENSSL_MODULES: path.join(restored, '.firelink-no-openssl-modules'),
+          }
+        : env;
     const version = run(binary, ['--version'], {
       env: runtimeEnv,
       stdio: ['ignore', 'pipe', 'inherit'],

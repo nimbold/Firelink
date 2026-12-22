@@ -1344,6 +1344,21 @@ pub trait SidecarSpawner: Send + Sync + 'static {
     ) -> Result<(), String>;
 }
 
+#[derive(Debug, Default)]
+struct Aria2DispatchHoldState {
+    daemon_recovery_held: bool,
+    media_shutdown_held: bool,
+    recovery_epoch: u64,
+    permanent_startup_failure: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Aria2RecoveryHoldOutcome {
+    Held,
+    DaemonAlreadyRecovered,
+    PermanentStartupFailure,
+}
+
 /// The centralized concurrency gatekeeper. One instance lives in AppState.
 pub struct QueueManager<R: tauri::Runtime = tauri::Wry> {
     registered_ids: Mutex<HashSet<String>>,
@@ -1380,8 +1395,9 @@ pub struct QueueManager<R: tauri::Runtime = tauri::Wry> {
     /// ownership transitions.
     admission_gate: Mutex<()>,
     /// Keeps pending Aria2 work queued while its daemon is offline or being
-    /// recovered. Media work uses a separate runner and remains admissible.
-    aria2_dispatch_hold: AtomicBool,
+    /// recovered, or while media shutdown recovery is in progress. Media work
+    /// uses a separate runner and remains admissible.
+    aria2_dispatch_hold: StdMutex<Aria2DispatchHoldState>,
     aria2_socks_bridge: OnceCell<crate::socks_proxy::Aria2SocksBridge>,
     /// Prevents new enqueue/admission work after a system action has passed
     /// its final safety check. The flag is set while holding admission_gate so
@@ -1533,7 +1549,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             aria2_handoff_count: Arc::new(AtomicUsize::new(0)),
             aria2_handoff_notify: Arc::new(Notify::new()),
             admission_gate: Mutex::new(()),
-            aria2_dispatch_hold: AtomicBool::new(false),
+            aria2_dispatch_hold: StdMutex::new(Aria2DispatchHoldState::default()),
             aria2_socks_bridge: OnceCell::new(),
             system_action_pending: AtomicBool::new(false),
             dispatch_cursor: Mutex::new(None),
@@ -5177,13 +5193,116 @@ impl<R: tauri::Runtime> QueueManager<R> {
     /// The dispatcher is woken for both transitions so Media work can keep
     /// flowing during a hold and Aria2 work resumes promptly after it clears.
     pub fn set_aria2_dispatch_hold(&self, held: bool) {
-        self.aria2_dispatch_hold.store(held, Ordering::Release);
+        {
+            let mut state = self
+                .aria2_dispatch_hold
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if held && state.permanent_startup_failure {
+                state.daemon_recovery_held = false;
+            } else {
+                state.daemon_recovery_held = held;
+            }
+        }
         self.notify.notify_waiters();
     }
 
-    /// Whether the Aria2 queue is currently held for daemon recovery.
+    /// Hold queued Aria2 work while rejected-shutdown media recovery completes,
+    /// orthogonal to Aria2 daemon crash/restart recovery holds.
+    pub fn set_aria2_media_shutdown_hold(&self, held: bool) {
+        {
+            let mut state = self
+                .aria2_dispatch_hold
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.media_shutdown_held = held;
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// Mark that initial Aria2 startup failed permanently (no supervisor loop
+    /// will recover it). Clears any daemon recovery hold and wakes queued work
+    /// so pending Aria2 tasks fail immediately with the startup error instead
+    /// of remaining silently wedged in `Queued`.
+    pub fn mark_aria2_startup_permanently_failed(&self) {
+        {
+            let mut state = self
+                .aria2_dispatch_hold
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.permanent_startup_failure = true;
+            state.daemon_recovery_held = false;
+            state.recovery_epoch = state.recovery_epoch.saturating_add(1);
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// Record that Aria2 is live and WebSocket reconciliation completed.
+    /// Advances the recovery epoch so any older in-flight `add_uri` timeout
+    /// cannot re-arm a stale hold against the healthy daemon, and releases an
+    /// active daemon recovery hold. Returns `true` if a hold was cleared.
+    pub fn complete_aria2_daemon_recovery(&self) -> bool {
+        let was_held = {
+            let mut state = self
+                .aria2_dispatch_hold
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.permanent_startup_failure = false;
+            state.recovery_epoch = state.recovery_epoch.saturating_add(1);
+            std::mem::replace(&mut state.daemon_recovery_held, false)
+        };
+        if was_held {
+            self.notify.notify_waiters();
+        }
+        was_held
+    }
+
+    fn aria2_recovery_epoch(&self) -> u64 {
+        self.aria2_dispatch_hold
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .recovery_epoch
+    }
+
+    fn try_hold_aria2_dispatch_for_recovery(
+        &self,
+        epoch_before: u64,
+    ) -> Aria2RecoveryHoldOutcome {
+        let outcome = {
+            let mut state = self
+                .aria2_dispatch_hold
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if state.permanent_startup_failure {
+                state.daemon_recovery_held = false;
+                Aria2RecoveryHoldOutcome::PermanentStartupFailure
+            } else if state.recovery_epoch != epoch_before {
+                Aria2RecoveryHoldOutcome::DaemonAlreadyRecovered
+            } else {
+                state.daemon_recovery_held = true;
+                Aria2RecoveryHoldOutcome::Held
+            }
+        };
+        self.notify.notify_waiters();
+        outcome
+    }
+
+    /// Whether the Aria2 queue is currently held for daemon recovery specifically.
+    pub fn aria2_daemon_recovery_held(&self) -> bool {
+        self.aria2_dispatch_hold
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .daemon_recovery_held
+    }
+
+    /// Whether the Aria2 queue is currently held for daemon recovery or media
+    /// shutdown recovery.
     pub fn aria2_dispatch_held(&self) -> bool {
-        self.aria2_dispatch_hold.load(Ordering::Acquire)
+        let state = self
+            .aria2_dispatch_hold
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.daemon_recovery_held || state.media_shutdown_held
     }
 
     pub(crate) fn emit_state_for_lifecycle(
@@ -5832,6 +5951,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             TaskKind::Aria2 => {
                 let lifecycle_epoch = aria2_lifecycle_epoch
                     .expect("aria2 dispatch must initialize a control epoch");
+                let recovery_epoch_before = self.aria2_recovery_epoch();
                 if self.aria2_dispatch_held() {
                     let _control_guard = self.acquire_aria2_control(&id).await;
                     self.clear_aria2_allocation_for_epoch(&id, lifecycle_epoch)
@@ -5992,13 +6112,53 @@ impl<R: tauri::Runtime> QueueManager<R> {
                         }
                     }
                     Err(error) => {
-                        let daemon_unavailable = is_aria2_daemon_recovery_required(&error);
+                        let read_permanent_startup_error = || {
+                            self.app_handle
+                                .try_state::<crate::Aria2DaemonGuard>()
+                                .and_then(|guard| {
+                                    let (message, permanent) = guard.startup_failure_snapshot();
+                                    permanent.then(|| {
+                                        message
+                                            .as_deref()
+                                            .map(|detail| {
+                                                format!(
+                                                    "aria2 failed to start: {}",
+                                                    crate::redact_sensitive_text(detail)
+                                                )
+                                            })
+                                            .unwrap_or_else(|| "aria2 failed to start".to_string())
+                                    })
+                                })
+                        };
+                        let mut permanent_startup_error = read_permanent_startup_error();
+                        let mut permanent_startup_failure =
+                            is_aria2_permanent_startup_failure(&error)
+                                || permanent_startup_error.is_some();
+                        let mut daemon_unavailable = !permanent_startup_failure
+                            && is_aria2_daemon_recovery_required(&error);
                         if daemon_unavailable {
-                            // An unavailable daemon is a recoverable queue
-                            // condition. Hold later Aria2 work before restoring
-                            // this task so the dispatcher cannot spin on it.
-                            self.set_aria2_dispatch_hold(true);
+                            // Hold later Aria2 work only if the daemon has not
+                            // already recovered or failed permanently since this
+                            // dispatch attempt began.
+                            match self.try_hold_aria2_dispatch_for_recovery(recovery_epoch_before) {
+                                Aria2RecoveryHoldOutcome::Held
+                                | Aria2RecoveryHoldOutcome::DaemonAlreadyRecovered => {}
+                                Aria2RecoveryHoldOutcome::PermanentStartupFailure => {
+                                    permanent_startup_failure = true;
+                                    daemon_unavailable = false;
+                                    if permanent_startup_error.is_none() {
+                                        permanent_startup_error = read_permanent_startup_error();
+                                    }
+                                }
+                            }
                         }
+                        let error = if permanent_startup_failure
+                            && !is_aria2_permanent_startup_failure(&error)
+                        {
+                            permanent_startup_error.unwrap_or(error)
+                        } else {
+                            error
+                        };
                         self.clear_aria2_allocation_for_epoch(&id, lifecycle_epoch)
                             .await;
                         let _control_guard = self.acquire_aria2_control(&id).await;
@@ -6019,8 +6179,9 @@ impl<R: tauri::Runtime> QueueManager<R> {
                                 .await;
                                 return;
                             }
-                            let preflight_retry_attempt = if error.contains("preflight is retryable")
-                                || is_transient_network_error(&error)
+                            let preflight_retry_attempt = if !permanent_startup_failure
+                                && (error.contains("preflight is retryable")
+                                    || is_transient_network_error(&error))
                             {
                                 let mut flags = self.aria2_fallback_flags.lock().await;
                                 let entry = flags.entry(id.clone()).or_default();
@@ -8890,7 +9051,16 @@ fn is_aria2_rpc_unavailable(error: &str) -> bool {
         || lower.contains("connection reset")
 }
 
+fn is_aria2_permanent_startup_failure(error: &str) -> bool {
+    error
+        .to_ascii_lowercase()
+        .starts_with("aria2 failed to start:")
+}
+
 fn is_aria2_daemon_recovery_required(error: &str) -> bool {
+    if is_aria2_permanent_startup_failure(error) {
+        return false;
+    }
     let lower = error.to_ascii_lowercase();
     lower.contains("aria2 daemon unavailable")
         || lower.contains("aria2 daemon is not ready")
@@ -8898,15 +9068,21 @@ fn is_aria2_daemon_recovery_required(error: &str) -> bool {
         || lower.contains("aria2 did not become ready")
 }
 
-fn aria2_startup_failure_for_port(port: u16, startup_error: Option<&str>) -> Option<String> {
+fn aria2_startup_failure_for_port(
+    port: u16,
+    startup_error: Option<&str>,
+    permanent_failure: bool,
+) -> Option<String> {
     if port != 0 {
         return None;
     }
     startup_error.map(|error| {
-        format!(
-            "aria2 daemon unavailable: {}",
-            crate::redact_sensitive_text(error)
-        )
+        let redacted = crate::redact_sensitive_text(error);
+        if permanent_failure {
+            format!("aria2 failed to start: {redacted}")
+        } else {
+            format!("aria2 daemon unavailable: {redacted}")
+        }
     })
 }
 
@@ -11007,13 +11183,15 @@ impl ProductionSpawner {
                 .aria2_port
                 .load(std::sync::atomic::Ordering::Acquire);
             if port == 0 {
-                let startup_error = self
+                let (startup_error, permanent_failure) = self
                     .app_handle
                     .state::<crate::Aria2DaemonGuard>()
-                    .startup_error_message();
-                if let Some(error) =
-                    aria2_startup_failure_for_port(port, startup_error.as_deref())
-                {
+                    .startup_failure_snapshot();
+                if let Some(error) = aria2_startup_failure_for_port(
+                    port,
+                    startup_error.as_deref(),
+                    permanent_failure,
+                ) {
                     return Err(error);
                 }
                 if std::time::Instant::now() >= deadline {
@@ -11095,15 +11273,16 @@ impl ProductionSpawner {
 impl SidecarSpawner for ProductionSpawner {
     async fn add_uri(&self, id: &str, payload: &SpawnPayload) -> Result<String, String> {
         let state = self.app_handle.state::<crate::AppState>();
-        let startup_error = self
+        let (startup_error, permanent_failure) = self
             .app_handle
             .state::<crate::Aria2DaemonGuard>()
-            .startup_error_message();
+            .startup_failure_snapshot();
         if let Some(error) = aria2_startup_failure_for_port(
             state
                 .aria2_port
                 .load(std::sync::atomic::Ordering::Acquire),
             startup_error.as_deref(),
+            permanent_failure,
         ) {
             return Err(error);
         }
@@ -12544,6 +12723,210 @@ mod tests {
         assert!(manager.queue_permit_ownership.lock().await.is_empty());
         assert_eq!(manager.available_permits(), 1);
         assert!(manager.aria2_dispatch_held());
+    }
+
+    #[tokio::test]
+    async fn permanent_aria2_startup_failure_fails_task_without_holding_queue() {
+        use tauri::Listener;
+
+        let app = tauri::test::mock_builder()
+            .manage(crate::Aria2DaemonGuard::new())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let events = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&events);
+        app.listen("download-state", move |event| {
+            captured
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(event.payload().to_string());
+        });
+
+        let mut spawner = UnavailableAria2Spawner::new(false);
+        // Include substrings ("aria2 did not become ready", "connection refused")
+        // that must NOT trigger either recovery holding or preflight retries
+        // once startup has permanently failed.
+        spawner.error =
+            "aria2 failed to start: aria2 did not become ready: connection refused";
+        let spawner = Arc::new(spawner);
+        let manager = Arc::new(QueueManager::test_new(
+            app.handle().clone(),
+            1,
+            spawner.clone(),
+        ));
+        enqueue_test_task(&manager, "perm-fail", "main", TaskKind::Aria2, 9).await;
+        let (permit, task, pending_index, previous_cursor, pending_ordinal, handoff_guard) =
+            manager
+                .try_admit_next_task()
+                .await
+                .expect("Aria2 task should be admitted");
+
+        Arc::clone(&manager)
+            .dispatch_one(
+                permit,
+                task,
+                pending_index,
+                previous_cursor,
+                pending_ordinal,
+                handoff_guard,
+            )
+            .await;
+
+        assert_eq!(spawner.add_uri_calls.load(Ordering::SeqCst), 1);
+        assert!(!manager.aria2_dispatch_held());
+        assert!(manager.pending_order(None).await.is_empty());
+        assert_eq!(manager.registered_lifecycle_generation("perm-fail").await, None);
+        assert_eq!(manager.available_permits(), 1);
+        let emitted = events.lock().unwrap_or_else(|error| error.into_inner());
+        let failed: Vec<&String> = emitted
+            .iter()
+            .filter(|payload| payload.contains("\"status\":\"failed\""))
+            .collect();
+        assert_eq!(failed.len(), 1, "unexpected download-state events: {:?}", *emitted);
+        assert!(failed[0].contains("aria2 failed to start:"));
+    }
+
+    #[tokio::test]
+    async fn late_aria2_unavailable_error_after_recovery_does_not_wedge_hold() {
+        let app = tauri::test::mock_builder()
+            .manage(crate::Aria2DaemonGuard::new())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let spawner = Arc::new(UnavailableAria2Spawner::new(true));
+        let manager = Arc::new(QueueManager::test_new(
+            app.handle().clone(),
+            1,
+            spawner.clone(),
+        ));
+        enqueue_test_task(&manager, "late-timeout", "main", TaskKind::Aria2, 11).await;
+        let (permit, task, pending_index, previous_cursor, pending_ordinal, handoff_guard) =
+            manager
+                .try_admit_next_task()
+                .await
+                .expect("Aria2 task should be admitted");
+
+        let dispatch = tokio::spawn(Arc::clone(&manager).dispatch_one(
+            permit,
+            task,
+            pending_index,
+            previous_cursor,
+            pending_ordinal,
+            handoff_guard,
+        ));
+        tokio::time::timeout(Duration::from_secs(1), spawner.add_uri_started.notified())
+            .await
+            .expect("dispatch should reach add_uri");
+
+        // Simulate the daemon coming up and WebSocket reconciliation completing
+        // BEFORE the in-flight add_uri call returns its stale unavailability error.
+        assert!(!manager.complete_aria2_daemon_recovery());
+        spawner.release_add_uri.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), dispatch)
+            .await
+            .expect("dispatch should finish after add_uri returns")
+            .expect("dispatch should not panic");
+
+        // The task is restored to pending so it can run immediately on the live
+        // daemon, and the stale error must NOT re-arm the recovery hold.
+        assert!(!manager.aria2_dispatch_held());
+        assert_eq!(manager.pending_order(None).await, ["late-timeout"]);
+        let next = manager.try_admit_next_task().await;
+        assert!(
+            next.is_some(),
+            "restored task must remain immediately admissible after recovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_flight_aria2_unavailable_error_fails_when_startup_becomes_permanent() {
+        use tauri::Listener;
+
+        let app = tauri::test::mock_builder()
+            .manage(crate::Aria2DaemonGuard::new())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let events = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&events);
+        app.listen("download-state", move |event| {
+            captured
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(event.payload().to_string());
+        });
+
+        let spawner = Arc::new(UnavailableAria2Spawner::new(true));
+        let manager = Arc::new(QueueManager::test_new(
+            app.handle().clone(),
+            1,
+            spawner.clone(),
+        ));
+        enqueue_test_task(&manager, "boot-race", "main", TaskKind::Aria2, 12).await;
+        let (permit, task, pending_index, previous_cursor, pending_ordinal, handoff_guard) =
+            manager
+                .try_admit_next_task()
+                .await
+                .expect("Aria2 task should be admitted");
+
+        let dispatch = tokio::spawn(Arc::clone(&manager).dispatch_one(
+            permit,
+            task,
+            pending_index,
+            previous_cursor,
+            pending_ordinal,
+            handoff_guard,
+        ));
+        tokio::time::timeout(Duration::from_secs(1), spawner.add_uri_started.notified())
+            .await
+            .expect("dispatch should reach add_uri");
+
+        app.state::<crate::Aria2DaemonGuard>()
+            .mark_permanent_startup_failure(
+                "aria2 exited before startup with token=secret".to_string(),
+            );
+        manager.mark_aria2_startup_permanently_failed();
+        spawner.release_add_uri.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(1), dispatch)
+            .await
+            .expect("dispatch should finish after add_uri returns")
+            .expect("dispatch should not panic");
+
+        assert!(!manager.aria2_dispatch_held());
+        assert!(manager.pending_order(None).await.is_empty());
+        assert_eq!(manager.available_permits(), 1);
+        let emitted = events.lock().unwrap_or_else(|error| error.into_inner());
+        let failed: Vec<&String> = emitted
+            .iter()
+            .filter(|payload| payload.contains("\"status\":\"failed\""))
+            .collect();
+        assert_eq!(failed.len(), 1, "unexpected download-state events: {:?}", *emitted);
+        assert!(failed[0].contains("aria2 failed to start: aria2 exited before startup with token=[redacted]"));
+        assert!(!failed[0].contains("secret"));
+    }
+
+    #[test]
+    fn media_shutdown_hold_is_orthogonal_to_aria2_daemon_recovery_hold() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = QueueManager::test_new(app.handle().clone(), 1, Arc::new(TestSpawner));
+
+        manager.set_aria2_media_shutdown_hold(true);
+        assert!(manager.aria2_dispatch_held());
+        assert!(!manager.aria2_daemon_recovery_held());
+        // Completing Aria2 daemon recovery must not clear a media shutdown hold.
+        assert!(!manager.complete_aria2_daemon_recovery());
+        assert!(manager.aria2_dispatch_held());
+
+        // Setting a daemon recovery hold while media recovery is active must
+        // survive clearing the media shutdown hold.
+        manager.set_aria2_dispatch_hold(true);
+        manager.set_aria2_media_shutdown_hold(false);
+        assert!(manager.aria2_dispatch_held());
+        assert!(manager.aria2_daemon_recovery_held());
+
+        assert!(manager.complete_aria2_daemon_recovery());
+        assert!(!manager.aria2_dispatch_held());
     }
 
     #[tokio::test]
@@ -16479,6 +16862,12 @@ mod tests {
         assert!(!is_aria2_daemon_recovery_required(
             "aria2 RPC connection reset after a temporary network fault"
         ));
+        assert!(!is_aria2_daemon_recovery_required(
+            "aria2 failed to start: aria2 did not become ready: connection refused"
+        ));
+        assert!(!is_aria2_daemon_recovery_required(
+            "aria2 failed to start: aria2 exited before startup on RPC port 6800: OSSL_PROVIDER_load 'legacy' failed."
+        ));
     }
 
     #[test]
@@ -16587,15 +16976,29 @@ mod tests {
         assert_eq!(
             aria2_startup_failure_for_port(
                 0,
-                Some("aria2 exited before startup with token=secret")
+                Some("aria2 exited before startup with token=secret"),
+                false,
             ),
             Some(
                 "aria2 daemon unavailable: aria2 exited before startup with token=[redacted]"
                     .to_string()
             )
         );
-        assert!(aria2_startup_failure_for_port(6800, Some("daemon unavailable")).is_none());
-        assert!(aria2_startup_failure_for_port(0, None).is_none());
+        assert_eq!(
+            aria2_startup_failure_for_port(
+                0,
+                Some("aria2 exited before startup with token=secret"),
+                true,
+            ),
+            Some(
+                "aria2 failed to start: aria2 exited before startup with token=[redacted]"
+                    .to_string()
+            )
+        );
+        assert!(aria2_startup_failure_for_port(6800, Some("daemon unavailable"), false).is_none());
+        assert!(aria2_startup_failure_for_port(6800, Some("daemon unavailable"), true).is_none());
+        assert!(aria2_startup_failure_for_port(0, None, false).is_none());
+        assert!(aria2_startup_failure_for_port(0, None, true).is_none());
     }
 
     #[test]

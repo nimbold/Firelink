@@ -34,8 +34,10 @@ notes must retain that source reference.
 
 Windows and Linux use checksum-pinned upstream aria2 source archives built with
 Firelink's reviewed native-DNS, network-target, and allocation-telemetry patch.
-The archive, patch checksum, and build provenance are recorded in
-`engine-sources.lock.json`.
+The Linux aria2 build also statically links [OpenSSL](https://openssl-library.org/)
+compiled from its checksum-pinned Apache-2.0 source archive with embedded providers
+(its `openssl-LICENSE.txt` notice is packaged alongside the engine). The archives,
+patch checksum, and build provenance are recorded in `engine-sources.lock.json`.
 
 ## FFmpeg
 

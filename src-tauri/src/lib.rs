@@ -3725,12 +3725,13 @@ fn ytdlp_shell_command<R: tauri::Runtime>(
 ) -> tauri_plugin_shell::process::Command {
     use tauri_plugin_shell::ShellExt;
 
-    app_handle
+    let command = app_handle
         .shell()
         .command(executable)
         .arg("--ignore-config")
         .set_process_group(true)
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    crate::engines::apply_tls_ca_shell_environment(command)
 }
 
 async fn receive_media_termination_after_cancel(
@@ -5482,11 +5483,17 @@ fn emit_tray_action_result(
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct Aria2StartupState {
+    error: Option<String>,
+    permanent_failure: bool,
+}
+
 struct Aria2DaemonGuard {
     child: Mutex<Option<std::process::Child>>,
     restart_lock: tokio::sync::Mutex<()>,
     shutdown_changed: tokio::sync::Notify,
-    startup_error: Mutex<Option<String>>,
+    startup_state: Mutex<Aria2StartupState>,
     last_stderr: Mutex<String>,
     config_path: Mutex<Option<tempfile::TempPath>>,
     launch_spec: Mutex<Option<Aria2LaunchSpec>>,
@@ -5514,7 +5521,7 @@ impl Aria2DaemonGuard {
             child: Mutex::new(None),
             restart_lock: tokio::sync::Mutex::new(()),
             shutdown_changed: tokio::sync::Notify::new(),
-            startup_error: Mutex::new(None),
+            startup_state: Mutex::new(Aria2StartupState::default()),
             last_stderr: Mutex::new(String::new()),
             config_path: Mutex::new(None),
             launch_spec: Mutex::new(None),
@@ -5558,10 +5565,57 @@ impl Aria2DaemonGuard {
     }
 
     fn startup_error_message(&self) -> Option<String> {
-        self.startup_error
+        self.startup_state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .error
             .clone()
+    }
+
+    pub(crate) fn startup_failure_snapshot(&self) -> (Option<String>, bool) {
+        let state = self
+            .startup_state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (state.error.clone(), state.permanent_failure)
+    }
+
+    fn set_recoverable_startup_error(&self, error: String) {
+        let mut state = self
+            .startup_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        state.error = Some(error);
+        state.permanent_failure = false;
+    }
+
+    pub(crate) fn mark_permanent_startup_failure(&self, error: String) {
+        let mut state = self
+            .startup_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        state.error = Some(error);
+        state.permanent_failure = true;
+    }
+
+    fn clear_startup_error(&self) {
+        let mut state = self
+            .startup_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        state.error = None;
+        state.permanent_failure = false;
+    }
+
+    fn clear_startup_error_if(&self, expected: &str) {
+        let mut state = self
+            .startup_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if state.error.as_deref() == Some(expected) {
+            state.error = None;
+            state.permanent_failure = false;
+        }
     }
 
     pub(crate) fn exit_allowed(&self) -> bool {
@@ -6150,11 +6204,7 @@ async fn restart_aria2_daemon(
                     guard.set_route_contract_available(
                         crate::network::aria2_route_capability_error(&version).is_none(),
                     );
-                    guard
-                        .startup_error
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .take();
+                    guard.clear_startup_error();
                     app_handle
                         .state::<AppState>()
                         .aria2_port
@@ -6201,10 +6251,7 @@ async fn restart_aria2_daemon(
     }
     app_handle.state::<AppState>().aria2_port.store(0, Ordering::Release);
     guard.set_route_contract_available(false);
-    *guard
-        .startup_error
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(last_error.clone());
+    guard.set_recoverable_startup_error(last_error.clone());
     Err(last_error)
 }
 
@@ -6319,7 +6366,6 @@ fn schedule_media_recovery_after_rejected_shutdown(
     app_handle: tauri::AppHandle,
     request: u64,
     shutdown_generation: u64,
-    aria2_dispatch_was_held: bool,
 ) {
     tauri::async_runtime::spawn(async move {
         let coordinator = app_handle.state::<AppState>().download_coordinator.clone();
@@ -6345,9 +6391,7 @@ fn schedule_media_recovery_after_rejected_shutdown(
         let interrupted = coordinator.reopen_media_registration().await;
         let interrupted_media_ids = merged_interrupted_media_ids(cancelled, interrupted);
         let state = app_handle.state::<AppState>();
-        if !aria2_dispatch_was_held {
-            state.queue_manager.set_aria2_dispatch_hold(false);
-        }
+        state.queue_manager.set_aria2_media_shutdown_hold(false);
         if !guard.finish_shutdown_recovery(shutdown_generation) {
             log::error!(
                 "app_shutdown_recovery=media outcome=blocked reason=shutdown-attempt-changed-during-reopen"
@@ -7578,11 +7622,7 @@ async fn check_aria2(app_handle: &tauri::AppHandle, port: u16, secret: &str) -> 
 
     let (startup_err, daemon_stderr) = {
         let guard = app_handle.state::<Aria2DaemonGuard>();
-        let se = guard
-            .startup_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let se = guard.startup_error_message();
         let stderr = guard
             .last_stderr
             .lock()
@@ -12409,7 +12449,7 @@ async fn reconcile_aria2_downloads(app_handle: &tauri::AppHandle) -> bool {
                         Err(error) => log::warn!("aria2 recovery [{id}] could not rebuild the missing GID: {error}"),
                     }
                 }
-                if state.queue_manager.aria2_dispatch_held() {
+                if state.queue_manager.aria2_daemon_recovery_held() {
                     // A missing GID on the replacement daemon cannot become live again.
                     // Leave unrecoverable work resumable and release its stale ownership.
                     state.queue_manager.pause_missing_aria2_gid(&gid, &mapping).await;
@@ -27483,11 +27523,9 @@ fn request_app_shutdown_with_recovery(
                     "app_shutdown_phase=media_cancel outcome=failed elapsed_ms={} error={error}",
                     media_cancel_started.elapsed().as_millis()
                 );
-                let aria2_dispatch_was_held =
-                    app.state::<AppState>().queue_manager.aria2_dispatch_held();
                 app.state::<AppState>()
                     .queue_manager
-                    .set_aria2_dispatch_hold(true);
+                    .set_aria2_media_shutdown_hold(true);
                 reject_app_exit_request_preserving_media_ownership(
                     &app,
                     request,
@@ -27499,7 +27537,6 @@ fn request_app_shutdown_with_recovery(
                     app.clone(),
                     request,
                     shutdown_generation,
-                    aria2_dispatch_was_held,
                 );
                 return;
             }
@@ -27508,11 +27545,9 @@ fn request_app_shutdown_with_recovery(
                     "app_shutdown_phase=media_cancel outcome=deadline-expired elapsed_ms={}",
                     media_cancel_started.elapsed().as_millis()
                 );
-                let aria2_dispatch_was_held =
-                    app.state::<AppState>().queue_manager.aria2_dispatch_held();
                 app.state::<AppState>()
                     .queue_manager
-                    .set_aria2_dispatch_hold(true);
+                    .set_aria2_media_shutdown_hold(true);
                 reject_app_exit_request_preserving_media_ownership(
                     &app,
                     request,
@@ -27524,7 +27559,6 @@ fn request_app_shutdown_with_recovery(
                     app.clone(),
                     request,
                     shutdown_generation,
-                    aria2_dispatch_was_held,
                 );
                 return;
             }
@@ -28755,7 +28789,7 @@ pub fn run() {
                                                 );
                                                 ws_port = Some(attempt_port);
                                                 success = true;
-                                                *guard.startup_error.lock().unwrap() = None;
+                                                guard.clear_startup_error();
                                                 ready = true;
                                                 break;
                                             }
@@ -28768,7 +28802,16 @@ pub fn run() {
                                     if !ready {
                                         let err = if last_err.is_empty() { "aria2 daemon did not become ready within 5 seconds".to_string() } else { format!("aria2 did not become ready: {last_err}") };
                                         log::error!("{}", err);
-                                        *guard.startup_error.lock().unwrap() = Some(err);
+                                        guard.mark_permanent_startup_failure(err);
+                                        aria2_port_clone.store(
+                                            0,
+                                            std::sync::atomic::Ordering::Release,
+                                        );
+                                        if let Some(state) = app_handle_bg.try_state::<AppState>() {
+                                            state
+                                                .queue_manager
+                                                .mark_aria2_startup_permanently_failed();
+                                        }
                                         drop(startup_guard);
                                         if let Err(shutdown_error) = shutdown_aria2_daemon(
                                             app_handle_bg.clone(),
@@ -28792,7 +28835,7 @@ pub fn run() {
                         }
                         if !success {
                             let guard = app_handle_bg.state::<Aria2DaemonGuard>();
-                            *guard.startup_error.lock().unwrap() = Some(startup_failure.unwrap_or_else(|| {
+                            guard.mark_permanent_startup_failure(startup_failure.unwrap_or_else(|| {
                                 if attempted_rpc_port {
                                     "Failed to find open RPC port for aria2c".to_string()
                                 } else {
@@ -28803,27 +28846,46 @@ pub fn run() {
                                 0,
                                 std::sync::atomic::Ordering::Release,
                             );
+                            if let Some(state) = app_handle_bg.try_state::<AppState>() {
+                                state
+                                    .queue_manager
+                                    .mark_aria2_startup_permanently_failed();
+                            }
                             return;
                         }
                     }
                     Err(e) => {
                         log::error!("Failed to resolve aria2c binary: {}", e);
                         let guard = app_handle_bg.state::<Aria2DaemonGuard>();
-                        *guard.startup_error.lock().unwrap() = Some(format!("Failed to resolve aria2c: {e}"));
+                        guard.mark_permanent_startup_failure(format!("Failed to resolve aria2c: {e}"));
                         aria2_port_clone.store(
                             0,
                             std::sync::atomic::Ordering::Release,
                         );
+                        if let Some(state) = app_handle_bg.try_state::<AppState>() {
+                            state
+                                .queue_manager
+                                .mark_aria2_startup_permanently_failed();
+                        }
                         return;
                     }
                 }
 
                 let Some(_initial_ws_port) = ws_port else {
                     log::error!("aria2 startup completed without a verified WebSocket port");
+                    let guard = app_handle_bg.state::<Aria2DaemonGuard>();
+                    guard.mark_permanent_startup_failure(
+                        "aria2 startup completed without a verified WebSocket port".to_string(),
+                    );
                     aria2_port_clone.store(
                         0,
                         std::sync::atomic::Ordering::Release,
                     );
+                    if let Some(state) = app_handle_bg.try_state::<AppState>() {
+                        state
+                            .queue_manager
+                            .mark_aria2_startup_permanently_failed();
+                    }
                     return;
                 };
 
@@ -28858,7 +28920,9 @@ pub fn run() {
                     if ws_retries == 10 {
                         log::error!("Aria2 WebSocket is still unavailable after repeated reconnection attempts; continuing to retry.");
                         let guard = app_handle_bg.state::<Aria2DaemonGuard>();
-                        *guard.startup_error.lock().unwrap() = Some("Max WebSocket reconnection attempts reached.".to_string());
+                        guard.set_recoverable_startup_error(
+                            "Max WebSocket reconnection attempts reached.".to_string(),
+                        );
                         // Keep retrying. The daemon or local WebSocket can
                         // recover after a prolonged outage; permanently
                         // stopping this task strands active transfers.
@@ -28895,20 +28959,14 @@ pub fn run() {
                     .await;
                     if let Ok(Ok((ws_stream, _))) = connection {
                         ws_retries = 0; // reset on success
-                        if let Ok(mut startup_error) = app_handle_bg
+                        app_handle_bg
                             .state::<Aria2DaemonGuard>()
-                            .startup_error
-                            .lock()
-                        {
-                            if startup_error.as_deref()
-                                == Some("Max WebSocket reconnection attempts reached.")
-                            {
-                                *startup_error = None;
-                            }
-                        }
-                        let recovery_pending = state.queue_manager.aria2_dispatch_held();
+                            .clear_startup_error_if("Max WebSocket reconnection attempts reached.");
+                        let recovery_pending = state.queue_manager.aria2_daemon_recovery_held();
                         let reconciled = reconcile_aria2_downloads(&app_handle_bg).await;
-                        if recovery_pending && !reconciled {
+                        if (recovery_pending || state.queue_manager.aria2_daemon_recovery_held())
+                            && !reconciled
+                        {
                             log::warn!(
                                 "aria2 restart reconciliation remains incomplete; keeping queued Aria2 work parked"
                             );
@@ -28916,11 +28974,16 @@ pub fn run() {
                             tokio::time::sleep(Duration::from_secs(2)).await;
                             continue;
                         }
-                        if recovery_pending {
-                            state.queue_manager.set_aria2_dispatch_hold(false);
-                            log::info!(
-                                "aria2 restart reconciliation complete; queued Aria2 work resumed"
-                            );
+                        if reconciled {
+                            let guard = app_handle_bg.state::<Aria2DaemonGuard>();
+                            if !guard.is_shutting_down()
+                                && state.aria2_port.load(Ordering::Acquire) == current_port
+                                && state.queue_manager.complete_aria2_daemon_recovery()
+                            {
+                                log::info!(
+                                    "aria2 restart reconciliation complete; queued Aria2 work resumed"
+                                );
+                            }
                         }
                         use futures_util::StreamExt;
                         let (_, mut read) = ws_stream.split();
@@ -29064,8 +29127,9 @@ pub fn run() {
                         {
                             log::warn!("aria2 daemon exited on port {port}; scheduling restart");
                             state.queue_manager.set_aria2_dispatch_hold(true);
-                            *guard.startup_error.lock().unwrap_or_else(|error| error.into_inner()) =
-                                Some("aria2 daemon exited unexpectedly".to_string());
+                            guard.set_recoverable_startup_error(
+                                "aria2 daemon exited unexpectedly".to_string(),
+                            );
                             state.aria2_port.store(0, Ordering::Release);
                         }
                     }

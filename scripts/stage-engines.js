@@ -66,6 +66,9 @@ function verifyStagedPayload(root) {
     if (sourceTargetLock.ffmpeg?.libxml2 && !manifest.files['libxml2-COPYRIGHT.txt']) {
       throw new Error('Missing required libxml2-COPYRIGHT.txt in the FFmpeg payload.');
     }
+    if (sourceTargetLock.aria2c?.openssl && !manifest.files['openssl-LICENSE.txt']) {
+      throw new Error('Missing required openssl-LICENSE.txt in the Aria2 payload.');
+    }
     if (manifest.generatedFrom?.aria2c?.firelinkRouteContract) {
       assertAria2RouteSource(manifest.generatedFrom.aria2c, target);
     }

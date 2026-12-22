@@ -40,6 +40,11 @@ const SOURCES = {
     sha256: 'd'.repeat(64),
     buildFromSource: true,
     patchSha256: 'e'.repeat(64),
+    openssl: {
+      version: '3.5.10',
+      url: 'https://example.invalid/openssl.tar.gz',
+      sha256: '3'.repeat(64),
+    },
     allocationTelemetry: true,
     firelinkRouteContract: {
       revision: 'firelink-native-dns-v1',
@@ -79,6 +84,17 @@ test('Linux FFmpeg provenance includes the pinned XML parser source', () => {
   try {
     const updated = structuredClone(SOURCES);
     updated.ffmpeg.libxml2.sha256 = '2'.repeat(64);
+    assert.throws(() => assertPayloadManifestProvenance(manifest, updated, TARGET), /provenance mismatch/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Linux Aria2 provenance includes the pinned OpenSSL source', () => {
+  const { root, manifest } = createPayload();
+  try {
+    const updated = structuredClone(SOURCES);
+    updated.aria2c.openssl.sha256 = '4'.repeat(64);
     assert.throws(() => assertPayloadManifestProvenance(manifest, updated, TARGET), /provenance mismatch/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

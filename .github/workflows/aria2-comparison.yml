@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths: &comparison-paths
       - .github/workflows/aria2-comparison.yml
+      - engine-sources.lock.json
       - scripts/aria2/**
       - scripts/aria2-route-contract.js
       - scripts/engine-aria2-cache.js
