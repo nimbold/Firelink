@@ -66,9 +66,9 @@ Disabling Usenet keeps your provider settings and download records. When Usenet 
 
 ## Status
 
-Firelink `1.6.3` adds opt-in auto-start for browser-captured downloads, macOS menu-bar-only mode, self-contained cross-distro Linux Aria2 and WebKitGTK SHM fixes, sustained segmented download speeds, and faster shutdown.
+Firelink `1.6.4` saves existing NZBGet server settings and credentials across restarts, fixes Windows Portable credential access after restarts and updates, and hardens keychain responsiveness and update checks.
 
-Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.6.3 pairs with [Companion 2.2.10](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.10).
+Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.6.4 pairs with [Companion 2.2.10](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.10).
 
 Current stack and engine baseline:
 

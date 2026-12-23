@@ -5,6 +5,31 @@ All notable changes to Firelink will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.4] - 2026-12-23
+
+Update directly in-app from Firelink 1.6.3. This release saves existing NZBGet server settings and credentials across restarts, fixes Windows Portable credential access after restarts and updates, and improves keychain responsiveness and update checks.
+
+### New features
+
+- **Saved existing NZBGet server settings** (addressing [#53](https://github.com/nimbold/Firelink/issues/53))
+  - Save your existing NZBGet server URL, username, and password (stored securely in your system credential store) across restarts using **Save server**, or automatically after a successful **Test connection** or **Choose and send NZB**.
+  - Open **Settings → Engine → Usenet downloads** directly to the **Existing server** tab and show the saved server in the Engine summary when configured.
+  - Manage credentials independently with **Forget saved password** and **Clear server** controls without affecting managed NZBGet provider settings.
+
+### Improvements
+
+- **Responsive system credential prompts and cleaner update checks:** Run OS keychain and extension pairing prompts off the main thread so the app stays responsive, and return up-to-date status immediately without falling back to rate-limited GitHub API requests.
+- **Updated dependencies and leaner builds:** Refreshed Lucide, Linux Secret Service, `zip`, and Rust dependencies, and removed unused library outputs from desktop builds.
+
+### Fixes
+
+- **Windows Portable credential store across restarts and updates:** Fixed Windows Portable builds getting locked out of saved credentials after a restart or portable auto-update, while keeping credential consent intact for fresh installs.
+- **Usenet credential error handling and HTTPS connections:** Prevented failed password writes from showing as saved credentials, kept typed password drafts intact after a save error, cleared stale banners when switching back to Managed NZBGet, and ensured TLS is initialized before connecting to HTTPS NZBGet servers.
+
+### Compatibility
+
+- Use the [latest Firelink Companion (`2.2.10`)](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension) with Firelink `1.6.4`.
+
 ## [1.6.3] - 2026-12-22
 
 Update directly in-app from Firelink 1.6.2. This release adds opt-in automatic start for browser-captured downloads, macOS menu-bar-only mode, cross-distro Linux Aria2 and WebKitGTK fixes, steadier multi-connection download speeds, and faster app shutdown.
