@@ -480,12 +480,17 @@ fn registry_value(output: &str, name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod proxy_tests {
+    #[cfg(target_os = "macos")]
+    use super::bounded_native_system_proxy;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use super::SystemProxyCommandRunner;
     use super::{
-        bounded_native_system_proxy, normalize_proxy_address, parse_macos_network_services,
+        normalize_proxy_address, parse_macos_network_services,
         parse_macos_networksetup_proxy, parse_macos_scutil_proxy, parse_windows_proxy_server,
         proxy_from_host_port, registry_value, strip_gsettings_string, windows_proxy_enabled,
-        ProxyCommandRunner, SystemProxyCommandRunner,
+        ProxyCommandRunner,
     };
+    #[cfg(target_os = "macos")]
     use std::time::Duration;
 
     #[cfg(target_os = "macos")]

@@ -3521,7 +3521,7 @@ pub fn remove_pairing_token_from_settings(connection: &Connection) -> Result<(),
 /// The settings copy is removed only after the credential-store write succeeds.
 /// If cleanup fails after writing the credential, restore its previous state
 /// so a later retry can complete the migration.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub fn migrate_legacy_pairing_token(connection: &Connection) -> Result<(), String> {
     let Some(legacy_token) = read_pairing_token_from_settings(connection)? else {
         return Ok(());

@@ -19199,6 +19199,8 @@ fn target_fingerprint(
 fn target_identity(path: &std::path::Path, metadata: &std::fs::Metadata) -> String {
     #[cfg(not(windows))]
     let _ = path;
+    #[cfg(not(unix))]
+    let _ = metadata;
     #[cfg(unix)]
     let identity = {
         use std::os::unix::fs::MetadataExt;
@@ -19230,6 +19232,7 @@ fn target_changed(metadata: &std::fs::Metadata) -> String {
     }
     #[cfg(not(unix))]
     {
+        let _ = metadata;
         "unknown".to_string()
     }
 }
@@ -20470,7 +20473,7 @@ mod tests {
         normalize_opened_torrent_argument,
         redact_log_line, redact_log_line_for_output, sanitize_ytdlp_config_value,
         has_resumable_download_assets, is_media_artifact_name,
-        directory_has_non_metadata_entries, directory_has_non_metadata_entries_sync,
+        directory_has_non_metadata_entries,
         primary_path_needs_container_cleanup,
         should_cleanup_media_artifacts_after_failure,
         browser_cookie_fallback, normalize_media_cookie_file_for_request,
@@ -24323,7 +24326,7 @@ mod tests {
             assert!(directory_has_non_metadata_entries(directory.path())
                 .await
                 .unwrap());
-            assert!(directory_has_non_metadata_entries_sync(directory.path()).unwrap());
+            assert!(super::directory_has_non_metadata_entries_sync(directory.path()).unwrap());
             drop(socket);
             std::fs::remove_file(socket_path).unwrap();
         }
@@ -27012,6 +27015,7 @@ fn log_startup_phase(phase: &str, phase_started_at: Instant, app_started_at: Ins
 }
 
 struct DockIconPolicyState {
+    #[cfg(target_os = "macos")]
     hide_when_closed: AtomicBool,
     #[cfg(target_os = "macos")]
     is_accessory: std::sync::Mutex<bool>,
@@ -27021,8 +27025,10 @@ struct DockIconPolicyState {
 
 impl DockIconPolicyState {
     fn new(hide_when_closed: bool, initial_accessory: bool) -> Self {
-        let _ = initial_accessory;
+        #[cfg(not(target_os = "macos"))]
+        let _ = (hide_when_closed, initial_accessory);
         Self {
+            #[cfg(target_os = "macos")]
             hide_when_closed: AtomicBool::new(hide_when_closed),
             #[cfg(target_os = "macos")]
             is_accessory: std::sync::Mutex::new(initial_accessory),
@@ -27031,12 +27037,16 @@ impl DockIconPolicyState {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn hide_when_closed(&self) -> bool {
         self.hide_when_closed.load(Ordering::Acquire)
     }
 
     fn set_hide_when_closed(&self, enabled: bool) {
+        #[cfg(target_os = "macos")]
         self.hide_when_closed.store(enabled, Ordering::Release);
+        #[cfg(not(target_os = "macos"))]
+        let _ = enabled;
     }
 
     #[cfg(target_os = "macos")]
