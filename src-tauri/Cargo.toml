@@ -26,7 +26,7 @@ tauri = { version = "2.13.1", features = ["tray-icon", "image-png"] }
 tauri-plugin-updater = "2.14.1"
 minisign-verify = "0.3.2"
 # ZipIterable bounds the directory before indexing. Its API requires an exact pin.
-zip = { version = "=9.10.0", default-features = false, features = ["deflate"] }
+zip = { version = "=9.10.1", default-features = false, features = ["deflate"] }
 tauri-plugin-opener = "2.7.3"
 tauri-plugin-dialog = "2.9.0"
 tauri-plugin-shell = "2.6.0"
@@ -41,7 +41,7 @@ hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "to
 percent-encoding = "2"
 tower-service = "0.3"
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid = { version = "1.30.0", features = ["v4"] }
 ts-rs = { version = "12", features = ["serde-compat", "uuid-impl"] }
 tauri-plugin-notification = "2.8.1"
 tauri-plugin-clipboard-manager = "2.5.0"
@@ -53,7 +53,7 @@ base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 tauri-plugin-deep-link = "2.6.3"
 tauri-plugin-single-instance = { version = "2.5.5", features = ["deep-link"] }
 tempfile = "3"
-thiserror = "2.0.21"
+thiserror = "2.0.23"
 axum = "0.8.9"
 tower-http = { version = "0.7.1", features = ["cors", "limit"] }
 semver = "1.0.28"
@@ -91,7 +91,7 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Secu
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
-zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
+zbus-secret-service-keyring-store = { version = "2.0.0", features = ["crypto-rust"] }
 
 [dev-dependencies]
 tauri = { version = "2.13.1", features = ["test"] }

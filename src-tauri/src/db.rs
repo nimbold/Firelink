@@ -3489,6 +3489,21 @@ pub fn read_pairing_token_from_settings(
     Ok(token.filter(|value| !value.trim().is_empty()))
 }
 
+/// Return whether persisted settings record explicit user consent for OS
+/// credential-store access (`state.keychainAccessGranted == true`).
+pub fn is_keychain_access_granted(connection: &Connection) -> Result<bool, String> {
+    let Some(settings) = load_settings(connection)? else {
+        return Ok(false);
+    };
+    let document: Value = serde_json::from_str(&settings)
+        .map_err(|error| format!("failed to decode settings: {error}"))?;
+    let state = document.get("state").unwrap_or(&document);
+    Ok(state
+        .get("keychainAccessGranted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false))
+}
+
 /// Remove a legacy pairing token from the settings database.
 pub fn remove_pairing_token_from_settings(connection: &Connection) -> Result<(), String> {
     let Some(settings) = load_settings(connection)? else {
@@ -3506,6 +3521,7 @@ pub fn remove_pairing_token_from_settings(connection: &Connection) -> Result<(),
 /// The settings copy is removed only after the credential-store write succeeds.
 /// If cleanup fails after writing the credential, restore its previous state
 /// so a later retry can complete the migration.
+#[cfg(test)]
 pub fn migrate_legacy_pairing_token(connection: &Connection) -> Result<(), String> {
     let Some(legacy_token) = read_pairing_token_from_settings(connection)? else {
         return Ok(());
@@ -6680,5 +6696,31 @@ mod tests {
                 .expect("portable call"),
             None
         );
+    }
+
+    #[test]
+    fn is_keychain_access_granted_reads_persisted_consent_flag() {
+        let dir = TempDir::new().expect("tempdir");
+        let db = init_at_path(dir.path()).expect("init db");
+        let connection = db.lock().expect("lock db");
+
+        assert!(!is_keychain_access_granted(&connection).expect("empty settings"));
+
+        save_settings(
+            &connection,
+            r#"{"state":{"keychainAccessGranted":false},"version":3}"#,
+        )
+        .expect("save false");
+        assert!(!is_keychain_access_granted(&connection).expect("false flag"));
+
+        save_settings(
+            &connection,
+            r#"{"state":{"keychainAccessGranted":true},"version":3}"#,
+        )
+        .expect("save true");
+        assert!(is_keychain_access_granted(&connection).expect("true flag"));
+
+        save_settings(&connection, r#"{"keychainAccessGranted":true}"#).expect("save flat true");
+        assert!(is_keychain_access_granted(&connection).expect("flat true flag"));
     }
 }

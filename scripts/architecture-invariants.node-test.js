@@ -252,3 +252,55 @@ test('src-tauri/src/lib.rs top-level unit test module is not gated by target_os'
     `src-tauri/src/lib.rs mod tests must not be gated by target_os (found: ${attrs.trim()})`,
   );
 });
+
+test('keychain IPC commands isolate blocking credential-store I/O onto spawn_blocking', () => {
+  const libSource = readRepoFile('src-tauri/src/lib.rs');
+  const commands = [
+    'authorize_keychain_access',
+    'set_keychain_password',
+    'get_keychain_password',
+    'delete_keychain_password',
+    'save_site_login',
+    'delete_site_login',
+    'hydrate_extension_pairing_token',
+    'regenerate_pairing_token',
+    'grant_keychain_access',
+  ];
+  for (const name of commands) {
+    const pattern = new RegExp(`#\\[tauri::command(\\(async\\))?\\]\\s*(async\\s+)?fn\\s+${name}\\b[\\s\\S]*?\\)\\s*->[^{]*\\{`);
+    const match = libSource.match(pattern);
+    assert.ok(match, `Expected Tauri command ${name} in src-tauri/src/lib.rs`);
+    assert.equal(
+      match[1],
+      undefined,
+      `${name} must not use #[tauri::command(async)] on a sync fn (which runs on Tokio async workers instead of spawn_blocking)`,
+    );
+    assert.ok(
+      match[2],
+      `${name} must be an async fn that offloads blocking credential-store work onto spawn_blocking`,
+    );
+    const openBrace = match.index + match[0].length - 1;
+    const body = extractBraceBlock(libSource, openBrace);
+    assert.ok(
+      body.includes('spawn_blocking('),
+      `${name} must isolate blocking DB/keychain I/O with spawn_blocking`,
+    );
+  }
+});
+
+test('grant_keychain_access_blocking does not hold SQLite DbState lock across OS Keychain calls', () => {
+  const libSource = readRepoFile('src-tauri/src/lib.rs');
+  const match = libSource.match(/fn\s+grant_keychain_access_blocking\b[\s\S]*?\)\s*->[^{]*\{/);
+  assert.ok(match, 'Expected grant_keychain_access_blocking in src-tauri/src/lib.rs');
+  const openBrace = match.index + match[0].length - 1;
+  const body = extractBraceBlock(libSource, openBrace);
+  assert.ok(
+    body.includes('migrate_legacy_pairing_token_without_holding_db('),
+    'grant_keychain_access_blocking must use migrate_legacy_pairing_token_without_holding_db',
+  );
+  assert.equal(
+    /\bmigrate_legacy_pairing_token\s*\(/.test(body),
+    false,
+    'grant_keychain_access_blocking must not call migrate_legacy_pairing_token while holding DbState lock',
+  );
+});

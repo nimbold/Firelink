@@ -82,9 +82,14 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
     }
   }, []);
 
-  function promptKeychainIfLocked(needsKeychain: boolean) {
+  function promptKeychainIfLocked(needsKeychain: boolean, force = false) {
     if (!needsKeychain) return;
     const settingsState = useSettingsStore.getState();
+    if (force) {
+      settingsState.setKeychainAccessReady?.(false);
+      settingsState.setShowKeychainModal?.(true);
+      return;
+    }
     if (settingsState.keychainAccessReady === false) {
       settingsState.setShowKeychainModal?.(true);
     }
@@ -146,7 +151,7 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
       if (mounted.current) {
         const message = cause instanceof Error ? cause.message : String(cause);
         if (message.includes('Credential-store access')) {
-          promptKeychainIfLocked(true);
+          promptKeychainIfLocked(true, true);
         }
         setError(message);
       }
@@ -173,8 +178,16 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
       const clearingLocal = action === 'forgetPassword' || action === 'resetProvider';
       const clearingRemote = action === 'forgetRemotePassword' || action === 'resetRemoteServer';
       const clearing = clearingLocal || clearingRemote;
-      if (clearingLocal) promptKeychainIfLocked(Boolean(savedRef.current?.hasCredentials));
-      if (clearingRemote) promptKeychainIfLocked(Boolean(savedRef.current?.remoteHasCredentials));
+      if (clearingLocal) {
+        promptKeychainIfLocked(Boolean(
+          savedRef.current?.hasCredentials || savedRef.current?.hasPendingCredentialCleanup,
+        ));
+      }
+      if (clearingRemote) {
+        promptKeychainIfLocked(Boolean(
+          savedRef.current?.remoteHasCredentials || savedRef.current?.remoteHasPendingCredentialCleanup,
+        ));
+      }
       const needsNetwork = action === 'check' || action === 'install' || action === 'repair' || action === 'update';
       const proxy = needsNetwork ? await getProxyArgs(useSettingsStore.getState()) : undefined;
       if (!mounted.current) return;
@@ -230,8 +243,10 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
       if (enabled) {
         const retiringLocal = Boolean(savedRef.current?.hasCredentials)
           && (host.trim() !== savedRef.current?.host || port !== savedRef.current?.port || username.trim() !== savedRef.current?.username);
-        promptKeychainIfLocked(Boolean(password) || retiringLocal);
+        const cleaningPendingLocal = Boolean(savedRef.current?.hasPendingCredentialCleanup);
+        promptKeychainIfLocked(Boolean(password) || retiringLocal || cleaningPendingLocal);
       }
+      let succeeded = false;
       try {
         await invoke('save_usenet_settings', {
           host,
@@ -241,12 +256,13 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
           enabled,
           ...(enabled && password ? { password } : {}),
         });
+        succeeded = true;
       } finally {
         if (mounted.current) {
-          setPassword('');
+          if (succeeded) setPassword('');
           const current = await invoke('get_usenet_settings').catch(() => undefined);
           if (mounted.current && current) {
-            if (current.enabled !== savedRef.current?.enabled || current.hasCredentials !== savedRef.current?.hasCredentials) {
+            if (succeeded || current.enabled !== savedRef.current?.enabled) {
               applySettings(current, 'local');
             } else {
               savedRef.current = current;
@@ -268,7 +284,8 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
     const trimmedUser = rawUser.trim();
     const retiringRemote = Boolean(savedRef.current?.remoteHasCredentials)
       && (trimmedServer !== savedRef.current?.remoteServer || trimmedUser !== (savedRef.current?.remoteUsername ?? ''));
-    promptKeychainIfLocked(Boolean(rawPassword) || retiringRemote);
+    const cleaningPendingRemote = Boolean(savedRef.current?.remoteHasPendingCredentialCleanup);
+    promptKeychainIfLocked(Boolean(rawPassword) || retiringRemote || cleaningPendingRemote);
     let succeeded = false;
     try {
       await invoke('save_remote_usenet_settings', {
@@ -287,14 +304,6 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
           } else {
             savedRef.current = current;
             setSaved(current);
-            if (
-              rawPassword
-              && current.remoteServer === trimmedServer
-              && current.remoteUsername === trimmedUser
-              && current.remoteHasCredentials
-            ) {
-              setRemotePassword('');
-            }
           }
         } else if (mounted.current && succeeded) {
           setRemotePassword('');
@@ -346,7 +355,7 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
           if (mounted.current) {
             const message = cause instanceof Error ? cause.message : String(cause);
             if (message.includes('Credential-store access')) {
-              promptKeychainIfLocked(true);
+              promptKeychainIfLocked(true, true);
             }
             setError(message);
           }
@@ -366,7 +375,11 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
     if (nextExpanded) {
       setExternal(
         !savedRef.current?.enabled
-          && Boolean(savedRef.current?.remoteServer || savedRef.current?.remoteHasCredentials),
+          && Boolean(
+            savedRef.current?.remoteServer
+            || savedRef.current?.remoteHasCredentials
+            || savedRef.current?.remoteHasPendingCredentialCleanup,
+          ),
       );
       if (!engine) {
         manage('status');
@@ -433,7 +446,9 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
 
   const isCheckingUpdates = busy && activeAction === 'check';
   const isInstallingEngine = busy && (activeAction === 'install' || activeAction === 'repair' || activeAction === 'update');
-  const hasConfiguredRemote = Boolean(saved?.remoteServer || saved?.remoteHasCredentials);
+  const hasStoredLocalCredential = Boolean(saved?.hasCredentials || saved?.hasPendingCredentialCleanup);
+  const hasStoredRemoteCredential = Boolean(saved?.remoteHasCredentials || saved?.remoteHasPendingCredentialCleanup);
+  const hasConfiguredRemote = Boolean(saved?.remoteServer || hasStoredRemoteCredential);
   const usingSavedRemotePassword = !remotePassword
     && Boolean(saved?.remoteHasCredentials)
     && server.trim() === saved?.remoteServer
@@ -595,6 +610,8 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
                 if (!external) return;
                 setExternal(false);
                 setRemotePassword('');
+                setError('');
+                setNotice('');
                 if (!engine) {
                   manage('status');
                 } else {
@@ -699,7 +716,7 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-border-modal/50">
                 <div className="flex flex-wrap items-center gap-2">
-                  {saved?.remoteHasCredentials && (
+                  {hasStoredRemoteCredential && (
                     <button
                       type="button"
                       className="app-button px-2.5 py-1.5 text-xs text-text-secondary"
@@ -709,7 +726,7 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
                       <span>{t($ => $.settings.usenet.forget)}</span>
                     </button>
                   )}
-                  {(saved?.remoteServer || saved?.remoteHasCredentials) && (
+                  {(saved?.remoteServer || hasStoredRemoteCredential) && (
                     <button
                       type="button"
                       className="app-button px-2.5 py-1.5 text-xs text-text-secondary"
@@ -839,7 +856,7 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-border-modal/50">
                 <div className="flex flex-wrap items-center gap-2">
-                  {!configuration.enabled && saved?.hasCredentials && (
+                  {!configuration.enabled && hasStoredLocalCredential && (
                     <button
                       type="button"
                       className="app-button px-2.5 py-1.5 text-xs text-text-secondary"
@@ -849,7 +866,7 @@ export function UsenetSettings({ refreshToken = 0 }: UsenetSettingsProps) {
                       <span>{t($ => $.settings.usenet.forget)}</span>
                     </button>
                   )}
-                  {!configuration.enabled && (saved?.host || saved?.hasCredentials) && (
+                  {!configuration.enabled && (saved?.host || hasStoredLocalCredential) && (
                     <button
                       type="button"
                       className="app-button px-2.5 py-1.5 text-xs text-text-secondary"

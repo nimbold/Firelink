@@ -843,6 +843,12 @@ runEngineChecks(false);
       });
     } catch (e) {
       console.error("Failed to save site login:", e);
+      if (String(e).includes('Credential-store access')) {
+        settings.setKeychainAccessReady(false);
+        settings.setShowKeychainModal(true);
+        setLoginError(t($ => $.settings.siteLogins.accessBeforeSave));
+        return;
+      }
       setLoginError(t($ => $.settings.siteLogins.saveFailed));
       return;
     } finally {
@@ -2056,6 +2062,10 @@ runEngineChecks(false);
                             });
                             showToast(t($ => $.settings.siteLogins.deletedCredential), 'success');
                           } catch (error) {
+                            if (String(error).includes('Credential-store access')) {
+                              settings.setKeychainAccessReady(false);
+                              settings.setShowKeychainModal(true);
+                            }
                             showToast(t($ => $.settings.siteLogins.deleteFailed, { detail: String(error) }), 'error');
                           }
                         }}

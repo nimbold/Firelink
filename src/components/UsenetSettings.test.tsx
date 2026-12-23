@@ -28,6 +28,7 @@ const testState = vi.hoisted(() => {
     openDialog: vi.fn(),
     settingsState: {
       keychainAccessReady: true,
+      setKeychainAccessReady: vi.fn(),
       setShowKeychainModal: vi.fn(),
     } as Record<string, any>,
     beginRender() {
@@ -167,9 +168,11 @@ const EMPTY_SETTINGS = {
   username: '',
   connections: 8,
   hasCredentials: false,
+  hasPendingCredentialCleanup: false,
   remoteServer: '',
   remoteUsername: '',
   remoteHasCredentials: false,
+  remoteHasPendingCredentialCleanup: false,
 };
 
 function collectElements(node: ReactNode, result: ReactElement<any>[] = []): ReactElement<any>[] {
@@ -233,6 +236,7 @@ describe('UsenetSettings', () => {
     testState.openDialog.mockReset();
     testState.settingsState = {
       keychainAccessReady: true,
+      setKeychainAccessReady: vi.fn(),
       setShowKeychainModal: vi.fn(),
     };
   });
@@ -513,7 +517,11 @@ describe('UsenetSettings', () => {
       if (command === 'external_nzbget') throw new Error('NZBGet authentication failed.');
       if (command === 'save_remote_usenet_settings') {
         // Simulate partial write of pendingDeletion before keychain write failure.
-        diskSettings = { ...diskSettings, remoteHasCredentials: true };
+        diskSettings = {
+          ...diskSettings,
+          remoteHasCredentials: false,
+          remoteHasPendingCredentialCleanup: true,
+        };
         throw new Error('Keychain unavailable');
       }
       return undefined;
@@ -552,6 +560,52 @@ describe('UsenetSettings', () => {
     expect(elementText(tree)).toContain('Keychain unavailable');
     expect(findInputForLabel(tree, 'NZBGet server URL')?.props.value).toBe('https://partial.example:6791');
     expect(findInputForLabel(tree, 'Username')?.props.value).toBe('dave');
+    expect(findInputForLabel(tree, 'Password')?.props.value).toBe('wrong-pass');
+    expect(findInputForLabel(tree, 'Password')?.props.placeholder).toBeUndefined();
     expect(findButton(tree, 'Forget saved password')).toBeDefined();
+  });
+
+  it('preserves draft password on failed rotation, syncs forced keychain unlock, and clears remote errors when switching back to Managed', async () => {
+    testState.useHarness = true;
+    const savedSettings = {
+      ...EMPTY_SETTINGS,
+      remoteServer: 'https://nzb.home.example:6791',
+      remoteUsername: 'nzbuser',
+      remoteHasCredentials: true,
+    };
+    testState.invoke.mockImplementation(async (command: string) => {
+      if (command === 'get_usenet_settings') return savedSettings;
+      if (command === 'manage_nzbget') return READY_ENGINE;
+      if (command === 'save_remote_usenet_settings') {
+        throw new Error('Credential-store access requires explicit user consent');
+      }
+      return undefined;
+    });
+
+    let tree = await flushAndRender();
+    findButton(tree, 'Edit Usenet')!.props.onClick();
+    tree = await flushAndRender();
+
+    // User types a new password to rotate an already-saved remote credential.
+    findInputForLabel(tree, 'Password')!.props.onChange({
+      target: { value: 'rotated-pass' },
+    });
+    tree = renderTree();
+
+    const form = collectElements(tree).find((el) => el.type === 'form');
+    form!.props.onSubmit({ preventDefault: vi.fn() });
+    tree = await flushAndRender(10);
+
+    // Failed rotation must preserve the typed new password and resync keychain modal
+    // even when frontend previously thought keychainAccessReady was true.
+    expect(findInputForLabel(tree, 'Password')?.props.value).toBe('rotated-pass');
+    expect(testState.settingsState.setKeychainAccessReady).toHaveBeenCalledWith(false);
+    expect(testState.settingsState.setShowKeychainModal).toHaveBeenCalledWith(true);
+    expect(elementText(tree)).toContain('Credential-store access requires explicit user consent');
+
+    // Switching back to Managed clears stale remote error banners.
+    findButton(tree, 'Managed by Firelink')!.props.onClick();
+    tree = await flushAndRender(6);
+    expect(elementText(tree)).not.toContain('Credential-store access requires explicit user consent');
   });
 });

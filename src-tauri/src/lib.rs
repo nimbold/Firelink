@@ -18119,102 +18119,169 @@ fn get_free_space(
     }
 }
 
-#[tauri::command(async)]
-fn set_keychain_password(
+// OS credential-store calls can synchronously block on desktop unlock prompts
+// or D-Bus/Secret Service blocking runtimes (e.g., zruntime::block_on in
+// zbus-secret-service-keyring-store v2 / secret-service v6). Keep these IPC
+// commands async and isolate all blocking DB/keychain work onto
+// spawn_blocking so Tokio async worker threads are never stalled or deadlocked.
+#[tauri::command]
+async fn set_keychain_password(
     caller: tauri::WebviewWindow,
-    database: tauri::State<'_, crate::db::DbState>,
-    state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
     id: String,
     password: String,
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
-    if state.storage_layout.is_portable()
-        && id == crate::db::PAIRING_TOKEN_KEYCHAIN_ID
-    {
-        let connection = database.lock()?;
-        crate::db::save_pairing_token_to_settings(&connection, &password, true)?;
-        return Ok(());
-    }
-    require_keychain_access(&state)?;
-    crate::db::set_keychain_password(&id, &password)
+    let portable_pairing = {
+        let state = app_handle.state::<AppState>();
+        if state.storage_layout.is_portable() && id == crate::db::PAIRING_TOKEN_KEYCHAIN_ID {
+            true
+        } else {
+            require_keychain_access(&state)?;
+            false
+        }
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        if portable_pairing {
+            let database = app_handle.state::<crate::db::DbState>();
+            let connection = database.lock()?;
+            return crate::db::save_pairing_token_to_settings(&connection, &password, true);
+        }
+        crate::db::set_keychain_password(&id, &password)
+    })
+    .await
+    .map_err(|error| format!("Keychain password task failed: {error}"))?
 }
 
-#[tauri::command(async)]
-fn get_keychain_password(
+#[tauri::command]
+async fn get_keychain_password(
     caller: tauri::WebviewWindow,
-    state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
     id: String,
 ) -> Result<String, String> {
     properties_window::ensure_main_window(&caller)?;
-    if state.storage_layout.is_portable()
-        && id == crate::db::PAIRING_TOKEN_KEYCHAIN_ID
     {
-        return Err("portable pairing token is stored in portable settings".to_string());
+        let state = app_handle.state::<AppState>();
+        if state.storage_layout.is_portable() && id == crate::db::PAIRING_TOKEN_KEYCHAIN_ID {
+            return Err("portable pairing token is stored in portable settings".to_string());
+        }
+        require_keychain_access(&state)?;
     }
-    require_keychain_access(&state)?;
-    crate::db::get_keychain_password(&id)
+    tauri::async_runtime::spawn_blocking(move || crate::db::get_keychain_password(&id))
+        .await
+        .map_err(|error| format!("Keychain password task failed: {error}"))?
 }
 
-#[tauri::command(async)]
-fn delete_keychain_password(
+#[tauri::command]
+async fn delete_keychain_password(
     caller: tauri::WebviewWindow,
-    state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
     id: String,
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
-    if state.storage_layout.is_portable()
-        && id == crate::db::PAIRING_TOKEN_KEYCHAIN_ID
     {
-        return Ok(());
+        let state = app_handle.state::<AppState>();
+        if state.storage_layout.is_portable() && id == crate::db::PAIRING_TOKEN_KEYCHAIN_ID {
+            return Ok(());
+        }
+        require_keychain_access(&state)?;
     }
-    require_keychain_access(&state)?;
-    crate::db::delete_keychain_password(&id)
+    tauri::async_runtime::spawn_blocking(move || crate::db::delete_keychain_password(&id))
+        .await
+        .map_err(|error| format!("Keychain password task failed: {error}"))?
 }
 
-#[tauri::command(async)]
-fn save_site_login(
+#[tauri::command]
+async fn save_site_login(
     caller: tauri::WebviewWindow,
-    database: tauri::State<'_, crate::db::DbState>,
-    state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
     id: String,
     url_pattern: String,
     username: String,
     password: String,
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
-    require_keychain_access(&state)?;
-    let connection = database.lock()?;
-    crate::db::save_site_login(&connection, &id, &url_pattern, &username, &password)
+    {
+        let state = app_handle.state::<AppState>();
+        require_keychain_access(&state)?;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let database = app_handle.state::<crate::db::DbState>();
+        let connection = database.lock()?;
+        crate::db::save_site_login(&connection, &id, &url_pattern, &username, &password)
+    })
+    .await
+    .map_err(|error| format!("Site login save task failed: {error}"))?
 }
 
-#[tauri::command(async)]
-fn delete_site_login(
+#[tauri::command]
+async fn delete_site_login(
     caller: tauri::WebviewWindow,
-    database: tauri::State<'_, crate::db::DbState>,
-    state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
     id: String,
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
-    require_keychain_access(&state)?;
+    {
+        let state = app_handle.state::<AppState>();
+        require_keychain_access(&state)?;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let database = app_handle.state::<crate::db::DbState>();
+        let connection = database.lock()?;
+        crate::db::delete_site_login(&connection, &id)
+    })
+    .await
+    .map_err(|error| format!("Site login delete task failed: {error}"))?
+}
+
+fn authorize_portable_keychain_from_db(
+    database: &crate::db::DbState,
+    authorized: &AtomicBool,
+) -> Result<bool, String> {
     let connection = database.lock()?;
-    crate::db::delete_site_login(&connection, &id)
+    let granted = crate::db::is_keychain_access_granted(&connection)?;
+    drop(connection);
+    if granted {
+        authorized.store(true, Ordering::Release);
+    }
+    Ok(granted)
 }
 
 /// Arm credential-store access after the frontend has completed its startup
 /// decision. The process-local gate prevents any stale or early IPC caller
 /// from producing a native OS prompt before the explanation is visible.
+///
+/// In portable mode, startup always runs this path to hydrate the portable
+/// pairing token from `data/firelink.sqlite` without touching the OS credential
+/// store. Only arm OS credential-store access in portable mode when persisted
+/// settings already record explicit user consent (`keychainAccessGranted == true`),
+/// so site logins and Usenet credentials continue to work across restarts and
+/// portable updates without opening Windows Credential Manager unsolicited.
 #[tauri::command]
-fn authorize_keychain_access(
+async fn authorize_keychain_access(
     caller: tauri::WebviewWindow,
-    state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
-    if state.storage_layout.is_portable() {
+    let portable = app_handle
+        .state::<AppState>()
+        .storage_layout
+        .is_portable();
+    if !portable {
+        app_handle
+            .state::<AppState>()
+            .keychain_access_authorized
+            .store(true, Ordering::Release);
         return Ok(());
     }
-    state
-        .keychain_access_authorized
-        .store(true, Ordering::Release);
+    let granted = tauri::async_runtime::spawn_blocking(move || {
+        let database = app_handle.state::<crate::db::DbState>();
+        let state = app_handle.state::<AppState>();
+        authorize_portable_keychain_from_db(database.inner(), &state.keychain_access_authorized)
+    })
+    .await
+    .map_err(|error| format!("Keychain authorization task failed: {error}"))??;
+    log::debug!("portable startup keychain authorization resolved: granted={granted}");
     Ok(())
 }
 
@@ -18249,61 +18316,78 @@ struct KeychainGrantStatus {
 /// Hydrate the extension pairing token after the frontend is ready. Standard
 /// mode uses the OS credential store; portable mode intentionally keeps the
 /// token with the portable settings folder.
-#[tauri::command(async)]
-fn hydrate_extension_pairing_token(
+#[tauri::command]
+async fn hydrate_extension_pairing_token(
     caller: tauri::WebviewWindow,
-    database: tauri::State<'_, crate::db::DbState>,
-    app_state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
 ) -> Result<PairingTokenHydration, String> {
     properties_window::ensure_main_window(&caller)?;
+    let portable = {
+        let app_state = app_handle.state::<AppState>();
+        if app_state.storage_layout.is_portable() {
+            true
+        } else {
+            require_keychain_access(&app_state)?;
+            false
+        }
+    };
 
-    if app_state.storage_layout.is_portable() {
-        let connection = database.lock()?;
-        let token = crate::db::load_pairing_token_from_settings(&connection)?
-            .unwrap_or_else(crate::db::generate_pairing_token);
-        crate::db::save_pairing_token_to_settings(&connection, &token, true)?;
-        drop(connection);
+    tauri::async_runtime::spawn_blocking(move || {
+        let database = app_handle.state::<crate::db::DbState>();
+        let app_state = app_handle.state::<AppState>();
+
+        if portable {
+            let connection = database.lock()?;
+            let token = crate::db::load_pairing_token_from_settings(&connection)?
+                .unwrap_or_else(crate::db::generate_pairing_token);
+            crate::db::save_pairing_token_to_settings(&connection, &token, true)?;
+            drop(connection);
+            if let Ok(mut pairing_token) = app_state.extension_pairing_token.write() {
+                *pairing_token = token.clone();
+            }
+            return Ok(PairingTokenHydration {
+                token,
+                token_changed: false,
+                persistent: true,
+                error: None,
+            });
+        }
+
+        // Never hold the global SQLite DbState mutex across OS Keychain IPC:
+        // macOS/Linux credential prompts can block for seconds and would stall
+        // concurrent DB reads/writes.
+        let migration_error =
+            crate::db::migrate_legacy_pairing_token_without_holding_db(&database).err();
+        let keychain_token =
+            crate::db::get_keychain_password(crate::db::PAIRING_TOKEN_KEYCHAIN_ID)
+                .ok()
+                .filter(|value| !value.trim().is_empty());
+        let persistent = keychain_token.is_some();
+        let token = keychain_token.unwrap_or_else(crate::db::generate_pairing_token);
+        let token_changed = {
+            let connection = database.lock()?;
+            if !persistent && crate::db::has_user_data(&connection)? {
+                crate::db::record_notice(&connection, crate::db::TOKEN_CHANGED_NOTICE)?;
+            }
+            crate::db::has_pending_notice(&connection, crate::db::TOKEN_CHANGED_NOTICE)?
+        };
         if let Ok(mut pairing_token) = app_state.extension_pairing_token.write() {
             *pairing_token = token.clone();
         }
-        return Ok(PairingTokenHydration {
+        Ok(PairingTokenHydration {
             token,
-            token_changed: false,
-            persistent: true,
-            error: None,
-        });
-    }
-
-    require_keychain_access(&app_state)?;
-    // Never hold the global SQLite DbState mutex across OS Keychain IPC:
-    // macOS/Linux credential prompts can block for seconds and would stall
-    // concurrent DB reads/writes.
-    let migration_error = crate::db::migrate_legacy_pairing_token_without_holding_db(&database).err();
-    let keychain_token = crate::db::get_keychain_password(crate::db::PAIRING_TOKEN_KEYCHAIN_ID)
-        .ok()
-        .filter(|value| !value.trim().is_empty());
-    let persistent = keychain_token.is_some();
-    let token = keychain_token.unwrap_or_else(crate::db::generate_pairing_token);
-    let token_changed = {
-        let connection = database.lock()?;
-        if !persistent && crate::db::has_user_data(&connection)? {
-            crate::db::record_notice(&connection, crate::db::TOKEN_CHANGED_NOTICE)?;
-        }
-        crate::db::has_pending_notice(&connection, crate::db::TOKEN_CHANGED_NOTICE)?
-    };
-    if let Ok(mut pairing_token) = app_state.extension_pairing_token.write() {
-        *pairing_token = token.clone();
-    }
-    Ok(PairingTokenHydration {
-        token,
-        token_changed,
-        persistent,
-        error: migration_error.or_else(|| {
-            (!persistent).then(|| {
-                "Credential store access is unavailable; browser pairing is session-only.".to_string()
-            })
-        }),
+            token_changed,
+            persistent,
+            error: migration_error.or_else(|| {
+                (!persistent).then(|| {
+                    "Credential store access is unavailable; browser pairing is session-only."
+                        .to_string()
+                })
+            }),
+        })
     })
+    .await
+    .map_err(|error| format!("Pairing token hydration task failed: {error}"))?
 }
 
 /// Return the per-launch pairing token without touching the OS credential
@@ -18331,60 +18415,76 @@ fn get_session_pairing_token(
     })
 }
 
-#[tauri::command(async)]
-fn regenerate_pairing_token(
+#[tauri::command]
+async fn regenerate_pairing_token(
     caller: tauri::WebviewWindow,
-    database: tauri::State<'_, crate::db::DbState>,
-    app_state: tauri::State<'_, AppState>,
+    app_handle: tauri::AppHandle,
 ) -> Result<PairingTokenHydration, String> {
     properties_window::ensure_main_window(&caller)?;
-    let generated = crate::db::generate_pairing_token();
-
-    if app_state.storage_layout.is_portable() {
-        let connection = database.lock()?;
-        crate::db::save_pairing_token_to_settings(&connection, &generated, true)?;
-    } else {
-        require_keychain_access(&app_state)?;
-        if let Err(error) = crate::db::migrate_legacy_pairing_token_without_holding_db(&database) {
-            let token = app_state
-                .extension_pairing_token
-                .read()
-                .map_err(|_| "Extension pairing token lock is unavailable".to_string())?
-                .clone();
-            return Ok(PairingTokenHydration {
-                token,
-                token_changed: false,
-                persistent: false,
-                error: Some(error),
-            });
+    let portable = {
+        let app_state = app_handle.state::<AppState>();
+        if app_state.storage_layout.is_portable() {
+            true
+        } else {
+            require_keychain_access(&app_state)?;
+            false
         }
-        if let Err(error) = crate::db::set_keychain_password(
-            crate::db::PAIRING_TOKEN_KEYCHAIN_ID,
-            &generated,
-        ) {
-            let token = app_state
-                .extension_pairing_token
-                .read()
-                .map_err(|_| "Extension pairing token lock is unavailable".to_string())?
-                .clone();
-            return Ok(PairingTokenHydration {
-                token,
-                token_changed: false,
-                persistent: false,
-                error: Some(error),
-            });
-        }
-    }
+    };
 
-    if let Ok(mut pairing_token) = app_state.extension_pairing_token.write() {
-        *pairing_token = generated.clone();
-    }
-    Ok(PairingTokenHydration {
-        token: generated,
-        token_changed: false,
-        persistent: true,
-        error: None,
+    tauri::async_runtime::spawn_blocking(move || {
+        let database = app_handle.state::<crate::db::DbState>();
+        let app_state = app_handle.state::<AppState>();
+        let generated = crate::db::generate_pairing_token();
+
+        if portable {
+            let connection = database.lock()?;
+            crate::db::save_pairing_token_to_settings(&connection, &generated, true)?;
+        } else {
+            if let Err(error) =
+                crate::db::migrate_legacy_pairing_token_without_holding_db(&database)
+            {
+                let token = app_state
+                    .extension_pairing_token
+                    .read()
+                    .map_err(|_| "Extension pairing token lock is unavailable".to_string())?
+                    .clone();
+                return Ok(PairingTokenHydration {
+                    token,
+                    token_changed: false,
+                    persistent: false,
+                    error: Some(error),
+                });
+            }
+            if let Err(error) = crate::db::set_keychain_password(
+                crate::db::PAIRING_TOKEN_KEYCHAIN_ID,
+                &generated,
+            ) {
+                let token = app_state
+                    .extension_pairing_token
+                    .read()
+                    .map_err(|_| "Extension pairing token lock is unavailable".to_string())?
+                    .clone();
+                return Ok(PairingTokenHydration {
+                    token,
+                    token_changed: false,
+                    persistent: false,
+                    error: Some(error),
+                });
+            }
+        }
+
+        if let Ok(mut pairing_token) = app_state.extension_pairing_token.write() {
+            *pairing_token = generated.clone();
+        }
+        Ok(PairingTokenHydration {
+            token: generated,
+            token_changed: false,
+            persistent: true,
+            error: None,
+        })
     })
+    .await
+    .map_err(|error| format!("Pairing token regeneration task failed: {error}"))?
 }
 
 // Keychain access can synchronously show an OS authentication prompt. Keep
@@ -18541,18 +18641,18 @@ fn grant_keychain_access_blocking(
     _grant_guard: KeychainGrantGuard,
 ) -> Result<PairingTokenHydration, String> {
     log::debug!("keychain grant worker started");
-    let connection = database.lock()?;
-    log::debug!("keychain grant database access acquired");
 
     if app_state.storage_layout.is_portable() {
-        let token = if let Some(existing) = crate::db::load_pairing_token_from_settings(&connection)?
-        {
-            existing
-        } else {
-            let generated = crate::db::generate_pairing_token();
-            crate::db::save_pairing_token_to_settings(&connection, &generated, true)?;
-            generated
-        };
+        let connection = database.lock()?;
+        log::debug!("keychain grant database access acquired");
+        let token =
+            if let Some(existing) = crate::db::load_pairing_token_from_settings(&connection)? {
+                existing
+            } else {
+                let generated = crate::db::generate_pairing_token();
+                crate::db::save_pairing_token_to_settings(&connection, &generated, true)?;
+                generated
+            };
         log::debug!("keychain grant completed using portable storage");
         return Ok(PairingTokenHydration {
             token,
@@ -18562,7 +18662,11 @@ fn grant_keychain_access_blocking(
         });
     }
 
-    let token = match crate::db::migrate_legacy_pairing_token(&connection)
+    // Never hold the global SQLite DbState mutex across OS Keychain IPC:
+    // macOS/Linux credential prompts can block for seconds and would stall
+    // concurrent DB reads/writes or risk AB-BA lock inversion with
+    // KEYRING_OPERATION_LOCK.
+    let token = match crate::db::migrate_legacy_pairing_token_without_holding_db(database)
         .and_then(|()| crate::db::get_or_create_keychain_pairing_token())
     {
         Ok(token) => token,
@@ -26814,6 +26918,56 @@ mod tests {
             ),
             Some((99328, 131072, false))
         );
+    }
+
+    #[test]
+    fn portable_keychain_authorization_respects_persisted_consent_across_restarts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = crate::db::init_at_path(dir.path()).expect("init db");
+        let authorized = AtomicBool::new(false);
+
+        // Fresh portable install: no persisted consent yet, must stay locked.
+        assert!(!super::authorize_portable_keychain_from_db(&database, &authorized).unwrap());
+        assert!(!authorized.load(Ordering::Acquire));
+
+        // Explicit keychainAccessGranted=false must stay locked.
+        {
+            let connection = database.lock().expect("lock db");
+            crate::db::save_settings(
+                &connection,
+                r#"{"state":{"keychainAccessGranted":false},"version":3}"#,
+            )
+            .expect("save false");
+        }
+        assert!(!super::authorize_portable_keychain_from_db(&database, &authorized).unwrap());
+        assert!(!authorized.load(Ordering::Acquire));
+
+        // After user grants consent (e.g. before restart or portable update),
+        // portable startup must re-arm credential-store access.
+        {
+            let connection = database.lock().expect("lock db");
+            crate::db::save_settings(
+                &connection,
+                r#"{"state":{"keychainAccessGranted":true},"version":3}"#,
+            )
+            .expect("save true");
+        }
+        assert!(super::authorize_portable_keychain_from_db(&database, &authorized).unwrap());
+        assert!(authorized.load(Ordering::Acquire));
+
+        // Subsequent checks must never disarm an already-authorized session.
+        {
+            let connection = database.lock().expect("lock db");
+            crate::db::save_settings(
+                &connection,
+                r#"{"state":{"keychainAccessGranted":false},"version":3}"#,
+            )
+            .expect("save false again");
+        }
+        assert!(!super::authorize_portable_keychain_from_db(&database, &authorized).unwrap());
+        assert!(authorized.load(Ordering::Acquire));
     }
 }
 

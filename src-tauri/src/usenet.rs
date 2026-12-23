@@ -121,9 +121,11 @@ pub(crate) struct PublicSettings {
     username: String,
     connections: u8,
     has_credentials: bool,
+    has_pending_credential_cleanup: bool,
     remote_server: String,
     remote_username: String,
     remote_has_credentials: bool,
+    remote_has_pending_credential_cleanup: bool,
 }
 
 impl From<Settings> for PublicSettings {
@@ -134,11 +136,12 @@ impl From<Settings> for PublicSettings {
             port: value.port,
             username: value.username,
             connections: value.connections,
-            has_credentials: value.credential_id.is_some() || value.pending_deletion.is_some(),
+            has_credentials: value.credential_id.is_some(),
+            has_pending_credential_cleanup: value.pending_deletion.is_some(),
             remote_server: value.remote.server,
             remote_username: value.remote.username,
-            remote_has_credentials: value.remote.credential_id.is_some()
-                || value.remote.pending_deletion.is_some(),
+            remote_has_credentials: value.remote.credential_id.is_some(),
+            remote_has_pending_credential_cleanup: value.remote.pending_deletion.is_some(),
         }
     }
 }
@@ -1175,16 +1178,22 @@ mod tests {
         .unwrap();
         let initial_public = PublicSettings::from(settings.clone());
         assert!(!initial_public.has_credentials);
+        assert!(!initial_public.has_pending_credential_cleanup);
         assert!(initial_public.remote_server.is_empty());
         assert!(initial_public.remote_username.is_empty());
         assert!(!initial_public.remote_has_credentials);
+        assert!(!initial_public.remote_has_pending_credential_cleanup);
         assert!(serde_json::to_value(&settings).unwrap().get("remote").is_none());
 
+        // A pending cleanup record alone must not claim an active saved password.
         settings.pending_deletion = Some("old".into());
-        assert!(PublicSettings::from(settings.clone()).has_credentials);
+        let pending_public = PublicSettings::from(settings.clone());
+        assert!(!pending_public.has_credentials);
+        assert!(pending_public.has_pending_credential_cleanup);
         settings.credential_id = Some("current".into());
         let public = serde_json::to_value(PublicSettings::from(settings)).unwrap();
         assert_eq!(public["hasCredentials"], true);
+        assert_eq!(public["hasPendingCredentialCleanup"], true);
         assert!(public.get("credentialId").is_none());
         assert!(public.get("pendingDeletion").is_none());
     }
@@ -1249,12 +1258,15 @@ mod tests {
         assert_eq!(public["remoteServer"], "https://nzb.example.com:6791");
         assert_eq!(public["remoteUsername"], "remote-user");
         assert_eq!(public["remoteHasCredentials"], true);
+        assert_eq!(public["remoteHasPendingCredentialCleanup"], false);
         assert!(public.get("remote").is_none());
 
         let mut pending_only = restored;
         pending_only.remote.credential_id = None;
         pending_only.remote.pending_deletion = Some(remote_id);
-        assert!(PublicSettings::from(pending_only).remote_has_credentials);
+        let pending_public = PublicSettings::from(pending_only);
+        assert!(!pending_public.remote_has_credentials);
+        assert!(pending_public.remote_has_pending_credential_cleanup);
     }
 
     fn publish_output(job: &Path, source: &Path, target: &Path) -> Result<Vec<PathBuf>, String> {

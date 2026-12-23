@@ -62,9 +62,11 @@ export type UsenetSettings = {
 
 export type UsenetSettingsResponse = UsenetSettings & {
   hasCredentials: boolean;
+  hasPendingCredentialCleanup?: boolean;
   remoteServer: string;
   remoteUsername: string;
   remoteHasCredentials: boolean;
+  remoteHasPendingCredentialCleanup?: boolean;
 };
 
 export type NzbgetEngine = {

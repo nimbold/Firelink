@@ -69,6 +69,7 @@ pub(super) async fn request(
         ),
         None => ("version", json!([])),
     };
+    crate::ensure_reqwest_crypto_provider();
     let client = reqwest::Client::builder()
         .no_proxy()
         .retry(reqwest::retry::never())

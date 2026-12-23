@@ -755,16 +755,25 @@ pub(crate) async fn check_latest_manifest_metadata(
     parse_latest_manifest_metadata(&metadata, &app_handle.package_info().version)
 }
 
+fn classify_missing_endpoint_update(
+    manifest_version: &semver::Version,
+    current: &semver::Version,
+) -> Result<UpdaterEndpointCheck, String> {
+    if manifest_version.cmp_precedence(current).is_gt() {
+        return Err("Update manifest does not match the installed release.".to_string());
+    }
+    Ok(UpdaterEndpointCheck::UpToDate {
+        latest_version: manifest_version.to_string(),
+    })
+}
+
 pub(crate) async fn check_updater_endpoint(
     app_handle: &tauri::AppHandle,
     proxy: Option<&str>,
 ) -> Result<UpdaterEndpointCheck, String> {
     let (update, version) = load_update(app_handle, proxy).await?;
     let Some(update) = update else {
-        if version != app_handle.package_info().version {
-            return Err("Update manifest does not match the installed release.".to_string());
-        }
-        return Ok(UpdaterEndpointCheck::UpToDate { latest_version: version.to_string() });
+        return classify_missing_endpoint_update(&version, &app_handle.package_info().version);
     };
     validate_update_target(&update, &app_handle.package_info().version)?;
     Ok(UpdaterEndpointCheck::UpdateAvailable(AvailableUpdaterRelease {
@@ -3415,6 +3424,18 @@ mod tests {
 
         let prerelease = serde_json::json!({ "version": "1.7.0-beta.1" });
         assert!(parse_latest_manifest_metadata(&prerelease, &current).is_err());
+
+        let v163 = semver::Version::parse("1.6.3").unwrap();
+        let v164 = semver::Version::parse("1.6.4").unwrap();
+        assert!(matches!(
+            classify_missing_endpoint_update(&v163, &v163).unwrap(),
+            UpdaterEndpointCheck::UpToDate { latest_version } if latest_version == "1.6.3"
+        ));
+        assert!(matches!(
+            classify_missing_endpoint_update(&v163, &v164).unwrap(),
+            UpdaterEndpointCheck::UpToDate { latest_version } if latest_version == "1.6.3"
+        ));
+        assert!(classify_missing_endpoint_update(&v164, &v163).is_err());
     }
 
     #[test]
