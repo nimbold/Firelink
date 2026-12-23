@@ -98,6 +98,13 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
+    env:
+      # Disable incremental artifacts and full dev/test debuginfo in CI:
+      # on Windows MSVC, default debug=2 inflates target/ to >4 GB compressed,
+      # adding 10+ minutes of rust-cache compression/transfer and evicting
+      # other repo caches under GitHub's 10 GB quota.
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -175,38 +182,23 @@ jobs:
         if: runner.os != 'Windows'
         working-directory: src-tauri
         run: cargo test --all-targets --target ${{ matrix.target }}
-      - name: Test Windows Torrent RPC integration
+      - name: Test Windows Rust integration suites
         if: runner.os == 'Windows'
         working-directory: src-tauri
-        run: cargo test --test torrent_rpc --target ${{ matrix.target }} -- --nocapture
-      - name: Test Windows queue-manager integration
-        if: runner.os == 'Windows'
-        working-directory: src-tauri
-        run: cargo test --test queue_manager --target ${{ matrix.target }} -- --nocapture
+        run: >-
+          cargo test --target ${{ matrix.target }}
+          --test torrent_rpc
+          --test queue_manager
+          --test shell_process_group
+          --test production_contract
+          --test atomic_file
+          --test torrent_cache
+          --test torrent_web_seed
+          -- --nocapture
       - name: Compile Windows Rust library tests
         if: runner.os == 'Windows'
         working-directory: src-tauri
         run: cargo test --lib --no-run --target ${{ matrix.target }}
-      - name: Test Windows yt-dlp process-group cancellation
-        if: runner.os == 'Windows'
-        working-directory: src-tauri
-        run: cargo test --test shell_process_group --target ${{ matrix.target }} -- --nocapture
-      - name: Run Windows headless production contracts
-        if: runner.os == 'Windows'
-        working-directory: src-tauri
-        run: cargo test --test production_contract --target ${{ matrix.target }} -- --nocapture
-      - name: Verify Windows atomic Torrent storage
-        if: runner.os == 'Windows'
-        working-directory: src-tauri
-        run: cargo test --test atomic_file --target ${{ matrix.target }} -- --nocapture
-      - name: Verify Windows Torrent cache safety
-        if: runner.os == 'Windows'
-        working-directory: src-tauri
-        run: cargo test --test torrent_cache --target ${{ matrix.target }} -- --nocapture
-      - name: Verify Windows Torrent web-seed normalization
-        if: runner.os == 'Windows'
-        working-directory: src-tauri
-        run: cargo test --test torrent_web_seed --target ${{ matrix.target }} -- --nocapture
       - name: Install Aria2 source build dependencies (Windows)
         id: aria2-msys
         if: runner.os == 'Windows'

@@ -144,3 +144,31 @@ test('CI and release use granular Aria2 build caching, Rust caching, and safe ti
   assert.match(saveAria2, /steps\.aria2-cache\.outcome == 'success'/);
   assert.match(saveAria2, /steps\.aria2-cache\.outputs\.cache-hit != 'true'/);
 });
+
+test('CI bounds Rust debuginfo and caches desktop-only rlib builds while running all Windows integration tests', () => {
+  const desktopJob = ciWorkflow.slice(ciWorkflow.indexOf('\n  desktop:'));
+  assert.match(desktopJob, /CARGO_INCREMENTAL:\s*0/);
+  assert.match(desktopJob, /CARGO_PROFILE_DEV_DEBUG:\s*0/);
+
+  const cargoToml = fs.readFileSync(
+    path.join(repositoryRoot, 'src-tauri', 'Cargo.toml'),
+    'utf8',
+  );
+  assert.match(cargoToml, /^crate-type = \["rlib"\]$/m);
+  assert.doesNotMatch(cargoToml, /crate-type = \[[^\]]*(?:staticlib|cdylib)/);
+
+  const integrationTests = fs
+    .readdirSync(path.join(repositoryRoot, 'src-tauri', 'tests'))
+    .filter((entry) => entry.endsWith('.rs'))
+    .map((entry) => entry.slice(0, -3))
+    .sort();
+  assert.ok(integrationTests.length > 0, 'Expected integration test files under src-tauri/tests');
+  for (const suite of integrationTests) {
+    assert.match(
+      desktopJob,
+      new RegExp(`--test\\s+${suite}\\b`),
+      `Windows CI must execute integration suite ${suite}`,
+    );
+  }
+  assert.match(desktopJob, /cargo test --lib --no-run --target \$\{\{ matrix\.target \}\}/);
+});
