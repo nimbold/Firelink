@@ -441,8 +441,11 @@ jobs:
       - name: Verify Linux AppImage payload and launch
         if: runner.os == 'Linux'
         run: |
-          APPIMAGE="$(find src-tauri/target/${{ matrix.target }}/release/bundle/appimage -name '*.AppImage' -print -quit)"
+          mapfile -d '' -t appimages < <(find "src-tauri/target/${{ matrix.target }}/release/bundle/appimage" -maxdepth 1 -type f -name '*.AppImage' -print0)
+          test "${#appimages[@]}" -eq 1
+          APPIMAGE="${appimages[0]}"
           chmod +x "$APPIMAGE"
+          rm -rf "$RUNNER_TEMP/squashfs-root"
           (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/$APPIMAGE" --appimage-extract >/dev/null)
           node scripts/verify-binaries.js --search-root "$RUNNER_TEMP/squashfs-root" --target ${{ matrix.target }}
           ARIA2="$(find "$RUNNER_TEMP/squashfs-root" -type f -name 'aria2c-${{ matrix.target }}' -print -quit)"

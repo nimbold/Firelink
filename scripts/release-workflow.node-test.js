@@ -56,6 +56,11 @@ test('Linux release pins immutable appimagetool and runtime releases with retrie
       < releaseWorkflow.indexOf('- name: Build Linux AppImage from existing binary'),
     'pinned appimagetool and runtime must be installed before AppImage bundling',
   );
+  assert.match(
+    releaseWorkflow,
+    /find "src-tauri\/target\/\$\{\{ matrix\.target \}\}\/release\/bundle\/appimage" -maxdepth 1 -type f -name '\*\.AppImage' -print0/,
+    'Linux AppImage verification must only match the top-level bundle AppImage and ignore nested tools/linuxdeploy-*.AppImage',
+  );
 });
 
 test('release workflow scopes write permissions to publish and bounds all jobs', () => {
