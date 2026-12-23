@@ -60,6 +60,13 @@ export type UsenetSettings = {
   connections: number;
 };
 
+export type UsenetSettingsResponse = UsenetSettings & {
+  hasCredentials: boolean;
+  remoteServer: string;
+  remoteUsername: string;
+  remoteHasCredentials: boolean;
+};
+
 export type NzbgetEngine = {
   version: string;
   state: 'missing' | 'ready' | 'damaged';
@@ -69,13 +76,14 @@ export type NzbgetEngine = {
   update: [string, number] | null;
 };
 export type NzbgetAction = 'status' | 'check' | 'install' | 'repair' | 'update' | 'offline'
-  | 'remove' | 'forgetPassword' | 'resetProvider';
+  | 'remove' | 'forgetPassword' | 'resetProvider' | 'forgetRemotePassword' | 'resetRemoteServer';
 
 type CommandMap = {
   manage_nzbget: { args: { action: NzbgetAction; archive?: string; expected?: string; proxy?: string | null }; result: NzbgetEngine };
-  external_nzbget: { args: { server: string; username: string; password: string; path?: string }; result: string };
-  get_usenet_settings: { args: undefined; result: UsenetSettings & { hasCredentials: boolean } };
+  external_nzbget: { args: { server: string; username: string; password?: string; path?: string }; result: string };
+  get_usenet_settings: { args: undefined; result: UsenetSettingsResponse };
   save_usenet_settings: { args: UsenetSettings & { password?: string }; result: void };
+  save_remote_usenet_settings: { args: { server: string; username: string; password?: string }; result: void };
   import_nzb: { args: { path: string }; result: { id: string; url: string; fileName: string } };
   fetch_metadata: {
     args: { url: string; userAgent: string | null; username: string | null; password: string | null; headers: string | null; cookies: string | null; cookieScopes: Array<ExtensionCookieScope> | null; proxy: string | null; deferCookies?: boolean };

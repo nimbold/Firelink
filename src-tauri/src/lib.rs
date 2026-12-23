@@ -30459,6 +30459,7 @@ pub fn run() {
     let usenet_handler: FirelinkInvokeHandler = Box::new(tauri::generate_handler![
         usenet::get_usenet_settings,
         usenet::save_usenet_settings,
+        usenet::save_remote_usenet_settings,
         usenet::import_nzb,
         usenet::manage_nzbget,
         nzbget_remote::external_nzbget,
@@ -30616,6 +30617,7 @@ pub fn run() {
                 }
                 "get_usenet_settings"
                 | "save_usenet_settings"
+                | "save_remote_usenet_settings"
                 | "import_nzb"
                 | "manage_nzbget"
                 | "external_nzbget" => usenet_handler(invoke),

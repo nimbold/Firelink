@@ -5,7 +5,7 @@ import fs from 'node:fs';
 test('all Usenet commands reach their generated Tauri handler', () => {
   const native = fs.readFileSync(new URL('../src-tauri/src/lib.rs', import.meta.url), 'utf8');
   const ipc = fs.readFileSync(new URL('../src/ipc.ts', import.meta.url), 'utf8');
-  const commands = ['get_usenet_settings', 'save_usenet_settings', 'import_nzb', 'manage_nzbget', 'external_nzbget'];
+  const commands = ['get_usenet_settings', 'save_usenet_settings', 'save_remote_usenet_settings', 'import_nzb', 'manage_nzbget', 'external_nzbget'];
   const handler = native.match(/let usenet_handler:[^;]*?generate_handler!\[([^\]]+)\]/)?.[1];
   const routing = native.match(/"get_usenet_settings"([^=]*)=> usenet_handler\(invoke\)/)?.[0];
   for (const name of commands) {

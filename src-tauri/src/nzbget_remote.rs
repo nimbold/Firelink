@@ -4,8 +4,15 @@ use serde_json::{json, Value};
 use std::{path::PathBuf, time::Duration};
 use url::Url;
 
-fn endpoint(raw: &str) -> Result<Url, String> {
-    let mut url = Url::parse(raw.trim()).map_err(|_| "Invalid NZBGet server address.")?;
+const MAX_SERVER_URL_LEN: usize = 2048;
+const MAX_USERNAME_LEN: usize = 256;
+
+pub(crate) fn endpoint(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_SERVER_URL_LEN {
+        return Err("Invalid NZBGet server address.".into());
+    }
+    let mut url = Url::parse(trimmed).map_err(|_| "Invalid NZBGet server address.")?;
     let local = matches!(url.host(),Some(url::Host::Ipv4(ip)) if ip.is_loopback())
         || matches!(url.host(),Some(url::Host::Ipv6(ip)) if ip.is_loopback())
         || url.host_str() == Some("localhost");
@@ -28,15 +35,20 @@ fn endpoint(raw: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+pub(crate) fn validate_username(user: &str) -> Result<(), String> {
+    if user.len() > MAX_USERNAME_LEN || user.contains(':') || user.chars().any(char::is_control) {
+        return Err("Invalid NZBGet username.".into());
+    }
+    Ok(())
+}
+
 pub(super) async fn request(
     url: Url,
     user: &str,
     password: &str,
     job: Option<(String, Vec<u8>)>,
 ) -> Result<String, String> {
-    if user.contains(':') || user.chars().any(char::is_control) {
-        return Err("Invalid NZBGet username.".into());
-    }
+    validate_username(user)?;
     let sending = job.is_some();
     let (method, params) = match job {
         Some((name, data)) => (
@@ -114,13 +126,21 @@ pub(super) async fn request(
 #[tauri::command]
 pub(crate) async fn external_nzbget(
     caller: tauri::WebviewWindow,
+    app: tauri::AppHandle,
     server: String,
     username: String,
-    password: String,
+    password: Option<String>,
     path: Option<PathBuf>,
 ) -> Result<String, String> {
     crate::properties_window::ensure_main_window(&caller)?;
-    let url = endpoint(&server)?;
+    let server = server.trim();
+    let username = username.trim();
+    let url = endpoint(server)?;
+    validate_username(username)?;
+    let password = match password {
+        Some(value) => value,
+        None => crate::usenet::resolve_remote_password(&app, server, username).await?,
+    };
     let job = if let Some(path) = path {
         let name = crate::usenet::descriptor_name(&path)?;
         let bytes = tokio::task::spawn_blocking(move || crate::usenet::read_descriptor(&path))
@@ -130,7 +150,7 @@ pub(crate) async fn external_nzbget(
     } else {
         None
     };
-    request(url, &username, &password, job).await
+    request(url, username, &password, job).await
 }
 
 #[cfg(test)]
@@ -155,6 +175,12 @@ mod tests {
             endpoint("http://[::1]:6789/jsonrpc").unwrap().as_str(),
             "http://[::1]:6789/jsonrpc"
         );
+        assert!(validate_username("").is_ok());
+        assert!(validate_username("nzbget").is_ok());
+        assert!(validate_username("user:pass").is_err());
+        assert!(validate_username("user\nname").is_err());
+        assert!(validate_username(&"a".repeat(MAX_USERNAME_LEN + 1)).is_err());
+        assert!(endpoint(&format!("https://example.com/{}", "a".repeat(MAX_SERVER_URL_LEN))).is_err());
     }
     #[tokio::test]
     async fn handoff_rejects_mismatched_replies_and_does_not_follow_redirects() {
