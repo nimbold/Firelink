@@ -73,7 +73,7 @@ Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extensio
 Current stack and engine baseline:
 
 - **Desktop**: Tauri 2.13, Rust (Edition 2024), React 19, TypeScript, Zustand, and SQLite.
-- **Bundled engines**: `aria2 1.37.0` (Firelink native-async DNS and network target policy patch set), `yt-dlp 2026.12.12`, `QuickJS-ng 0.18.0`, and `FFmpeg 9.1`.
+- **Bundled engines**: `aria2 1.37.0` (Firelink native-async DNS and network target policy patch set), `yt-dlp 2026.12.12`, `QuickJS-ng 0.19.0`, and `FFmpeg 9.1`.
 - **Platforms & CI**: Maintained for macOS Apple silicon, Windows 10 22H2+ x64, and Linux x64, with frontend checks on Node 22, 24, and 26.
 
 See the [changelog](CHANGELOG.md) for release history.
@@ -182,7 +182,7 @@ See the [Companion README](https://github.com/nimbold/Firelink-Extension#readme)
 
 - Node.js 22.12 or newer (CI tests Node 22, 24, and 26)
 - npm
-- Rust and Cargo
+- Rust 1.97 or newer and Cargo (required by the locked build dependencies)
 - [Tauri 2 platform prerequisites](https://v2.tauri.app/start/prerequisites/)
 - Windows engine builds also need [MSYS2 UCRT64 and the Aria2 build dependencies](RELEASE.md#windows-source-build-prerequisites).
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +7,7 @@ import test from 'node:test';
 
 import {
   assertPayloadManifestProvenance,
+  assertQuickJsDigest,
   buildPayloadProvenance,
   readAndValidatePayloadManifest,
 } from './engine-payload-manifest.js';
@@ -19,9 +21,9 @@ const SOURCES = {
     sha256: 'a'.repeat(64),
   },
   quickjs: {
-    version: '0.18.0',
+    version: '0.19.0',
     url: 'https://example.invalid/qjs',
-    sha256: 'b'.repeat(64),
+    sha256: crypto.createHash('sha256').update('quickjs').digest('hex'),
   },
   ffmpeg: {
     version: '9.1',
@@ -59,11 +61,13 @@ function createPayload() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'firelink-engine-manifest-'));
   const file = path.join(root, 'aria2c');
   fs.writeFileSync(file, 'verified engine');
+  const quickjs = `quickjs-${TARGET}`;
+  fs.writeFileSync(path.join(root, quickjs), 'quickjs');
   const manifest = {
     schemaVersion: 1,
     target: TARGET,
     generatedFrom: buildPayloadProvenance(SOURCES),
-    files: { aria2c: sha256(file) },
+    files: { aria2c: sha256(file), [quickjs]: SOURCES.quickjs.sha256 },
   };
   fs.writeFileSync(path.join(root, 'payload-manifest.json'), `${JSON.stringify(manifest)}\n`);
   return { root, manifest };
@@ -126,5 +130,14 @@ test('payload manifest validation rejects changed provenance and path traversal'
     );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Windows QuickJS must match the raw executable pin at its packaged name', () => {
+  const target = 'x86_64-pc-windows-msvc';
+  const name = `quickjs-${target}.exe`;
+  assert.doesNotThrow(() => assertQuickJsDigest({ [name]: SOURCES.quickjs.sha256 }, SOURCES, target));
+  for (const files of [{}, { [name]: 'a'.repeat(64) }, { [`quickjs-${target}`]: SOURCES.quickjs.sha256 }]) {
+    assert.throws(() => assertQuickJsDigest(files, SOURCES, target), /QuickJS executable does not match/);
   }
 });

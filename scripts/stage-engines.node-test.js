@@ -29,6 +29,21 @@ test('staging rejects a source replaced during copying and preserves the publish
   const opensslNotice = 'openssl-LICENSE.txt';
   fs.writeFileSync(path.join(source, opensslNotice), 'Apache License 2.0');
   files[opensslNotice] = sha256(path.join(source, opensslNotice));
+  // QuickJS is copied verbatim. Pin the synthetic binary in a private lock
+  // so this test can exercise the real staging script without downloading it.
+  const repo = path.join(root, 'repo');
+  fs.mkdirSync(repo);
+  lock.targets[target].quickjs.sha256 = files[`quickjs-${target}`];
+  fs.writeFileSync(path.join(repo, 'engine-sources.lock.json'), JSON.stringify(lock));
+  fs.writeFileSync(path.join(repo, 'engines.lock.json'), '{"targets":{}}');
+  fs.writeFileSync(path.join(repo, 'package.json'), '{"type":"module"}');
+  const scripts = path.join(repo, 'scripts');
+  fs.mkdirSync(scripts);
+  for (const name of fs.readdirSync(import.meta.dirname)) {
+    if (name.endsWith('.js') && !name.endsWith('.node-test.js')) {
+      fs.copyFileSync(path.join(import.meta.dirname, name), path.join(scripts, name));
+    }
+  }
   fs.writeFileSync(path.join(source, 'payload-manifest.json'), JSON.stringify({
     schemaVersion: 1,
     target,
@@ -36,7 +51,7 @@ test('staging rejects a source replaced during copying and preserves the publish
     files,
   }));
 
-  const script = fileURLToPath(new URL('./stage-engines.js', import.meta.url));
+  const script = path.join(scripts, 'stage-engines.js');
   const env = {
     ...process.env,
     FIRELINK_ENGINE_SOURCE_DIR: source,
@@ -68,6 +83,19 @@ test('staging rejects a source replaced during copying and preserves the publish
     fs.writeFileSync(manifestPath, original);
     fs.writeFileSync(path.join(source, notice), content);
   }
+
+  // A stale cache can carry matching file and manifest hashes but the wrong executable.
+  const quickjs = `quickjs-${target}`;
+  const stale = JSON.parse(original);
+  fs.writeFileSync(path.join(source, quickjs), 'old quickjs');
+  stale.files[quickjs] = sha256(path.join(source, quickjs));
+  fs.writeFileSync(manifestPath, JSON.stringify(stale));
+  const rejected = runStage([]);
+  assert.equal(rejected.status, 1, rejected.stderr);
+  assert.match(rejected.stderr, /QuickJS executable does not match/);
+  assert.equal(fs.readFileSync(path.join(output, target, quickjs), 'utf8'), 'quickjs');
+  fs.writeFileSync(path.join(source, quickjs), 'quickjs');
+  fs.writeFileSync(manifestPath, original);
 
   const sourceFfmpeg = path.join(source, `ffmpeg-${target}`);
   const switchSource = `

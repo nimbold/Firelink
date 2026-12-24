@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { collectRegularFiles, sha256 } from './engine-payload-integrity.js';
-import { buildPayloadProvenance } from './engine-payload-manifest.js';
+import { assertQuickJsDigest, buildPayloadProvenance } from './engine-payload-manifest.js';
 import { downloadEngineArchive } from './engine-download.js';
 import {
   promoteDirectory,
@@ -176,6 +176,7 @@ function writePayloadManifest() {
       ])
     )
   };
+  assertQuickJsDigest(manifest.files, targetSources, target);
   fs.writeFileSync(
     path.join(payloadDestination, 'payload-manifest.json'),
     `${JSON.stringify(manifest, null, 2)}\n`

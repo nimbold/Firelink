@@ -87,3 +87,16 @@ test('final macOS package verification rejects a tampered locked runtime tree', 
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /_internal runtime-tree hashes do not match engines\.lock\.json/);
 });
+
+test('verification stops before self-tests when a target has no source lock', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'firelink-unpinned-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const triple of ['unpinned-pc-windows-msvc', 'unpinned-unknown-linux-gnu']) {
+    const result = spawnSync(process.execPath, [
+      path.join(scriptsDir, 'verify-binaries.js'), '--root', root, '--target', triple,
+    ], { encoding: 'utf8', timeout: 10_000 });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /engine-sources\.lock\.json has no source lock/);
+    assert.doesNotMatch(result.stdout, /Engine version self-tests/);
+  }
+});

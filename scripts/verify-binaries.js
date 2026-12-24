@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import net from 'node:net';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   resolveOutputRoot,
@@ -213,10 +213,12 @@ function macOSPackageLockErrors(root, target, engineLock) {
   return errors;
 }
 
+let quickjsVersion = sourceTargetLock?.quickjs?.version;
 if (isMacOS) {
   console.log('\n─── macOS packaged engine lock integrity ───');
   try {
     const engineLock = JSON.parse(fs.readFileSync(path.join(repoRoot, 'engines.lock.json'), 'utf8'));
+    quickjsVersion = engineLock.targets?.[targetTriple]?.engines?.quickjs?.version;
     const errors = macOSPackageLockErrors(binariesDir, targetTriple, engineLock);
     if (errors.length === 0) {
       ok('Packaged executable and runtime-tree checksums match engines.lock.json');
@@ -228,7 +230,9 @@ if (isMacOS) {
   }
 }
 
-if (sourceTargetLock) {
+if (!isMacOS && !sourceTargetLock) {
+  fail(`engine-sources.lock.json has no source lock for ${targetTriple}`);
+} else if (sourceTargetLock) {
   try {
     const manifest = readAndValidatePayloadManifest(binariesDir, sourceTargetLock, targetTriple);
     if (sourceTargetLock.ffmpeg?.libxml2 && !manifest.files['libxml2-COPYRIGHT.txt']) {
@@ -537,28 +541,43 @@ function runEngine(label, engine, args, timeout = 30000) {
     fail(`${label} binary not found at ${p}`);
     return;
   }
-  let stderr = '';
-  try {
-    const stdout = execFileSync(p, args, {
-      encoding: 'utf-8',
-      env: engineEnv(engine),
-      timeout,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const firstLine = stdout.trim().split('\n')[0];
+  const result = spawnSync(p, args, {
+    encoding: 'utf8',
+    env: engineEnv(engine),
+    timeout,
+    killSignal: 'SIGKILL',
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const firstLine = result.stdout?.trim().split(/\r?\n/)[0];
+  if (result.error || result.status !== 0) {
+    fail(`${label} execution failed: ${result.error?.message || result.signal || result.status}`);
+  } else if (!firstLine || (engine === 'quickjs' && result.stdout.trim() !== quickjsVersion)) {
+    fail(`${label} returned an empty or unexpected version`);
+  } else {
     ok(`${label} version: ${firstLine}`);
-  } catch (e) {
-    stderr = e.stderr || '';
-    const stdout = e.stdout || '';
-    const detail = stdout.trim().split('\n')[0] || e.message;
-    fail(`${label} execution failed: ${detail}`);
   }
-  if (stderr) {
-    for (const pattern of FORBIDDEN_STDERR) {
-      if (stderr.includes(pattern)) {
-        fail(`${label} stderr contains '${pattern}'`);
-      }
+  for (const pattern of FORBIDDEN_STDERR) {
+    if (result.stderr?.includes(pattern)) {
+      fail(`${label} stderr contains '${pattern}'`);
     }
+  }
+}
+
+// Exercise script mode and the promise queue, beyond version discovery.
+// QuickJS-ng 0.19 can read the script from stdin without a temporary file.
+function checkQuickJsExecution() {
+  const result = spawnSync(binPath('quickjs'), ['--script', '-'], {
+    input: 'Promise.resolve("firelink").then(value => console.log(value.toUpperCase()));\n',
+    encoding: 'utf8',
+    timeout: 8000,
+    killSignal: 'SIGKILL',
+    windowsHide: true,
+  });
+  if (result.error || result.status !== 0 || result.stderr || result.stdout.trim() !== 'FIRELINK') {
+    fail('QuickJS failed to execute a script from stdin');
+  } else {
+    ok('QuickJS script execution and promise resolution');
   }
 }
 
@@ -644,6 +663,7 @@ if (canExecuteTarget) {
   runEngine('yt-dlp warm start', 'yt-dlp', ['--version'], 8000);
   runEngine('ffmpeg cold start', 'ffmpeg', ['-version'], coldStartTimeout);
   runEngine('quickjs cold start', 'quickjs', ['--version'], coldStartTimeout);
+  checkQuickJsExecution();
   runEngine('aria2c cold start', 'aria2c', ['--version'], coldStartTimeout);
   if (isMacOS) {
     // Unsigned binaries can incur a one-time macOS provenance scan after copying.

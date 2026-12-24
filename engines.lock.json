@@ -75,12 +75,12 @@
           }
         },
         "quickjs": {
-          "version": "0.18.0",
+          "version": "0.19.0",
           "source": "https://github.com/quickjs-ng/quickjs",
           "build": "CMake MinSizeRel, qjs_exe target with static libraries",
-          "url": "https://codeload.github.com/quickjs-ng/quickjs/tar.gz/d7215b0ad3fc2c562e8317fd9bca058fd4863804",
-          "sourceSha256": "a49defe70cbcae9226d9fac025af116e87ebae2440dcff1ca3c80b79e1cdef0b",
-          "sha256": "e3a33949f24a11111a5579462bb1e1514104ee836747b3b8bcdb8156babbb883"
+          "url": "https://codeload.github.com/quickjs-ng/quickjs/tar.gz/1be9d97be830a174ac53ff64fa3d819d264c62df",
+          "sourceSha256": "c557a3e5df12ad4d25919b6e09d850ec4e62ad43e7b6690a832d090a25c7bb51",
+          "sha256": "269cc943cf9e1d9a1f2a66e4615fec7afe0e55b6fa067615f6b455c050bc7b88"
         }
       },
       "runtimeTrees": {

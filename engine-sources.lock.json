@@ -8,9 +8,9 @@
         "sha256": "838224680e56894d2873fad6441c29a6f52641d96f7ecfd03dd3c799be53a9d7"
       },
       "quickjs": {
-        "version": "0.18.0",
-        "url": "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-windows-x86_64.exe",
-        "sha256": "ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7"
+        "version": "0.19.0",
+        "url": "https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/qjs-windows-x86_64.exe",
+        "sha256": "b1315b129faab4fd7fa466946289f33446917476e86cbb5ad523124318e6628c"
       },
       "ffmpeg": {
         "version": "9.1",
@@ -41,9 +41,9 @@
         "sha256": "37490532c844b62736f0625b355ef7af7f9006ffc7a7fcb51a4a0edd07294367"
       },
       "quickjs": {
-        "version": "0.18.0",
-        "url": "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-linux-x86_64",
-        "sha256": "85ded23b9fabe8c1644fc40a8d2bbdd71157affcbd807359c618cc717ee24d7d"
+        "version": "0.19.0",
+        "url": "https://github.com/quickjs-ng/quickjs/releases/download/v0.19.0/qjs-linux-x86_64",
+        "sha256": "a3ccc5e977de30b9441a9100fa07479f2e307330d9df6cd62dec0ea7e14393cb"
       },
       "ffmpeg": {
         "version": "9.1",

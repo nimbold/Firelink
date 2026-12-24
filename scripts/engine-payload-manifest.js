@@ -65,6 +65,16 @@ export function assertPayloadManifestProvenance(manifest, targetSources, target)
   }
 }
 
+// Windows and Linux ship the downloaded QuickJS executable byte for byte.
+// A cached manifest can agree with its files even when that binary is stale.
+export function assertQuickJsDigest(files, targetSources, target) {
+  const name = `quickjs-${target}${target.includes('windows') ? '.exe' : ''}`;
+  const pinned = targetSources.quickjs?.sha256;
+  if (!/^[a-f0-9]{64}$/.test(pinned) || files[name] !== pinned) {
+    throw new Error(`QuickJS executable does not match engine-sources.lock.json for ${target}.`);
+  }
+}
+
 function resolveManifestFile(root, relative) {
   if (typeof relative !== 'string' || relative.length === 0) {
     throw new Error('Engine payload manifest contains an invalid file path.');
@@ -126,5 +136,6 @@ export function readAndValidatePayloadManifest(root, targetSources, target) {
     }
   }
 
+  assertQuickJsDigest(manifest.files, targetSources, target);
   return manifest;
 }

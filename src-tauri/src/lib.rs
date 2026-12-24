@@ -3363,60 +3363,31 @@ impl SystemJsRuntimeKind {
             self.as_str()
         }
     }
-
-    fn min_version(self) -> (u32, u32, u32) {
-        match self {
-            Self::Deno => (2, 0, 0),
-            Self::Bun => (1, 0, 31),
-            Self::Node => (20, 0, 0),
-        }
-    }
 }
 
-fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
-    let token = raw.split_whitespace().find_map(|part| {
-        let trimmed = part.trim_start_matches('v');
-        trimmed
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_digit())
-            .then_some(trimmed)
-    })?;
-    let mut parts = token.split(['.', '-', '+']);
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next()?.parse::<u32>().ok()?;
-    let patch = parts
-        .next()
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(0);
-    Some((major, minor, patch))
-}
-
+// Match yt-dlp 2026.12.12 utils/_jsruntime.py and the Bun challenge provider.
+// An unsupported first match would shadow a working runtime later in PATH.
 fn system_js_runtime_version_supported(kind: SystemJsRuntimeKind, version_output: &str) -> bool {
-    let first_line = version_output
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .map(str::trim)
-        .unwrap_or("");
-    let matches_runtime = match kind {
-        SystemJsRuntimeKind::Deno => first_line.to_ascii_lowercase().starts_with("deno "),
-        SystemJsRuntimeKind::Node => {
-            first_line.starts_with('v')
-                && first_line.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
-                && !first_line.contains(char::is_whitespace)
-        }
-        SystemJsRuntimeKind::Bun => {
-            first_line.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                && !first_line.contains(char::is_whitespace)
-        }
+    let first_line = version_output.lines().next().unwrap_or("").trim_end();
+    let token = match kind {
+        SystemJsRuntimeKind::Deno => first_line
+            .strip_prefix("deno ")
+            .and_then(|rest| rest.split(char::is_whitespace).next()),
+        SystemJsRuntimeKind::Node => first_line.strip_prefix('v'),
+        SystemJsRuntimeKind::Bun => Some(first_line),
     };
-    if !matches_runtime {
+    let Some(version) = token.and_then(|value| semver::Version::parse(value).ok()) else {
+        return false;
+    };
+    if !version.pre.is_empty() {
         return false;
     }
-    let Some(version) = parse_semver_triple(first_line) else {
-        return false;
-    };
-    version >= kind.min_version()
+    let triple = (version.major, version.minor, version.patch);
+    match kind {
+        SystemJsRuntimeKind::Deno => triple >= (2, 3, 0),
+        SystemJsRuntimeKind::Node => triple >= (22, 0, 0),
+        SystemJsRuntimeKind::Bun => ((1, 2, 11)..=(1, 3, 14)).contains(&triple),
+    }
 }
 
 fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
@@ -3452,6 +3423,13 @@ fn is_disallowed_runtime_dir(dir: &std::path::Path) -> bool {
     }
     #[cfg(target_os = "windows")]
     {
+        // A UNC or device path can initiate network I/O just by probing it.
+        use std::path::{Component, Prefix};
+        if !matches!(dir.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        {
+            return true;
+        }
         for var in ["TEMP", "TMP"] {
             if let Some(temp_dir) = std::env::var_os(var) {
                 if crate::platform::path_is_within(dir, std::path::Path::new(&temp_dir)) {
@@ -3474,6 +3452,27 @@ fn user_home_dir() -> Option<PathBuf> {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn nvm_node_bin_dirs(home: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home.join(".nvm").join("versions").join("node")) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let version = semver::Version::parse(name.strip_prefix('v')?).ok()?;
+            if !version.pre.is_empty() {
+                return None;
+            }
+            Some((version, entry.path().join("bin")))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    versions.into_iter().take(4).map(|(_, path)| path).collect()
+}
+
 fn system_js_runtime_search_dirs(kind: SystemJsRuntimeKind) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut push_dir = |dir: PathBuf| {
@@ -3494,18 +3493,8 @@ fn system_js_runtime_search_dirs(kind: SystemJsRuntimeKind) -> Vec<PathBuf> {
                 SystemJsRuntimeKind::Node => {
                     push_dir(home.join(".volta").join("bin"));
                     push_dir(home.join(".fnm").join("aliases").join("default").join("bin"));
-                    if let Ok(entries) = std::fs::read_dir(home.join(".nvm").join("versions").join("node")) {
-                        let mut versions: Vec<(Option<(u32, u32, u32)>, PathBuf)> = entries
-                            .flatten()
-                            .map(|entry| {
-                                let name = entry.file_name().to_string_lossy().into_owned();
-                                (parse_semver_triple(&name), entry.path().join("bin"))
-                            })
-                            .collect();
-                        versions.sort_by(|a, b| b.0.cmp(&a.0));
-                        for (_, bin_dir) in versions.into_iter().take(4) {
-                            push_dir(bin_dir);
-                        }
+                    for dir in nvm_node_bin_dirs(&home) {
+                        push_dir(dir);
                     }
                 }
             }
@@ -3529,18 +3518,8 @@ fn system_js_runtime_search_dirs(kind: SystemJsRuntimeKind) -> Vec<PathBuf> {
                 SystemJsRuntimeKind::Node => {
                     push_dir(home.join(".volta").join("bin"));
                     push_dir(home.join(".fnm").join("aliases").join("default").join("bin"));
-                    if let Ok(entries) = std::fs::read_dir(home.join(".nvm").join("versions").join("node")) {
-                        let mut versions: Vec<(Option<(u32, u32, u32)>, PathBuf)> = entries
-                            .flatten()
-                            .map(|entry| {
-                                let name = entry.file_name().to_string_lossy().into_owned();
-                                (parse_semver_triple(&name), entry.path().join("bin"))
-                            })
-                            .collect();
-                        versions.sort_by(|a, b| b.0.cmp(&a.0));
-                        for (_, bin_dir) in versions.into_iter().take(4) {
-                            push_dir(bin_dir);
-                        }
+                    for dir in nvm_node_bin_dirs(&home) {
+                        push_dir(dir);
                     }
                 }
             }
@@ -3584,18 +3563,68 @@ fn system_js_runtime_search_dirs(kind: SystemJsRuntimeKind) -> Vec<PathBuf> {
     dirs
 }
 
-async fn probe_system_js_runtime() -> Option<(SystemJsRuntimeKind, PathBuf)> {
+async fn js_runtime_version<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    binary: &Path,
+) -> Option<String> {
+    use tauri_plugin_shell::{ShellExt, process::CommandEvent};
+
+    // Probe with the PATH yt-dlp will actually give the runtime. A wrapper can
+    // otherwise pass here and then fail when its interpreter cannot be found.
+    let command = app
+        .shell()
+        .command(binary)
+        .env("PATH", crate::platform::trusted_system_path().ok()?)
+        .arg("--version")
+        .set_raw_out(true)
+        .set_process_group(true)
+        .kill_on_drop(true);
+    // Keep the group/job handle until both pipes have drained. Dropping the
+    // future on cancellation or overflow kills descendants even after a
+    // launcher exits. Raw chunks also bound output without a final newline.
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        // A cancelled search may still be queued on the blocking pool.
+        if !sender.is_closed() {
+            let _ = sender.send(command.spawn());
+        }
+    });
+    let (mut events, _child) = receiver.await.ok()?.ok()?;
+    let mut stdout = Vec::new();
+    let mut remaining: usize = 4096;
+    while let Some(event) = events.recv().await {
+        match event {
+            CommandEvent::Stdout(bytes) => {
+                remaining = remaining.checked_sub(bytes.len())?;
+                stdout.extend(bytes);
+            }
+            // yt-dlp merges stderr into its version string. Wrapper warnings
+            // can obscure the prefix even with a successful exit status.
+            CommandEvent::Stderr(_) => return None,
+            CommandEvent::Terminated(exit) if exit.code == Some(0) => {
+                return String::from_utf8(stdout).ok();
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+async fn probe_system_js_runtime(app: &tauri::AppHandle) -> Option<(SystemJsRuntimeKind, PathBuf)> {
     const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
     for kind in [
         SystemJsRuntimeKind::Deno,
-        SystemJsRuntimeKind::Bun,
         SystemJsRuntimeKind::Node,
+        SystemJsRuntimeKind::Bun,
     ] {
         let binary_name = kind.binary_name();
         let mut seen_canonical = Vec::new();
-        for dir in system_js_runtime_search_dirs(kind) {
+        let dirs = tokio::task::spawn_blocking(move || system_js_runtime_search_dirs(kind))
+            .await
+            .ok()?;
+        for dir in dirs {
             let candidate = dir.join(binary_name);
-            let Ok(meta) = std::fs::metadata(&candidate) else {
+            let Ok(meta) = tokio::fs::metadata(&candidate).await else {
                 continue;
             };
             if !meta.is_file() {
@@ -3610,9 +3639,14 @@ async fn probe_system_js_runtime() -> Option<(SystemJsRuntimeKind, PathBuf)> {
                     continue;
                 }
             }
-            let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+            let Ok(canonical) = tokio::fs::canonicalize(&candidate).await else {
                 continue;
             };
+            // yt-dlp receives a string, so a lossy conversion could select a
+            // different binary from the one we actually checked.
+            if canonical.to_str().is_none() {
+                continue;
+            }
             let canonical = strip_windows_verbatim_prefix(canonical);
             let Some(canonical_parent) = canonical.parent() else {
                 continue;
@@ -3623,9 +3657,10 @@ async fn probe_system_js_runtime() -> Option<(SystemJsRuntimeKind, PathBuf)> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                if std::fs::metadata(canonical_parent)
-                    .is_ok_and(|parent_meta| parent_meta.permissions().mode() & 0o002 != 0)
-                {
+                let Ok(parent_meta) = tokio::fs::metadata(canonical_parent).await else {
+                    continue;
+                };
+                if parent_meta.permissions().mode() & 0o002 != 0 {
                     continue;
                 }
             }
@@ -3634,20 +3669,11 @@ async fn probe_system_js_runtime() -> Option<(SystemJsRuntimeKind, PathBuf)> {
             }
             seen_canonical.push(canonical.clone());
 
-            let mut cmd = tokio::process::Command::new(&canonical);
-            cmd.arg("--version")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true);
-            crate::platform::hide_tokio_child_console(&mut cmd);
-            let Ok(Ok(output)) = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await else {
+            let Ok(Some(stdout)) =
+                tokio::time::timeout(PROBE_TIMEOUT, js_runtime_version(app, &canonical)).await
+            else {
                 continue;
             };
-            if !output.status.success() {
-                continue;
-            }
-            let stdout = String::from_utf8_lossy(&output.stdout);
             if system_js_runtime_version_supported(kind, &stdout) {
                 log::info!(
                     "Detected supported system {} runtime for yt-dlp JS challenges (bundled QuickJS remains fallback)",
@@ -3661,8 +3687,13 @@ async fn probe_system_js_runtime() -> Option<(SystemJsRuntimeKind, PathBuf)> {
     None
 }
 
-static SYSTEM_JS_RUNTIME: tokio::sync::OnceCell<Option<(SystemJsRuntimeKind, PathBuf)>> =
-    tokio::sync::OnceCell::const_new();
+struct JsRuntimeDiscovery {
+    expires_at: Instant,
+    runtime: Option<(SystemJsRuntimeKind, PathBuf)>,
+}
+
+static SYSTEM_JS_RUNTIME: tokio::sync::Mutex<Option<JsRuntimeDiscovery>> =
+    tokio::sync::Mutex::const_new(None);
 
 fn build_ytdlp_js_runtime_args(
     system_runtime: Option<&(SystemJsRuntimeKind, PathBuf)>,
@@ -3678,12 +3709,49 @@ fn build_ytdlp_js_runtime_args(
     args
 }
 
-async fn ytdlp_js_runtime_args(quickjs_path: &std::path::Path) -> Vec<String> {
-    let system_runtime = SYSTEM_JS_RUNTIME
-        .get_or_init(probe_system_js_runtime)
-        .await
-        .as_ref();
-    build_ytdlp_js_runtime_args(system_runtime, quickjs_path)
+async fn discover_js_runtime(
+    cache: &tokio::sync::Mutex<Option<JsRuntimeDiscovery>>,
+    probe: impl std::future::Future<Output = Option<(SystemJsRuntimeKind, PathBuf)>>,
+) -> Option<(SystemJsRuntimeKind, PathBuf)> {
+    // Concurrent requests share a single search. A cancelled caller must not
+    // publish a partial result, and a timeout must not last until app restart.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut cached = tokio::time::timeout_at(deadline, cache.lock()).await.ok()?;
+    if let Some(entry) = cached.as_ref()
+        && Instant::now() < entry.expires_at
+    {
+        return entry.runtime.clone();
+    }
+    let runtime = tokio::time::timeout_at(deadline, probe).await.unwrap_or(None);
+    *cached = Some(JsRuntimeDiscovery {
+        expires_at: Instant::now() + Duration::from_secs(60),
+        runtime: runtime.clone(),
+    });
+    runtime
+}
+
+async fn ytdlp_js_runtime_args(app: &tauri::AppHandle, quickjs_path: &Path) -> Vec<String> {
+    let runtime = discover_js_runtime(&SYSTEM_JS_RUNTIME, probe_system_js_runtime(app)).await;
+    build_ytdlp_js_runtime_args(runtime.as_ref(), quickjs_path)
+}
+
+// Media workers already own a coordinator cancellation receiver. Only metadata
+// discovery belongs to the earlier auxiliary phase of shutdown.
+async fn metadata_js_runtime_args(
+    app: &tauri::AppHandle,
+    quickjs_path: &Path,
+) -> Result<Vec<String>, String> {
+    let cancelled = || "media metadata cancelled because Firelink is shutting down".to_string();
+    let mut lease = app
+        .state::<AppState>()
+        .auxiliary_sidecars
+        .try_register()
+        .ok_or_else(cancelled)?;
+    tokio::select! {
+        biased;
+        _ = lease.cancelled() => Err(cancelled()),
+        args = ytdlp_js_runtime_args(app, quickjs_path) => Ok(args),
+    }
 }
 
 fn ytdlp_youtube_extractor_args() -> [&'static str; 2] {
@@ -4769,7 +4837,7 @@ async fn fetch_media_playlist_metadata_uncached(
         .map_err(|e| format!("failed to find bundled quickjs: {e}"))?;
     let ffmpeg_path = resolve_bundled_binary_path(&app_handle, "ffmpeg")
         .map_err(|e| format!("failed to find bundled ffmpeg: {e}"))?;
-    let js_runtime_args = ytdlp_js_runtime_args(&quickjs_path).await;
+    let js_runtime_args = metadata_js_runtime_args(&app_handle, &quickjs_path).await?;
     let trusted_path = crate::platform::trusted_system_path()?;
 
     let (ytdlp_path, _) = resolve_metadata_ytdlp_path(&app_handle)?;
@@ -4903,7 +4971,7 @@ async fn fetch_media_metadata_uncached(
         .map_err(|e| format!("failed to find bundled quickjs: {e}"))?;
     let ffmpeg_path = resolve_bundled_binary_path(&app_handle, "ffmpeg")
         .map_err(|e| format!("failed to find bundled ffmpeg: {e}"))?;
-    let js_runtime_args = ytdlp_js_runtime_args(&quickjs_path).await;
+    let js_runtime_args = metadata_js_runtime_args(&app_handle, &quickjs_path).await?;
     let trusted_path = crate::platform::trusted_system_path()?;
 
     let (ytdlp_path, _) = resolve_metadata_ytdlp_path(&app_handle)?;
@@ -6591,19 +6659,19 @@ struct AuxiliarySidecarState {
 /// sidecar `--version` checks) so shutdown and in-app updates terminate and
 /// wait for them instead of leaving orphaned processes locking bundled binaries.
 pub(crate) struct AuxiliarySidecarRegistry {
-    cancelled: tokio::sync::watch::Sender<bool>,
+    cancelled: tokio::sync::watch::Sender<()>,
     state: Mutex<AuxiliarySidecarState>,
     drained: tokio::sync::Notify,
 }
 
 pub(crate) struct AuxiliarySidecarLease {
     registry: Arc<AuxiliarySidecarRegistry>,
-    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    cancel_rx: tokio::sync::watch::Receiver<()>,
 }
 
 impl Default for AuxiliarySidecarRegistry {
     fn default() -> Self {
-        let (cancelled, _rx) = tokio::sync::watch::channel(false);
+        let (cancelled, _rx) = tokio::sync::watch::channel(());
         Self {
             cancelled,
             state: Mutex::new(AuxiliarySidecarState::default()),
@@ -6631,7 +6699,9 @@ impl AuxiliarySidecarRegistry {
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state.closed = true;
-            let _ = self.cancelled.send(true);
+            // A new subscription starts at the current watch version. Reopening
+            // cannot erase a pending notification or cancel a later subscription.
+            self.cancelled.send_replace(());
         }
         loop {
             let notified = self.drained.notified();
@@ -6653,13 +6723,12 @@ impl AuxiliarySidecarRegistry {
     pub(crate) fn reopen(&self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.closed = false;
-        let _ = self.cancelled.send(false);
     }
 }
 
 impl AuxiliarySidecarLease {
     async fn cancelled(&mut self) {
-        let _ = self.cancel_rx.wait_for(|&cancelled| cancelled).await;
+        let _ = self.cancel_rx.changed().await;
     }
 }
 
@@ -7505,6 +7574,10 @@ async fn run_sidecar_version(
 
     let result = if output.status_code == Some(0) {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        // Reject malformed output before it can persist as a successful probe.
+        if sidecar_name == "quickjs" && parse_quickjs_version(&stdout).is_none() {
+            return (None, Some("Unexpected QuickJS version output".to_string()), None);
+        }
         (Some(stdout), None, stderr_tail)
     } else {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -7895,15 +7968,11 @@ fn parse_ffmpeg_version(output: &str) -> Option<String> {
 }
 
 fn parse_quickjs_version(output: &str) -> Option<String> {
-    let trimmed = output.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let re = regex::Regex::new(r"(\d+\.\d+\.\d+)").ok()?;
-    re.captures(trimmed)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
-        .or_else(|| Some(trimmed.lines().next()?.trim().to_string()))
+    let line = output.trim();
+    let version = line.strip_prefix("QuickJS-ng version ").unwrap_or(line);
+    let parsed = semver::Version::parse(version).ok()?;
+    // Only a release version belongs in engine status and exported diagnostics.
+    (parsed.pre.is_empty() && parsed.build.is_empty()).then(|| parsed.to_string())
 }
 
 async fn check_quickjs(app_handle: &tauri::AppHandle) -> EngineStatusItem {
@@ -7918,10 +7987,7 @@ async fn check_quickjs(app_handle: &tauri::AppHandle) -> EngineStatusItem {
 
     let (version_raw, run_error, stderr_tail) =
         run_sidecar_version(app_handle, sidecar_name, &["--version"]).await;
-    let version = version_raw
-        .as_ref()
-        .and_then(|text| parse_quickjs_version(text))
-        .or(version_raw);
+    let version = version_raw.as_deref().and_then(parse_quickjs_version);
 
     let error = run_error;
     let remediation_hint = error
@@ -7933,8 +7999,8 @@ async fn check_quickjs(app_handle: &tauri::AppHandle) -> EngineStatusItem {
         kind: "quickjs".to_string(),
         expected_sidecar,
         resolved_path,
+        ready: error.is_none() && version.is_some(),
         version,
-        ready: error.is_none(),
         error,
         stderr_tail,
         remediation_hint,
@@ -8284,7 +8350,13 @@ pub(crate) async fn start_media_download_internal(
     // Resolve absolute paths to bundled binaries
     let ffmpeg_path = resolve_bundled_binary_path(&app_handle, "ffmpeg")?;
     let quickjs_path = resolve_bundled_binary_path(&app_handle, "quickjs")?;
-    let js_runtime_args = ytdlp_js_runtime_args(&quickjs_path).await;
+    let js_runtime_args = tokio::select! {
+        biased;
+        _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
+            return Err(crate::queue::MEDIA_RUN_CANCELLED.to_string());
+        }
+        args = ytdlp_js_runtime_args(&app_handle, &quickjs_path) => args,
+    };
     log::info!("Using bundled FFmpeg engine");
     log::info!("Using bundled QuickJS engine");
 
@@ -21975,10 +22047,24 @@ mod tests {
             .unwrap();
 
         registry.reopen();
-        let reopened = registry
+        let mut reopened = registry
             .try_register()
             .expect("reopening after rejected shutdown must allow new sidecars");
+        assert!(futures_util::FutureExt::now_or_never(reopened.cancelled()).is_none());
         drop(reopened);
+    }
+
+    #[tokio::test]
+    async fn auxiliary_sidecar_reopen_does_not_revoke_an_unobserved_cancellation() {
+        use futures_util::FutureExt;
+        let registry = Arc::new(super::AuxiliarySidecarRegistry::default());
+        let mut old = registry.try_register().unwrap();
+        // Shutdown reached its drain deadline before the child polled its lease.
+        assert!(registry.cancel_and_wait().now_or_never().is_none());
+        registry.reopen();
+        let mut new = registry.try_register().unwrap();
+        assert!(old.cancelled().now_or_never().is_some());
+        assert!(new.cancelled().now_or_never().is_none());
     }
 
     #[cfg(target_os = "macos")]
@@ -26112,39 +26198,149 @@ mod tests {
     }
 
     #[test]
-    fn system_js_runtime_version_checks_enforce_ytdlp_minimums() {
-        assert!(super::system_js_runtime_version_supported(
-            super::SystemJsRuntimeKind::Deno,
-            "deno 2.1.4 (stable, release, aarch64-apple-darwin)\n"
-        ));
-        assert!(!super::system_js_runtime_version_supported(
-            super::SystemJsRuntimeKind::Deno,
-            "deno 1.46.3\n"
-        ));
-        assert!(super::system_js_runtime_version_supported(
-            super::SystemJsRuntimeKind::Bun,
-            "1.2.0\n"
-        ));
-        assert!(!super::system_js_runtime_version_supported(
-            super::SystemJsRuntimeKind::Bun,
-            "1.0.30\n"
-        ));
-        assert!(super::system_js_runtime_version_supported(
-            super::SystemJsRuntimeKind::Node,
-            "v24.22.3\n"
-        ));
-        assert!(!super::system_js_runtime_version_supported(
-            super::SystemJsRuntimeKind::Node,
-            "v18.20.4\n"
-        ));
-        assert!(!super::system_js_runtime_version_supported(
-            super::SystemJsRuntimeKind::Node,
-            "usage: node-wrapper 24.0.0\n"
-        ));
-        assert!(!super::system_js_runtime_version_supported(
-            super::SystemJsRuntimeKind::Deno,
-            "something-else 2.1.4\n"
-        ));
+    fn system_js_runtime_version_checks_follow_ytdlp_support() {
+        use super::SystemJsRuntimeKind::{Bun, Deno, Node};
+        for (kind, output, expected) in [
+            (Deno, "deno 2.3.0 (stable, release, aarch64-apple-darwin)\n", true),
+            (Deno, "deno 2.2.12\n", false),
+            (Deno, "deno wrapper 2.4.0", false),
+            (Deno, "deno  2.4.0", false),
+            (Deno, "something-else 2.4.0", false),
+            (Bun, "1.2.10\n", false),
+            (Bun, "1.2.11\n", true),
+            (Bun, "1.3.14\r\n", true),
+            (Bun, "1.3.15", false),
+            (Node, "v21.7.3", false),
+            (Node, "v22.0.0", true),
+            (Node, "v26.15.1\r\n", true),
+            (Node, "v22.0.0-rc.1", false),
+            (Node, "v22.0.bad", false),
+            (Node, "v22.0", false),
+            (Node, "usage: node-wrapper 24.0.0", false),
+        ] {
+            assert_eq!(
+                super::system_js_runtime_version_supported(kind, output),
+                expected,
+                "{kind:?} {output:?}",
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn js_runtime_search_skips_network_and_device_paths() {
+        for path in [r"\\server\share\bin", r"\\?\UNC\server\share", r"\\.\pipe\bin"] {
+            assert!(super::is_disallowed_runtime_dir(std::path::Path::new(path)));
+        }
+    }
+
+    #[tokio::test]
+    async fn js_runtime_discovery_shares_results_and_retries_after_expiry() {
+        let cache = tokio::sync::Mutex::new(None);
+        let first = super::discover_js_runtime(&cache, async {
+            tokio::task::yield_now().await;
+            None
+        });
+        let second = super::discover_js_runtime(&cache, async { panic!("duplicate probe") });
+        assert_eq!(tokio::join!(biased; first, second), (None, None));
+
+        cache.lock().await.as_mut().unwrap().expires_at = std::time::Instant::now();
+        let expected = Some((super::SystemJsRuntimeKind::Node, std::path::PathBuf::from("node")));
+        let result = super::discover_js_runtime(&cache, async { expected.clone() }).await;
+        assert_eq!(result, expected);
+    }
+
+    #[tokio::test]
+    async fn js_runtime_discovery_does_not_cache_cancelled_searches() {
+        use futures_util::FutureExt;
+        let cache = tokio::sync::Mutex::new(None);
+        let blocked = super::discover_js_runtime(&cache, std::future::pending());
+        assert!(blocked.now_or_never().is_none());
+        assert!(cache.try_lock().unwrap().is_none());
+        let expected = Some((super::SystemJsRuntimeKind::Node, std::path::PathBuf::from("node")));
+        let result = super::discover_js_runtime(&cache, async { expected.clone() }).await;
+        assert_eq!(result, expected);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn js_runtime_version_cancellation_stops_descendants() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_shell::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let binary = dir.path().join("node");
+        let marker = dir.path().join("node.started");
+        std::fs::write(&binary, "#!/bin/sh\nsleep 20 &\necho $! > \"$0.started\"\nwait\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let descendant: i32 = tokio::select! {
+            _ = super::js_runtime_version(app.handle(), &binary) => panic!("wrapper exited early"),
+            result = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(pid) = std::fs::read_to_string(&marker).ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => result.expect("wrapper did not start"),
+        };
+        assert!(descendant > 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(2), async {
+            let pid = sysinfo::Pid::from_u32(descendant as u32);
+            let mut system = sysinfo::System::new().unwrap();
+            loop {
+                system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+                // A dead orphan may await reaping by the container's init.
+                if system.process(pid).is_none_or(|p| p.status() == sysinfo::ProcessStatus::Zombie) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        stopped.expect("cancelled runtime probe left a descendant running");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn js_runtime_version_rejects_noisy_or_failed_wrappers() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_shell::init())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let binary = dir.path().join("node");
+        for (script, expected) in [
+            ("echo v22.0.0", Some("v22.0.0\n")),
+            ("echo v22.0.0; exit 1", None),
+            ("echo warning >&2; echo v22.0.0", None),
+            ("echo v22.0.0; printf '%05000d' 1", None),
+            ("echo v22.0.0; printf '%05000d' 1 >&2", None),
+        ] {
+            std::fs::write(&binary, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let version = super::js_runtime_version(app.handle(), &binary).await;
+            assert_eq!(version.as_deref(), expected);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn nvm_node_bin_dirs_prioritize_stable_versions_numerically() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".nvm/versions/node");
+        for name in ["v22.9.0", "v22.10.0", "v27.0.0-rc.1", "v99.0.bad"] {
+            std::fs::create_dir_all(root.join(name).join("bin")).unwrap();
+        }
+        assert_eq!(
+            super::nvm_node_bin_dirs(home.path()),
+            [root.join("v22.10.0/bin"), root.join("v22.9.0/bin")],
+        );
     }
 
     #[test]
@@ -26456,12 +26652,14 @@ mod tests {
 
     #[test]
     fn parses_quickjs_ng_version() {
-        assert_eq!(parse_quickjs_version("0.18.0\n"), Some("0.18.0".to_string()));
+        assert_eq!(parse_quickjs_version("0.19.0\r\n"), Some("0.19.0".to_string()));
         assert_eq!(
             parse_quickjs_version("QuickJS-ng version 0.18.0"),
             Some("0.18.0".to_string())
         );
-        assert_eq!(parse_quickjs_version("   "), None);
+        for invalid in ["   ", "not a version", "wrapper 0.19.0", "0.19.0\nwarning", "0.19"] {
+            assert_eq!(parse_quickjs_version(invalid), None);
+        }
     }
 
     #[test]
