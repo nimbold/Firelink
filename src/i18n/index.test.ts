@@ -143,4 +143,33 @@ describe('i18n runtime', () => {
     );
     expect(nestedJoin).not.toContain('LEAKED_SECRET');
   });
+
+  it('handles long values with unclosed placeholders in linear time (GHSA-w4q2-6pcp-m7vr)', async () => {
+    await i18nReady;
+    const probe = i18n.cloneInstance({ forkResourceStore: true, lng: DEFAULT_LOCALE });
+    probe.addResource(DEFAULT_LOCALE, 'common', '__firelink_unescaped_probe', 'Value: {{- val}}');
+    probe.addResource(DEFAULT_LOCALE, 'common', '__firelink_nested_key_probe', '$t({{val}})');
+
+    const unclosed = '{{'.repeat(32_000);
+    const unclosedUnescaped = '{{-'.repeat(21_000);
+    const start = performance.now();
+    const unescaped = (probe.t as (key: string, options?: Record<string, unknown>) => string)(
+      '__firelink_unescaped_probe',
+      { val: unclosed },
+    );
+    const unescapedPrefix = (probe.t as (key: string, options?: Record<string, unknown>) => string)(
+      '__firelink_unescaped_probe',
+      { val: unclosedUnescaped },
+    );
+    const nested = (probe.t as (key: string, options?: Record<string, unknown>) => string)(
+      '__firelink_nested_key_probe',
+      { val: unclosed },
+    );
+    const elapsedMs = performance.now() - start;
+
+    expect(unescaped).toBe(`Value: ${unclosed}`);
+    expect(unescapedPrefix).toBe(`Value: ${unclosedUnescaped}`);
+    expect(nested).toBe(unclosed);
+    expect(elapsedMs).toBeLessThan(1000);
+  });
 });

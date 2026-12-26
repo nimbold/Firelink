@@ -64,6 +64,12 @@ const buildId = (() => {
 // https://vite.dev/config/
 export default defineConfig(async () => ({
   plugins: [react(), tailwindcss()],
+  build: {
+    // Tauri's CSP restricts `font-src` to `'self'`, so small webfont subsets
+    // must always be emitted as files rather than inlined as `data:` URIs.
+    assetsInlineLimit: (filePath: string) =>
+      /\.(?:woff2?|ttf|otf|eot)(?:[?#]|$)/i.test(filePath) ? false : undefined,
+  },
   define: {
     'import.meta.env.VITE_BUILD_ID': JSON.stringify(buildId)
   },

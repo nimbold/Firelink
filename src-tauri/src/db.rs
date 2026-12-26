@@ -5482,6 +5482,26 @@ mod tests {
     }
 
     #[test]
+    fn keyring_core_isolated_mock_search_ignores_unpopulated_entries_and_formats_debug() {
+        use keyring_core::{mock, CredentialStore, Entry};
+
+        let store: std::sync::Arc<CredentialStore> = mock::Store::new().unwrap();
+        let unpopulated = Entry::new_in_store(&store, KEYCHAIN_SERVICE, "empty-entry").unwrap();
+        let populated = Entry::new_in_store(&store, KEYCHAIN_SERVICE, "stored-entry").unwrap();
+        populated.set_password("secret-value").unwrap();
+
+        let matches = Entry::search_in_store(
+            &store,
+            &std::collections::HashMap::from([("service", KEYCHAIN_SERVICE)]),
+        )
+        .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].get_password().unwrap(), "secret-value");
+        assert!(!format!("{unpopulated:?}").is_empty());
+        assert!(!format!("{store:?}").is_empty());
+    }
+
+    #[test]
     fn portable_persistence_redacts_unparseable_download_urls() {
         let temp = TempDir::new().unwrap();
         let state = init_at_path(temp.path()).unwrap();

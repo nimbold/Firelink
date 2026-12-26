@@ -69,7 +69,7 @@ log = "0.4.35"
 tauri-plugin-log = "2.10.2"
 trash = "5"
 async-trait = "0.1"
-keyring-core = "1.1.0"
+keyring-core = "1.1.1"
 auto-launch = "0.6.1"
 
 [target.'cfg(unix)'.dependencies]

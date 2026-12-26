@@ -1,5 +1,7 @@
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
+import type { FontFamily } from '../bindings/FontFamily';
+import { loadBundledFont } from '../utils/documentAppearance';
 import englishCommon from './catalogs/en';
 import {
   APP_LOCALES,
@@ -29,26 +31,19 @@ const localeLoaders: Record<AppLocale, LocaleLoader> = {
   ru: async () => (await import('./catalogs/ru')).default,
 };
 
-const localeFontLoaders: Partial<Record<AppLocale, () => Promise<unknown>>> = {
-  he: () => import('@fontsource-variable/noto-sans-hebrew/wght.css'),
-  fa: () => import('@fontsource-variable/vazirmatn/wght.css'),
+const localeFonts: Partial<Record<AppLocale, FontFamily>> = {
+  he: 'noto-sans-hebrew',
+  fa: 'vazirmatn',
 };
 
-const loadedLocaleFonts = new Set<AppLocale>();
 const loadedLocales = new Set<AppLocale>([DEFAULT_LOCALE]);
 const localeLoadPromises = new Map<AppLocale, Promise<void>>();
 let localeChangeRequest = 0;
 
 const loadLocaleFont = async (locale: AppLocale): Promise<void> => {
-  if (typeof document === 'undefined' || loadedLocaleFonts.has(locale)) return;
-  const loadFont = localeFontLoaders[locale];
-  if (!loadFont) return;
-  try {
-    await loadFont();
-    loadedLocaleFonts.add(locale);
-  } catch {
-    // Font loading is progressive; missing optional font CSS must not block locale switching.
-  }
+  const fontFamily = localeFonts[locale];
+  if (!fontFamily) return;
+  await loadBundledFont(fontFamily);
 };
 
 const loadLocale = (locale: AppLocale): Promise<void> => {

@@ -304,3 +304,52 @@ test('grant_keychain_access_blocking does not hold SQLite DbState lock across OS
     'grant_keychain_access_blocking must not call migrate_legacy_pairing_token while holding DbState lock',
   );
 });
+
+test('bundled Fontsource v6 stylesheets stay compatible with Tauri font-src CSP and CSS stacks', () => {
+  const tauriConf = JSON.parse(readRepoFile('src-tauri/tauri.conf.json'));
+  const csp = String(tauriConf?.app?.security?.csp ?? '');
+  const fontSrcMatch = csp.match(/\bfont-src\s+([^;]+)/i);
+  assert.ok(fontSrcMatch, 'tauri.conf.json must declare a font-src CSP directive');
+
+  if (!/\bdata:/i.test(fontSrcMatch[1])) {
+    const viteConfig = readRepoFile('vite.config.ts');
+    assert.match(
+      viteConfig,
+      /assetsInlineLimit\s*:\s*\([^)]*\)\s*=>[\s\S]*?woff2[\s\S]*?\?\s*false\s*:\s*undefined/,
+      'vite.config.ts must disable data: URI inlining for webfont assets when Tauri font-src disallows data:',
+    );
+  }
+
+  const indexCss = readRepoFile('src/index.css');
+  const bundledFonts = [
+    ['@fontsource-variable/inter', 'Inter Variable'],
+    ['@fontsource-variable/outfit', 'Outfit Variable'],
+    ['@fontsource-variable/roboto', 'Roboto Variable'],
+    ['@fontsource-variable/vazirmatn', 'Vazirmatn Variable'],
+    ['@fontsource-variable/noto-sans-hebrew', 'Noto Sans Hebrew Variable'],
+  ];
+
+  for (const [pkg, family] of bundledFonts) {
+    assert.ok(
+      indexCss.includes(`"${family}"`),
+      `src/index.css must reference "${family}"`,
+    );
+    const pkgDir = path.join(repositoryRoot, 'node_modules', ...pkg.split('/'));
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+    assert.ok(
+      pkgJson.exports?.['./wght.css'],
+      `${pkg} must explicitly export ./wght.css`,
+    );
+    const wghtCss = fs.readFileSync(path.join(pkgDir, 'wght.css'), 'utf8');
+    assert.match(
+      wghtCss,
+      new RegExp(`font-family:\\s*['"]${family}['"]`),
+      `${pkg}/wght.css must declare font-family '${family}'`,
+    );
+    assert.doesNotMatch(
+      wghtCss,
+      /\.woff['")]/,
+      `${pkg}/wght.css must only reference WOFF2 assets`,
+    );
+  }
+});

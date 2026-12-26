@@ -14,22 +14,55 @@ export type DocumentAppearance = {
 
 const DARK_THEMES: ReadonlySet<Theme> = new Set(['dark', 'dracula', 'nord']);
 const THEME_CLASSES = ['theme-dark', 'theme-light', 'theme-dracula', 'theme-nord', 'dark'] as const;
-const FONT_LOADERS: Partial<Record<FontFamily, () => Promise<unknown>>> = {
+export type FontLoaderMap = Partial<Record<FontFamily, () => Promise<unknown>>>;
+
+const FONT_LOADERS: FontLoaderMap = {
   inter: () => import('@fontsource-variable/inter/wght.css'),
   outfit: () => import('@fontsource-variable/outfit/wght.css'),
   roboto: () => import('@fontsource-variable/roboto/wght.css'),
   vazirmatn: () => import('@fontsource-variable/vazirmatn/wght.css'),
   'noto-sans-hebrew': () => import('@fontsource-variable/noto-sans-hebrew/wght.css'),
 };
-const requestedFonts = new Set<FontFamily>();
+
+export const createFontLoader = (loaders: FontLoaderMap = FONT_LOADERS) => {
+  const loadedFonts = new Set<FontFamily>();
+  const pendingFonts = new Map<FontFamily, Promise<boolean>>();
+
+  return (fontFamily: FontFamily): Promise<boolean> => {
+    const load = loaders[fontFamily];
+    if (!load || typeof document === 'undefined') return Promise.resolve(false);
+    if (loadedFonts.has(fontFamily)) return Promise.resolve(true);
+
+    const existing = pendingFonts.get(fontFamily);
+    if (existing) return existing;
+
+    let attempt: Promise<unknown>;
+    try {
+      attempt = Promise.resolve(load());
+    } catch {
+      return Promise.resolve(false);
+    }
+
+    const tracked = attempt.then(
+      () => {
+        loadedFonts.add(fontFamily);
+        pendingFonts.delete(fontFamily);
+        return true;
+      },
+      () => {
+        pendingFonts.delete(fontFamily);
+        return false;
+      },
+    );
+    pendingFonts.set(fontFamily, tracked);
+    return tracked;
+  };
+};
+
+export const loadBundledFont = createFontLoader();
 
 const ensureFontLoaded = (fontFamily: FontFamily): void => {
-  const load = FONT_LOADERS[fontFamily];
-  if (!load || requestedFonts.has(fontFamily) || typeof document === 'undefined') return;
-  requestedFonts.add(fontFamily);
-  void load().catch(() => {
-    requestedFonts.delete(fontFamily);
-  });
+  void loadBundledFont(fontFamily);
 };
 
 export const applyDocumentAppearance = (
