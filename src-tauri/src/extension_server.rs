@@ -48,8 +48,10 @@ const SERVER_PROOF_HEADER: &str = "x-firelink-server-proof";
 const SERVER_PORT_HEADER: &str = "x-firelink-server-port";
 const SMOKE_PROCESS_ID_HEADER: &str = "x-firelink-smoke-process-id";
 const SERVER_PROOF_PREFIX: &[u8] = b"firelink-server-proof\n";
-const PROTOCOL_VERSION: &str = "7";
+const PROTOCOL_VERSION: &str = "8";
 const MEDIA_HANDOFF_PROTOCOL_VERSION: u16 = 7;
+const MAX_EXTENSION_STATUS_TRANSFERS: usize = 5;
+const MAX_EXTENSION_STATUS_TEXT_BYTES: usize = 160;
 const MAX_MEDIA_HANDOFF_ID_BYTES: usize = 128;
 const MAX_ACTIVE_MEDIA_HANDOFFS: usize = 64;
 const MAX_MEDIA_DISCOVERY_REPLAY_RECORDS: usize = 128;
@@ -68,7 +70,71 @@ pub type SharedFrontendReady = watch::Receiver<bool>;
 pub type SharedServerPort = Arc<RwLock<Option<u16>>>;
 pub type SharedExtensionAcks = Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>;
 pub type SharedMediaHandoffs = Arc<Mutex<MediaHandoffRegistry>>;
+pub type SharedExtensionStatus = Arc<RwLock<ExtensionDesktopStatus>>;
 type ReplayCache = Arc<Mutex<HashMap<String, u64>>>;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/bindings/")]
+pub struct ExtensionTransferSummary {
+    pub id: String,
+    pub file_name: String,
+    pub status: String,
+    pub fraction: f64,
+    pub speed: String,
+    pub eta: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/bindings/")]
+pub struct ExtensionDesktopStatus {
+    pub active_count: u32,
+    pub queued_count: u32,
+    pub completed_count: u32,
+    #[ts(type = "number")]
+    pub total_download_speed_bps: u64,
+    #[ts(type = "number")]
+    pub total_upload_speed_bps: u64,
+    pub speed_limit: String,
+    pub active_transfers: Vec<ExtensionTransferSummary>,
+}
+
+fn sanitize_status_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub fn new_extension_status() -> SharedExtensionStatus {
+    Arc::new(RwLock::new(ExtensionDesktopStatus::default()))
+}
+
+pub fn update_extension_status(
+    shared: &SharedExtensionStatus,
+    mut status: ExtensionDesktopStatus,
+) {
+    status.speed_limit = sanitize_status_text(&status.speed_limit, 32);
+    status.active_transfers.truncate(MAX_EXTENSION_STATUS_TRANSFERS);
+    for transfer in &mut status.active_transfers {
+        transfer.id = sanitize_status_text(&transfer.id, 64);
+        transfer.file_name = sanitize_status_text(&transfer.file_name, MAX_EXTENSION_STATUS_TEXT_BYTES);
+        transfer.status = sanitize_status_text(&transfer.status, 32);
+        transfer.fraction = if transfer.fraction.is_finite() {
+            transfer.fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        transfer.speed = sanitize_status_text(&transfer.speed, 32);
+        transfer.eta = sanitize_status_text(&transfer.eta, 32);
+    }
+    if let Ok(mut guard) = shared.write() {
+        *guard = status;
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "lowercase")]
@@ -130,6 +196,7 @@ pub struct ServerState {
     pub frontend_ready: SharedFrontendReady,
     pub extension_acks: SharedExtensionAcks,
     pub media_handoffs: SharedMediaHandoffs,
+    pub extension_status: SharedExtensionStatus,
     pub replay_cache: ReplayCache,
     pub last_unready_wake: Arc<Mutex<Option<Instant>>>,
     pub server_session: String,
@@ -155,6 +222,8 @@ struct ExtensionRequest {
     media: bool,
     #[serde(default)]
     torrent: bool,
+    #[serde(default)]
+    nzb: bool,
     #[serde(default)]
     batch: bool,
     #[serde(default)]
@@ -190,6 +259,9 @@ pub struct ExtensionDownload {
     cookie_scopes: Option<Vec<ExtensionCookieScope>>,
     media: bool,
     torrent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    nzb: Option<bool>,
     batch: bool,
     batch_name: Option<String>,
     #[ts(optional)]
@@ -230,12 +302,18 @@ struct ExtensionMediaDiscoveryRequest {
     headers: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ExtensionControlRequest {
+    action: String,
+}
+
 pub async fn start_server(
     app_handle: AppHandle,
     pairing_token: SharedExtensionToken,
     frontend_ready: SharedFrontendReady,
     extension_acks: SharedExtensionAcks,
     media_handoffs: SharedMediaHandoffs,
+    extension_status: SharedExtensionStatus,
     server_port: SharedServerPort,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
@@ -246,6 +324,7 @@ pub async fn start_server(
         frontend_ready,
         extension_acks,
         media_handoffs,
+        extension_status,
         replay_cache: Arc::new(Mutex::new(HashMap::new())),
         last_unready_wake: Arc::new(Mutex::new(None)),
         server_session: uuid::Uuid::new_v4().simple().to_string(),
@@ -262,6 +341,8 @@ pub async fn start_server(
 
     let app = Router::new()
         .route("/ping", limited_route(get(ping_handler), MAX_NON_TORRENT_REQUEST_BODY_BYTES))
+        .route("/status", limited_route(get(status_handler), MAX_NON_TORRENT_REQUEST_BODY_BYTES))
+        .route("/control", limited_route(post(control_handler), MAX_NON_TORRENT_REQUEST_BODY_BYTES))
         .route("/download", limited_route(post(download_handler), MAX_REQUEST_BODY_BYTES))
         .route(
             "/media-discovery",
@@ -520,6 +601,127 @@ async fn ping_handler(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     );
     Ok(response)
+}
+
+async fn status_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    if !has_allowed_request_origin(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    require_frontend_ready(&state.frontend_ready)?;
+
+    let nonce = required_client_nonce(&headers).ok_or(StatusCode::FORBIDDEN)?;
+    let signature = headers
+        .get("x-firelink-signature")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let timestamp_str = headers
+        .get("x-firelink-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let session_binding = session_binding_requested(&headers).map_err(|_| StatusCode::FORBIDDEN)?;
+    let server_session =
+        server_session_for_request(&headers, &state.server_session).map_err(|_| StatusCode::FORBIDDEN)?;
+    if session_binding && server_session.is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let signed_nonce = nonce_signed_for_request(&headers, Some(nonce)).map_err(|_| StatusCode::FORBIDDEN)?;
+    let timestamp = verify_signature_with_nonce(
+        signature,
+        timestamp_str,
+        &body,
+        &state.pairing_token,
+        server_session,
+        signed_nonce,
+    )
+    .map_err(|_| StatusCode::FORBIDDEN)?;
+    if !claim_request(signature, timestamp, &state.replay_cache) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let snapshot = state
+        .extension_status
+        .read()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    let payload = serde_json::to_vec(&snapshot).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let proof = sign_server_proof(timestamp_str, nonce, state.bound_port, &state.pairing_token)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut response = Response::new(Body::from(payload));
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response.headers_mut().insert(
+        SERVER_PROOF_HEADER,
+        HeaderValue::from_str(&proof).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    );
+    response.headers_mut().insert(
+        SERVER_PORT_HEADER,
+        HeaderValue::from_str(&state.bound_port.to_string())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    );
+    response.headers_mut().insert(
+        SERVER_SESSION_HEADER,
+        HeaderValue::from_str(&state.server_session)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    );
+    Ok(response)
+}
+
+async fn control_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    if !has_allowed_request_origin(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    require_frontend_ready_or_wake(&state, &headers, Duration::ZERO)?;
+
+    let nonce = required_client_nonce(&headers).ok_or(StatusCode::FORBIDDEN)?;
+    let signature = headers
+        .get("x-firelink-signature")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let timestamp_str = headers
+        .get("x-firelink-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let session_binding = session_binding_requested(&headers).map_err(|_| StatusCode::FORBIDDEN)?;
+    let server_session =
+        server_session_for_request(&headers, &state.server_session).map_err(|_| StatusCode::FORBIDDEN)?;
+    if session_binding && server_session.is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let signed_nonce = nonce_signed_for_request(&headers, Some(nonce)).map_err(|_| StatusCode::FORBIDDEN)?;
+    let timestamp = verify_signature_with_nonce(
+        signature,
+        timestamp_str,
+        &body,
+        &state.pairing_token,
+        server_session,
+        signed_nonce,
+    )
+    .map_err(|_| StatusCode::FORBIDDEN)?;
+    if !claim_request(signature, timestamp, &state.replay_cache) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let request: ExtensionControlRequest =
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    match request.action.as_str() {
+        "open-app" => crate::restore_main_window(&state.app_handle),
+        "pause-all" => crate::enqueue_tray_action(&state.app_handle, "pause-all"),
+        "resume-all" => crate::enqueue_tray_action(&state.app_handle, "resume-all"),
+        "toggle-speed-limit" => crate::enqueue_tray_action(&state.app_handle, "toggle-speed-limit"),
+        _ => return Err(StatusCode::BAD_REQUEST),
+    }
+
+    signed_server_response(timestamp_str, nonce, &state)
 }
 
 async fn download_handler(
@@ -1007,6 +1209,7 @@ fn should_skip_window_restore(
         && !settings.ask_where_to_save_each_file
         && download.silent
         && !download.media
+        && !download.nzb.unwrap_or(false)
         && !download.batch
         && download.urls.len() == 1
 }
@@ -1064,7 +1267,10 @@ fn is_valid_media_handoff_id(value: &str) -> bool {
 }
 
 fn media_protocol_version_is_supported() -> bool {
-    PROTOCOL_VERSION.parse::<u16>().ok() == Some(MEDIA_HANDOFF_PROTOCOL_VERSION)
+    PROTOCOL_VERSION
+        .parse::<u16>()
+        .ok()
+        .is_some_and(|version| version >= MEDIA_HANDOFF_PROTOCOL_VERSION)
 }
 
 fn normalize_media_handoff_metadata(
@@ -1438,6 +1644,18 @@ fn normalize_download(mut payload: ExtensionRequest) -> Option<ExtensionDownload
     if payload.torrent && !torrent {
         return None;
     }
+    let nzb = !payload.media
+        && !torrent
+        && urls.len() == 1
+        && Url::parse(&urls[0]).ok().is_some_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && (payload.nzb
+                    || filename_is_nzb(payload.filename.as_deref())
+                    || url.path().to_ascii_lowercase().ends_with(".nzb"))
+        });
+    if payload.nzb && !nzb {
+        return None;
+    }
 
     let is_magnet_only = urls
         .iter()
@@ -1507,6 +1725,7 @@ fn normalize_download(mut payload: ExtensionRequest) -> Option<ExtensionDownload
         cookie_scopes,
         media: payload.media,
         torrent,
+        nzb: nzb.then_some(true),
         batch,
         batch_name,
         handoff_id,
@@ -1714,6 +1933,13 @@ fn filename_is_torrent(filename: Option<&str>) -> bool {
         .and_then(|value| Path::new(value.trim()).file_name())
         .and_then(|value| value.to_str())
         .is_some_and(|value| value.to_ascii_lowercase().ends_with(".torrent"))
+}
+
+fn filename_is_nzb(filename: Option<&str>) -> bool {
+    filename
+        .and_then(|value| Path::new(value.trim()).file_name())
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.to_ascii_lowercase().ends_with(".nzb"))
 }
 
 pub(crate) fn sanitize_filename(filename: &str) -> Option<String> {
@@ -2039,7 +2265,7 @@ mod tests {
         assert_eq!(response.headers().get(SERVER_HEADER).unwrap(), "1");
         assert_eq!(
             response.headers().get(PROTOCOL_VERSION_HEADER).unwrap(),
-            "7"
+            "8"
         );
 
         server.abort();
@@ -2184,6 +2410,7 @@ mod tests {
             cookie_scopes: None,
             media: true,
             torrent: false,
+            nzb: false,
             batch: false,
             batch_name: None,
             torrent_bytes_base64: None,
@@ -2561,6 +2788,7 @@ mod tests {
             cookie_scopes: None,
             media: true,
             torrent: false,
+            nzb: false,
             batch: false,
             batch_name: None,
             torrent_bytes_base64: None,
@@ -2586,6 +2814,7 @@ mod tests {
             cookie_scopes: None,
             media: false,
             torrent: false,
+            nzb: false,
             batch: false,
             batch_name: None,
             torrent_bytes_base64: None,
@@ -2709,6 +2938,7 @@ mod tests {
             cookie_scopes: None,
             media: true,
             torrent: false,
+            nzb: false,
             batch: false,
             batch_name: None,
             torrent_bytes_base64: None,
@@ -2805,6 +3035,7 @@ mod tests {
                 cookie_scopes: None,
                 media: true,
                 torrent: false,
+                nzb: false,
                 batch: false,
                 batch_name: None,
                 torrent_bytes_base64: None,
@@ -2848,6 +3079,7 @@ mod tests {
             cookie_scopes: None,
             media: false,
             torrent: false,
+            nzb: false,
             batch: false,
             batch_name: None,
             torrent_bytes_base64: None,
@@ -2902,6 +3134,7 @@ mod tests {
             cookie_scopes: None,
             media: false,
             torrent: false,
+            nzb: false,
             batch: false,
             batch_name: None,
             torrent_bytes_base64: None,
@@ -2936,6 +3169,7 @@ mod tests {
             cookie_scopes: None,
             media: false,
             torrent: false,
+            nzb: false,
             batch: true,
             batch_name: Some("batch".to_string()),
             torrent_bytes_base64: None,
@@ -2967,6 +3201,7 @@ mod tests {
             cookie_scopes: None,
             media: false,
             torrent: true,
+            nzb: false,
             batch: false,
             batch_name: None,
             torrent_bytes_base64: None,
@@ -2989,6 +3224,7 @@ mod tests {
             cookie_scopes: None,
             media: false,
             torrent: true,
+            nzb: false,
             batch: false,
             batch_name: None,
             torrent_bytes_base64: None,
@@ -3011,6 +3247,7 @@ mod tests {
             cookie_scopes: None,
             media: false,
             torrent: false,
+            nzb: false,
             batch: false,
             batch_name: None,
             torrent_bytes_base64: None,
@@ -3036,6 +3273,7 @@ mod tests {
             cookie_scopes: None,
             media: false,
             torrent: true,
+            nzb: false,
             batch: false,
             batch_name: None,
             torrent_bytes_base64: Some(encoded),
@@ -3069,6 +3307,7 @@ mod tests {
             cookie_scopes: None,
             media: false,
             torrent: true,
+            nzb: false,
             batch: false,
             batch_name: None,
             torrent_bytes_base64: Some(valid.clone()),
@@ -3087,6 +3326,7 @@ mod tests {
             cookie_scopes: None,
             media: true,
             torrent: true,
+            nzb: false,
             batch: false,
             batch_name: None,
             torrent_bytes_base64: Some(valid),
@@ -3122,6 +3362,7 @@ mod tests {
             ]),
             media: false,
             torrent: false,
+            nzb: false,
             batch: false,
             batch_name: None,
             torrent_bytes_base64: None,
@@ -3157,6 +3398,7 @@ mod tests {
             cookie_scopes: None,
             media: false,
             torrent: false,
+            nzb: false,
             batch: false,
             batch_name: None,
             torrent_bytes_base64: None,
@@ -3185,6 +3427,7 @@ mod tests {
             cookie_scopes: None,
             media: false,
             torrent: false,
+            nzb: false,
             batch: true,
             batch_name: Some("Example Gallery / Chapter: 1".to_string()),
             torrent_bytes_base64: None,
@@ -3213,6 +3456,7 @@ mod tests {
             cookie_scopes: None,
             media: false,
             torrent: false,
+            nzb: false,
             batch: true,
             batch_name: Some("Example Gallery".to_string()),
             torrent_bytes_base64: None,
@@ -3403,6 +3647,7 @@ mod tests {
                 }]),
                 media: true,
                 torrent: false,
+                nzb: false,
                 torrent_bytes_base64: None,
                 batch: false,
                 batch_name: None,
@@ -3502,6 +3747,7 @@ mod tests {
                 cookie_scopes: None,
                 media,
                 torrent: false,
+                nzb: None,
                 batch,
                 batch_name: None,
                 handoff_id: None,
@@ -3638,5 +3884,69 @@ mod tests {
             &make_headers(&(now_ms - super::SIGNATURE_MAX_AGE_MS).to_string()),
             now_ms,
         ));
+    }
+
+    #[test]
+    fn normalizes_nzb_handoff_and_sanitizes_desktop_status_snapshot() {
+        let download = normalize_download(ExtensionRequest {
+            urls: vec!["https://indexer.example/releases/distro.nzb".to_string()],
+            referer: None,
+            silent: true,
+            filename: Some("distro.nzb".to_string()),
+            headers: None,
+            cookies: None,
+            cookie_scopes: None,
+            media: false,
+            torrent: false,
+            nzb: true,
+            batch: false,
+            batch_name: None,
+            torrent_bytes_base64: None,
+            handoff_id: None,
+            phase: None,
+            media_protocol_version: None,
+        })
+        .expect("valid nzb handoff");
+        assert_eq!(download.nzb, Some(true));
+        assert!(!download.torrent);
+
+        let shared = super::new_extension_status();
+        super::update_extension_status(
+            &shared,
+            super::ExtensionDesktopStatus {
+                active_count: 2,
+                queued_count: 1,
+                completed_count: 4,
+                total_download_speed_bps: 1_500_000,
+                total_upload_speed_bps: 250_000,
+                speed_limit: "5M\r\n".to_string(),
+                active_transfers: (0..8)
+                    .map(|idx| super::ExtensionTransferSummary {
+                        id: format!("id-{idx}"),
+                        file_name: format!("file-{idx}.bin\n"),
+                        status: "downloading".to_string(),
+                        fraction: 1.5,
+                        speed: "1.2 MB/s".to_string(),
+                        eta: "10s".to_string(),
+                    })
+                    .collect(),
+            },
+        );
+        let stored = shared.read().unwrap().clone();
+        assert_eq!(stored.speed_limit, "5M");
+        assert_eq!(stored.active_transfers.len(), 5);
+        assert_eq!(stored.active_transfers[0].file_name, "file-0.bin");
+        assert_eq!(stored.active_transfers[0].fraction, 1.0);
+
+        // Verify the exact camelCase wire contract consumed by Firelink Companion.
+        let wire = serde_json::to_value(&stored).expect("serialize status");
+        assert_eq!(wire["activeCount"], 2);
+        assert_eq!(wire["queuedCount"], 1);
+        assert_eq!(wire["completedCount"], 4);
+        assert_eq!(wire["totalDownloadSpeedBps"], 1_500_000);
+        assert_eq!(wire["totalUploadSpeedBps"], 250_000);
+        assert_eq!(wire["speedLimit"], "5M");
+        assert_eq!(wire["activeTransfers"][0]["fileName"], "file-0.bin");
+        assert_eq!(wire["activeTransfers"][0]["fraction"], 1.0);
     }
 }

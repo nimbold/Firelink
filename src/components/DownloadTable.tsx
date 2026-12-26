@@ -10,7 +10,7 @@ import { SidebarFilter } from './Sidebar';
 import {
   Play, Pause, Plus, FileText, Image as ImageIcon, Music, Film, Box, Archive, FileQuestion, Magnet,
   ArrowDownCircle, ArrowUp, ArrowDown, Command, ChevronUp, ChevronDown, MoreHorizontal,
-  AlignLeft, AlignCenter, AlignRight, GripVertical, Search, X, Trash2, ChevronRight, Folder, FolderOpen
+  AlignLeft, AlignCenter, AlignRight, GripVertical, Search, X, Trash2, ChevronRight, Folder, FolderOpen, Copy, RefreshCw, Check
 } from 'lucide-react';
 import { DownloadItem as DownloadItemComponent } from './DownloadItem';
 import { invokeCommand as invoke } from '../ipc';
@@ -41,6 +41,7 @@ import {
 import {
   COLUMN_ALIGNMENTS_STORAGE_KEY,
   COLUMN_ALIGNMENT_JUSTIFY,
+  COLUMN_HIDDEN_STORAGE_KEY,
   COLUMN_MINIMUMS,
   COLUMN_ORDER_STORAGE_KEY,
   COLUMN_WIDTHS_STORAGE_KEY,
@@ -53,6 +54,7 @@ import {
   normalizeColumnAlignments,
   normalizeColumnOrder,
   normalizeColumnWidths,
+  normalizeHiddenColumns,
   type DownloadColumnAlignment,
   type DownloadTableColumnKey
 } from '../utils/downloadTableColumns';
@@ -301,6 +303,26 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
       return [...DEFAULT_COLUMN_ORDER];
     }
   });
+  const [hiddenColumns, setHiddenColumns] = useState<DownloadTableColumnKey[]>(() => {
+    try {
+      return normalizeHiddenColumns(JSON.parse(window.localStorage.getItem(COLUMN_HIDDEN_STORAGE_KEY) || 'null'));
+    } catch {
+      return [];
+    }
+  });
+  const hiddenColumnSet = useMemo(() => new Set(hiddenColumns), [hiddenColumns]);
+  const toggleColumnVisibility = (key: DownloadTableColumnKey) => {
+    if (key === 'File Name') return;
+    setHiddenColumns(current => {
+      const next = current.includes(key)
+        ? current.filter(item => item !== key)
+        : [...current, key];
+      try {
+        window.localStorage.setItem(COLUMN_HIDDEN_STORAGE_KEY, JSON.stringify(next));
+      } catch { /* ignore */ }
+      return next;
+    });
+  };
   const [columnAlignments, setColumnAlignments] = useState(() => {
     try {
       return normalizeColumnAlignments(JSON.parse(window.localStorage.getItem(COLUMN_ALIGNMENTS_STORAGE_KEY) || 'null'));
@@ -325,10 +347,14 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
     Math.max(COLUMN_MINIMUMS[index], width)
   );
   const orderedColumns = columnDragOrderRef.current ?? columnDragOrder ?? columnOrder;
-  const columnMotionOrderKey = orderedColumns.join('\u0001');
-  const tableGridTemplate = buildColumnGridTemplate(orderedColumns, normalizedColumnWidths);
-  const tableMinWidth = normalizedColumnWidths.reduce(
-    (total, width) => total + width,
+  const visibleOrderedColumns = useMemo(
+    () => orderedColumns.filter(key => key === 'File Name' || !hiddenColumnSet.has(key)),
+    [orderedColumns, hiddenColumnSet]
+  );
+  const columnMotionOrderKey = visibleOrderedColumns.join('\u0001');
+  const tableGridTemplate = buildColumnGridTemplate(visibleOrderedColumns, normalizedColumnWidths);
+  const tableMinWidth = visibleOrderedColumns.reduce(
+    (total, key) => total + normalizedColumnWidths[columnIndex(key)],
     0
   );
   const tableMinWidthWithPadding = 'calc(' + tableMinWidth + 'px + var(--download-row-padding-x) + var(--download-row-padding-x))';
@@ -501,19 +527,23 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
     order: DownloadTableColumnKey[] = columnDragOrderRef.current ?? columnOrderRef.current
   ) => {
     const remainingColumns = order.filter(columnKey => columnKey !== key);
-    const targetIndex = remainingColumns.findIndex(columnKey => {
+    const visibleRemaining = remainingColumns.filter(columnKey => headerElementsRef.current.has(columnKey));
+    const visibleTargetIdx = visibleRemaining.findIndex(columnKey => {
       const element = headerElementsRef.current.get(columnKey);
       if (!element) return false;
       const bounds = columnDragLayoutRef.current?.get(columnKey) ?? getColumnLayoutBounds(element);
       return pointerX < bounds.left + (bounds.right - bounds.left) / 2;
     });
-    const dropIndex = targetIndex === -1 ? remainingColumns.length : targetIndex;
-    const markerElement = dropIndex < remainingColumns.length
-      ? headerElementsRef.current.get(remainingColumns[dropIndex])
-      : headerElementsRef.current.get(remainingColumns[remainingColumns.length - 1]);
+    const dropIndex = visibleTargetIdx === -1
+      ? remainingColumns.length
+      : remainingColumns.indexOf(visibleRemaining[visibleTargetIdx]);
+    const markerKey = visibleTargetIdx !== -1
+      ? visibleRemaining[visibleTargetIdx]
+      : visibleRemaining[visibleRemaining.length - 1];
+    const markerElement = markerKey ? headerElementsRef.current.get(markerKey) : undefined;
     const markerBounds = markerElement ? getColumnLayoutBounds(markerElement) : null;
     const markerX = markerBounds
-      ? dropIndex < remainingColumns.length ? markerBounds.left : markerBounds.right
+      ? visibleTargetIdx !== -1 ? markerBounds.left : markerBounds.right
       : pointerX;
     return { dropIndex, markerX };
   };
@@ -767,6 +797,10 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
     columnOrderRef.current = order;
     setColumnOrder(order);
     setColumnAlignments(alignments);
+    setHiddenColumns([]);
+    try {
+      window.localStorage.removeItem(COLUMN_HIDDEN_STORAGE_KEY);
+    } catch { /* ignore */ }
     persistColumnWidths(widths);
     persistColumnOrder(order);
     persistColumnAlignments(alignments);
@@ -2286,7 +2320,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
       download={d}
       allocationPending={allocationPendingIds.has(d.id)}
       queueIndex={queuePositionsByDownloadId.get(d.id)?.index ?? -1}
-      columnOrder={orderedColumns}
+      columnOrder={visibleOrderedColumns}
       columnAlignments={columnAlignments}
       tableGridTemplate={tableGridTemplate}
       tableMinWidth={tableMinWidthWithPadding}
@@ -2414,6 +2448,9 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
                 return !job || job.phase === 'failed';
               })
               .map(download => download.id);
+            const failedSelectedIds = selectedDownloads
+              .filter(download => download.status === 'failed' && !removalJobs[download.id])
+              .map(download => download.id);
             return (
               <div
                 className="main-control-group"
@@ -2439,6 +2476,41 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
                   title={t($ => $.downloadTable.pause)}
                 >
                   <Pause size={13} fill="currentColor" aria-hidden="true" />
+                </button>
+                {failedSelectedIds.length > 0 && (
+                  <button
+                    type="button"
+                    className="main-control-button"
+                    onClick={() => {
+                      void Promise.allSettled(
+                        failedSelectedIds.map(id => useDownloadStore.getState().resumeDownload(id))
+                      );
+                    }}
+                    aria-label={t($ => $.downloadTable.bulkRetryFailed)}
+                    title={t($ => $.downloadTable.bulkRetryFailed)}
+                  >
+                    <RefreshCw size={13} aria-hidden="true" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="main-control-button"
+                  onClick={() => {
+                    const urls = selectedDownloads.map(download => download.url).filter(Boolean);
+                    if (urls.length === 0) return;
+                    void writeToClipboard(urls.join('\n')).then(() => {
+                      addToast({
+                        message: t($ => $.downloadTable.bulkCopiedUrls, { count: urls.length }),
+                        variant: 'success',
+                      });
+                    }).catch(error => {
+                      showInteractionError(t($ => $.downloadTable.copyAddressesFailed), error);
+                    });
+                  }}
+                  aria-label={t($ => $.downloadTable.bulkCopyUrls)}
+                  title={t($ => $.downloadTable.bulkCopyUrls)}
+                >
+                  <Copy size={13} aria-hidden="true" />
                 </button>
                 <button
                   type="button"
@@ -2528,7 +2600,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
             className={`download-table-header ${columnDragState ? 'is-column-dragging' : ''}`}
             style={{ gridTemplateColumns: tableGridTemplate, minWidth: tableMinWidthWithPadding }}
           >
-            {orderedColumns.map(key => {
+            {visibleOrderedColumns.map(key => {
               const label = columnLabels.get(key) ?? key;
               const activeSort = isQueueFilter ? queueSortConfig : sortConfig;
               const isDragging = columnDragState?.key === key;
@@ -2548,7 +2620,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
                   className={`download-column-header group ${isDragging ? 'is-dragging' : ''} ${isDropFlashing ? 'is-drop-flashing' : ''}`}
                   style={{
                     ...columnAlignmentStyle(key),
-                    gridColumn: getColumnGridColumn(key, orderedColumns),
+                    gridColumn: getColumnGridColumn(key, visibleOrderedColumns),
                   }}
                   onContextMenu={event => {
                     event.preventDefault();
@@ -2696,14 +2768,16 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
                   <>
                     {listEntries.map(entry => {
                       if (entry.kind === 'download') return renderDownload(entry.download);
-                      const { group, downloads } = entry;
+                      const { group, downloads: groupDownloads } = entry;
                       const expanded = hasSearchQuery || !collapsedGroups.has(group.id);
                       const Chevron = expanded ? ChevronDown : ChevronRight;
+                      const groupStartable = groupDownloads.filter(item => !removalJobs[item.id] && canStartDownload(item.status));
+                      const groupPausable = groupDownloads.filter(item => !removalJobs[item.id] && canPauseDownload(item.status));
                       return (
                         <React.Fragment key={`group-${group.id}`}>
                           <div role="row" aria-label={group.name}>
-                            <div role="cell" aria-colspan={orderedColumns.length}
-                              className="flex items-center gap-3 border-b border-border-color bg-item-hover/40 px-3 text-xs">
+                            <div role="cell" aria-colspan={visibleOrderedColumns.length}
+                              className="flex items-center gap-2 border-b border-border-color bg-item-hover/40 px-3 text-xs">
                               <button type="button" className="flex min-w-0 items-center gap-2 py-2 text-start"
                                 aria-expanded={expanded} disabled={hasSearchQuery} onClick={() => {
                                   setCollapsedGroups(current => {
@@ -2716,7 +2790,29 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
                                 <Chevron size={14} aria-hidden="true" />
                                 <Folder size={14} className="text-accent" aria-hidden="true" />
                                 <span className="truncate font-medium">{group.name}</span>
-                                <span className="text-text-muted">{downloads.length}</span>
+                                <span className="text-text-muted">{groupDownloads.length}</span>
+                              </button>
+                              <button type="button" className="app-button my-1 p-1"
+                                disabled={groupActionPending || groupStartable.length === 0}
+                                aria-label={t($ => $.downloadTable.groupResumeAll)}
+                                title={t($ => $.downloadTable.groupResumeAll)}
+                                onClick={() => {
+                                  void Promise.allSettled(
+                                    groupStartable.map(item => useDownloadStore.getState().resumeDownload(item.id))
+                                  );
+                                }}>
+                                <Play size={12} fill="currentColor" aria-hidden="true" />
+                              </button>
+                              <button type="button" className="app-button my-1 p-1"
+                                disabled={groupActionPending || groupPausable.length === 0}
+                                aria-label={t($ => $.downloadTable.groupPauseAll)}
+                                title={t($ => $.downloadTable.groupPauseAll)}
+                                onClick={() => {
+                                  void Promise.allSettled(
+                                    groupPausable.map(item => useDownloadStore.getState().pauseDownload(item.id))
+                                  );
+                                }}>
+                                <Pause size={12} fill="currentColor" aria-hidden="true" />
                               </button>
                               <button type="button" className="app-button my-1 p-1"
                                 disabled={groupActionPending}
@@ -2727,7 +2823,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
                               </button>
                             </div>
                           </div>
-                          {expanded && downloads.map(renderDownload)}
+                          {expanded && groupDownloads.map(renderDownload)}
                         </React.Fragment>
                       );
                     })}
@@ -2812,6 +2908,28 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
               <span>{t($ => $.downloadTable.columnOptions[alignment])}</span>
             </button>
           ))}
+          <div className="my-1 h-px bg-border-color" />
+          <div className="download-column-menu-label px-3 pb-1 text-[10px] uppercase tracking-[0.12em] text-text-muted">
+            {t($ => $.downloadTable.columnsMenu)}
+          </div>
+          {DEFAULT_COLUMN_ORDER.filter(key => key !== 'File Name').map(key => {
+            const visible = !hiddenColumnSet.has(key);
+            return (
+              <button
+                key={key}
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={visible}
+                className="download-column-menu-item flex w-full items-center gap-2 px-3 py-1.5 text-start hover:bg-item-hover"
+                onClick={() => toggleColumnVisibility(key)}
+              >
+                <span className="w-3.5 inline-flex items-center justify-center">
+                  {visible && <Check size={12} aria-hidden="true" />}
+                </span>
+                <span>{columnLabels.get(key) ?? key}</span>
+              </button>
+            );
+          })}
           <div className="my-1 h-px bg-border-color" />
           <button
             type="button"

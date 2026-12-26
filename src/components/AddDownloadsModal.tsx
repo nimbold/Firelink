@@ -59,6 +59,9 @@ import {
   reconcileDownloadRows,
   refreshFailedMetadataRows,
   isMagnetUrl,
+  isLocalNzbPath,
+  mediaOptionsFromDefaults,
+  selectPreferredMediaFormatIndex,
   isAddDownloadMetadataLoading,
   isAddDownloadMetadataError,
   isMetadataRefreshableRow,
@@ -74,6 +77,7 @@ import {
 } from '../utils/addDownloadMetadata';
 import { isTopmostModal, useModalFocus } from '../hooks/useModalFocus';
 import { TorrentWebSeedEditor } from './TorrentWebSeedEditor';
+import { MediaOptionsPanel, createEmptyMediaOptions } from './MediaOptionsPanel';
 import { copyTorrentFilePath as writeTorrentFilePath } from '../utils/torrentFilePath';
 import { extractMagnetInfoHash } from '../utils/url';
 import {
@@ -285,15 +289,24 @@ export const AddDownloadsModal = () => {
     }))
   );
   const [usenetEnabled, setUsenetEnabled] = useState(false);
+  const [remoteUsenetServer, setRemoteUsenetServer] = useState<{ server: string; username: string } | null>(null);
 
   useEffect(() => {
     if (!isAddModalOpen) {
       setUsenetEnabled(false);
+      setRemoteUsenetServer(null);
       return;
     }
     let disposed = false;
     void invoke('get_usenet_settings').then(settings => {
-      if (!disposed) setUsenetEnabled(settings.enabled);
+      if (!disposed) {
+        setUsenetEnabled(settings.enabled);
+        setRemoteUsenetServer(
+          settings.remoteServer
+            ? { server: settings.remoteServer, username: settings.remoteUsername ?? '' }
+            : null
+        );
+      }
     }).catch(() => {});
     return () => { disposed = true; };
   }, [isAddModalOpen]);
@@ -462,10 +475,10 @@ export const AddDownloadsModal = () => {
   const [freeSpace, setFreeSpace] = useState('Unknown');
   const freeSpaceRequestRef = useRef(0);
 
-  const startNzbFile = async () => {
+  const startNzbFile = async (explicitPath?: string, sendToRemote = false) => {
     if (isSubmittingRef.current) return;
     const name = sanitizeBatchFolderName(groupName);
-    if (groupChoice === 'new' && !name) {
+    if (!sendToRemote && groupChoice === 'new' && !name) {
       addToast({ message: t($ => $.addDownloads.invalidDownloadGroupName), variant: 'error' });
       return;
     }
@@ -478,11 +491,30 @@ export const AddDownloadsModal = () => {
     try {
       // Do not mark pendingAddModalBusy while waiting on the OS file picker;
       // holding it across human interaction times out concurrent browser captures.
-      const path = await open({ multiple: false, filters: [{ name: 'NZB', extensions: ['nzb'] }] });
+      const path = explicitPath
+        ?? await open({ multiple: false, filters: [{ name: 'NZB', extensions: ['nzb'] }] });
       if (typeof path !== 'string' || request !== folderPickerRequestRef.current) return;
       setPendingAddModalBusy(true);
       release = beginDownloadWork();
       if (!release) return;
+      if (sendToRemote && remoteUsenetServer) {
+        const remoteId = await invoke('external_nzbget', {
+          server: remoteUsenetServer.server,
+          username: remoteUsenetServer.username,
+          path,
+        });
+        const remainingAfterRemove = explicitPath
+          ? tokenizeAddInputUrls(urlsRef.current).filter(token => token !== explicitPath).join('\n')
+          : urlsRef.current;
+        if (explicitPath) {
+          setUrls(remainingAfterRemove);
+        }
+        addToast({ message: t($ => $.settings.usenet.sent, { id: remoteId }), variant: 'success' });
+        if (request === folderPickerRequestRef.current && remainingAfterRemove.trim() === '') {
+          shouldCloseModal = true;
+        }
+        return;
+      }
       const store = useDownloadStore.getState();
       let group: DownloadGroup | undefined;
       if (groupChoice === 'new') {
@@ -504,12 +536,18 @@ export const AddDownloadsModal = () => {
       }, { type: 'start-now' });
       if (!accepted) throw new Error(useDownloadStore.getState().downloads.find(row => row.id === imported.id)?.lastError
         || t($ => $.addDownloads.backendRejectedStart));
+      const remainingAfterRemove = explicitPath
+        ? tokenizeAddInputUrls(urlsRef.current).filter(token => token !== explicitPath).join('\n')
+        : urlsRef.current;
+      if (explicitPath) {
+        setUrls(remainingAfterRemove);
+      }
       addToast({ message: t($ => $.addDownloads.addedOne), variant: 'success' });
       const latestStore = useDownloadStore.getState();
       if (
         request === folderPickerRequestRef.current
         && latestStore.pendingAddRequestVersion === requestVersionAtOpen
-        && urlsRef.current.trim() === ''
+        && remainingAfterRemove.trim() === ''
         && !latestStore.pendingAddUrls.trim()
       ) {
         shouldCloseModal = true;
@@ -1072,7 +1110,7 @@ export const AddDownloadsModal = () => {
           const contextUrl = requestContextUrlForRow(row);
           if (row.isTorrent) {
             const torrentCacheId = row.torrentCacheId || `${row.id}-${row.generation}`;
-            const proxy = await getProxyArgs(settingsStore);
+            const proxy = await getProxyArgs(settingsStore, row.sourceUrl);
             const torrentData = await invoke('inspect_torrent', {
               source: row.sourceUrl,
               id: torrentCacheId,
@@ -1142,7 +1180,7 @@ export const AddDownloadsModal = () => {
             ));
             return;
           }
-          const proxy = await getProxyArgs(settingsStore);
+          const proxy = await getProxyArgs(settingsStore, row.sourceUrl);
           if (login && !useAuth && !keychainAccessReady && !keychainPromptDismissed) {
             shouldWakeMetadataScheduler = false;
             settingsStore.setShowKeychainModal(true);
@@ -1245,9 +1283,13 @@ export const AddDownloadsModal = () => {
                     && mediaQualityForFormat(format) === requestedSelection.quality
                   )
                 : -1;
+              const defaultFormatIndex = selectPreferredMediaFormatIndex(
+                mappedFormats,
+                settingsStore.mediaDefaults
+              );
               const selectedFormatIndex = requestedFormatIndex >= 0
                 ? requestedFormatIndex
-                : fallbackFormatIndex >= 0 ? fallbackFormatIndex : 0;
+                : fallbackFormatIndex >= 0 ? fallbackFormatIndex : defaultFormatIndex;
               const selectedFormat = mappedFormats[selectedFormatIndex];
               shouldWakeMetadataScheduler = false;
               setParsedItems(current => updateRowIfCurrent(
@@ -1266,6 +1308,9 @@ export const AddDownloadsModal = () => {
                   status: 'ready',
                   formats: mappedFormats,
                   selectedFormat: selectedFormatIndex,
+                  mediaSubtitles: mediaData.subtitles ?? [],
+                  mediaAudioTracks: mediaData.audio_tracks ?? [],
+                  mediaOptions: currentRow.mediaOptions ?? mediaOptionsFromDefaults(settingsStore.mediaDefaults),
                   playlistError: undefined,
                   mediaFormatFallback: undefined
                 })
@@ -2388,7 +2433,7 @@ export const AddDownloadsModal = () => {
             } else if (!isMagnetUrl(item.sourceUrl)) {
               // Keep a safe fallback for rows restored from an older draft
               // shape that did not retain the preview cache identity.
-              const proxy = await getProxyArgs(useSettingsStore.getState());
+              const proxy = await getProxyArgs(useSettingsStore.getState(), item.sourceUrl);
               const torrentData = await invoke('inspect_torrent', {
                 source: item.sourceUrl,
                 id,
@@ -2446,6 +2491,11 @@ export const AddDownloadsModal = () => {
           resumable: item.resumable,
           mediaFormatSelector: formatSelector,
           mediaQuality: mediaQualityForRow(item),
+          mediaOptions: item.isMedia && item.mediaOptions
+            ? ((item.formats?.[item.selectedFormat ?? 0]?.type === 'Audio') && item.mediaOptions.subtitleMode === 'embed'
+                ? { ...item.mediaOptions, subtitleMode: 'sidecar' as const }
+                : item.mediaOptions)
+            : undefined,
           isTorrent: item.isTorrent,
           torrentPath,
           torrentInfoHash: item.torrentInfoHash,
@@ -3065,6 +3115,27 @@ export const AddDownloadsModal = () => {
                       className="add-download-link-button flex items-center gap-1.5 text-[11px] font-medium"
                     >
                       <FolderPlus size={12} /> {t($ => $.settings.usenet.startNzb)}
+                    </button>
+                  )}
+                  {remoteUsenetServer && (
+                    <button type="button" disabled={isSubmitting}
+                      onClick={() => void startNzbFile(undefined, true)}
+                      className="add-download-link-button flex items-center gap-1.5 text-[11px] font-medium"
+                      title={remoteUsenetServer.server}
+                    >
+                      <FolderPlus size={12} /> {t($ => $.addDownloads.sendNzbToRemote, { server: remoteUsenetServer.server })}
+                    </button>
+                  )}
+                  {tokenizeAddInputUrls(urls).some(isLocalNzbPath) && (usenetEnabled || remoteUsenetServer) && (
+                    <button type="button" disabled={isSubmitting}
+                      onClick={() => {
+                        const localNzb = tokenizeAddInputUrls(urls).find(isLocalNzbPath);
+                        if (!localNzb) return;
+                        void startNzbFile(localNzb, !usenetEnabled && Boolean(remoteUsenetServer));
+                      }}
+                      className="add-download-link-button flex items-center gap-1.5 text-[11px] font-medium text-accent"
+                    >
+                      <FolderPlus size={12} /> {usenetEnabled ? t($ => $.addDownloads.sendNzbManaged) : t($ => $.addDownloads.sendNzbToRemote, { server: remoteUsenetServer!.server })}
                     </button>
                   )}
                   <button
@@ -3819,6 +3890,21 @@ export const AddDownloadsModal = () => {
                         })}
                       </div>
                     </div>
+                    <MediaOptionsPanel
+                      key={parsedItems[selectedItemIndex].id}
+                      options={parsedItems[selectedItemIndex].mediaOptions ?? createEmptyMediaOptions()}
+                      subtitles={parsedItems[selectedItemIndex].mediaSubtitles}
+                      audioTracks={parsedItems[selectedItemIndex].mediaAudioTracks}
+                      isAudioOnly={
+                        (parsedItems[selectedItemIndex].formats?.[parsedItems[selectedItemIndex].selectedFormat ?? 0]?.type ?? '') === 'Audio'
+                      }
+                      onChange={nextOptions => {
+                        const targetId = parsedItems[selectedItemIndex].id;
+                        setParsedItems(current => current.map(row => (
+                          row.id === targetId ? { ...row, mediaOptions: nextOptions } : row
+                        )));
+                      }}
+                    />
                     </div>
                   ) : (
                     <div className="flex flex-col items-center justify-center py-4 relative z-10">

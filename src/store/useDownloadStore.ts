@@ -30,6 +30,7 @@ import { canPauseDownload, canStartDownload } from '../utils/downloadActions';
 import { updateDockBadge } from '../utils/dockBadge';
 import { getPlatformInfo } from '../utils/platform';
 import { createSerialTaskQueue } from '../utils/serialTaskQueue';
+import { hostMatchesProxyBypass } from '../utils/speed';
 import {
   executeAutoStartExtensionDownload,
   isEligibleForAutoStart
@@ -634,8 +635,10 @@ async function dispatchItemInternal(
       }
 
       const proxy = proxyOverride === undefined
-        ? await getProxyArgs(settings)
-        : proxyOverride;
+        ? await getProxyArgs(settings, item.url)
+        : hostMatchesProxyBypass(item.url, settings.proxyBypass)
+          ? 'none'
+          : proxyOverride;
       if (!isCurrentDownloadLifecycle(id, lifecycleGeneration)) return false;
 
       const enqueueItem = {
@@ -676,6 +679,7 @@ async function dispatchItemInternal(
         adaptive_mirror_selection: settings.adaptiveMirrorSelection,
         proxy,
         format_selector: item.mediaFormatSelector || null,
+        media_options: item.mediaOptions ?? undefined,
         cookie_source: item.isMedia === true && hasConfiguredMediaCookieSource(item, settings)
           ? settings.mediaCookieSource
           : null,
@@ -863,7 +867,13 @@ export const normalizeCustomProxy = (host: string, port: number): string | null 
   }
 };
 
-export const getProxyArgs = async (settings: ReturnType<typeof useSettingsStore.getState>) => {
+export const getProxyArgs = async (
+  settings: ReturnType<typeof useSettingsStore.getState>,
+  targetUrl?: string
+) => {
+  if (targetUrl && hostMatchesProxyBypass(targetUrl, settings.proxyBypass)) {
+    return "none";
+  }
   if (settings.proxyMode === 'system') {
     try {
       const sysProxy = await invoke('get_system_proxy');
@@ -4534,8 +4544,9 @@ export const useDownloadStore = create<DownloadState>()(
             minimum_normal_download_speed_kib: settings.minimumNormalDownloadSpeedKiB,
             retry_not_found_errors: settings.retryNotFoundErrors,
             adaptive_mirror_selection: settings.adaptiveMirrorSelection,
-            proxy,
+            proxy: hostMatchesProxyBypass(item.url, settings.proxyBypass) ? 'none' : proxy,
             format_selector: item.mediaFormatSelector || null,
+            media_options: item.mediaOptions ?? undefined,
             cookie_source: item.isMedia === true && hasConfiguredMediaCookieSource(item, settings)
               ? settings.mediaCookieSource
               : null,

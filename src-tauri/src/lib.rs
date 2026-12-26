@@ -5,6 +5,8 @@ mod aria2_recovery;
 use aria2_recovery::*;
 mod tray_actions;
 use tray_actions::*;
+mod media_options;
+mod checksum;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 use futures_util::StreamExt;
@@ -505,6 +507,10 @@ pub struct MediaMetadata {
     pub duration: Option<u64>,
     pub thumbnail: Option<String>,
     pub formats: Vec<MediaFormat>,
+    #[serde(default)]
+    pub subtitles: Vec<media_options::MediaSubtitleTrack>,
+    #[serde(default)]
+    pub audio_tracks: Vec<media_options::MediaAudioTrack>,
 }
 
 #[derive(Debug, Serialize, serde::Deserialize, Clone, TS)]
@@ -2807,6 +2813,7 @@ async fn fetch_metadata(
 ) -> Result<MetadataResponse, String> {
     properties_window::ensure_main_window(&caller)?;
     ensure_reqwest_crypto_provider();
+    let proxy = crate::network::effective_proxy_for_url(caller.app_handle(), proxy, &url).await;
     let route = crate::network::NetworkRoute::from_proxy(proxy.as_deref());
 
     let metadata_started = Instant::now();
@@ -4338,6 +4345,7 @@ async fn fetch_media_metadata(
 ) -> Result<MediaMetadata, String> {
     properties_window::ensure_main_window(&caller)?;
     let url = validate_http_url_route(&url)?.to_string();
+    let proxy = crate::network::effective_proxy_for_url(&app_handle, proxy, &url).await;
     let cookie_browser = normalize_media_cookie_source(cookie_browser.as_deref())?;
     let cookie_browser_profile = normalize_media_cookie_browser_profile(
         cookie_browser_profile.as_deref(),
@@ -4661,6 +4669,7 @@ async fn fetch_media_playlist_metadata(
 ) -> Result<MediaPlaylistMetadata, String> {
     properties_window::ensure_main_window(&caller)?;
     let url = validate_http_url_route(&url)?.to_string();
+    let proxy = crate::network::effective_proxy_for_url(&app_handle, proxy, &url).await;
     let cookie_browser = normalize_media_cookie_source(cookie_browser.as_deref())?;
     let cookie_browser_profile = normalize_media_cookie_browser_profile(
         cookie_browser_profile.as_deref(),
@@ -5070,10 +5079,15 @@ async fn fetch_media_metadata_uncached(
                 .get("thumbnail")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            let formats = value
+            let formats_slice = value
                 .get("formats")
-                .and_then(|v| v.as_array())
+                .and_then(|v| v.as_array());
+            let formats = formats_slice
                 .map(|formats_arr| build_media_format_options(formats_arr, duration_seconds))
+                .unwrap_or_default();
+            let subtitles = media_options::parse_media_subtitles(&value);
+            let audio_tracks = formats_slice
+                .map(|formats_arr| media_options::parse_media_audio_tracks(formats_arr))
                 .unwrap_or_default();
 
             let info_json = cacheable_media_info_json(&output.stdout, &value);
@@ -5083,6 +5097,8 @@ async fn fetch_media_metadata_uncached(
                     duration,
                     thumbnail,
                     formats,
+                    subtitles,
+                    audio_tracks,
                 },
                 info_json,
             });
@@ -6633,6 +6649,7 @@ pub struct AppState {
     keychain_grant: Arc<Mutex<KeychainGrantState>>,
     pub extension_pairing_token: extension_server::SharedExtensionToken,
     pub extension_acks: extension_server::SharedExtensionAcks,
+    pub extension_status: extension_server::SharedExtensionStatus,
     pub extension_server_port: extension_server::SharedServerPort,
     pub extension_server_shutdown: tokio::sync::watch::Sender<bool>,
     frontend_exit_flush: Arc<FrontendExitFlush>,
@@ -7210,6 +7227,7 @@ fn normalize_opened_torrent_argument(raw: &str) -> Option<String> {
     }
     if !path.extension().is_some_and(|extension| {
         extension.to_string_lossy().eq_ignore_ascii_case("torrent")
+            || extension.to_string_lossy().eq_ignore_ascii_case("nzb")
     }) {
         return None;
     }
@@ -8267,6 +8285,7 @@ pub(crate) async fn start_media_download_internal(
     destination: String,
     filename: String,
     format_selector: Option<String>,
+    media_options: Option<media_options::MediaPostProcessOptions>,
     connections: Option<i32>,
     cookie_source: Option<String>,
     cookie_browser_profile: Option<String>,
@@ -8282,6 +8301,7 @@ pub(crate) async fn start_media_download_internal(
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<std::path::PathBuf, String> {
     let url = validate_http_url_route(&url)?.to_string();
+    let proxy = crate::network::effective_proxy_for_url(&app_handle, proxy, &url).await;
     let cookie_source = normalize_media_cookie_source(cookie_source.as_deref())?;
     let cookie_browser_profile = normalize_media_cookie_browser_profile(
         cookie_browser_profile.as_deref(),
@@ -8425,6 +8445,17 @@ pub(crate) async fn start_media_download_internal(
         .map(str::to_string);
     let route = crate::network::NetworkRoute::from_proxy(normalized_proxy.as_deref());
 
+    let normalized_media_options = media_options
+        .as_ref()
+        .map(media_options::normalize_media_post_process_options)
+        .filter(|opts| !opts.is_noop());
+    let media_options_require_live_fetch = normalized_media_options
+        .as_ref()
+        .is_some_and(|opts| {
+            opts.subtitle_mode != media_options::MediaSubtitleMode::None
+                || opts.sponsor_block != media_options::SponsorBlockMode::Off
+        });
+
     while strike <= max_retries {
         if *cancel_rx.borrow() {
             return Err(crate::queue::MEDIA_RUN_CANCELLED.to_string());
@@ -8437,7 +8468,8 @@ pub(crate) async fn start_media_download_internal(
             && youtube_client_fallback_idx == 0
             && !force_ipv4_fallback
             && !force_bundled_quickjs
-            && !browser_cookie_fallback_used;
+            && !browser_cookie_fallback_used
+            && !media_options_require_live_fetch;
         let cached_info_json_path = if can_use_cached_info_json {
             let (cache_cookie_file, cache_cookie_browser, cache_cookie_browser_profile) =
                 media_cookie_cache_identity(
@@ -8559,7 +8591,25 @@ pub(crate) async fn start_media_download_internal(
         }
 
         if let Some(format) = effective_format_selector.as_ref() {
-            for arg in media_format_and_container_args(format, &safe_filename) {
+            let resolved_format = if !format_fallback_used {
+                if let Some(audio_id) = normalized_media_options
+                    .as_ref()
+                    .and_then(|opts| opts.audio_format_id.as_deref())
+                {
+                    media_options::apply_preferred_audio_format(format, &safe_filename, Some(audio_id))
+                } else {
+                    format.clone()
+                }
+            } else {
+                format.clone()
+            };
+            for arg in media_format_and_container_args(&resolved_format, &safe_filename) {
+                cmd = cmd.arg(arg);
+            }
+        }
+
+        if let Some(opts) = normalized_media_options.as_ref() {
+            for arg in media_options::build_media_post_process_args(opts, &safe_filename) {
                 cmd = cmd.arg(arg);
             }
         }
@@ -14992,6 +15042,7 @@ async fn inspect_torrent(
     torrent: Option<bool>,
 ) -> Result<crate::ipc::TorrentMetadata, AppError> {
     properties_window::ensure_main_window(&caller).map_err(AppError::Internal)?;
+    let proxy = crate::network::effective_proxy_for_url(&app_handle, proxy, &source).await;
     if source.trim_start().to_ascii_lowercase().starts_with("magnet:") {
         return resolve_magnet_metadata(
             &app_handle,
@@ -17400,6 +17451,7 @@ async fn verify_torrent_data(
         adaptive_mirror_selection: None,
         proxy: None,
         format_selector: None,
+        media_options: None,
         cookie_source: None,
         cookie_browser_profile: None,
         cookie_file: None,
@@ -19885,28 +19937,79 @@ fn set_tray_menu_labels(
     pause_all: String,
     resume_all: String,
     quit: String,
+    status: Option<String>,
+    tooltip: Option<String>,
+    add_from_clipboard: Option<String>,
+    toggle_speed_limit: Option<String>,
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
     for label in [&show, &pause_all, &resume_all, &quit] {
         validate_tray_menu_label(label)?;
     }
+    let clean_status = status
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if let Some(ref s) = clean_status {
+        validate_tray_menu_label(s)?;
+    }
+    let clean_tooltip = tooltip
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if let Some(ref tip) = clean_tooltip {
+        validate_tray_menu_label(tip)?;
+    }
+    let label_state = app_handle.state::<TrayMenuLabelState>();
+    let current = label_state.current();
+    let add_from_clipboard = match add_from_clipboard {
+        Some(value) => {
+            validate_tray_menu_label(&value)?;
+            value
+        }
+        None => current.add_from_clipboard.clone(),
+    };
+    let toggle_speed_limit = match toggle_speed_limit {
+        Some(value) => {
+            validate_tray_menu_label(&value)?;
+            value
+        }
+        None => current.toggle_speed_limit.clone(),
+    };
     let labels = TrayMenuLabels {
+        status: clean_status.clone(),
         show,
+        add_from_clipboard,
+        toggle_speed_limit,
         pause_all,
         resume_all,
         quit,
     };
 
-    let label_state = app_handle.state::<TrayMenuLabelState>();
-    if label_state.current() == labels {
-        return Ok(());
-    }
-
+    let menu_changed = current != labels;
     if let Some(tray) = app_handle.tray_by_id("main") {
-        let menu = build_tray_menu(&app_handle, &labels)?;
-        tray.set_menu(Some(menu)).map_err(|error| error.to_string())?;
+        if menu_changed {
+            let menu = build_tray_menu(&app_handle, &labels)?;
+            tray.set_menu(Some(menu)).map_err(|error| error.to_string())?;
+        }
+        let effective_tooltip = match clean_tooltip.or(clean_status) {
+            Some(ref summary) => format!("Firelink — {summary}"),
+            None => "Firelink".to_string(),
+        };
+        let _ = tray.set_tooltip(Some(effective_tooltip));
     }
-    label_state.replace(labels);
+    if menu_changed {
+        label_state.replace(labels);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn update_extension_status_snapshot(
+    caller: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    status: extension_server::ExtensionDesktopStatus,
+) -> Result<(), String> {
+    properties_window::ensure_main_window(&caller)?;
+    extension_server::update_extension_status(&state.extension_status, status);
     Ok(())
 }
 
@@ -19965,10 +20068,39 @@ fn build_tray_menu(
     app_handle: &tauri::AppHandle,
     labels: &TrayMenuLabels,
 ) -> Result<tauri::menu::Menu<tauri::Wry>, String> {
-    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    use tauri::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
 
+    let status_i = match labels.status.as_deref() {
+        Some(text) if !text.trim().is_empty() => Some(
+            MenuItem::with_id(app_handle, "tray_status", text, false, None::<&str>)
+                .map_err(|e| e.to_string())?,
+        ),
+        _ => None,
+    };
+    let status_sep_i = if status_i.is_some() {
+        Some(PredefinedMenuItem::separator(app_handle).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     let show_i = MenuItem::with_id(app_handle, "show", &labels.show, true, None::<&str>)
         .map_err(|e| e.to_string())?;
+    let add_clip_i = MenuItem::with_id(
+        app_handle,
+        "add_from_clipboard",
+        &labels.add_from_clipboard,
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let toggle_limit_i = MenuItem::with_id(
+        app_handle,
+        "toggle_speed_limit",
+        &labels.toggle_speed_limit,
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let actions_sep_i = PredefinedMenuItem::separator(app_handle).map_err(|e| e.to_string())?;
     let pause_all_i = MenuItem::with_id(
         app_handle,
         "pause_all",
@@ -19988,11 +20120,23 @@ fn build_tray_menu(
     let separator_i = PredefinedMenuItem::separator(app_handle).map_err(|e| e.to_string())?;
     let quit_i = MenuItem::with_id(app_handle, "quit", &labels.quit, true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    Menu::with_items(
-        app_handle,
-        &[&show_i, &pause_all_i, &resume_all_i, &separator_i, &quit_i],
-    )
-    .map_err(|e| e.to_string())
+
+    let mut items: Vec<&dyn IsMenuItem<tauri::Wry>> = Vec::with_capacity(10);
+    if let Some(ref status_item) = status_i {
+        items.push(status_item);
+    }
+    if let Some(ref status_sep) = status_sep_i {
+        items.push(status_sep);
+    }
+    items.push(&show_i);
+    items.push(&add_clip_i);
+    items.push(&toggle_limit_i);
+    items.push(&actions_sep_i);
+    items.push(&pause_all_i);
+    items.push(&resume_all_i);
+    items.push(&separator_i);
+    items.push(&quit_i);
+    Menu::with_items(app_handle, &items).map_err(|e| e.to_string())
 }
 
 fn build_main_tray(app_handle: &tauri::AppHandle) -> Result<(), String> {
@@ -28508,6 +28652,13 @@ pub fn run() {
             app.on_menu_event(|app, event| {
                 match event.id.as_ref() {
                     "show" => restore_main_window(app),
+                    "add_from_clipboard" => {
+                        restore_main_window(app);
+                        enqueue_tray_action(app, "add-from-clipboard");
+                    }
+                    "toggle_speed_limit" => {
+                        enqueue_tray_action(app, "toggle-speed-limit");
+                    }
                     "pause_all" => {
                         enqueue_tray_action(app, "pause-all");
                     }
@@ -28777,6 +28928,8 @@ pub fn run() {
             let queue_manager_poll = Arc::clone(&queue_manager);
             let download_coordinator = download::DownloadCoordinator::spawn(app.handle().clone());
             let server_frontend_ready = download_coordinator.readiness();
+            let extension_status = extension_server::new_extension_status();
+            let server_extension_status = extension_status.clone();
             app.manage(AppState {
                 download_coordinator,
                 storage_layout,
@@ -28785,6 +28938,7 @@ pub fn run() {
                 keychain_grant: Arc::new(Mutex::new(KeychainGrantState::default())),
                 extension_pairing_token,
                 extension_acks,
+                extension_status,
                 extension_server_port,
                 extension_server_shutdown: extension_server_shutdown_tx.clone(),
                 frontend_exit_flush,
@@ -30520,6 +30674,7 @@ pub fn run() {
                     server_frontend_ready.clone(),
                     server_extension_acks.clone(),
                     server_extension_media_handoffs.clone(),
+                    server_extension_status.clone(),
                     server_extension_port.clone(),
                     extension_server_shutdown_rx.clone(),
                 ).await {
@@ -30742,6 +30897,7 @@ pub fn run() {
         record_tray_action_result,
         acknowledge_tray_action,
         set_tray_menu_labels,
+        update_extension_status_snapshot,
         set_extension_pairing_token,
         get_extension_server_port,
         set_extension_frontend_ready,
@@ -30809,6 +30965,7 @@ pub fn run() {
         Box::new(tauri::generate_handler![
             commands::reveal_in_file_manager,
             commands::open_downloaded_file,
+            checksum::compute_download_checksum,
             properties_window::open_download_properties_window,
             properties_window::get_properties_window_download_id,
             properties_window::properties_window_send_ready,
@@ -30828,6 +30985,7 @@ pub fn run() {
     ]);
     let parity_handler: FirelinkInvokeHandler = Box::new(tauri::generate_handler![
         parity::get_system_proxy,
+        network::test_proxy_connection,
         parity::get_file_category,
         parity::check_for_updates,
         updater::install_app_update,
@@ -30913,6 +31071,7 @@ pub fn run() {
                 | "record_tray_action_result"
                 | "acknowledge_tray_action"
                 | "set_tray_menu_labels"
+                | "update_extension_status_snapshot"
                 | "set_extension_pairing_token"
                 | "get_extension_server_port"
                 | "set_extension_frontend_ready"
@@ -30967,6 +31126,7 @@ pub fn run() {
                 | "get_pending_order" => download_queue_handler(invoke),
                 "reveal_in_file_manager"
                 | "open_downloaded_file"
+                | "compute_download_checksum"
                 | "open_download_properties_window"
                 | "get_properties_window_download_id"
                 | "properties_window_send_ready"
@@ -30984,6 +31144,7 @@ pub fn run() {
                 | "manage_nzbget"
                 | "external_nzbget" => usenet_handler(invoke),
                 "get_system_proxy"
+                | "test_proxy_connection"
                 | "get_file_category"
                 | "check_for_updates"
                 | "install_app_update"

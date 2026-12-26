@@ -660,6 +660,7 @@ fn sanitize_persisted_setting_values(state: &mut Value) {
     }
     for key in [
         "proxyHost",
+        "proxyBypass",
         "customUserAgent",
         "globalSpeedLimit",
         "torrentOverallUploadLimit",
@@ -669,6 +670,16 @@ fn sanitize_persisted_setting_values(state: &mut Value) {
         "schedulerLastStopKey",
     ] {
         sanitize_string_setting(state, key);
+    }
+    if let Some(raw_media_defaults) = state.get("mediaDefaults") {
+        if let Ok(parsed) = serde_json::from_value::<crate::media_options::MediaDefaults>(raw_media_defaults.clone()) {
+            let normalized = crate::media_options::normalize_media_defaults(&parsed);
+            if let Ok(encoded) = serde_json::to_value(normalized) {
+                state.insert("mediaDefaults".to_string(), encoded);
+            }
+        } else {
+            state.remove("mediaDefaults");
+        }
     }
     if let Some(presets) = state.get("speedLimitPresetValues") {
         if !presets.is_array() {
@@ -939,6 +950,14 @@ fn validate_settings(settings: &mut PersistedSettings) {
     for profile in settings.media_cookie_browser_profiles.values_mut() {
         *profile = profile.trim().to_string();
     }
+    settings.media_defaults = crate::media_options::normalize_media_defaults(&settings.media_defaults);
+    settings.proxy_bypass = settings
+        .proxy_bypass
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
     settings.main_window_size = crate::window_geometry::normalize_main_window_size(
         settings.main_window_size.as_ref(),
     );
@@ -1260,6 +1279,7 @@ pub(crate) fn default_settings() -> PersistedSettings {
         proxy_mode: ProxyMode::None,
         proxy_host: String::new(),
         proxy_port: 8080,
+        proxy_bypass: String::new(),
         torrent_enable_dht: true,
         torrent_enable_dht6: true,
         torrent_enable_pex: true,
@@ -1288,6 +1308,7 @@ pub(crate) fn default_settings() -> PersistedSettings {
         media_cookie_source: MediaCookieSource::default(),
         media_cookie_browser_profiles: HashMap::new(),
         media_cookie_file: String::new(),
+        media_defaults: crate::media_options::MediaDefaults::default(),
         site_logins: Vec::new(),
         auto_check_updates: true,
         keychain_access_granted: false,

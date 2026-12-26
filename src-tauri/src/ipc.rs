@@ -243,6 +243,9 @@ pub struct DownloadItem {
     pub media_format_selector: Option<String>,
     #[ts(optional)]
     pub media_quality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub media_options: Option<crate::media_options::MediaPostProcessOptions>,
     #[ts(optional)]
     pub queue_id: Option<String>,
     #[ts(optional)]
@@ -785,6 +788,8 @@ pub struct PersistedSettings {
     pub proxy_mode: ProxyMode,
     pub proxy_host: String,
     pub proxy_port: u16,
+    #[serde(default)]
+    pub proxy_bypass: String,
     #[serde(default = "default_torrent_enable_dht")]
     pub torrent_enable_dht: bool,
     #[serde(default = "default_torrent_enable_dht6")]
@@ -836,6 +841,8 @@ pub struct PersistedSettings {
     pub media_cookie_browser_profiles: HashMap<String, String>,
     #[serde(default)]
     pub media_cookie_file: String,
+    #[serde(default)]
+    pub media_defaults: crate::media_options::MediaDefaults,
     pub site_logins: Vec<SiteLogin>,
     pub auto_check_updates: bool,
     #[serde(default)]

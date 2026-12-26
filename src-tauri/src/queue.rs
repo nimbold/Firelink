@@ -1220,6 +1220,7 @@ pub struct SpawnPayload {
     pub adaptive_mirror_selection: bool,
     pub proxy: Option<String>,
     pub format_selector: Option<String>,
+    pub media_options: Option<crate::media_options::MediaPostProcessOptions>,
     pub cookie_source: Option<String>,
     pub cookie_browser_profile: Option<String>,
     pub cookie_file: Option<String>,
@@ -12170,6 +12171,7 @@ impl SidecarSpawner for ProductionSpawner {
                 payload.destination.clone(),
                 payload.filename.clone(),
                 payload.format_selector.clone(),
+                payload.media_options.clone(),
                 payload.connections,
                 payload.cookie_source.clone(),
                 payload.cookie_browser_profile.clone(),
@@ -12270,6 +12272,9 @@ pub struct EnqueueItem {
     pub adaptive_mirror_selection: Option<bool>,
     pub proxy: Option<String>,
     pub format_selector: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub media_options: Option<crate::media_options::MediaPostProcessOptions>,
     pub cookie_source: Option<String>,
     #[serde(default)]
     #[ts(optional)]
@@ -12411,6 +12416,7 @@ impl EnqueueItem {
                 adaptive_mirror_selection: item.adaptive_mirror_selection.unwrap_or(false),
                 proxy: item.proxy,
                 format_selector: item.format_selector,
+                media_options: item.media_options,
                 cookie_source: item.cookie_source,
                 cookie_browser_profile: item.cookie_browser_profile,
                 cookie_file: item.cookie_file,

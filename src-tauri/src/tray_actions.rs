@@ -294,7 +294,10 @@ impl PendingTrayActionQueue {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TrayMenuLabels {
+    pub(crate) status: Option<String>,
     pub(crate) show: String,
+    pub(crate) add_from_clipboard: String,
+    pub(crate) toggle_speed_limit: String,
     pub(crate) pause_all: String,
     pub(crate) resume_all: String,
     pub(crate) quit: String,
@@ -325,37 +328,55 @@ impl TrayMenuLabels {
             .to_ascii_lowercase();
         match primary.as_str() {
             "zh" => Self {
+                status: None,
                 show: "显示 Firelink".to_string(),
+                add_from_clipboard: "从剪贴板添加链接".to_string(),
+                toggle_speed_limit: "切换限速".to_string(),
                 pause_all: "全部暂停".to_string(),
                 resume_all: "全部恢复".to_string(),
                 quit: "退出 Firelink".to_string(),
             },
             "he" | "iw" => Self {
+                status: None,
                 show: "הצגת Firelink".to_string(),
+                add_from_clipboard: "הוספת קישור מהלוח".to_string(),
+                toggle_speed_limit: "הפעלה/כיבוי הגבלת מהירות".to_string(),
                 pause_all: "השהיית הכל".to_string(),
                 resume_all: "חידוש הכל".to_string(),
                 quit: "יציאה מ-Firelink".to_string(),
             },
             "fa" => Self {
+                status: None,
                 show: "نمایش Firelink".to_string(),
+                add_from_clipboard: "افزودن لینک از کلیپ‌بورد".to_string(),
+                toggle_speed_limit: "تغییر وضعیت محدودیت سرعت".to_string(),
                 pause_all: "توقف همه".to_string(),
                 resume_all: "ادامه همه".to_string(),
                 quit: "خروج از Firelink".to_string(),
             },
             "uk" => Self {
+                status: None,
                 show: "Показати Firelink".to_string(),
+                add_from_clipboard: "Додати посилання з буфера".to_string(),
+                toggle_speed_limit: "Перемкнути обмеження швидкості".to_string(),
                 pause_all: "Призупинити всі".to_string(),
                 resume_all: "Відновити всі".to_string(),
                 quit: "Вийти з Firelink".to_string(),
             },
             "ru" => Self {
+                status: None,
                 show: "Показать Firelink".to_string(),
+                add_from_clipboard: "Добавить ссылку из буфера".to_string(),
+                toggle_speed_limit: "Переключить ограничение скорости".to_string(),
                 pause_all: "Приостановить все".to_string(),
                 resume_all: "Возобновить все".to_string(),
                 quit: "Выйти из Firelink".to_string(),
             },
             _ => Self {
+                status: None,
                 show: "Show Firelink".to_string(),
+                add_from_clipboard: "Add Link from Clipboard".to_string(),
+                toggle_speed_limit: "Toggle Speed Limit".to_string(),
                 pause_all: "Pause All".to_string(),
                 resume_all: "Resume All".to_string(),
                 quit: "Quit Firelink".to_string(),

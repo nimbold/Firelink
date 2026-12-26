@@ -35,10 +35,16 @@ import type { TorrentDetails } from './bindings/TorrentDetails';
 import type { TorrentFileSelectionSnapshot } from './bindings/TorrentFileSelectionSnapshot';
 import type { TorrentAvailabilitySnapshot } from './bindings/TorrentAvailabilitySnapshot';
 import type { LoginStartStatus } from './bindings/LoginStartStatus';
+import type { ChecksumVerificationResult } from './bindings/ChecksumVerificationResult';
+import type { ExtensionDesktopStatus } from './bindings/ExtensionDesktopStatus';
+import type { ProxyTestResult } from './bindings/ProxyTestResult';
 
 export type { LoginStartStatus } from './bindings/LoginStartStatus';
+export type { ChecksumVerificationResult } from './bindings/ChecksumVerificationResult';
+export type { ExtensionDesktopStatus } from './bindings/ExtensionDesktopStatus';
+export type { ProxyTestResult } from './bindings/ProxyTestResult';
 
-export type TrayActionName = 'pause-all' | 'resume-all';
+export type TrayActionName = 'pause-all' | 'resume-all' | 'add-from-clipboard' | 'toggle-speed-limit';
 export type PendingTrayAction = { id: string; action: TrayActionName };
 export type TrayActionResult = {
   action: TrayActionName;
@@ -222,7 +228,20 @@ type CommandMap = {
     result: void;
   };
   set_tray_menu_labels: {
-    args: { show: string; pauseAll: string; resumeAll: string; quit: string };
+    args: {
+      show: string;
+      pauseAll: string;
+      resumeAll: string;
+      quit: string;
+      status?: string | null;
+      tooltip?: string | null;
+      addFromClipboard?: string;
+      toggleSpeedLimit?: string;
+    };
+    result: void;
+  };
+  update_extension_status_snapshot: {
+    args: { status: ExtensionDesktopStatus };
     result: void;
   };
   get_start_at_login: { args: undefined; result: LoginStartStatus };
@@ -249,6 +268,17 @@ type CommandMap = {
   fail_extension_media_discovery: { args: { requestId: string }; result: void };
   show_main_window: { args: undefined; result: void };
   get_system_proxy: { args: undefined; result: string | null };
+  test_proxy_connection: { args: { proxy: string }; result: ProxyTestResult };
+  compute_download_checksum: {
+    args: {
+      downloadId: string;
+      destination: string;
+      filename: string;
+      algorithm: string;
+      expectedDigest: string | null;
+    };
+    result: ChecksumVerificationResult;
+  };
   get_file_category: { args: { filename: string }; result: DownloadCategory };
   check_for_updates: { args: { proxy?: string | null } | undefined; result: ReleaseCheckOutcome };
   install_app_update: { args: { onProgress: Channel<AppUpdateProgressEvent>; version: string; proxy?: string | null }; result: void };

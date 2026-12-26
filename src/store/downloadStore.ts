@@ -10,8 +10,11 @@ import {
 } from '../ipc';
 import type { DownloadItem } from '../bindings/DownloadItem';
 import type { DownloadProgressEvent } from '../bindings/DownloadProgressEvent';
-import { categoryForDownload, isDownloadStatus, isUsenetReference } from '../utils/downloads';
+import { categoryForDownload, isDownloadStatus, isTransferActiveStatus, isUsenetReference } from '../utils/downloads';
 import { canPauseDownload, canStartDownload } from '../utils/downloadActions';
+import { readClipboardDownloadUrls } from '../utils/clipboard';
+import { formatBytesPerSec, formatSpeedLimitBadge, parseSpeedToBytesPerSec } from '../utils/speed';
+import { useSettingsStore } from './useSettingsStore';
 import { useDownloadProgressStore } from './downloadProgressStore';
 import i18n from '../i18n';
 
@@ -64,18 +67,123 @@ export const resetTrayActionDrainStateForTests = (): void => {
   attemptedTrayActions.clear();
 };
 
-const syncTrayMenuLabels = () => {
+let liveSyncTimer: ReturnType<typeof setInterval> | null = null;
+let lastExtensionStatusJson = '';
+
+const buildExtensionDesktopStatus = () => {
+  const { downloads } = useDownloadStore.getState();
+  const { progressMap } = useDownloadProgressStore.getState();
+  const { globalSpeedLimit } = useSettingsStore.getState();
+  let activeCount = 0;
+  let queuedCount = 0;
+  let completedCount = 0;
+  let totalDownloadSpeedBps = 0;
+  let totalUploadSpeedBps = 0;
+  const activeTransfers = [];
+  for (const download of downloads) {
+    if (isTransferActiveStatus(download.status)) {
+      activeCount += 1;
+      const live = progressMap[download.id];
+      const downBps = parseSpeedToBytesPerSec(live?.speed ?? download.speed);
+      const upBps = parseSpeedToBytesPerSec(live?.upload_speed);
+      totalDownloadSpeedBps += downBps;
+      totalUploadSpeedBps += upBps;
+      if (activeTransfers.length < 5) {
+        activeTransfers.push({
+          id: download.id,
+          fileName: download.fileName,
+          status: download.status,
+          fraction: live?.fraction ?? download.fraction ?? 0,
+          speed: live?.speed ?? download.speed ?? '',
+          eta: live?.eta ?? download.eta ?? '',
+        });
+      }
+    } else if (download.status === 'queued' || download.status === 'staged') {
+      queuedCount += 1;
+    } else if (download.status === 'completed') {
+      completedCount += 1;
+    }
+  }
+  return {
+    activeCount,
+    queuedCount,
+    completedCount,
+    totalDownloadSpeedBps,
+    totalUploadSpeedBps,
+    speedLimit: formatSpeedLimitBadge(globalSpeedLimit),
+    activeTransfers,
+  };
+};
+
+const syncTrayMenuLabels = (snapshot?: ReturnType<typeof buildExtensionDesktopStatus>) => {
+  const current = snapshot ?? buildExtensionDesktopStatus();
+  // Keep the menu status item coarse-grained (active count only) so fluctuating
+  // download speeds update the tooltip without rebuilding and dismissing an open
+  // native OS tray menu every 1.5 seconds.
+  const status = current.activeCount > 0
+    ? i18n.t($ => $.status.active, { count: current.activeCount })
+    : null;
+  const tooltip = current.activeCount > 0
+    ? i18n.t($ => $.trayMenu.statusActive, {
+        count: current.activeCount,
+        speed: formatBytesPerSec(current.totalDownloadSpeedBps),
+      })
+    : null;
+  const toggleSpeedLimit = current.speedLimit
+    ? i18n.t($ => $.trayMenu.disableSpeedLimit, { limit: current.speedLimit })
+    : i18n.t($ => $.trayMenu.enableSpeedLimit);
   void invokeCommand('set_tray_menu_labels', {
     show: i18n.t($ => $.trayMenu.show),
     pauseAll: i18n.t($ => $.trayMenu.pauseAll),
     resumeAll: i18n.t($ => $.trayMenu.resumeAll),
     quit: i18n.t($ => $.trayMenu.quit),
+    status,
+    tooltip,
+    addFromClipboard: i18n.t($ => $.trayMenu.addFromClipboard),
+    toggleSpeedLimit,
   }).catch((error) => {
     console.error('Failed to update tray menu language:', error);
   });
 };
 
+const syncLiveExtensionAndTrayStatus = () => {
+  const snapshot = buildExtensionDesktopStatus();
+  const serialized = JSON.stringify(snapshot);
+  if (serialized !== lastExtensionStatusJson) {
+    lastExtensionStatusJson = serialized;
+    void invokeCommand('update_extension_status_snapshot', { status: snapshot }).catch(() => undefined);
+    syncTrayMenuLabels(snapshot);
+  }
+};
+
+const handleLocaleChangedForTray = () => {
+  syncTrayMenuLabels();
+};
+
 const performPendingTrayAction = async (pending: PendingTrayAction): Promise<TrayActionExecution> => {
+  if (pending.action === 'add-from-clipboard') {
+    try {
+      const urls = await readClipboardDownloadUrls();
+      if (urls.length > 0) {
+        useDownloadStore.getState().openAddModalWithUrls(urls.join('\n'));
+      } else {
+        useDownloadStore.getState().toggleAddModal(true);
+      }
+      return { failedCount: 0, operationFailed: false, persistenceFailed: false };
+    } catch {
+      useDownloadStore.getState().toggleAddModal(true);
+      return { failedCount: 0, operationFailed: false, persistenceFailed: false };
+    }
+  }
+  if (pending.action === 'toggle-speed-limit') {
+    try {
+      await useSettingsStore.getState().toggleQuickSpeedLimit();
+      syncLiveExtensionAndTrayStatus();
+      return { failedCount: 0, operationFailed: false, persistenceFailed: false };
+    } catch {
+      return { failedCount: 0, operationFailed: true, persistenceFailed: false };
+    }
+  }
   const initial = useDownloadStore.getState();
   const targetIds = initial.downloads
     .filter(download => pending.action === 'pause-all'
@@ -508,9 +616,14 @@ const disposeDownloadListeners = () => {
   unlistenTray?.();
   unlistenTray = null;
   if (trayLocaleListenerRegistered) {
-    i18n.off('languageChanged', syncTrayMenuLabels);
+    i18n.off('languageChanged', handleLocaleChangedForTray);
     trayLocaleListenerRegistered = false;
   }
+  if (liveSyncTimer !== null) {
+    clearInterval(liveSyncTimer);
+    liveSyncTimer = null;
+  }
+  lastExtensionStatusJson = '';
   listenerSetup = null;
 };
 
@@ -1050,9 +1163,12 @@ const startDownloadListeners = async () => {
   unlistenState = state.value;
   unlistenMoveProgress = moveProgress.value;
   unlistenTray = tray.value;
-  i18n.on('languageChanged', syncTrayMenuLabels);
+  i18n.on('languageChanged', handleLocaleChangedForTray);
   trayLocaleListenerRegistered = true;
-  syncTrayMenuLabels();
+  syncLiveExtensionAndTrayStatus();
+  if (liveSyncTimer === null) {
+    liveSyncTimer = setInterval(syncLiveExtensionAndTrayStatus, 1500);
+  }
   // Native tray items are available before webview hydration. Drain retained
   // actions after the listener registration race has been closed.
   void drainPendingTrayActions();

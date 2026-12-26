@@ -2,4 +2,4 @@
 import type { ExtensionCookieScope } from "./ExtensionCookieScope";
 import type { MediaHandoffPhase } from "./MediaHandoffPhase";
 
-export type ExtensionDownload = { request_id?: string, urls: Array<string>, referer: string | null, silent: boolean, filename: string | null, headers: string | null, cookies: string | null, cookie_scopes: Array<ExtensionCookieScope> | null, media: boolean, torrent: boolean, batch: boolean, batch_name: string | null, handoff_id?: string, phase?: MediaHandoffPhase, torrent_path?: string, window_restored?: boolean, };
+export type ExtensionDownload = { request_id?: string, urls: Array<string>, referer: string | null, silent: boolean, filename: string | null, headers: string | null, cookies: string | null, cookie_scopes: Array<ExtensionCookieScope> | null, media: boolean, torrent: boolean, nzb?: boolean, batch: boolean, batch_name: string | null, handoff_id?: string, phase?: MediaHandoffPhase, torrent_path?: string, window_restored?: boolean, };

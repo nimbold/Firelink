@@ -9,6 +9,7 @@ import {
   normalizeColumnAlignments,
   normalizeColumnOrder,
   normalizeColumnWidths,
+  normalizeHiddenColumns,
 } from './downloadTableColumns';
 
 describe('download table column preferences', () => {
@@ -104,5 +105,13 @@ describe('download table column preferences', () => {
       viewport,
       800
     ).visibility).toBe('hidden');
+  });
+
+  it('normalizes hidden columns while always keeping File Name visible', () => {
+    expect(normalizeHiddenColumns(null)).toEqual([]);
+    expect(normalizeHiddenColumns(['File Name', 'ETA', 'ETA', 'Invalid', 'Date Added'])).toEqual([
+      'ETA',
+      'Date Added',
+    ]);
   });
 });

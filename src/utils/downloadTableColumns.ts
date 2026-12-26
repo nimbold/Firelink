@@ -68,6 +68,20 @@ export const getDownloadActionPosition = (
 export const COLUMN_WIDTHS_STORAGE_KEY = 'firelink-download-column-widths';
 export const COLUMN_ORDER_STORAGE_KEY = 'firelink-download-column-order';
 export const COLUMN_ALIGNMENTS_STORAGE_KEY = 'firelink-download-column-alignments';
+export const COLUMN_HIDDEN_STORAGE_KEY = 'firelink-download-hidden-columns';
+
+export const normalizeHiddenColumns = (value: unknown): DownloadTableColumnKey[] => {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<DownloadTableColumnKey>();
+  const normalized: DownloadTableColumnKey[] = [];
+  for (const candidate of value) {
+    if (isColumnKey(candidate) && candidate !== 'File Name' && !seen.has(candidate)) {
+      seen.add(candidate);
+      normalized.push(candidate);
+    }
+  }
+  return normalized;
+};
 
 export const DEFAULT_COLUMN_ALIGNMENTS: Record<DownloadTableColumnKey, DownloadColumnAlignment> = {
   'File Name': 'left',

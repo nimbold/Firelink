@@ -118,6 +118,15 @@ describe('isEligibleForAutoStart', () => {
     expect(isEligibleForAutoStart(makeRequest({
       urls: ['javascript:alert(1)']
     }), enabled)).toBe(false);
+    expect(isEligibleForAutoStart(makeRequest({ nzb: true }), enabled)).toBe(false);
+    expect(isEligibleForAutoStart(makeRequest({
+      urls: ['https://indexer.example/get?id=1'],
+      filename: 'release.nzb'
+    }), enabled)).toBe(false);
+    expect(isEligibleForAutoStart(makeRequest({
+      urls: ['https://indexer.example/releases/distro.nzb'],
+      filename: null
+    }), enabled)).toBe(false);
     expect(isEligibleForAutoStart(makeRequest({
       urls: ['file:///etc/passwd']
     }), enabled)).toBe(false);

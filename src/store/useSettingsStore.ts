@@ -39,6 +39,7 @@ import {
 } from '../utils/dateTime';
 import type { MainWindowSize } from '../bindings/MainWindowSize';
 import type { LoginStartStatus } from '../bindings/LoginStartStatus';
+import type { MediaDefaults } from '../bindings/MediaDefaults';
 import { normalizeMainWindowSize } from '../utils/mainWindowState';
 
 let settingsQueue: Promise<void> = Promise.resolve();
@@ -195,6 +196,58 @@ const clampSettingInteger = (
   const numeric = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(numeric)) return fallback;
   return Math.min(maximum, Math.max(minimum, Math.trunc(numeric)));
+};
+
+export const DEFAULT_MEDIA_DEFAULTS: MediaDefaults = {
+  preferredQuality: 'best',
+  preferredVideoContainer: 'mkv',
+  preferredAudioFormat: 'm4a',
+  subtitleMode: 'none',
+  subtitleLangs: [],
+  includeAutoSubtitles: false,
+  embedMetadata: false,
+  embedThumbnail: false,
+  embedChapters: false,
+  sponsorBlock: 'off',
+};
+
+const MEDIA_QUALITY_VALUES = ['best', '2160p', '1440p', '1080p', '720p', '480p', '360p', 'audio'] as const;
+const MEDIA_VIDEO_CONTAINER_VALUES = ['mkv', 'mp4', 'webm'] as const;
+const MEDIA_AUDIO_FORMAT_VALUES = ['m4a', 'mp3', 'opus'] as const;
+const MEDIA_SUBTITLE_MODE_VALUES = ['none', 'embed', 'sidecar'] as const;
+const SPONSOR_BLOCK_MODE_VALUES = ['off', 'mark', 'remove'] as const;
+
+export const sanitizeMediaDefaults = (value: unknown): MediaDefaults => {
+  if (!isRecord(value)) return { ...DEFAULT_MEDIA_DEFAULTS, subtitleLangs: [] };
+  const rawLangs = Array.isArray(value.subtitleLangs)
+    ? value.subtitleLangs
+        .filter((item): item is string => typeof item === 'string')
+        .map(item => item.trim())
+        .filter(item => /^[A-Za-z][A-Za-z0-9_-]{0,23}$/.test(item) && item.toLowerCase() !== 'live_chat')
+    : [];
+  const subtitleLangs = Array.from(new Set(rawLangs)).slice(0, 10);
+  return {
+    preferredQuality: isAllowedSetting(MEDIA_QUALITY_VALUES, value.preferredQuality)
+      ? value.preferredQuality
+      : DEFAULT_MEDIA_DEFAULTS.preferredQuality,
+    preferredVideoContainer: isAllowedSetting(MEDIA_VIDEO_CONTAINER_VALUES, value.preferredVideoContainer)
+      ? value.preferredVideoContainer
+      : DEFAULT_MEDIA_DEFAULTS.preferredVideoContainer,
+    preferredAudioFormat: isAllowedSetting(MEDIA_AUDIO_FORMAT_VALUES, value.preferredAudioFormat)
+      ? value.preferredAudioFormat
+      : DEFAULT_MEDIA_DEFAULTS.preferredAudioFormat,
+    subtitleMode: isAllowedSetting(MEDIA_SUBTITLE_MODE_VALUES, value.subtitleMode)
+      ? value.subtitleMode
+      : DEFAULT_MEDIA_DEFAULTS.subtitleMode,
+    subtitleLangs,
+    includeAutoSubtitles: persistedBoolean(value.includeAutoSubtitles, false),
+    embedMetadata: persistedBoolean(value.embedMetadata, false),
+    embedThumbnail: persistedBoolean(value.embedThumbnail, false),
+    embedChapters: persistedBoolean(value.embedChapters, false),
+    sponsorBlock: isAllowedSetting(SPONSOR_BLOCK_MODE_VALUES, value.sponsorBlock)
+      ? value.sponsorBlock
+      : DEFAULT_MEDIA_DEFAULTS.sponsorBlock,
+  };
 };
 
 const isAllowedSetting = <T extends string>(values: readonly T[], value: unknown): value is T =>
@@ -409,6 +462,7 @@ export interface SettingsState {
   proxyMode: ProxyMode;
   proxyHost: string;
   proxyPort: number;
+  proxyBypass: string;
   torrentEnableDht: boolean;
   torrentEnableDht6: boolean;
   torrentEnablePex: boolean;
@@ -436,6 +490,7 @@ export interface SettingsState {
   mediaCookieSource: MediaCookieSource;
   mediaCookieBrowserProfiles: Record<string, string>;
   mediaCookieFile: string;
+  mediaDefaults: MediaDefaults;
   siteLogins: SiteLogin[];
   extensionPairingToken: string;
   isPairingTokenPersistent: boolean;
@@ -455,6 +510,7 @@ export interface SettingsState {
   approveDownloadRoot: (path: string) => Promise<string>;
   setMaxConcurrentDownloads: (count: number) => void;
   setGlobalSpeedLimit: (limit: string) => Promise<void>;
+  toggleQuickSpeedLimit: () => Promise<boolean>;
   saveGlobalSpeedLimitSettings: (
     limit: string,
     lastCustomSpeedLimitKiB: number,
@@ -499,6 +555,7 @@ export interface SettingsState {
   setProxyMode: (mode: ProxyMode) => void;
   setProxyHost: (host: string) => void;
   setProxyPort: (port: number) => void;
+  setProxyBypass: (bypass: string) => void;
   setTorrentEnableDht: (enabled: boolean) => void;
   setTorrentEnableDht6: (enabled: boolean) => void;
   setTorrentEnablePex: (enabled: boolean) => void;
@@ -526,6 +583,7 @@ export interface SettingsState {
   setMediaCookieSource: (source: MediaCookieSource) => void;
   setMediaCookieBrowserProfile: (browser: MediaCookieSource, profile: string) => void;
   setMediaCookieFile: (path: string) => void;
+  setMediaDefaults: (defaults: Partial<MediaDefaults>) => void;
   setRememberLastUsedDownloadDirectory: (enabled: boolean) => void;
   setLastUsedDownloadDirectory: (path: string) => void;
   setCategorySubfoldersEnabled: (enabled: boolean) => void;
@@ -611,6 +669,7 @@ export const useSettingsStore = create<SettingsState>()(
       proxyMode: 'none',
       proxyHost: '',
       proxyPort: 8080,
+      proxyBypass: '',
       torrentEnableDht: true,
       torrentEnableDht6: true,
       torrentEnablePex: true,
@@ -638,6 +697,7 @@ export const useSettingsStore = create<SettingsState>()(
       mediaCookieSource: 'none',
       mediaCookieBrowserProfiles: {},
       mediaCookieFile: '',
+      mediaDefaults: { ...DEFAULT_MEDIA_DEFAULTS, subtitleLangs: [] },
       siteLogins: [],
       extensionPairingToken: '',
       isPairingTokenPersistent: false,
@@ -706,6 +766,20 @@ export const useSettingsStore = create<SettingsState>()(
           set({ globalSpeedLimit: normalized ?? '' });
           await latestSettingsPersistenceWrite;
         });
+      },
+      toggleQuickSpeedLimit: async () => {
+        const current = get();
+        if (normalizeSpeedLimitForBackend(current.globalSpeedLimit)) {
+          await current.setGlobalSpeedLimit('');
+          return false;
+        }
+        const kib = clampSettingInteger(current.lastCustomSpeedLimitKiB, 1, 10_485_760, 1024);
+        const unit = current.lastCustomSpeedLimitUnit === 'KB/s' ? 'KB/s' : 'MB/s';
+        const formatted = unit === 'MB/s' && kib % 1024 === 0
+          ? `${kib / 1024}M`
+          : `${kib}K`;
+        await current.setGlobalSpeedLimit(formatted);
+        return true;
       },
       saveGlobalSpeedLimitSettings: (limit, lastCustomSpeedLimitKiB, lastCustomSpeedLimitUnit) => {
         const normalized = normalizeSpeedLimitForBackend(limit);
@@ -880,6 +954,9 @@ export const useSettingsStore = create<SettingsState>()(
           ? Math.min(65535, Math.max(1, Math.trunc(proxyPort)))
           : 8080
       }),
+      setProxyBypass: (proxyBypass) => set({
+        proxyBypass: proxyBypass.replace(/[\r\n\0-\x1f]/g, '')
+      }),
       setTorrentEnableDht: (torrentEnableDht) => set({ torrentEnableDht }),
       setTorrentEnableDht6: (torrentEnableDht6) => set({ torrentEnableDht6 }),
       setTorrentEnablePex: (torrentEnablePex) => set({ torrentEnablePex }),
@@ -972,6 +1049,12 @@ export const useSettingsStore = create<SettingsState>()(
       setMediaCookieFile: (mediaCookieFile) => {
         info('Settings updated: mediaCookieFile');
         set({ mediaCookieFile: mediaCookieFile.trim() });
+      },
+      setMediaDefaults: (partial) => {
+        info('Settings updated: mediaDefaults');
+        set(state => ({
+          mediaDefaults: sanitizeMediaDefaults({ ...state.mediaDefaults, ...partial })
+        }));
       },
       setRememberLastUsedDownloadDirectory: (rememberLastUsedDownloadDirectory) => {
         info('Settings updated: rememberLastUsedDownloadDirectory');
@@ -1165,6 +1248,7 @@ export const useSettingsStore = create<SettingsState>()(
         proxyMode: state.proxyMode,
         proxyHost: state.proxyHost,
         proxyPort: state.proxyPort,
+        proxyBypass: state.proxyBypass,
         torrentEnableDht: state.torrentEnableDht,
         torrentEnableDht6: state.torrentEnableDht6,
         torrentEnablePex: state.torrentEnablePex,
@@ -1192,6 +1276,7 @@ export const useSettingsStore = create<SettingsState>()(
         mediaCookieSource: state.mediaCookieSource,
         mediaCookieBrowserProfiles: state.mediaCookieBrowserProfiles,
         mediaCookieFile: state.mediaCookieFile,
+        mediaDefaults: state.mediaDefaults,
         siteLogins: state.siteLogins,
         keychainAccessGranted: state.keychainAccessGranted,
         keychainAccessVersion: state.keychainAccessVersion,
@@ -1325,6 +1410,9 @@ export const useSettingsStore = create<SettingsState>()(
             : currentState.proxyMode,
           proxyHost: persistedString(persisted.proxyHost, currentState.proxyHost),
           proxyPort: persistedFiniteInteger(persisted.proxyPort, 1, 65_535, currentState.proxyPort),
+          proxyBypass: persistedString(persisted.proxyBypass, currentState.proxyBypass)
+            .replace(/[\r\n\0-\x1f]/g, '')
+            .trim(),
           mediaCookieSource: isAllowedSetting(MEDIA_COOKIE_SOURCE_VALUES, persisted.mediaCookieSource)
             ? persisted.mediaCookieSource
             : 'none',
@@ -1332,6 +1420,7 @@ export const useSettingsStore = create<SettingsState>()(
             persisted.mediaCookieBrowserProfiles
           ),
           mediaCookieFile: persistedString(persisted.mediaCookieFile, currentState.mediaCookieFile),
+          mediaDefaults: sanitizeMediaDefaults(persisted.mediaDefaults),
           activeSettingsTab: isAllowedSetting(SETTINGS_TAB_VALUES, persisted.activeSettingsTab)
             ? persisted.activeSettingsTab
             : currentState.activeSettingsTab,

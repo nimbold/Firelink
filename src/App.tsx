@@ -4,6 +4,7 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useReducer, us
 import { useShallow } from 'zustand/react/shallow';
 import { Sidebar, SidebarFilter } from "./components/Sidebar";
 import { DownloadTable, type DownloadTableStatusSummary } from "./components/DownloadTable";
+import { StatusBar } from "./components/StatusBar";
 // Keep the primary Add action eager so the modal cannot disappear behind a
 // null Suspense fallback while its development chunk is being transformed.
 import { AddDownloadsModal } from './components/AddDownloadsModal';
@@ -46,7 +47,6 @@ import { PanelLeft } from 'lucide-react';
 import { useUpdateStore } from './store/useUpdateStore';
 import { changeAppLocale, localeDirection, resolveAppLocale, syncDocumentLocale } from './i18n';
 import { useTranslation } from 'react-i18next';
-import { formatDownloadBytes } from './utils/downloadProgress';
 import { synchronizeDocumentAppearance } from './utils/documentAppearance';
 import { createMainWindowSizePersistence } from './utils/mainWindowState';
 import { createSidebarResizeSession, readSidebarWidth, saveSidebarWidth } from './utils/sidebarResize';
@@ -338,10 +338,6 @@ function App() {
     }
   }, [filter, queues]);
   const activeDownloadCount = downloads.filter(download => isTransferActiveStatus(download.status)).length;
-  const queuedCount = downloads.filter(download =>
-    download.status === 'queued' || download.status === 'staged'
-  ).length;
-  const doneCount = downloads.filter(download => download.status === 'completed').length;
   const handleDownloadTableSummaryChange = useCallback((summary: DownloadTableStatusSummary | null) => {
     setDownloadTableSummary(summary);
   }, []);
@@ -349,13 +345,6 @@ function App() {
     setFilter(nextFilter);
     useSettingsStore.getState().setActiveView('downloads');
   }, []);
-  const formatStatusSummaryBytes = (value: number | null, isEstimated = false): string => {
-    if (value === null) return t($ => $.downloadTable.summary.unknown);
-    const formatted = formatDownloadBytes(value);
-    return isEstimated
-      ? t($ => $.downloadTable.summary.estimated, { value: formatted })
-      : formatted;
-  };
   const pendingPostActionTimer = useRef<number | null>(null);
   const pendingPostActionToastId = useRef<string | null>(null);
   const pendingForceActionToastId = useRef<string | null>(null);
@@ -1958,9 +1947,12 @@ function App() {
         ) {
           return;
         }
-        const torrentPaths = event.payload.paths.filter(path => path.toLowerCase().endsWith('.torrent'));
-        if (torrentPaths.length > 0 && !useDownloadStore.getState().pendingAddModalBusy) {
-          void enqueueAddInput(() => useDownloadStore.getState().openAddModalWithUrls(torrentPaths.join('\n')));
+        const descriptorPaths = event.payload.paths.filter(path => {
+          const lower = path.toLowerCase();
+          return lower.endsWith('.torrent') || lower.endsWith('.nzb');
+        });
+        if (descriptorPaths.length > 0 && !useDownloadStore.getState().pendingAddModalBusy) {
+          void enqueueAddInput(() => useDownloadStore.getState().openAddModalWithUrls(descriptorPaths.join('\n')));
         }
       }).then(unlisten => {
         if (active) unlistenDragDrop = unlisten;
@@ -2143,34 +2135,7 @@ function App() {
         </div>
         
         {/* Status Bar */}
-        <div
-          className="app-statusbar px-[14px] text-text-muted shrink-0"
-          data-summary-visible={activeView === 'downloads' && downloadTableSummary ? 'true' : 'false'}
-        >
-          <span className="app-statusbar-ready">{t($ => $.status.ready)}</span>
-          <div className="app-statusbar-summary" dir="ltr">
-            {activeView === 'downloads' && downloadTableSummary ? (
-              <>
-                <span className="app-statusbar-summary-metric">
-                  <span dir="auto">{t($ => $.downloadTable.summary.downloaded)}</span>
-                  <strong dir="auto">{formatStatusSummaryBytes(downloadTableSummary.summary.downloadedBytes)}</strong>
-                </span>
-                <span className="app-statusbar-summary-metric">
-                  <span dir="auto">{t($ => $.downloadTable.summary.remaining)}</span>
-                  <strong dir="auto">{formatStatusSummaryBytes(
-                    downloadTableSummary.summary.remainingBytes,
-                    downloadTableSummary.summary.remainingIsEstimated
-                  )}</strong>
-                </span>
-              </>
-            ) : null}
-          </div>
-          <div className="app-statusbar-counters flex gap-3 tabular-nums">
-            <span>{t($ => $.status.active, { count: activeDownloadCount })}</span>
-            <span>{t($ => $.status.queued, { count: queuedCount })}</span>
-            <span>{t($ => $.status.done, { count: doneCount })}</span>
-          </div>
-        </div>
+        <StatusBar downloadTableSummary={downloadTableSummary} />
       </div>
       
       {isAddModalOpen && <AddDownloadsModal />}

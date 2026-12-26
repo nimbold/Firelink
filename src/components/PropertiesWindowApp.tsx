@@ -10,6 +10,7 @@ import type { TorrentDetails } from '../bindings/TorrentDetails';
 import type { TorrentFileProgressSnapshot } from '../bindings/TorrentFileProgressSnapshot';
 import type { TorrentPeerDiagnostics } from '../bindings/TorrentPeerDiagnostics';
 import { invokeCommand as invoke } from '../ipc';
+import { ChecksumVerifierPanel } from './ChecksumVerifierPanel';
 import {
   PROPERTIES_WINDOW_ACTION_RESULT,
   PROPERTIES_WINDOW_REMOVED,
@@ -1545,6 +1546,13 @@ export const PropertiesWindowApp = () => {
             {snapshot.status === 'completed' && <button type="button" className="app-button app-button-primary px-3 text-xs" disabled={pendingAction !== null || pendingTorrentCommand !== null} onClick={() => void performTorrentAction('seed')}><Play size={14} />{t($ => $.properties.torrentStartSeeding)}</button>}
             <button type="button" className="app-button px-3 text-xs" disabled={pendingAction !== null || pendingTorrentCommand !== null || snapshot.status === 'moving' || !['paused', 'completed', 'failed'].includes(snapshot.status)} onClick={() => void performTorrentAction('verify')}><RefreshCw size={14} />{t($ => $.properties.torrentVerifyNow)}</button>
           </div>}
+          {!isTorrent && snapshot.status === 'completed' && snapshot.destination && snapshot.fileName && (
+            <ChecksumVerifierPanel
+              downloadId={snapshot.id}
+              destination={snapshot.destination}
+              filename={snapshot.fileName}
+            />
+          )}
         </div>}
 
         {activeTab === 'files' && isTorrent && <div className="space-y-3">
@@ -1739,7 +1747,21 @@ export const PropertiesWindowApp = () => {
                 meta={prioritizePiece.trim() ? t($ => $.properties.customPerDownload) : t($ => $.properties.usingDefault)}
                 format={t($ => $.properties.inputFormat, { format: t($ => $.properties.inputFormatPiecePriority) })}
               >
-                <input id="properties-options-prioritize-piece" className="app-control w-full" value={prioritizePiece} onChange={event => { setPrioritizePiece(event.target.value); setDraftTab('options'); }} placeholder={t($ => $.properties.inputExamplePiecePriority)} disabled={!editingEnabled} />
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2 text-xs text-text-secondary cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={prioritizePiece.trim().toLowerCase().includes('head') && prioritizePiece.trim().toLowerCase().includes('tail')}
+                      disabled={!editingEnabled}
+                      onChange={event => {
+                        setPrioritizePiece(event.target.checked ? 'head=5M,tail=5M' : '');
+                        setDraftTab('options');
+                      }}
+                    />
+                    <span>{t($ => $.properties.torrentSequentialPreview)}</span>
+                  </label>
+                  <input id="properties-options-prioritize-piece" className="app-control w-full" value={prioritizePiece} onChange={event => { setPrioritizePiece(event.target.value); setDraftTab('options'); }} placeholder={t($ => $.properties.inputExamplePiecePriority)} disabled={!editingEnabled} />
+                </div>
               </PropertiesField>
             </div>
           </section>

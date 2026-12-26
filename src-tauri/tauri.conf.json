@@ -51,6 +51,18 @@
           "identifier": "org.bittorrent.torrent",
           "conformsTo": ["public.data", "public.item"]
         }
+      },
+      {
+        "ext": ["nzb"],
+        "mimeType": "application/x-nzb",
+        "name": "Usenet NZB file",
+        "description": "Usenet NZB descriptor file",
+        "role": "Viewer",
+        "rank": "Alternate",
+        "exportedType": {
+          "identifier": "org.usenet.nzb",
+          "conformsTo": ["public.xml", "public.data", "public.item"]
+        }
       }
     ]
   },

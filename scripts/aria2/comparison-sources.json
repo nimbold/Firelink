@@ -13,7 +13,7 @@
     "url": "https://codeload.github.com/aria2/aria2/tar.gz/9e7273583f83e881e3ec067b523ba88724088d2f",
     "sha256": "74634add62214d6c2e9c57beccfaebcc06a42e738317f4b5b86cd2edca586a8e",
     "patch": "scripts/aria2/firelink-master.patch",
-    "patchSha256": "0b759ecb09fb5b6828207c2befeed3bdcd8098881b7f0e7c7d01a2a885fd3023"
+    "patchSha256": "4680c06ebec32a306edc26393185046baaee01c4194e573a69c7d25266080cf1"
   },
   "testPatch": {
     "path": "scripts/aria2/comparison-tests.patch",

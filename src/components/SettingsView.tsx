@@ -27,6 +27,8 @@ import { WindowDragRegion } from './WindowDragRegion';
 import { TorrentNetworkTextInput } from './settings/TorrentNetworkSettingInput';
 import { PowerSettingsTab } from './settings/PowerSettingsTab';
 import { AboutSettingsTab } from './settings/AboutSettingsTab';
+import { MediaDefaultsSettingsCard } from './settings/MediaDefaultsSettingsCard';
+import { SettingsSearchBar } from './settings/SettingsSearchBar';
 import { useUpdateStore } from '../store/useUpdateStore';
 import {
   DEFAULT_CATEGORY_SUBFOLDERS,
@@ -544,6 +546,53 @@ const engineRunId = useRef(0);
     });
   };
   const isCheckingForUpdates = useUpdateStore(state => state.isChecking);
+  const [proxyTestState, setProxyTestState] = useState<
+    | { status: 'idle' }
+    | { status: 'testing' }
+    | { status: 'ok'; latencyMs: number | null; detail: string }
+    | { status: 'error'; detail: string }
+  >({ status: 'idle' });
+
+  const proxyTestRequestIdRef = useRef(0);
+  useEffect(() => {
+    proxyTestRequestIdRef.current += 1;
+    setProxyTestState({ status: 'idle' });
+  }, [settings.proxyMode, settings.proxyHost, settings.proxyPort]);
+
+  const handleTestProxy = async () => {
+    const requestId = ++proxyTestRequestIdRef.current;
+    setProxyTestState({ status: 'testing' });
+    try {
+      const targetProxy = settings.proxyMode === 'custom'
+        ? normalizeCustomProxy(settings.proxyHost, settings.proxyPort)
+        : settings.proxyMode === 'system'
+          ? await invoke('get_system_proxy')
+          : null;
+      if (proxyTestRequestIdRef.current !== requestId) return;
+      if (!targetProxy) {
+        setProxyTestState({
+          status: 'error',
+          detail: settings.proxyMode === 'system'
+            ? t($ => $.settings.network.noSystemProxy)
+            : t($ => $.settings.network.invalidCustomProxy),
+        });
+        return;
+      }
+      const result = await invoke('test_proxy_connection', { proxy: targetProxy });
+      if (proxyTestRequestIdRef.current !== requestId) return;
+      if (result.ok) {
+        setProxyTestState({ status: 'ok', latencyMs: result.latencyMs, detail: result.detail });
+      } else {
+        setProxyTestState({ status: 'error', detail: result.detail });
+      }
+    } catch (error) {
+      if (proxyTestRequestIdRef.current !== requestId) return;
+      setProxyTestState({
+        status: 'error',
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
   const manualUpdateStatus = useUpdateStore(state => state.status);
   const checkForUpdatesAction = useUpdateStore(state => state.checkForUpdates);
   const reviewUpdate = useUpdateStore(state => state.openModal);
@@ -967,7 +1016,13 @@ runEngineChecks(false);
         <div className="settings-scroll flex-1 overflow-y-auto">
           <div className="settings-content-shell w-full">
             <div key={activeTab} className="settings-page-transition">
-            <h1 className="settings-title text-text-primary">{activeTabLabel}</h1>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h1 className="settings-title text-text-primary">{activeTabLabel}</h1>
+              <SettingsSearchBar
+                tabLabels={tabLabels}
+                onSelectTab={(tab) => settings.setActiveSettingsTab(tab)}
+              />
+            </div>
             <div className={`settings-content ${activeTab === 'network' ? 'settings-content--network' : 'max-w-[720px]'}`}>
 
           {/* Downloads Pane */}
@@ -1161,6 +1216,11 @@ runEngineChecks(false);
                   />
                 </label>
               </div>
+
+              <MediaDefaultsSettingsCard
+                defaults={settings.mediaDefaults}
+                onUpdate={(partial) => settings.setMediaDefaults(partial)}
+              />
             </div>
           )}
 
@@ -1533,6 +1593,48 @@ runEngineChecks(false);
                           )}
                           className="app-control settings-port-input text-center"
                         />
+                      </div>
+                    </>
+                  )}
+                  {settings.proxyMode !== 'none' && (
+                    <>
+                      <div className="mac-settings-row settings-network-row">
+                        <div className="settings-row-label">
+                          <span>{t($ => $.settings.network.proxyBypass)}</span>
+                          <small>{t($ => $.settings.network.proxyBypassDescription)}</small>
+                        </div>
+                        <input
+                          type="text"
+                          value={settings.proxyBypass}
+                          onChange={(e) => settings.setProxyBypass(e.target.value)}
+                          placeholder={t($ => $.settings.network.proxyBypassPlaceholder)}
+                          className="app-control settings-network-input font-mono"
+                        />
+                      </div>
+                      <div className="mac-settings-row settings-network-row">
+                        <div className="settings-row-label">
+                          <span>{t($ => $.settings.network.testProxy)}</span>
+                          {proxyTestState.status === 'ok' && (
+                            <small className="text-emerald-500">
+                              {t($ => $.settings.network.proxyTestSuccess, { ms: proxyTestState.latencyMs ?? 0 })}
+                            </small>
+                          )}
+                          {proxyTestState.status === 'error' && (
+                            <small className="text-red-400">
+                              {proxyTestState.detail || t($ => $.settings.network.proxyTestFailed)}
+                            </small>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={proxyTestState.status === 'testing'}
+                          onClick={() => void handleTestProxy()}
+                          className="app-button px-3 py-1.5 text-xs"
+                        >
+                          {proxyTestState.status === 'testing'
+                            ? t($ => $.settings.network.testingProxy)
+                            : t($ => $.settings.network.testProxy)}
+                        </button>
                       </div>
                     </>
                   )}

@@ -7,6 +7,10 @@ import {
   type MediaMode
 } from './downloads';
 import type { MediaPlaylistMetadata } from '../bindings/MediaPlaylistMetadata';
+import type { MediaSubtitleTrack } from '../bindings/MediaSubtitleTrack';
+import type { MediaAudioTrack } from '../bindings/MediaAudioTrack';
+import type { MediaPostProcessOptions } from '../bindings/MediaPostProcessOptions';
+import type { MediaDefaults } from '../bindings/MediaDefaults';
 import type { TorrentFile } from '../bindings/TorrentFile';
 import type { TorrentWebSeedDraft } from './downloads';
 import { isValidMagnetUrl } from './url';
@@ -92,6 +96,9 @@ export interface AddDownloadDraftRow {
   resumable?: boolean;
   formats?: AddMediaFormat[];
   selectedFormat?: number;
+  mediaSubtitles?: MediaSubtitleTrack[];
+  mediaAudioTracks?: MediaAudioTrack[];
+  mediaOptions?: MediaPostProcessOptions;
   /** User-approved use of yt-dlp's default format after eligible metadata failure. */
   mediaFormatFallback?: 'yt-dlp-default';
   isPlaylist?: boolean;
@@ -132,6 +139,84 @@ export interface AddDownloadDraftRow {
 export const durableDownloadUrl = (sourceUrl: string): string => sourceUrl.trim();
 
 const ALLOWED_SCHEMES = new Set(['http:', 'https:', 'ftp:', 'sftp:', 'magnet:']);
+
+export const isLocalNzbPath = (value: string): boolean => {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === 'file:') {
+      return parsed.pathname.toLowerCase().endsWith('.nzb');
+    }
+  } catch {
+    // Native filesystem paths are handled below.
+  }
+  return value.toLowerCase().endsWith('.nzb')
+    && (value.startsWith('/') || /^[a-z]:[\\/]/i.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value));
+};
+
+export const mediaOptionsFromDefaults = (
+  defaults?: Partial<MediaDefaults> | null
+): MediaPostProcessOptions => ({
+  subtitleMode: defaults?.subtitleMode ?? 'none',
+  subtitleLangs: Array.isArray(defaults?.subtitleLangs) ? [...defaults.subtitleLangs] : [],
+  includeAutoSubtitles: defaults?.includeAutoSubtitles === true,
+  audioFormatId: undefined,
+  embedMetadata: defaults?.embedMetadata === true,
+  embedThumbnail: defaults?.embedThumbnail === true,
+  embedChapters: defaults?.embedChapters === true,
+  sponsorBlock: defaults?.sponsorBlock ?? 'off',
+});
+
+export const selectPreferredMediaFormatIndex = (
+  formats: AddMediaFormat[],
+  defaults?: Partial<MediaDefaults> | null
+): number => {
+  if (formats.length === 0 || !defaults) return 0;
+
+  if (defaults.preferredQuality === 'audio') {
+    const preferredAudio = (defaults.preferredAudioFormat || 'm4a').toLowerCase();
+    const exactAudio = formats.findIndex(
+      format => format.type === 'Audio' && format.ext.toLowerCase() === preferredAudio
+    );
+    if (exactAudio >= 0) return exactAudio;
+    const anyAudio = formats.findIndex(format => format.type === 'Audio');
+    if (anyAudio >= 0) return anyAudio;
+    return 0;
+  }
+
+  const container = (defaults.preferredVideoContainer || 'mkv').toLowerCase();
+  const videoFormats = formats
+    .map((format, index) => ({ format, index }))
+    .filter(({ format }) => format.type !== 'Audio');
+  if (videoFormats.length === 0) return 0;
+
+  if (!defaults.preferredQuality || defaults.preferredQuality === 'best') {
+    const bestHeight = videoFormats[0]?.format.quality;
+    const bestContainerMatch = videoFormats.find(
+      ({ format }) => format.quality === bestHeight && format.ext.toLowerCase() === container
+    );
+    return bestContainerMatch ? bestContainerMatch.index : videoFormats[0].index;
+  }
+
+  const targetHeight = Number.parseInt(defaults.preferredQuality.replace(/p$/i, ''), 10);
+  if (Number.isFinite(targetHeight)) {
+    const exact = videoFormats.find(
+      ({ format }) => format.quality === `${targetHeight}p` && format.ext.toLowerCase() === container
+    );
+    if (exact) return exact.index;
+    const sameHeight = videoFormats.find(({ format }) => format.quality === `${targetHeight}p`);
+    if (sameHeight) return sameHeight.index;
+    const belowOrEqual = videoFormats.find(({ format }) => {
+      const h = Number.parseInt((format.quality || '').replace(/p$/i, ''), 10);
+      return Number.isFinite(h) && h <= targetHeight && format.ext.toLowerCase() === container;
+    }) ?? videoFormats.find(({ format }) => {
+      const h = Number.parseInt((format.quality || '').replace(/p$/i, ''), 10);
+      return Number.isFinite(h) && h <= targetHeight;
+    });
+    if (belowOrEqual) return belowOrEqual.index;
+  }
+
+  return videoFormats[0].index;
+};
 
 const isLocalTorrentPath = (value: string): boolean => {
   try {
@@ -251,7 +336,7 @@ export const tokenizeAddInputUrls = (rawText: string): string[] => {
   for (const rawLine of rawText.split('\n')) {
     const trimmedLine = rawLine.trim();
     if (!trimmedLine) continue;
-    if (isLocalTorrentPath(trimmedLine)) {
+    if (isLocalTorrentPath(trimmedLine) || isLocalNzbPath(trimmedLine)) {
       tokens.push(trimmedLine);
     } else {
       tokens.push(

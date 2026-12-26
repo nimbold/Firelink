@@ -12,6 +12,9 @@ const tauriConfig = JSON.parse(
 const torrentAssociation = tauriConfig.bundle.fileAssociations.find(association =>
   association.ext?.some(extension => extension.toLowerCase() === 'torrent')
 );
+const nzbAssociation = tauriConfig.bundle.fileAssociations.find(association =>
+  association.ext?.some(extension => extension.toLowerCase() === 'nzb')
+);
 
 test('declares the native macOS BitTorrent content type', () => {
   assert.ok(torrentAssociation, 'the bundle must declare a .torrent association');
@@ -25,6 +28,15 @@ test('declares the native macOS BitTorrent content type', () => {
     undefined,
     'the UTI declaration supplies the extension and MIME tags for clean installs'
   );
+});
+
+test('declares the native macOS Usenet NZB content type', () => {
+  assert.ok(nzbAssociation, 'the bundle must declare an .nzb association');
+  assert.equal(nzbAssociation.mimeType, 'application/x-nzb');
+  assert.deepEqual(nzbAssociation.exportedType, {
+    identifier: 'org.usenet.nzb',
+    conformsTo: ['public.xml', 'public.data', 'public.item']
+  });
 });
 
 test('declares magnet as a desktop deep-link scheme', () => {

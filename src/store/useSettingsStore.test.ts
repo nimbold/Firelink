@@ -1299,4 +1299,48 @@ describe('settings load recovery', () => {
     useSettingsStore.getState().setHideDockIconWhenClosed(false);
     expect(useSettingsStore.getState().hideDockIconWhenClosed).toBe(false);
   });
+
+  it('sanitizes mediaDefaults and proxyBypass during hydration and toggles quick speed limit', async () => {
+    const merge = useSettingsStore.persist.getOptions().merge;
+    const current = useSettingsStore.getState();
+
+    const merged = merge?.({
+      proxyBypass: ' localhost, 127.0.0.1, *.local\r\n ',
+      mediaDefaults: {
+        preferredQuality: 'invalid-quality',
+        preferredVideoContainer: 'mkv',
+        preferredAudioFormat: 'mp3',
+        subtitleMode: 'sidecar',
+        subtitleLangs: ['en', '  fa ', '', 'bad lang!', 'live_chat'],
+        includeAutoSubtitles: true,
+        embedMetadata: false,
+        embedThumbnail: true,
+        embedChapters: true,
+        sponsorBlock: 'remove',
+      } as any
+    }, current);
+
+    expect(merged?.proxyBypass).toBe('localhost, 127.0.0.1, *.local');
+    expect(merged?.mediaDefaults).toMatchObject({
+      preferredQuality: 'best',
+      preferredVideoContainer: 'mkv',
+      preferredAudioFormat: 'mp3',
+      subtitleMode: 'sidecar',
+      subtitleLangs: ['en', 'fa'],
+      includeAutoSubtitles: true,
+      embedMetadata: false,
+      embedThumbnail: true,
+      embedChapters: true,
+      sponsorBlock: 'remove',
+    });
+
+    useSettingsStore.setState({ globalSpeedLimit: '', lastCustomSpeedLimitKiB: 1024, lastCustomSpeedLimitUnit: 'MB/s' });
+    const enabled = await useSettingsStore.getState().toggleQuickSpeedLimit();
+    expect(enabled).toBe(true);
+    expect(useSettingsStore.getState().globalSpeedLimit).toBe('1M');
+
+    const disabled = await useSettingsStore.getState().toggleQuickSpeedLimit();
+    expect(disabled).toBe(false);
+    expect(useSettingsStore.getState().globalSpeedLimit).toBe('');
+  });
 });

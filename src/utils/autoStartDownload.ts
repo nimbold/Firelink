@@ -58,7 +58,7 @@ export interface AutoStartDependencies {
   getDownloads: () => DownloadItem[];
   isShuttingDown?: () => boolean;
   getPlatformOs: () => Promise<string>;
-  getProxyArgs: (settings: SettingsState) => Promise<string | null>;
+  getProxyArgs: (settings: SettingsState, targetUrl?: string) => Promise<string | null>;
   getSiteLogin: (url: string, settings: SettingsState) => { id: string; username: string } | null;
   getKeychainPassword: (id: string) => Promise<string | null>;
   fetchMetadata: (args: {
@@ -202,12 +202,14 @@ export const isEligibleForAutoStart = (
 ): boolean => {
   if (!settings.autoStartDownloads || settings.askWhereToSaveEachFile) return false;
   if (request.silent !== true) return false;
-  if (request.media === true || request.batch === true) return false;
+  if (request.media === true || request.batch === true || request.nzb === true) return false;
+  if (request.filename?.trim().toLowerCase().endsWith('.nzb')) return false;
 
   const urls = [...new Set(request.urls.map(url => url.trim()).filter(Boolean))];
   if (urls.length !== 1) return false;
 
   const [url] = urls;
+  if (url.toLowerCase().split(/[?#]/)[0].endsWith('.nzb')) return false;
   if (!isSupportedAutoStartUrl(request, url)) return false;
 
   if (!isTorrentCapture(request, url) && (isMediaUrl(url) || isDirectMediaManifestUrl(url))) {
@@ -364,7 +366,7 @@ export const executeAutoStartExtensionDownload = async (
       ownsStagingTorrentCache = !hasExtensionStagingCache;
       let inspectTimedOut = false;
       try {
-        const proxy = await deps.getProxyArgs(deps.getSettings());
+        const proxy = await deps.getProxyArgs(deps.getSettings(), sourceUrl);
         const inspectPromise = deps.inspectTorrent({
           source: request.torrent_path || sourceUrl,
           id: stagingTorrentCacheId,
@@ -424,7 +426,7 @@ export const executeAutoStartExtensionDownload = async (
     }
     let proxy: string | null;
     try {
-      proxy = await deps.getProxyArgs(deps.getSettings());
+      proxy = await deps.getProxyArgs(deps.getSettings(), sourceUrl);
     } catch (error) {
       console.warn('Auto-start proxy resolution failed; falling back to Add window:', error);
       return { outcome: 'fallback', reason: 'proxy-error' };

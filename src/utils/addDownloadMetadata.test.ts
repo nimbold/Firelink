@@ -22,12 +22,15 @@ import {
   isAddDownloadMetadataError,
   isMetadataRefreshableRow,
   isYtDlpDefaultMediaFormatSelected,
+  isLocalNzbPath,
   isRemoteTorrentUrl,
+  mediaOptionsFromDefaults,
   playlistFilePrefix,
   reconcileDownloadRows,
   refreshFailedMetadataRows,
   selectExactMediaSelection,
   selectExactMediaQuality,
+  selectPreferredMediaFormatIndex,
   selectYtDlpDefaultMediaFormat,
   tokenizeAddInputUrls,
   updateRowIfCurrent,
@@ -1411,5 +1414,62 @@ describe('add download metadata workflow', () => {
       `magnet:?xt=urn:btih:${'a'.repeat(40)}&xt=urn:btmh:1220${'b'.repeat(64)}`
     ].join('\n'), []);
     expect(rows.map(r => r.status)).toEqual(['invalid', 'invalid', 'invalid', 'ready']);
+  });
+
+  it('detects local .nzb paths and converts media defaults into post-process options', () => {
+    expect(isLocalNzbPath('/Users/tester/Downloads/distro.nzb')).toBe(true);
+    expect(isLocalNzbPath('C:\\Users\\tester\\Downloads\\distro.NZB')).toBe(true);
+    expect(isLocalNzbPath('https://example.com/distro.nzb')).toBe(false);
+    expect(isLocalNzbPath('/Users/tester/Downloads/file.torrent')).toBe(false);
+    expect(tokenizeAddInputUrls('/Users/tester/Downloads/My Release 2026.nzb\nhttps://example.com/a.zip')).toEqual([
+      '/Users/tester/Downloads/My Release 2026.nzb',
+      'https://example.com/a.zip',
+    ]);
+
+    expect(mediaOptionsFromDefaults({
+      preferredQuality: '1080p',
+      preferredVideoContainer: 'mp4',
+      preferredAudioFormat: 'mp3',
+      subtitleMode: 'embed',
+      subtitleLangs: ['en', 'fa'],
+      includeAutoSubtitles: true,
+      embedMetadata: true,
+      embedThumbnail: true,
+      embedChapters: false,
+      sponsorBlock: 'mark',
+    })).toEqual({
+      subtitleMode: 'embed',
+      subtitleLangs: ['en', 'fa'],
+      includeAutoSubtitles: true,
+      audioFormatId: undefined,
+      embedMetadata: true,
+      embedThumbnail: true,
+      embedChapters: false,
+      sponsorBlock: 'mark',
+    });
+  });
+
+  it('selects preferred media format matching quality, container, and audio-only defaults', () => {
+    const formats = [
+      { name: '2160p MKV', selector: 'best', formatLabel: 'MKV', detail: '2160p', bytes: 1000, ext: 'mkv', quality: '2160p', type: 'Video' as const, size: '1 GB' },
+      { name: '1080p WEBM', selector: '1080-webm', formatLabel: 'WEBM', detail: '1080p', bytes: 500, ext: 'webm', quality: '1080p', type: 'Video' as const, size: '500 MB' },
+      { name: '1080p MP4', selector: '1080-mp4', formatLabel: 'MP4', detail: '1080p', bytes: 450, ext: 'mp4', quality: '1080p', type: 'Video' as const, size: '450 MB' },
+      { name: 'Audio M4A', selector: 'audio-m4a', formatLabel: 'M4A', detail: '128kbps', bytes: 50, ext: 'm4a', quality: '128kbps', type: 'Audio' as const, size: '50 MB' },
+    ];
+    const baseDefaults = {
+      preferredQuality: '1080p',
+      preferredVideoContainer: 'mp4',
+      preferredAudioFormat: 'm4a',
+      subtitleMode: 'none' as const,
+      subtitleLangs: ['en'],
+      includeAutoSubtitles: false,
+      embedMetadata: true,
+      embedThumbnail: false,
+      embedChapters: false,
+      sponsorBlock: 'off' as const,
+    };
+    expect(selectPreferredMediaFormatIndex(formats, baseDefaults)).toBe(2);
+    expect(selectPreferredMediaFormatIndex(formats, { ...baseDefaults, preferredQuality: 'audio' })).toBe(3);
+    expect(selectPreferredMediaFormatIndex(formats, { ...baseDefaults, preferredQuality: 'best', preferredVideoContainer: 'mkv' })).toBe(0);
   });
 });

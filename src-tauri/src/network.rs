@@ -184,6 +184,160 @@ pub(crate) fn aria2_baseline_error(version: &serde_json::Value) -> Option<String
     None
 }
 
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/bindings/")]
+pub struct ProxyTestResult {
+    pub ok: bool,
+    #[ts(type = "number | null")]
+    pub latency_ms: Option<u64>,
+    pub detail: String,
+}
+
+pub(crate) fn parse_proxy_bypass_entries(raw: &str) -> Vec<String> {
+    raw.split([',', ';', '\n', ' '])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty() && !entry.chars().any(char::is_control))
+        .map(|entry| entry.to_ascii_lowercase())
+        .collect()
+}
+
+pub(crate) fn host_matches_proxy_bypass(host: &str, bypass_raw: &str) -> bool {
+    let normalized_host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if normalized_host.is_empty() {
+        return false;
+    }
+    for rule in parse_proxy_bypass_entries(bypass_raw) {
+        if rule == "*" {
+            return true;
+        }
+        let pattern = rule.trim_start_matches("*.").trim_start_matches('.');
+        if pattern.is_empty() {
+            continue;
+        }
+        if normalized_host == pattern || normalized_host.ends_with(&format!(".{pattern}")) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn apply_proxy_bypass_for_url(
+    proxy: Option<String>,
+    raw_url: &str,
+    bypass_raw: &str,
+) -> Option<String> {
+    let value = proxy?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Some(value);
+    }
+    if bypass_raw.trim().is_empty() {
+        return Some(value);
+    }
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return Some(value);
+    };
+    if let Some(host) = parsed.host_str() {
+        if host_matches_proxy_bypass(host, bypass_raw) {
+            return Some("none".to_string());
+        }
+    }
+    Some(value)
+}
+
+pub(crate) async fn effective_proxy_for_url(
+    app_handle: &tauri::AppHandle,
+    proxy: Option<String>,
+    raw_url: &str,
+) -> Option<String> {
+    let value = proxy?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Some(value);
+    }
+    let app = app_handle.clone();
+    let bypass_raw = tokio::task::spawn_blocking(move || {
+        crate::settings::load_settings(&app)
+            .ok()
+            .map(|settings| settings.proxy_bypass)
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    apply_proxy_bypass_for_url(Some(value), raw_url, &bypass_raw)
+}
+
+#[tauri::command]
+pub async fn test_proxy_connection(
+    caller: tauri::WebviewWindow,
+    proxy: String,
+) -> Result<ProxyTestResult, String> {
+    crate::properties_window::ensure_main_window(&caller)?;
+    let trimmed = proxy.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Err("Enter a proxy address to test.".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Invalid proxy address.".to_string());
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| "Invalid proxy URL. Include a valid scheme, host, and port.".to_string())?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(
+        scheme.as_str(),
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+    ) {
+        return Err("Unsupported proxy scheme. Use http://, https://, or socks5://.".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "Proxy URL must include a host.".to_string())?;
+    let default_port = match scheme.as_str() {
+        "https" => 443,
+        "socks4" | "socks4a" | "socks5" | "socks5h" => 1080,
+        _ => 8080,
+    };
+    let port = parsed.port().unwrap_or(default_port);
+    if port == 0 {
+        return Err("Proxy port must be between 1 and 65535.".to_string());
+    }
+    let connect_target = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let started = std::time::Instant::now();
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::TcpStream::connect(&connect_target),
+    )
+    .await
+    {
+        Ok(Ok(_stream)) => Ok(ProxyTestResult {
+            ok: true,
+            latency_ms: Some(started.elapsed().as_millis() as u64),
+            detail: format!("Connected to {scheme} proxy on port {port}."),
+        }),
+        Ok(Err(error)) => Ok(ProxyTestResult {
+            ok: false,
+            latency_ms: None,
+            detail: crate::redact_sensitive_text(&format!("Could not reach proxy: {error}")),
+        }),
+        Err(_) => Ok(ProxyTestResult {
+            ok: false,
+            latency_ms: None,
+            detail: "Proxy connection timed out after 5 seconds.".to_string(),
+        }),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NetworkRoute {
     /// Preserve reqwest's normal environment/OS route selection.
@@ -747,10 +901,39 @@ mod tests {
                 "must reject control chars in {crlf:?}"
             );
             let valid = format!("{good_scheme}://{host}");
-            assert_eq!(
-                NetworkRoute::from_proxy(Some(&valid)).aria2_proxy_value().unwrap(),
-                Some(valid)
-            );
+        assert_eq!(
+            NetworkRoute::from_proxy(Some(&valid)).aria2_proxy_value().unwrap(),
+            Some(valid)
+        );
         }
+    }
+
+    #[test]
+    fn matches_proxy_bypass_entries_cleanly() {
+        let bypass = "localhost, 127.0.0.1, *.corp.internal, .local";
+        assert!(host_matches_proxy_bypass("localhost", bypass));
+        assert!(host_matches_proxy_bypass("127.0.0.1", bypass));
+        assert!(host_matches_proxy_bypass("files.corp.internal", bypass));
+        assert!(host_matches_proxy_bypass("corp.internal", bypass));
+        assert!(host_matches_proxy_bypass("nas.local", bypass));
+        assert!(!host_matches_proxy_bypass("notcorp.internal", bypass));
+        assert!(!host_matches_proxy_bypass("example.com", bypass));
+        assert!(host_matches_proxy_bypass("anything.example", "*"));
+        assert_eq!(
+            apply_proxy_bypass_for_url(
+                Some("http://127.0.0.1:8080".to_string()),
+                "https://files.corp.internal/archive.zip",
+                bypass,
+            ),
+            Some("none".to_string())
+        );
+        assert_eq!(
+            apply_proxy_bypass_for_url(
+                Some("http://127.0.0.1:8080".to_string()),
+                "https://example.com/archive.zip",
+                bypass,
+            ),
+            Some("http://127.0.0.1:8080".to_string())
+        );
     }
 }
