@@ -1353,11 +1353,17 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
       const selectedIdSet = new Set(drag.ids);
       queueDragStateRef.current = { ...drag, pointerY: clientY };
       const nextPosition = queueDropPosition(clientY, baseItems, selectedIdSet);
-      const previewItems = moveSelectedBlockToIndex(
+      const rawPreviewItems = moveSelectedBlockToIndex(
         baseItems,
         selectedIdSet,
         nextPosition.targetIndex
       );
+      // Mirror the store's paused-at-end partition during live drag preview so
+      // rows never appear to cross the paused boundary and then snap back.
+      const previewItems = [
+        ...rawPreviewItems.filter(item => item.status !== 'paused'),
+        ...rawPreviewItems.filter(item => item.status === 'paused')
+      ];
       const nextPreviewOrder = previewItems.map(item => item.id);
       const currentPreviewOrder = queueDragPreviewOrderRef.current;
       const previewChanged = currentPreviewOrder === null ||
@@ -1773,9 +1779,13 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
         .filter(download => (download.queueId || MAIN_QUEUE_ID) === current.queueId)
         .map(download => download.id)
     );
+    const baseItems = queueDragBaseItemsRef.current;
+    const membershipChanged = baseItems.length !== currentQueueIds.size
+      || baseItems.some(item => !currentQueueIds.has(item.id));
     if (
       !queueReorderingEnabled ||
-      current.ids.some(id => !currentQueueIds.has(id))
+      current.ids.some(id => !currentQueueIds.has(id)) ||
+      membershipChanged
     ) {
       finishQueueDrag(true);
     }
@@ -1816,9 +1826,27 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
   );
   const selectedQueueIndices = selectedQueueItems
     .map(item => queueReorderableDownloads.findIndex(candidate => candidate.id === item.id));
-  const canMoveSelectedUp = selectedQueueIndices.length > 0 && Math.min(...selectedQueueIndices) > 0;
-  const canMoveSelectedDown = selectedQueueIndices.length > 0 &&
-    Math.max(...selectedQueueIndices) < queueReorderableDownloads.length - 1;
+  const canMoveSelectedInDirection = (direction: 'up' | 'down'): boolean => {
+    if (selectedQueueItems.length === 0) return false;
+    const selectedIdSet = new Set(selectedQueueItems.map(item => item.id));
+    const unselected = queueReorderableDownloads.filter(item => !selectedIdSet.has(item.id));
+    const firstSelectedIndex = Math.min(...selectedQueueIndices);
+    const insertIndex = direction === 'up'
+      ? Math.max(0, firstSelectedIndex - 1)
+      : Math.min(unselected.length, firstSelectedIndex + 1);
+    const rawReordered = [
+      ...unselected.slice(0, insertIndex),
+      ...selectedQueueItems,
+      ...unselected.slice(insertIndex)
+    ];
+    const reordered = [
+      ...rawReordered.filter(item => item.status !== 'paused'),
+      ...rawReordered.filter(item => item.status === 'paused')
+    ];
+    return reordered.some((item, index) => item.id !== queueReorderableDownloads[index]?.id);
+  };
+  const canMoveSelectedUp = canMoveSelectedInDirection('up');
+  const canMoveSelectedDown = canMoveSelectedInDirection('down');
   const queueReorderPending = queueDragState !== null ||
     queueDragPreviewOrder !== null;
 

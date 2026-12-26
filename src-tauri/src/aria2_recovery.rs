@@ -34,6 +34,7 @@ pub(crate) struct Aria2ConnectionObservation {
     pub(crate) last_active_connections: Option<i32>,
     pub(crate) connection_decline_steps: u8,
     pub(crate) last_completed: u64,
+    pub(crate) last_sample_at: Option<Instant>,
     pub(crate) last_logged_active_connections: Option<i32>,
     pub(crate) last_connection_logged_at: Option<Instant>,
     pub(crate) started_at: Option<Instant>,
@@ -145,18 +146,29 @@ pub(crate) fn observe_aria2_connections_with_epoch(
         now,
     } = sample;
     if observation.gid != gid || observation.control_epoch != control_epoch {
-        let preserved_recovery_attempts = if observation.control_epoch == control_epoch {
-            observation.recovery_attempts
+        if observation.control_epoch == control_epoch && !observation.gid.is_empty() {
+            // Same control epoch with rotated GID (e.g. after connection
+            // recovery): preserve recovery cooldown and healthy peak baseline
+            // so the replacement GID cannot bypass cooldown or forget what
+            // throughput/concurrency the server previously achieved.
+            observation.gid = gid.to_string();
+            observation.last_completed = completed;
+            observation.last_sample_at = Some(now);
+            observation.slow_throughput_since = None;
+            observation.connection_pool_collapse_since = None;
+            observation.no_progress_since = None;
+            observation.last_active_connections = None;
+            observation.connection_decline_steps = 0;
+            observation.healthy_samples_since_recovery = 0;
         } else {
-            Default::default()
-        };
-        *observation = Aria2ConnectionObservation {
-            gid: gid.to_string(),
-            control_epoch,
-            last_completed: completed,
-            recovery_attempts: preserved_recovery_attempts,
-            ..Default::default()
-        };
+            *observation = Aria2ConnectionObservation {
+                gid: gid.to_string(),
+                control_epoch,
+                last_completed: completed,
+                last_sample_at: Some(now),
+                ..Default::default()
+            };
+        }
     }
 
     // BitTorrent peer discovery is intentionally open-ended. A Torrent can
@@ -184,11 +196,18 @@ pub(crate) fn observe_aria2_connections_with_epoch(
 
     let remaining = total.saturating_sub(completed);
     let mut reason = None;
+    let dt_secs = observation
+        .last_sample_at
+        .map(|previous| now.saturating_duration_since(previous).as_secs_f64())
+        .unwrap_or(1.0)
+        .clamp(0.0, 5.0);
+    observation.last_sample_at = Some(now);
     if status == "active" && total > completed {
         let speed_bytes = speed_bytes.max(0.0);
-        // A decaying peak keeps the trigger sensitive to a recent healthy
-        // rate without permanently comparing against a brief startup burst.
-        observation.peak_speed_bytes = (observation.peak_speed_bytes * 0.995).max(speed_bytes);
+        // Time-based exponential decay keeps the trigger sensitive to recent
+        // healthy throughput regardless of poll tick jitter or skipped ticks.
+        let decay = 0.995_f64.powf(dt_secs);
+        observation.peak_speed_bytes = (observation.peak_speed_bytes * decay).max(speed_bytes);
 
         if completed > observation.last_completed {
             observation.no_progress_since = None;
@@ -245,16 +264,21 @@ pub(crate) fn observe_aria2_connections_with_epoch(
             let partial_connection_pool_collapse = !speed_limited
                 && observation.saw_multiple_connections
                 && observation.healthy_speed_samples >= ARIA2_MIN_HEALTHY_SPEED_SAMPLES
-                && effective_connections >= 4
-                && observation.peak_active_connections.min(effective_connections) >= 4
-                && active_connections.min(effective_connections)
-                    <= observation
-                        .peak_active_connections
-                        .min(effective_connections)
-                        .saturating_sub(ARIA2_MIN_CONNECTIONS_LOST_FOR_PARTIAL_RECOVERY)
-                && (active_connections.min(effective_connections) as f64)
-                    <= (observation.peak_active_connections.min(effective_connections) as f64)
-                        * ARIA2_CONNECTION_POOL_DEGRADED_FRACTION
+                && effective_connections >= 2
+                && observation.peak_active_connections.min(effective_connections) >= 2
+                && (if observation.peak_active_connections.min(effective_connections) >= 4 {
+                    active_connections.min(effective_connections)
+                        <= observation
+                            .peak_active_connections
+                            .min(effective_connections)
+                            .saturating_sub(ARIA2_MIN_CONNECTIONS_LOST_FOR_PARTIAL_RECOVERY)
+                        && (active_connections.min(effective_connections) as f64)
+                            <= (observation.peak_active_connections.min(effective_connections) as f64)
+                                * ARIA2_CONNECTION_POOL_DEGRADED_FRACTION
+                } else {
+                    active_connections.min(effective_connections)
+                        < observation.peak_active_connections.min(effective_connections)
+                })
                 && observation.peak_speed_bytes >= ARIA2_MIN_PEAK_SPEED_FOR_DEGRADED_RECOVERY
                 && speed_bytes > 0.0
                 // A monotonic loss from the observed healthy pool remains
@@ -437,5 +461,104 @@ mod tests {
             slow_start + ARIA2_CONNECTION_RECOVERY_DELAY,
         );
         assert_eq!(at_30s, Some(Aria2RecoveryReason::SlowThroughput));
+    }
+
+    #[test]
+    fn gid_rotation_preserves_cooldown_and_healthy_peak_baseline() {
+        let mut observation = Aria2ConnectionObservation::default();
+        let total = 200 * 1024 * 1024;
+        let t0 = Instant::now();
+
+        for step in 0..4u64 {
+            assert_eq!(
+                observe_aria2_connections(
+                    &mut observation,
+                    "gid-1",
+                    "active",
+                    total,
+                    (step + 1) * 10 * 1024 * 1024,
+                    10.0 * 1024.0 * 1024.0,
+                    8,
+                    8,
+                    false,
+                    t0 + Duration::from_secs(step),
+                ),
+                None
+            );
+        }
+
+        // Collapse to 1 connection until recovery fires on gid-1.
+        let collapse_start = t0 + Duration::from_secs(4);
+        assert_eq!(
+            observe_aria2_connections(
+                &mut observation,
+                "gid-1",
+                "active",
+                total,
+                41 * 1024 * 1024,
+                1.0 * 1024.0 * 1024.0,
+                1,
+                8,
+                false,
+                collapse_start,
+            ),
+            None
+        );
+        let first_recovery_time = collapse_start + ARIA2_CONNECTION_POOL_RECOVERY_DELAY;
+        assert_eq!(
+            observe_aria2_connections(
+                &mut observation,
+                "gid-1",
+                "active",
+                total,
+                60 * 1024 * 1024,
+                1.0 * 1024.0 * 1024.0,
+                1,
+                8,
+                false,
+                first_recovery_time,
+            ),
+            Some(Aria2RecoveryReason::ConnectionPoolCollapse)
+        );
+
+        // Rotate GID as refresh_aria2_connections does: cooldown and healthy
+        // baseline must survive so recovery neither storms inside cooldown nor
+        // forgets that this server previously supported 8 connections @ 10 MB/s.
+        let after_rotate = first_recovery_time + Duration::from_secs(5);
+        assert_eq!(
+            observe_aria2_connections(
+                &mut observation,
+                "gid-2",
+                "active",
+                total,
+                61 * 1024 * 1024,
+                1.0 * 1024.0 * 1024.0,
+                1,
+                8,
+                false,
+                after_rotate,
+            ),
+            None
+        );
+        assert_eq!(observation.last_refreshed_at, Some(first_recovery_time));
+        assert!(observation.saw_multiple_connections);
+        assert_eq!(observation.peak_active_connections, 8);
+        assert!(observation.peak_speed_bytes >= 8.0 * 1024.0 * 1024.0);
+        // Inside cooldown even after another collapse delay, must not fire yet.
+        assert_eq!(
+            observe_aria2_connections(
+                &mut observation,
+                "gid-2",
+                "active",
+                total,
+                65 * 1024 * 1024,
+                1.0 * 1024.0 * 1024.0,
+                1,
+                8,
+                false,
+                first_recovery_time + ARIA2_CONNECTION_RECOVERY_COOLDOWN - Duration::from_secs(1),
+            ),
+            None
+        );
     }
 }

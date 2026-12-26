@@ -46,10 +46,17 @@ type TrayActionDrainResult = {
 let trayActionDrain: Promise<TrayActionDrainResult> | null = null;
 let trayActionDrainRequested = false;
 let trayLocaleListenerRegistered = false;
+let trayWindowFocusListenerRegistered = false;
 let startupTrayActionWindowOpen = true;
 let startupTrayPauseAllSeen = false;
 let trayActionRetryTimer: ReturnType<typeof setTimeout> | null = null;
 const attemptedTrayActions = new Map<string, TrayActionExecution>();
+
+const handleTrayVisibilityDrain = () => {
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+    void drainPendingTrayActions();
+  }
+};
 
 const clearTrayActionRetryTimer = () => {
   if (trayActionRetryTimer !== null) {
@@ -117,11 +124,19 @@ const buildExtensionDesktopStatus = () => {
 
 const syncTrayMenuLabels = (snapshot?: ReturnType<typeof buildExtensionDesktopStatus>) => {
   const current = snapshot ?? buildExtensionDesktopStatus();
-  // Keep the menu status item coarse-grained (active count only) so fluctuating
-  // download speeds update the tooltip without rebuilding and dismissing an open
-  // native OS tray menu every 1.5 seconds.
+  // On Linux, libappindicator ignores set_tooltip, so include live aggregate
+  // speed in the disabled status menu item (which is mutated in place). On
+  // macOS and Windows keep the menu status coarse-grained and put speed in the
+  // tooltip so rapid speed fluctuations never churn native menus.
+  const isLinux = typeof navigator !== 'undefined'
+    && /linux/i.test(`${navigator.platform || ''} ${navigator.userAgent || ''}`);
   const status = current.activeCount > 0
-    ? i18n.t($ => $.status.active, { count: current.activeCount })
+    ? (isLinux
+        ? i18n.t($ => $.trayMenu.statusActive, {
+            count: current.activeCount,
+            speed: formatBytesPerSec(current.totalDownloadSpeedBps),
+          })
+        : i18n.t($ => $.status.active, { count: current.activeCount }))
     : null;
   const tooltip = current.activeCount > 0
     ? i18n.t($ => $.trayMenu.statusActive, {
@@ -162,7 +177,10 @@ const handleLocaleChangedForTray = () => {
 
 const performPendingTrayAction = async (pending: PendingTrayAction): Promise<TrayActionExecution> => {
   if (pending.action === 'add-from-clipboard') {
-    if (useDownloadStore.getState().pendingAddModalBusy) {
+    if (
+      useDownloadStore.getState().pendingAddModalBusy
+      || useSettingsStore.getState().showKeychainModal
+    ) {
       return { failedCount: 0, operationFailed: false, persistenceFailed: false };
     }
     try {
@@ -289,9 +307,10 @@ const drainPendingTrayActions = (): Promise<TrayActionDrainResult> => {
         } catch (cause) {
           error = cause;
           console.error('Failed to handle a queued tray action:', cause);
-          // Re-check once after a brief backoff if a newer tray action arrived
-          // so transient IPC glitches do not permanently wedge subsequent menu clicks.
-          if (trayActionDrainRequested && trayActionRetryTimer === null) {
+          // Re-check once after a brief backoff on any transient IPC failure
+          // so a single glitch never leaves a claimed tray action wedged at the
+          // front of PendingTrayActionQueue waiting for a second click.
+          if (trayActionRetryTimer === null) {
             trayActionDrainRequested = false;
             trayActionRetryTimer = setTimeout(() => {
               trayActionRetryTimer = null;
@@ -583,6 +602,7 @@ const mergeTerminalProgress = (
     : ordered.find(snapshot => snapshot.totalIsEstimate !== undefined)?.totalIsEstimate;
   if (
     resolvedIsEstimate !== true
+    && !(current.status === 'processing' && status !== 'completed')
     && downloadedBytes !== undefined
     && totalBytes !== undefined
     && totalBytes > 0
@@ -622,6 +642,11 @@ const disposeDownloadListeners = () => {
   if (trayLocaleListenerRegistered) {
     i18n.off('languageChanged', handleLocaleChangedForTray);
     trayLocaleListenerRegistered = false;
+  }
+  if (typeof window !== 'undefined' && trayWindowFocusListenerRegistered) {
+    window.removeEventListener('focus', handleTrayVisibilityDrain);
+    document.removeEventListener('visibilitychange', handleTrayVisibilityDrain);
+    trayWindowFocusListenerRegistered = false;
   }
   if (liveSyncTimer !== null) {
     clearInterval(liveSyncTimer);
@@ -972,7 +997,13 @@ const startDownloadListeners = async () => {
         } else {
           const currentOwner = progressState.aria2ProgressOwnerMap[payload.id];
           const ownerWatermark = progressState.aria2ProgressOwnerWatermarkMap[payload.id];
-          if ((status === 'paused' || status === 'retrying')
+          const isRetryingPause = status === 'paused'
+            && current.status === 'retrying'
+            && payload.lifecycleGeneration !== undefined
+            && (ownerWatermark === undefined
+              || payload.lifecycleGeneration === ownerWatermark.lifecycleGeneration);
+          if (!isRetryingPause
+            && (status === 'paused' || status === 'retrying')
             && (currentOwner !== undefined
               || (ownerWatermark !== undefined
                 && (payload.lifecycleGeneration === undefined
@@ -1169,6 +1200,11 @@ const startDownloadListeners = async () => {
   unlistenTray = tray.value;
   i18n.on('languageChanged', handleLocaleChangedForTray);
   trayLocaleListenerRegistered = true;
+  if (typeof window !== 'undefined' && !trayWindowFocusListenerRegistered) {
+    window.addEventListener('focus', handleTrayVisibilityDrain);
+    document.addEventListener('visibilitychange', handleTrayVisibilityDrain);
+    trayWindowFocusListenerRegistered = true;
+  }
   syncLiveExtensionAndTrayStatus();
   if (liveSyncTimer === null) {
     liveSyncTimer = setInterval(syncLiveExtensionAndTrayStatus, 1500);

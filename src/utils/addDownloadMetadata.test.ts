@@ -1476,4 +1476,58 @@ describe('add download metadata workflow', () => {
     expect(selectPreferredMediaFormatIndex(formats, { ...baseDefaults, preferredQuality: 'audio' })).toBe(3);
     expect(selectPreferredMediaFormatIndex(formats, { ...baseDefaults, preferredQuality: 'best', preferredVideoContainer: 'mkv' })).toBe(0);
   });
+
+  it('parses local .nzb paths as ready non-torrent non-media draft rows', () => {
+    const rows = reconcileDownloadRows('/Users/tester/Downloads/My Release.nzb', []);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      sourceUrl: '/Users/tester/Downloads/My Release.nzb',
+      file: 'My Release.nzb',
+      status: 'ready',
+      isNzb: true,
+      isTorrent: false,
+      isMedia: false
+    });
+    expect(canSubmitMetadataRows(rows)).toBe(true);
+  });
+
+  it('preserves explicit media-to-auto override across subsequent reconciliations and clears playlist flag on file mode', () => {
+    const forcedUrl = 'https://media.example/watch/999';
+    const initial = reconcileDownloadRows(
+      forcedUrl,
+      [],
+      undefined,
+      new Set([forcedUrl])
+    );
+    expect(initial[0]).toMatchObject({ mediaMode: 'media', isMedia: true });
+
+    const switchedAuto = applyMediaModeToRow(initial[0], 'auto');
+    expect(switchedAuto).toMatchObject({
+      mediaMode: 'auto',
+      mediaModeUserSet: true,
+      isMedia: false
+    });
+
+    const afterSiblingAdded = reconcileDownloadRows(
+      `${forcedUrl}\nhttps://example.com/sibling.bin`,
+      [switchedAuto],
+      undefined,
+      new Set([forcedUrl])
+    );
+    expect(afterSiblingAdded[0]).toMatchObject({
+      mediaMode: 'auto',
+      mediaModeUserSet: true,
+      isMedia: false
+    });
+
+    const playlistUrl = 'https://www.youtube.com/playlist?list=PL12345';
+    const [playlistRow] = reconcileDownloadRows(playlistUrl, []);
+    expect(playlistRow.isPlaylist).toBe(true);
+    const asFile = applyMediaModeToRow(playlistRow, 'file');
+    expect(asFile.isPlaylist).toBe(false);
+    expect(asFile.isMedia).toBe(false);
+    const backToAuto = applyMediaModeToRow(asFile, 'auto');
+    expect(backToAuto.isPlaylist).toBe(true);
+    expect(backToAuto.isMedia).toBe(true);
+  });
 });

@@ -675,6 +675,15 @@ pub fn spawn_scheduler(
 
                 match next_scheduler_action(due_stop, due_start_key) {
                     Some(SchedulerAction::Stop { key, run_key }) => {
+                        let retrying_unacked = last_emit.contains_key("stop");
+                        if retrying_unacked {
+                            let hidden = app_handle
+                                .get_webview_window("main")
+                                .is_some_and(|w| matches!(w.is_visible(), Ok(false)) || matches!(w.is_minimized(), Ok(true)));
+                            if hidden {
+                                crate::restore_main_window(&app_handle);
+                            }
+                        }
                         if app_handle
                             .emit(
                                 "schedule-trigger",
@@ -691,6 +700,15 @@ pub fn spawn_scheduler(
                         }
                     }
                     Some(SchedulerAction::Start(key)) => {
+                        let retrying_unacked = triggered_start_key == key && last_emit.contains_key("start");
+                        if retrying_unacked {
+                            let hidden = app_handle
+                                .get_webview_window("main")
+                                .is_some_and(|w| matches!(w.is_visible(), Ok(false)) || matches!(w.is_minimized(), Ok(true)));
+                            if hidden {
+                                crate::restore_main_window(&app_handle);
+                            }
+                        }
                         if (persisted_triggered_start_key != key && triggered_start_key != key)
                             || scheduler_active_run_snapshot
                                 .as_ref()

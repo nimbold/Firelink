@@ -29,7 +29,8 @@ import {
 describe('download locations', () => {
   it('matches backend platform path case semantics', () => {
     expect(downloadLocationEquals('D:\\Downloads', 'Movie.MP4', 'd:/downloads', 'movie.mp4', 'windows')).toBe(true);
-    expect(downloadLocationEquals('/Users/Test', 'Movie.MP4', '/users/test', 'movie.mp4', 'macos')).toBe(false);
+    expect(downloadLocationEquals('/Users/Test', 'Movie.MP4', '/users/test', 'movie.mp4', 'macos')).toBe(true);
+    expect(downloadLocationEquals('/Users/Test/café', 'File.bin', '/Users/Test/cafe\u0301', 'file.BIN', 'macos')).toBe(true);
     expect(downloadLocationEquals('/home/Test', 'Movie.MP4', '/home/test', 'movie.mp4', 'linux')).toBe(false);
   });
 

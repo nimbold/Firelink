@@ -217,10 +217,16 @@ pub fn is_permanent_network_error(message: &str) -> bool {
     {
         return true;
     }
-    const PERMANENT: [&str; 3] = [
+    const PERMANENT: [&str; 9] = [
         "404 not found",
         "permission denied",
         "no space left on device",
+        "self-signed certificate",
+        "self signed certificate",
+        "invalid certificate",
+        "hostname does not match",
+        "certificate has expired",
+        "unable to get local issuer certificate",
     ];
     PERMANENT.iter().any(|p| m.contains(p))
 }
@@ -274,15 +280,20 @@ pub fn is_transient_network_error(message: &str) -> bool {
 
     const TRANSIENT: &[&str] = &[
         // socket-layer / HTTP-client phrasing surfaced by aria2 and yt-dlp
+        "preflight is retryable",
         "timed out",
         "timeout",
         "connection reset",
+        "connection_reset",
         "broken pipe",
         "connection refused",
+        "connection_refused",
         "network is unreachable",
         "network unreachable",
         "no route to host",
         "host unreachable",
+        "host is unreachable",
+        "cannot assign requested address",
         "temporarily unavailable",
         "operation timed out",
         "connection aborted",
@@ -293,6 +304,8 @@ pub fn is_transient_network_error(message: &str) -> bool {
         "protocol error",        // aria2 read/protocol failures after a link drop
         "tls handshake failure",
         "ssl/tls handshake failure",
+        "ssl i/o error",
+        "internal ssl error",
         // Python / yt-dlp socket & TLS transient phrasing
         "incompleteread",
         "remotedisconnected",

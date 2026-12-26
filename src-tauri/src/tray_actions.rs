@@ -315,6 +315,48 @@ impl Default for TrayMenuLabels {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn detect_os_system_locale() -> Option<String> {
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::msg_send;
+    use objc2_foundation::NSString;
+
+    autoreleasepool(|_| {
+        let cls = AnyClass::get(c"NSLocale")?;
+        let langs: Option<Retained<AnyObject>> = unsafe { msg_send![cls, preferredLanguages] };
+        let langs = langs?;
+        let count: usize = unsafe { msg_send![&*langs, count] };
+        if count == 0 {
+            return None;
+        }
+        let first: Option<Retained<NSString>> = unsafe { msg_send![&*langs, objectAtIndex: 0usize] };
+        first.map(|s| s.to_string()).filter(|s| !s.trim().is_empty())
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn detect_os_system_locale() -> Option<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    }
+    let mut buf = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 1 {
+        let locale = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+        if !locale.trim().is_empty() {
+            return Some(locale);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn detect_os_system_locale() -> Option<String> {
+    None
+}
+
 impl TrayMenuLabels {
     pub(crate) fn for_language(language: &str) -> Self {
         let resolved = if language.trim().eq_ignore_ascii_case("system") {
@@ -322,6 +364,7 @@ impl TrayMenuLabels {
                 .iter()
                 .filter_map(|key| std::env::var(key).ok())
                 .find(|value| !value.is_empty())
+                .or_else(detect_os_system_locale)
                 .unwrap_or_default()
         } else {
             language.to_string()
@@ -391,9 +434,21 @@ impl TrayMenuLabels {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct TrayMenuHandles {
+    pub(crate) status: Option<tauri::menu::MenuItem<tauri::Wry>>,
+    pub(crate) show: tauri::menu::MenuItem<tauri::Wry>,
+    pub(crate) add_from_clipboard: tauri::menu::MenuItem<tauri::Wry>,
+    pub(crate) toggle_speed_limit: tauri::menu::MenuItem<tauri::Wry>,
+    pub(crate) pause_all: tauri::menu::MenuItem<tauri::Wry>,
+    pub(crate) resume_all: tauri::menu::MenuItem<tauri::Wry>,
+    pub(crate) quit: tauri::menu::MenuItem<tauri::Wry>,
+}
+
 struct TrayMenuStateInner {
     labels: TrayMenuLabels,
     tooltip: Option<String>,
+    handles: Option<TrayMenuHandles>,
 }
 
 pub(crate) struct TrayMenuLabelState(Mutex<TrayMenuStateInner>);
@@ -403,6 +458,7 @@ impl Default for TrayMenuLabelState {
         Self(Mutex::new(TrayMenuStateInner {
             labels: TrayMenuLabels::default(),
             tooltip: None,
+            handles: None,
         }))
     }
 }
@@ -423,6 +479,46 @@ impl TrayMenuLabelState {
             .labels = labels;
     }
 
+    pub(crate) fn handles(&self) -> Option<TrayMenuHandles> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .handles
+            .clone()
+    }
+
+    pub(crate) fn set_handles(&self, handles: Option<TrayMenuHandles>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .handles = handles;
+    }
+
+    pub(crate) fn cached_tooltip(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .tooltip
+            .clone()
+    }
+
+    pub(crate) fn tooltip_matches(&self, next: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .tooltip
+            .as_deref()
+            == Some(next)
+    }
+
+    pub(crate) fn set_tooltip(&self, next: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .tooltip = Some(next);
+    }
+
+    #[cfg(test)]
     pub(crate) fn update_tooltip_if_changed(&self, next: String) -> bool {
         let mut guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if guard.tooltip.as_deref() == Some(next.as_str()) {

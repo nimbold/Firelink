@@ -93,6 +93,9 @@ export interface AddDownloadDraftRow {
   isMedia: boolean;
   /** Explicit Add-window routing choice; absent means legacy Auto behavior. */
   mediaMode?: MediaMode;
+  /** True when the user explicitly selected `mediaMode` on this row. */
+  mediaModeUserSet?: boolean;
+  isNzb?: boolean;
   resumable?: boolean;
   formats?: AddMediaFormat[];
   selectedFormat?: number;
@@ -317,6 +320,7 @@ type ParsedInput = {
   sourceUrl: string;
   valid: boolean;
   isTorrent?: boolean;
+  isNzb?: boolean;
   isPlaylist?: boolean;
   playlistSourceUrl?: string;
   playlistTitle?: string;
@@ -380,12 +384,16 @@ const parseInputLines = (
       let sourceUrl = line;
       let valid = false;
       let isTorrent = false;
+      let isNzb = false;
       if (isLocalTorrentPath(line)) {
         valid = true;
         isTorrent = true;
+      } else if (isLocalNzbPath(line)) {
+        valid = true;
+        isNzb = true;
       }
       try {
-        if (!isTorrent) {
+        if (!isTorrent && !isNzb) {
           const url = new URL(line);
           if (ALLOWED_SCHEMES.has(url.protocol)) {
             if (url.protocol === 'magnet:') {
@@ -449,7 +457,8 @@ const parseInputLines = (
       sourceUrl,
       valid,
       isTorrent,
-      isPlaylist: valid && isYouTubePlaylistUrl(sourceUrl),
+      isNzb,
+      isPlaylist: valid && !isTorrent && !isNzb && isYouTubePlaylistUrl(sourceUrl),
       requestContextVersion: valid ? requestContextVersions[sourceUrl] : undefined,
       selected: selectedBySourceUrl[sourceUrl] !== false
     });
@@ -483,7 +492,14 @@ export const reconcileDownloadRows = (
 
   return inputs.map(input => {
     const preserved = existing.get(input.sourceUrl);
-    const preservedExplicitMode = preserved?.mediaMode && preserved.mediaMode !== 'auto'
+    const contextChangedForPreserved = Boolean(
+      preserved
+      && input.requestContextVersion !== undefined
+      && input.requestContextVersion !== preserved.requestContextVersion
+    );
+    const preservedExplicitMode = preserved?.mediaMode
+      && (preserved.mediaMode !== 'auto'
+        || (preserved.mediaModeUserSet === true && !contextChangedForPreserved))
       ? preserved.mediaMode
       : undefined;
     const preservedLegacyMediaMode = preserved?.mediaMode === undefined && Boolean(preserved?.isMedia)
@@ -493,11 +509,14 @@ export const reconcileDownloadRows = (
       || preservedExplicitMode
       || preservedLegacyMediaMode
       || (input.valid && forceMediaUrls.has(input.sourceUrl) ? 'media' : 'auto');
-    const mediaMode = requestedMediaMode === 'media' && !isHttpMediaRouteUrl(input.sourceUrl)
-      ? 'file'
-      : requestedMediaMode;
+    const mediaMode = input.isNzb
+      ? 'auto'
+      : requestedMediaMode === 'media' && !isHttpMediaRouteUrl(input.sourceUrl)
+        ? 'file'
+        : requestedMediaMode;
     const automaticallyMedia = input.valid
       && !input.isTorrent
+      && !input.isNzb
       && isHttpMediaRouteUrl(input.sourceUrl)
       && (Boolean(input.isPlaylist)
         || Boolean(input.playlistSourceUrl)
@@ -505,12 +524,12 @@ export const reconcileDownloadRows = (
         || isDirectMediaManifestUrl(input.sourceUrl));
     const isMedia = input.valid
       && !input.isTorrent
+      && !input.isNzb
       && (mediaMode === 'media' || (mediaMode === 'auto' && automaticallyMedia));
     if (preserved) {
-      const forcedTorrent = input.valid && forceTorrentUrls.has(input.sourceUrl);
+      const forcedTorrent = input.valid && !input.isNzb && forceTorrentUrls.has(input.sourceUrl);
       const requestContextVersion = input.requestContextVersion;
-      const contextChanged = requestContextVersion !== undefined
-        && requestContextVersion !== preserved.requestContextVersion;
+      const contextChanged = contextChangedForPreserved;
       const playlistContextChanged = preserved.playlistSourceUrl !== input.playlistSourceUrl
         || preserved.playlistTitle !== input.playlistTitle
         || preserved.playlistIndex !== input.playlistIndex
@@ -596,7 +615,10 @@ export const reconcileDownloadRows = (
       : requestFilenames[input.sourceUrl]
       || (inputs.length === 1 ? pendingFilename : undefined);
     const fallback = canonicalizeDownloadFileName(
-      requestedFilename || fileNameFromUrl(input.sourceUrl)
+      requestedFilename
+      || (input.isNzb
+        ? normalizeLocalNzbPath(input.sourceUrl).split(/[\\/]/).filter(Boolean).pop() || 'download.nzb'
+        : fileNameFromUrl(input.sourceUrl))
     );
 
     const id = createId();
@@ -609,15 +631,17 @@ export const reconcileDownloadRows = (
       // A magnet already contains the transfer identity. Metadata is useful
       // for the preview, but it is not required to admit the transfer. Keep
       // the probe best-effort so the Add window never blocks a valid magnet
-      // on the bounded native probe timeout.
+      // on the bounded native probe timeout. Local .nzb files are imported
+      // directly without remote metadata probing.
       status: input.valid
-        ? input.isTorrent && isMagnetUrl(input.sourceUrl) ? 'ready' : 'loading'
+        ? (input.isNzb || (input.isTorrent && isMagnetUrl(input.sourceUrl))) ? 'ready' : 'loading'
         : 'invalid',
       generation,
       requestContextVersion: input.requestContextVersion,
       isMedia,
       mediaMode,
-      isTorrent: input.valid && (Boolean(input.isTorrent) || forceTorrentUrls.has(input.sourceUrl)),
+      isNzb: input.valid && Boolean(input.isNzb),
+      isTorrent: input.valid && !input.isNzb && (Boolean(input.isTorrent) || forceTorrentUrls.has(input.sourceUrl)),
       isPlaylist: input.isPlaylist,
       playlistSourceUrl: input.playlistSourceUrl,
       playlistTitle: input.playlistTitle,
@@ -656,22 +680,30 @@ export const applyMediaModeToRow = (
   row: AddDownloadDraftRow,
   mediaMode: MediaMode
 ): AddDownloadDraftRow => {
-  if (row.isTorrent) return { ...row, mediaMode: 'auto', isMedia: false };
+  if (row.isTorrent || row.isNzb) return { ...row, mediaMode: 'auto', isMedia: false };
 
   const effectiveMediaMode = mediaMode === 'media' && !isHttpMediaRouteUrl(row.sourceUrl)
     ? 'file'
     : mediaMode;
 
+  const isPlaylist = effectiveMediaMode !== 'file' && isYouTubePlaylistUrl(row.sourceUrl);
   const isMedia = row.status !== 'invalid'
-    && (effectiveMediaMode === 'media' || (effectiveMediaMode === 'auto' && automaticallyMediaRow(row)));
-  if ((row.mediaMode || 'auto') === effectiveMediaMode && row.isMedia === isMedia) return row;
-  if (row.isMedia === isMedia) return { ...row, mediaMode: effectiveMediaMode };
+    && (effectiveMediaMode === 'media'
+      || (effectiveMediaMode === 'auto' && automaticallyMediaRow({ ...row, isPlaylist })));
+  if ((row.mediaMode || 'auto') === effectiveMediaMode && row.isMedia === isMedia && row.mediaModeUserSet === true) {
+    return row;
+  }
+  if (row.isMedia === isMedia && Boolean(row.isPlaylist) === isPlaylist) {
+    return { ...row, mediaMode: effectiveMediaMode, mediaModeUserSet: true };
+  }
 
   const generation = row.generation + 1;
   return {
     ...row,
     mediaMode: effectiveMediaMode,
+    mediaModeUserSet: true,
     isMedia,
+    isPlaylist,
     downloadUrl: row.sourceUrl,
     status: row.status === 'invalid' ? 'invalid' : 'loading',
     generation,
@@ -725,12 +757,12 @@ export const buildSelectedBySourceUrl = (
 };
 
 export const buildMediaModesBySourceUrl = (
-  rows: readonly Pick<AddDownloadDraftRow, 'sourceUrl' | 'mediaMode'>[],
+  rows: readonly Pick<AddDownloadDraftRow, 'sourceUrl' | 'mediaMode' | 'mediaModeUserSet'>[],
   requestContexts: Readonly<Record<string, { replacesUrl?: string }>>
 ): Record<string, MediaMode> => {
   const mediaModesBySourceUrl: Record<string, MediaMode> = {};
   for (const row of rows) {
-    if (!row.mediaMode || row.mediaMode === 'auto') continue;
+    if (!row.mediaMode || (row.mediaMode === 'auto' && row.mediaModeUserSet !== true)) continue;
     mediaModesBySourceUrl[comparableUrl(row.sourceUrl)] = row.mediaMode;
   }
 

@@ -551,6 +551,29 @@ impl NetworkRoute {
         }
     }
 
+    /// Returns true when direct-route network fallbacks (alternate resolver,
+    /// IPv4-only retry) are safe to apply: explicit `Direct` routes, or
+    /// `Inherited` routes when no process proxy environment variable is active.
+    pub(crate) fn allows_direct_fallback(&self) -> bool {
+        match self {
+            Self::Direct => true,
+            Self::Proxy(_) => false,
+            Self::Inherited => {
+                const PROXY_ENV_VARS: [&str; 6] = [
+                    "HTTP_PROXY",
+                    "http_proxy",
+                    "HTTPS_PROXY",
+                    "https_proxy",
+                    "ALL_PROXY",
+                    "all_proxy",
+                ];
+                !PROXY_ENV_VARS
+                    .iter()
+                    .any(|key| std::env::var(key).ok().is_some_and(|v| !v.trim().is_empty()))
+            }
+        }
+    }
+
     pub(crate) fn configure_reqwest(
         &self,
         builder: ClientBuilder,

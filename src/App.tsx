@@ -300,12 +300,16 @@ function App() {
     isDeleteModalOpen,
     downloads,
     queues,
+    removalJobs,
+    submittingRemovalIds,
   } = useDownloadStore(
     useShallow((state) => ({
       isAddModalOpen: state.isAddModalOpen,
       isDeleteModalOpen: state.deleteModalState.isOpen,
       downloads: state.downloads,
       queues: state.queues,
+      removalJobs: state.removalJobs,
+      submittingRemovalIds: state.submittingRemovalIds,
     }))
   );
   const pageTransitionKey = activeView === 'downloads'
@@ -351,6 +355,7 @@ function App() {
   const startupResumeStarted = useRef(false);
   const trayUnavailableNoticeShown = useRef(false);
   const pendingScheduledStopIds = useRef(new Set<string>());
+  const activeSchedulerRunKeyRef = useRef<string | null>(null);
   const startupInputReady = useRef(false);
   const extensionProcessing = useRef(createSerialTaskQueue());
   const mediaDiscoveryProcessing = useRef(createSerialTaskQueue());
@@ -570,7 +575,14 @@ function App() {
       });
     };
 
-    if (useDownloadStore.getState().downloads.some(download => isActiveDownloadStatus(download.status))) {
+    const hasActiveTransferOrRemoval = () => {
+      const storeState = useDownloadStore.getState();
+      return storeState.downloads.some(download => isActiveDownloadStatus(download.status))
+        || Object.values(storeState.removalJobs).some(job => job.phase === 'pending' || job.phase === 'running')
+        || storeState.submittingRemovalIds.size > 0;
+    };
+
+    if (hasActiveTransferOrRemoval()) {
       showForceActionToast();
       return;
     }
@@ -625,10 +637,7 @@ function App() {
       timerId = null;
       setPostActionPending(false);
 
-      const activeTransfers = useDownloadStore.getState().downloads.some(download =>
-        isActiveDownloadStatus(download.status)
-      );
-      if (activeTransfers) {
+      if (hasActiveTransferOrRemoval()) {
         showForceActionToast();
         return;
       }
@@ -715,7 +724,9 @@ function App() {
     }
   }, [schedulerEnabled]);
 
-  const hasAnyActiveDownload = downloads.some(download => isActiveDownloadStatus(download.status));
+  const hasAnyActiveDownload = downloads.some(download => isActiveDownloadStatus(download.status))
+    || Object.values(removalJobs).some(job => job.phase === 'pending' || job.phase === 'running')
+    || submittingRemovalIds.size > 0;
   useEffect(() => {
     if (hasAnyActiveDownload && postActionPending && pendingPostActionTimer.current !== null) {
       clearPendingPostActionTimer();
@@ -824,9 +835,10 @@ function App() {
           new Promise<void>(resolve => setTimeout(resolve, 1500))
         ]);
         if (!isCurrentExit()) return;
-        await flushSettingsPersistence({ allowReadOnlyExit: true });
-        if (!isCurrentExit()) return;
-        await flushDownloadPersistence();
+        await Promise.all([
+          flushSettingsPersistence({ allowReadOnlyExit: true }),
+          flushDownloadPersistence()
+        ]);
         if (!isCurrentExit()) return;
         // Keep persistence subscribed during Aria2 shutdown because the daemon
         // can emit its final completion state after this first flush. Native
@@ -891,12 +903,13 @@ function App() {
         const lifecycleWork = waitForDownloadLifecycleWork();
         await Promise.race([
           lifecycleWork,
-          new Promise<void>(resolve => setTimeout(resolve, event.payload.isUpdate ? 4000 : 1500))
+          new Promise<void>(resolve => setTimeout(resolve, event.payload.isUpdate ? 2000 : 1200))
         ]);
         if (!isCurrentExit()) return;
-        await flushSettingsPersistence({ allowReadOnlyExit: true });
-        if (!isCurrentExit()) return;
-        await flushDownloadPersistence();
+        await Promise.all([
+          flushSettingsPersistence({ allowReadOnlyExit: true }),
+          flushDownloadPersistence()
+        ]);
         if (!isCurrentExit()) return;
         disposePersistence?.();
         disposePersistence = null;
@@ -1031,7 +1044,7 @@ function App() {
           listen('tray-action-result', event => {
             const { action, failedCount, operationFailed, persistenceFailed } = event.payload;
             if (
-              (action !== 'pause-all' && action !== 'resume-all')
+              (action !== 'pause-all' && action !== 'resume-all' && action !== 'toggle-speed-limit')
               || !Number.isSafeInteger(failedCount)
               || failedCount < 0
               || typeof operationFailed !== 'boolean'
@@ -1522,10 +1535,10 @@ function App() {
       ? initialSchedulerState.schedulerTriggeredStartKey
       : null;
     setPendingStartRunKey(initialPendingStartKey);
-    let activeSchedulerRunKey = initialSchedulerState.schedulerTriggeredStartKey
+    activeSchedulerRunKeyRef.current = initialSchedulerState.schedulerTriggeredStartKey
       || initialSchedulerState.schedulerLastStartKey
       || null;
-    let latestSchedulerRunKey = activeSchedulerRunKey;
+    let latestSchedulerRunKey = activeSchedulerRunKeyRef.current;
     let latestSchedulerTriggerSeq = 0;
     let reportedStopFailureKey: string | null = null;
     let listenerActive = true;
@@ -1535,6 +1548,9 @@ function App() {
     const unlistenCleared = listen('schedule-trigger-cleared', (event) => {
       if (!listenerActive) return;
       clearPendingStartIfMatches(event.payload.runKey);
+      if (activeSchedulerRunKeyRef.current === event.payload.runKey) {
+        activeSchedulerRunKeyRef.current = null;
+      }
     });
     const unlisten = listen('schedule-trigger', (event) => {
       if (!listenerActive || frontendExitPreparing) return;
@@ -1562,7 +1578,7 @@ function App() {
               'start',
               payload.key,
               payload.runKey,
-              activeSchedulerRunKey,
+              activeSchedulerRunKeyRef.current,
               latestSchedulerRunKey,
               payload.sequence,
               latestSchedulerTriggerSeq
@@ -1574,9 +1590,9 @@ function App() {
               clearPendingStartIfMatches(payload.runKey);
               return;
             }
-            const retryingStart = activeSchedulerRunKey === payload.runKey;
+            const retryingStart = activeSchedulerRunKeyRef.current === payload.runKey;
             setPendingStartRunKey(payload.runKey);
-            activeSchedulerRunKey = payload.runKey;
+            activeSchedulerRunKeyRef.current = payload.runKey;
             latestSchedulerRunKey = payload.runKey;
             if (typeof payload.sequence === 'number' && payload.sequence > latestSchedulerTriggerSeq) {
               latestSchedulerTriggerSeq = payload.sequence;
@@ -1653,7 +1669,7 @@ function App() {
           } else if (payload.action === 'stop') {
             if (!state.scheduler.enabled) return;
             if (!shouldApplySchedulerTriggerToRun(
-              'stop', payload.key, payload.runKey, activeSchedulerRunKey
+              'stop', payload.key, payload.runKey, activeSchedulerRunKeyRef.current
             )) {
               await invoke('ack_schedule_trigger', {
                 action: 'stop', key: payload.key, runKey: payload.runKey
@@ -1714,7 +1730,9 @@ function App() {
             await invoke('ack_schedule_trigger', {
               action: 'stop', key: payload.key, runKey: payload.runKey
             });
-            if (activeSchedulerRunKey === payload.runKey) activeSchedulerRunKey = null;
+            if (activeSchedulerRunKeyRef.current === payload.runKey) {
+              activeSchedulerRunKeyRef.current = null;
+            }
             clearPendingStartIfMatches(payload.runKey);
             if (reportedStopFailureKey === eventIdentity) reportedStopFailureKey = null;
           }
@@ -1771,6 +1789,7 @@ function App() {
 
     settings.setSchedulerActiveDownloadIds([]);
     settings.setSchedulerRunning(false);
+    activeSchedulerRunKeyRef.current = null;
 
     if (completionState !== 'completed') {
       addToast({
@@ -1847,6 +1866,12 @@ function App() {
   useEffect(() => {
     const handlePaste = (e: ClipboardEvent) => {
       if (!coreReady || useSettingsStore.getState().showKeychainModal || useDownloadStore.getState().pendingAddModalBusy) return;
+      if (
+        (document.querySelector('.app-modal-backdrop') || document.querySelector('.app-modal'))
+        && !useDownloadStore.getState().isAddModalOpen
+      ) {
+        return;
+      }
       if (
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
@@ -1996,10 +2021,14 @@ function App() {
         const currentStore = useDownloadStore.getState();
         // A user action or extension handoff won while the native clipboard
         // read was pending. Let that newer Add-modal request win unchanged.
+        // Also avoid interrupting an already-open Add Downloads review session
+        // or another modal (e.g., when focus returns after an OS folder picker).
         if (
           !currentSettings.autoAddClipboardLinks ||
           currentSettings.showKeychainModal ||
           currentStore.pendingAddModalBusy ||
+          currentStore.isAddModalOpen ||
+          Boolean(document.querySelector('.app-modal-backdrop') || document.querySelector('.app-modal')) ||
           currentStore.pendingAddRequestVersion !== requestVersionBeforeRead
         ) {
           return;

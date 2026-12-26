@@ -183,6 +183,7 @@ struct LegacyData {
     settings: Option<String>,
     downloads: Vec<String>,
     queues: Vec<String>,
+    download_groups: Option<String>,
     ownership: Vec<(String, String)>,
     owned_paths: Vec<(String, String)>,
     pairing_token: Option<String>,
@@ -1176,6 +1177,24 @@ fn merge_legacy_data(connection: &mut Connection, legacy: LegacyData) -> Result<
         replace_queues_tx(&transaction, &legacy.queues)?;
     }
 
+    if let Some(groups_json) = legacy.download_groups {
+        let has_groups: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM metadata WHERE key = 'download_groups')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("failed to inspect persisted download groups: {error}"))?;
+        if !has_groups {
+            transaction
+                .execute(
+                    "INSERT INTO metadata (key, value) VALUES ('download_groups', ?1)",
+                    params![groups_json],
+                )
+                .map_err(|error| format!("failed to import download groups: {error}"))?;
+        }
+    }
+
     for (id, primary_path) in legacy.ownership {
         transaction
             .execute(
@@ -1261,6 +1280,16 @@ fn read_legacy_database(path: &Path, force_migrate: bool) -> Result<LegacyData, 
     }
     if table_exists(&connection, "queues")? {
         data.queues = query_string_column(&connection, "SELECT data FROM queues")?;
+    }
+    if table_exists(&connection, "metadata")? {
+        data.download_groups = connection
+            .query_row(
+                "SELECT value FROM metadata WHERE key = 'download_groups'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| format!("failed to read legacy download groups: {error}"))?;
     }
     if table_exists(&connection, "download_ownership")? {
         let mut statement = connection

@@ -38,6 +38,21 @@ pub(crate) fn has_job(app: &tauri::AppHandle, id: &str) -> Result<bool, String> 
     Ok(exists)
 }
 
+pub(crate) fn has_active_jobs(app: &tauri::AppHandle) -> bool {
+    let Some(db) = app.try_state::<crate::db::DbState>() else {
+        return false;
+    };
+    let Ok(connection) = db.lock() else {
+        return true;
+    };
+    match jobs(&connection) {
+        Ok(list) => list
+            .into_iter()
+            .any(|job| matches!(job.phase, Phase::Pending | Phase::Running)),
+        Err(_) => true,
+    }
+}
+
 pub(crate) fn ensure_not_removing(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
     if has_job(app, id)? {
         Err("Download removal is pending or requires retry".into())
@@ -186,13 +201,51 @@ fn kick(app: &tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let _worker = WORKER.lock().await;
         // Filesystem guards include synchronous platform APIs. Run the entire
-        // cleanup on a blocking thread, with async RPC/timers using the runtime.
+        // cleanup on a blocking thread, marked as a blocking task context so
+        // nested synchronous helpers never invoke tokio::task::block_in_place
+        // (which panics on a blocking pool thread in multi-thread runtimes).
         let runtime = tokio::runtime::Handle::current();
-        let result = tauri::async_runtime::spawn_blocking(move || runtime.block_on(run(app))).await;
-        if !matches!(result, Ok(Ok(()))) {
-            log::error!("download removal worker stopped; durable jobs retained for recovery");
+        let app_for_run = app.clone();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            crate::run_in_blocking_task_context(|| runtime.block_on(run(app_for_run)))
+        })
+        .await;
+        if let Err(join_error) = result {
+            log::error!("download removal worker terminated unexpectedly: {join_error}");
+            fail_interrupted_running_jobs(&app);
+        } else if let Ok(Err(error)) = result {
+            log::error!(
+                "download removal worker stopped ({}); durable jobs retained for recovery",
+                crate::redact_sensitive_text(&error)
+            );
         }
     });
+}
+
+fn fail_interrupted_running_jobs(app: &tauri::AppHandle) {
+    let Some(db) = app.try_state::<crate::db::DbState>() else {
+        return;
+    };
+    let Ok(connection) = db.lock() else {
+        return;
+    };
+    let Ok(existing) = jobs(&connection) else {
+        return;
+    };
+    for mut job in existing {
+        if job.phase != Phase::Running {
+            continue;
+        }
+        job.revision = job.revision.saturating_add(1);
+        job.phase = Phase::Failed;
+        job.error = Some(
+            "Removal could not finish. Close programs using the files, check drive access and permissions, then retry removal."
+                .into(),
+        );
+        if save(&connection, &job).is_ok() {
+            let _ = app.emit("download-removal", &job);
+        }
+    }
 }
 
 async fn run(app: tauri::AppHandle) -> Result<(), String> {
@@ -233,6 +286,14 @@ async fn run(app: tauri::AppHandle) -> Result<(), String> {
             false,
         )
         .await;
+        if let Err(ref error) = result {
+            log::warn!(
+                "download removal [id={} delete_assets={} stage=inner result=failed reason={}]",
+                job.id,
+                job.delete_assets,
+                crate::redact_sensitive_text(error)
+            );
+        }
         let mut finished_job = job.clone();
         finished_job.revision = finished_job.revision.saturating_add(1);
         let committed = (|| -> Result<(), String> {

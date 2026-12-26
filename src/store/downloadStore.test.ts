@@ -2688,4 +2688,65 @@ describe('useDownloadProgressStore', () => {
     expect(useDownloadStore.getState().downloads[0].downloadedBytes).toBe(6_000_000);
     release();
   });
+
+  it('does not inflate fraction to 100% when pausing a processing download and accepts ownerless pause for retrying Aria2 rows', async () => {
+    const handlers: DownloadEventHandlers = {};
+    vi.mocked(ipc.listenEvent).mockImplementation((event, handler) => {
+      handlers[event] = handler as (event: any) => void;
+      return Promise.resolve(vi.fn());
+    });
+    useDownloadStore.setState({
+      downloads: [
+        {
+          id: 'nzb-processing',
+          url: 'firelink-nzb://nzb-processing',
+          fileName: 'release.nzb',
+          status: 'processing',
+          fraction: 0.4,
+          downloadedBytes: 10_000_000,
+          totalBytes: 10_000_000,
+          totalIsEstimate: false,
+          category: 'Other',
+          dateAdded: ''
+        },
+        {
+          id: 'aria2-retrying',
+          url: 'https://example.com/retry.bin',
+          fileName: 'retry.bin',
+          status: 'retrying',
+          category: 'Other',
+          dateAdded: ''
+        }
+      ]
+    });
+    const nzbGen = currentDownloadLifecycleGeneration('nzb-processing');
+
+    const release = await initDownloadListener();
+    await handlers['download-state']({
+      payload: {
+        id: 'nzb-processing',
+        status: 'paused',
+        lifecycleGeneration: nzbGen,
+        progress: {
+          fraction: 0.4,
+          downloadedBytes: 10_000_000,
+          totalBytes: 10_000_000,
+          totalIsEstimate: false
+        }
+      }
+    });
+    expect(useDownloadStore.getState().downloads.find(d => d.id === 'nzb-processing')).toMatchObject({
+      status: 'paused',
+      fraction: 0.4
+    });
+
+    await handlers['download-state']({
+      payload: {
+        id: 'aria2-retrying',
+        status: 'paused'
+      }
+    });
+    expect(useDownloadStore.getState().downloads.find(d => d.id === 'aria2-retrying')?.status).toBe('paused');
+    release();
+  });
 });

@@ -85,8 +85,11 @@ impl PowerManager {
     /// assertions in the test process or during partial initialization.
     pub fn activate(&self) -> Result<(), String> {
         self.state.runtime_enabled.store(true, Ordering::Release);
+        // Avoid eagerly spawning the OS power-assertion thread during startup
+        // when no transfers are active; it spawns lazily on the first transfer
+        // and keeps idle app startup/shutdown free of extra thread teardown.
         if self.state.active_transfers.load(Ordering::Acquire) == 0 {
-            return self.enqueue_reconcile();
+            return Ok(());
         }
         self.reconcile()
     }

@@ -417,9 +417,13 @@ export const downloadLocationEquals = (
     const leadingCount = leadingSeparators ? leadingSeparators[0].length : 0;
     const prefix = os === 'windows' && leadingCount >= 2 ? '//' : leadingCount > 0 ? '/' : '';
     const normalized = `${prefix}${slashPath.slice(leadingCount).replace(/\/{2,}/g, '/')}`.replace(/\/+$/, '');
-    return os === 'windows'
-      ? normalized.toLocaleLowerCase()
-      : normalized;
+    if (os === 'windows') {
+      return normalized.toLocaleLowerCase();
+    }
+    if (os === 'macos' || os === 'darwin') {
+      return normalized.normalize('NFC').toLocaleLowerCase();
+    }
+    return normalized;
   };
   return normalize(`${leftDirectory}/${leftFileName}`)
     === normalize(`${rightDirectory}/${rightFileName}`);

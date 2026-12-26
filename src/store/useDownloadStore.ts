@@ -21,7 +21,7 @@ import {
   isDownloadWorkAdmissionClosed,
   waitForPendingDownloadWork
 } from './downloadWorkBarrier';
-import { isUsenetReference, canonicalizeDownloadFileName, categoryForDownload, categoryForFileName, hasCredentialBearingHeaders, headerNameHasCredentialMaterial, headersWithoutCredentialMaterial, isActiveDownloadStatus, isDirectMediaManifestUrl, isMediaUrl, isTransferActiveStatus, isValidTorrentExcludeTrackerList, isValidTorrentTrackerList, MAX_TORRENT_STOP_TIMEOUT, normalizeSpeedLimitForBackend, normalizeTorrentEncryptionPolicy, normalizeTorrentFileAllocation, normalizeTorrentPrioritizePiece, normalizeTorrentTrackerInterval, normalizeTorrentTrackerTimeout, redactDownloadForPersistence, resolveDownloadConnections } from '../utils/downloads';
+import { isUsenetReference, canonicalizeDownloadFileName, categoryForDownload, categoryForFileName, fileNameFromUrl, hasCredentialBearingHeaders, headerNameHasCredentialMaterial, headersWithoutCredentialMaterial, isActiveDownloadStatus, isDirectMediaManifestUrl, isMediaUrl, isTransferActiveStatus, isValidTorrentExcludeTrackerList, isValidTorrentTrackerList, MAX_TORRENT_STOP_TIMEOUT, normalizeSpeedLimitForBackend, normalizeTorrentEncryptionPolicy, normalizeTorrentFileAllocation, normalizeTorrentPrioritizePiece, normalizeTorrentTrackerInterval, normalizeTorrentTrackerTimeout, redactDownloadForPersistence, resolveDownloadConnections } from '../utils/downloads';
 import type { MediaMode } from '../utils/downloads';
 import {
   resolveCategoryDestination
@@ -375,6 +375,17 @@ const clearCredentialsRequired = (id: string): void => {
 
 const currentQueueControlGeneration = (queueId: string): number =>
   queueControlGenerations.get(queueId) ?? 0;
+
+const isShutdownRejectionError = (error: unknown): boolean =>
+  errorMessage(error).toLowerCase().includes('firelink is preparing to exit');
+
+const formatByteSize = (bytes: number): string => {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 Bytes';
+  const k = 1024;
+  const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.max(0, Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1));
+  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
+};
 
 const advanceQueueControlGeneration = (queueId: string): number => {
   const nextGeneration = currentQueueControlGeneration(queueId) + 1;
@@ -783,6 +794,7 @@ async function dispatchItemInternal(
         await removeStaleBackendDispatch(id, lifecycleGeneration);
       }
       if (lifecycleGeneration !== null && isCurrentDownloadLifecycle(id, lifecycleGeneration)) {
+        const shutdownBlocked = isShutdownRejectionError(e);
         const proxyBlocked = isSystemProxyConfigurationError(e);
         const destinationAccessBlocked = isRetryableDestinationAccessError(e);
         const message = errorMessage(e);
@@ -793,14 +805,20 @@ async function dispatchItemInternal(
           }));
         }
         useDownloadStore.getState().updateDownload(id, {
-          status: proxyBlocked ? 'queued' : destinationAccessBlocked ? 'ready' : 'failed',
+          status: shutdownBlocked || proxyBlocked
+            ? 'queued'
+            : destinationAccessBlocked
+              ? 'ready'
+              : 'failed',
           hasBeenDispatched: false,
           lastErrorKind: destinationAccessBlocked
             ? ('destinationAccess' as DownloadErrorKind)
             : undefined,
-          lastError: destinationAccessBlocked
-            ? destinationAccessErrorMessage(message)
-            : message
+          lastError: shutdownBlocked
+            ? undefined
+            : destinationAccessBlocked
+              ? destinationAccessErrorMessage(message)
+              : message
         });
       }
       return false;
@@ -1743,7 +1761,11 @@ export const useDownloadStore = create<DownloadState>()(
       if (disablingTorrentRemoval) {
         await invoke('clear_torrent_removal_paths', { id });
       }
-      state.updateDownload(id, normalizedUpdates);
+      const sameQueueStagingUpdate = replacementQueueId
+        && (item.status === 'ready' || item.status === 'failed')
+        ? { status: 'staged' as const, hasBeenDispatched: false }
+        : {};
+      state.updateDownload(id, { ...normalizedUpdates, ...sameQueueStagingUpdate });
       await commitProperties();
       return;
     }
@@ -1872,6 +1894,8 @@ export const useDownloadStore = create<DownloadState>()(
       }
 
       const currentTargetItem = targetItem;
+      const targetQueueId = currentTargetItem.queueId || MAIN_QUEUE_ID;
+      const queueControlGeneration = currentQueueControlGeneration(targetQueueId);
       const resumeGeneration = currentDownloadLifecycle(id);
 
       if (
@@ -1888,6 +1912,11 @@ export const useDownloadStore = create<DownloadState>()(
         }));
       }
 
+      if (!isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)) {
+        clearDownloadControlIntent(id, 'resume');
+        return false;
+      }
+
       if (currentTargetItem.status === 'ready' || currentTargetItem.status === 'staged') {
         get().updateDownload(id, { status: 'queued', hasBeenDispatched: true });
         try {
@@ -1895,13 +1924,26 @@ export const useDownloadStore = create<DownloadState>()(
         } catch (error) {
           get().updateDownload(id, {
             status: currentTargetItem.status,
+            hasBeenDispatched: false,
             lastError: errorMessage(error)
           });
           clearDownloadControlIntent(id, 'resume');
           return false;
         }
         const queuedItem = get().downloads.find(download => download.id === id);
-        if (!queuedItem || queuedItem.status !== 'queued') {
+        if (
+          !queuedItem
+          || queuedItem.status !== 'queued'
+          || !isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)
+        ) {
+          if (queuedItem?.status === 'queued' && currentDownloadLifecycle(id) === resumeGeneration) {
+            get().updateDownload(id, {
+              status: !isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)
+                ? 'paused'
+                : currentTargetItem.status,
+              hasBeenDispatched: false
+            });
+          }
           clearDownloadControlIntent(id, 'resume');
           return false;
         }
@@ -1910,6 +1952,19 @@ export const useDownloadStore = create<DownloadState>()(
           undefined,
           withoutSavedCredentials ? { withoutSavedCredentials: true } : undefined
         )) {
+          if (!isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)) {
+            if (downloadLifecycleOperations.get(id)?.kind !== 'pause') {
+              await invoke('pause_download', { id }).catch(() => undefined);
+              const afterDispatch = get().downloads.find(download => download.id === id);
+              if (afterDispatch && afterDispatch.status !== 'completed' && afterDispatch.status !== 'failed') {
+                get().updateDownload(id, { status: 'paused', speed: '-', eta: '-' });
+                useDownloadProgressStore.getState().clearDownloadProgress(id);
+                await commitDownloadState().catch(() => undefined);
+              }
+            }
+            clearDownloadControlIntent(id, 'resume');
+            return false;
+          }
           return true;
         }
         const latest = get().downloads.find(download => download.id === id);
@@ -1918,7 +1973,7 @@ export const useDownloadStore = create<DownloadState>()(
           !(latest.lastError && isSystemProxyConfigurationError(latest.lastError)) &&
           currentDownloadLifecycle(id) === resumeGeneration
         ) {
-          get().updateDownload(id, { status: currentTargetItem.status });
+          get().updateDownload(id, { status: currentTargetItem.status, hasBeenDispatched: false });
         }
         clearDownloadControlIntent(id, 'resume');
         return false;
@@ -1926,7 +1981,7 @@ export const useDownloadStore = create<DownloadState>()(
 
       const prevStatus = currentTargetItem.status;
       const queueItems = get().downloads.filter(d =>
-        (d.queueId || MAIN_QUEUE_ID) === (currentTargetItem.queueId || MAIN_QUEUE_ID)
+        (d.queueId || MAIN_QUEUE_ID) === targetQueueId
       );
       const maxPos = queueItems.reduce((max, d) => Math.max(max, d.queuePosition ?? 0), -1);
       const queuePosition = preserveQueuePosition
@@ -1953,7 +2008,18 @@ export const useDownloadStore = create<DownloadState>()(
       }
 
       const queuedItem = get().downloads.find(download => download.id === id);
-      if (!queuedItem || queuedItem.status !== 'queued') {
+      if (
+        !queuedItem
+        || queuedItem.status !== 'queued'
+        || !isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)
+      ) {
+        if (queuedItem?.status === 'queued' && currentDownloadLifecycle(id) === resumeGeneration) {
+          get().updateDownload(id, {
+            status: !isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)
+              ? 'paused'
+              : prevStatus
+          });
+        }
         clearDownloadControlIntent(id, 'resume');
         return false;
       }
@@ -1962,17 +2028,52 @@ export const useDownloadStore = create<DownloadState>()(
         ? false
         : await invoke('resume_download', {
             id,
-            queueId: currentTargetItem.queueId || MAIN_QUEUE_ID,
+            queueId: targetQueueId,
             lifecycleGeneration: resumeGeneration.toString()
           });
       if (currentDownloadLifecycle(id) !== resumeGeneration) {
         clearDownloadControlIntent(id, 'resume');
         return false;
       }
+      if (resumedExisting && !isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)) {
+        if (downloadLifecycleOperations.get(id)?.kind !== 'pause') {
+          await invoke('pause_download', { id }).catch(() => undefined);
+          const afterResume = get().downloads.find(download => download.id === id);
+          if (afterResume && afterResume.status !== 'completed' && afterResume.status !== 'failed') {
+            get().updateDownload(id, { status: 'paused', speed: '-', eta: '-' });
+            useDownloadProgressStore.getState().clearDownloadProgress(id);
+            await commitDownloadState().catch(() => undefined);
+          }
+        }
+        clearDownloadControlIntent(id, 'resume');
+        return false;
+      }
+      if (resumedExisting) {
+        get().registerBackendIds([id]);
+        const order = await invoke('get_pending_order', { queueId: targetQueueId }).catch(() => null);
+        if (Array.isArray(order) && currentDownloadLifecycle(id) === resumeGeneration) {
+          const storeState = get();
+          const targetQueueIds = new Set(
+            storeState.downloads
+              .filter(download => (download.queueId || MAIN_QUEUE_ID) === targetQueueId)
+              .map(download => download.id)
+          );
+          const otherQueuePending = storeState.pendingOrder.filter(pendingId => !targetQueueIds.has(pendingId));
+          storeState.setPendingOrder([...new Set([...otherQueuePending, ...order])]);
+        }
+      }
 
       let dispatchSucceeded = resumedExisting;
       let dispatchGeneration = resumeGeneration;
       if (!dispatchSucceeded) {
+        if (!isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)) {
+          const latest = get().downloads.find(download => download.id === id);
+          if (latest?.status === 'queued' && currentDownloadLifecycle(id) === resumeGeneration) {
+            get().updateDownload(id, { status: 'paused', speed: '-', eta: '-' });
+          }
+          clearDownloadControlIntent(id, 'resume');
+          return false;
+        }
         get().unregisterBackendIds([id]);
         // A terminal aria2 gid is intentionally re-enqueued as a new
         // lifecycle. Advance and cancel the old generation before dispatching
@@ -1984,6 +2085,19 @@ export const useDownloadStore = create<DownloadState>()(
           undefined,
           withoutSavedCredentials ? { withoutSavedCredentials: true } : undefined
         );
+        if (dispatchSucceeded && !isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)) {
+          if (downloadLifecycleOperations.get(id)?.kind !== 'pause') {
+            await invoke('pause_download', { id }).catch(() => undefined);
+            const afterDispatch = get().downloads.find(download => download.id === id);
+            if (afterDispatch && afterDispatch.status !== 'completed' && afterDispatch.status !== 'failed') {
+              get().updateDownload(id, { status: 'paused', speed: '-', eta: '-' });
+              useDownloadProgressStore.getState().clearDownloadProgress(id);
+              await commitDownloadState().catch(() => undefined);
+            }
+          }
+          clearDownloadControlIntent(id, 'resume');
+          return false;
+        }
       }
 
       if (dispatchSucceeded) {
@@ -2548,7 +2662,27 @@ export const useDownloadStore = create<DownloadState>()(
   ) => set((state) => {
     const isAppending = state.isAddModalOpen && Boolean(state.pendingAddUrls);
     const existingUrls = isAppending ? state.pendingAddUrls : '';
-    const mergedUrls = existingUrls ? `${existingUrls}\n${urls}` : urls;
+    const mergedUrlLines: string[] = [];
+    const seenMergedUrls = new Set<string>();
+    for (const rawLine of [existingUrls, urls].filter(Boolean).join('\n').split('\n')) {
+      const trimmedLine = rawLine.trim();
+      if (!trimmedLine) continue;
+      let normalizedLine = trimmedLine;
+      const isLocalPath = trimmedLine.startsWith('/')
+        || /^[a-z]:[\\/]/i.test(trimmedLine)
+        || /^\\\\[^\\]+\\[^\\]+/.test(trimmedLine);
+      if (!isLocalPath) {
+        try {
+          normalizedLine = new URL(trimmedLine).href;
+        } catch {
+          // Keep malformed inputs distinct by trimmed text.
+        }
+      }
+      if (seenMergedUrls.has(normalizedLine)) continue;
+      seenMergedUrls.add(normalizedLine);
+      mergedUrlLines.push(trimmedLine);
+    }
+    const mergedUrls = mergedUrlLines.join('\n');
     const cleanReferer = referer?.trim() || '';
     const cleanFilename = filename?.trim() || '';
     const isExplicitMedia = media === true;
@@ -2767,7 +2901,43 @@ export const useDownloadStore = create<DownloadState>()(
             addDownload: (draft) => get().addDownload(draft, { type: 'start-now' })
           });
 
+          const persistAcknowledgedRequestOnShutdown = async () => {
+            const targetUrl = urls[0];
+            if (!targetUrl) return;
+            const isTorrent = normalizedRequest.torrent === true
+              || Boolean(normalizedRequest.torrent_path)
+              || targetUrl.toLowerCase().startsWith('magnet:')
+              || targetUrl.toLowerCase().split(/[?#]/)[0].endsWith('.torrent');
+            const alreadySaved = get().downloads.some(download => download.url === targetUrl);
+            if (alreadySaved) return;
+            const fallbackName = canonicalizeDownloadFileName(
+              normalizedRequest.filename?.trim() || fileNameFromUrl(targetUrl)
+            );
+            const refererHeader = normalizedRequest.referer?.trim()
+              ? `Referer: ${normalizedRequest.referer.trim().replace(/[\r\n]/g, '')}`
+              : '';
+            const combinedHeaders = [refererHeader, normalizedRequest.headers?.trim() || '']
+              .filter(Boolean)
+              .join('\n');
+            await get().addDownload({
+              id: crypto.randomUUID(),
+              url: targetUrl,
+              fileName: fallbackName,
+              category: categoryForFileName(fallbackName, isTorrent),
+              dateAdded: new Date().toISOString(),
+              connections: isTorrent ? undefined : useSettingsStore.getState().perServerConnections,
+              headers: isTorrent ? undefined : combinedHeaders || undefined,
+              cookies: isTorrent ? undefined : normalizedRequest.cookies?.trim() || undefined,
+              isMedia: false,
+              isTorrent,
+              torrentPath: normalizedRequest.torrent_path || undefined
+            }, { type: 'add-to-queue', queueId: MAIN_QUEUE_ID }).catch(error => {
+              console.error('Failed to stage acknowledged extension download during shutdown:', error);
+            });
+          };
+
           if (outcome.outcome === 'shutdown-aborted') {
+            await persistAcknowledgedRequestOnShutdown();
             return;
           }
           if (outcome.outcome === 'started') {
@@ -2790,10 +2960,33 @@ export const useDownloadStore = create<DownloadState>()(
             return;
           }
 
+          if (isDownloadWorkAdmissionClosed()) {
+            await persistAcknowledgedRequestOnShutdown();
+            return;
+          }
           queueFallbackInAddModal(normalizedRequest, urls);
         } catch (error) {
           console.error('Unexpected error during auto-start download; falling back to Add window:', error);
-          queueFallbackInAddModal(normalizedRequest, urls);
+          if (isDownloadWorkAdmissionClosed()) {
+            const targetUrl = urls[0];
+            if (targetUrl && !get().downloads.some(download => download.url === targetUrl)) {
+              const fallbackName = canonicalizeDownloadFileName(
+                normalizedRequest.filename?.trim() || fileNameFromUrl(targetUrl)
+              );
+              await get().addDownload({
+                id: crypto.randomUUID(),
+                url: targetUrl,
+                fileName: fallbackName,
+                category: categoryForFileName(fallbackName, normalizedRequest.torrent === true),
+                dateAdded: new Date().toISOString(),
+                isMedia: false,
+                isTorrent: normalizedRequest.torrent === true,
+                torrentPath: normalizedRequest.torrent_path || undefined
+              }, { type: 'add-to-queue', queueId: MAIN_QUEUE_ID }).catch(() => undefined);
+            }
+          } else {
+            queueFallbackInAddModal(normalizedRequest, urls);
+          }
         } finally {
           releaseWork();
         }
@@ -2873,6 +3066,12 @@ export const useDownloadStore = create<DownloadState>()(
       const nextUrl = discoveredUrl;
       const currentComparable = comparable(currentUrl);
       const nextComparable = comparable(nextUrl);
+      // Native yt-dlp media sites (YouTube, Vimeo, Twitch, Reddit, etc.) already
+      // expose full format/audio/subtitle trees through dedicated extractors. Do
+      // not clobber them with a delayed raw manifest sniff.
+      if (isMediaUrl(currentComparable)) {
+        return state;
+      }
       // Backend retries are idempotent, so a duplicate delivery of the same
       // discovered target must not create a new request version or restart
       // metadata work for an already-upgraded row.
@@ -3063,12 +3262,47 @@ export const useDownloadStore = create<DownloadState>()(
         id,
         selected_indices: selectedIndices,
       });
-      const selected = selection.files.filter(file => file.selected).map(file => file.index);
+      const selectedFiles = selection.files.filter(file => file.selected);
+      const selected = selectedFiles.map(file => file.index);
       const allSelected = selection.files.length > 0 && selected.length === selection.files.length;
+      const selectedTotalBytes = selectedFiles.reduce(
+        (sum, file) => sum + (Number.isFinite(file.length) && file.length > 0 ? file.length : 0),
+        0
+      );
+      const hasCompletedBytes = selectedFiles.some(
+        file => typeof file.completedLength === 'number' && Number.isFinite(file.completedLength)
+      );
+      const selectedCompletedBytes = hasCompletedBytes
+        ? selectedFiles.reduce(
+            (sum, file) => sum + (typeof file.completedLength === 'number'
+              && Number.isFinite(file.completedLength)
+              && file.completedLength > 0
+              ? file.completedLength
+              : 0),
+            0
+          )
+        : undefined;
+      const nextTotalBytes = selectedTotalBytes > 0 ? selectedTotalBytes : undefined;
+      const nextDownloadedBytes = selectedCompletedBytes !== undefined
+        ? Math.min(selectedCompletedBytes, nextTotalBytes ?? selectedCompletedBytes)
+        : undefined;
+      const nextFraction = nextTotalBytes && nextDownloadedBytes !== undefined
+        ? Math.max(0, Math.min(1, nextDownloadedBytes / nextTotalBytes))
+        : undefined;
+      // Clear cached live progress while keeping the monotonic fence so newly
+      // selected undownloaded files do not remain clamped to 100%.
+      useDownloadProgressStore
+        .getState()
+        .resetDownloadProgress(id, { preserveMonotonicFence: true });
       // Native selection has committed. Closing Properties cannot cancel
       // the update to the main store or its durable snapshot.
       get().updateDownload(id, {
         torrentFileIndices: allSelected ? undefined : selected,
+        ...(nextTotalBytes !== undefined
+          ? { totalBytes: nextTotalBytes, size: formatByteSize(nextTotalBytes) }
+          : {}),
+        downloadedBytes: nextDownloadedBytes,
+        fraction: nextFraction,
       });
       await commitDownloadState();
     },
@@ -3370,6 +3604,7 @@ export const useDownloadStore = create<DownloadState>()(
           !hasNativeOwnership
         ) {
           get().updateDownload(id, { status: 'paused', speed: '-', eta: '-' });
+          useDownloadProgressStore.getState().clearDownloadProgress(id);
           await commitDownloadState();
         }
         return;
@@ -3377,6 +3612,7 @@ export const useDownloadStore = create<DownloadState>()(
       const current = get().downloads.find(download => download.id === id);
       if (current && current.status !== 'completed' && current.status !== 'failed') {
         get().updateDownload(id, { status: 'paused', speed: '-', eta: '-' });
+        useDownloadProgressStore.getState().clearDownloadProgress(id);
         await commitDownloadState();
       }
     } finally {
@@ -3400,6 +3636,8 @@ export const useDownloadStore = create<DownloadState>()(
     const url = targetItem.url?.trim();
     if (!url) throw new Error(i18n.t($ => $.downloadTable.originalUrlMissing));
 
+    const targetQueueId = targetItem.queueId || MAIN_QUEUE_ID;
+    const queueControlGeneration = currentQueueControlGeneration(targetQueueId);
     setDownloadControlIntent(id, 'resume');
     await invalidateAndWaitForDispatch(id);
 
@@ -3415,6 +3653,25 @@ export const useDownloadStore = create<DownloadState>()(
       console.warn("Could not remove old download from backend", e);
       clearDownloadControlIntent(id, 'resume');
       throw e;
+    }
+
+    if (!isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)) {
+      get().updateDownload(id, {
+        status: 'paused',
+        fraction: 0,
+        speed: '-',
+        eta: '-',
+        downloadedBytes: undefined,
+        totalBytes: undefined,
+        totalIsEstimate: undefined,
+        hasBeenDispatched: false
+      });
+      useDownloadProgressStore
+        .getState()
+        .resetDownloadProgress(id, { preserveMonotonicFence: true });
+      await commitDownloadState().catch(() => undefined);
+      clearDownloadControlIntent(id, 'resume');
+      return;
     }
 
     get().updateDownload(id, {
@@ -3434,6 +3691,13 @@ export const useDownloadStore = create<DownloadState>()(
 
     await commitDownloadState();
 
+    if (!isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)) {
+      get().updateDownload(id, { status: 'paused', speed: '-', eta: '-' });
+      await commitDownloadState().catch(() => undefined);
+      clearDownloadControlIntent(id, 'resume');
+      return;
+    }
+
     const redownloadGeneration = currentDownloadLifecycle(id);
     if (!await dispatchItemInternal(id)) {
       console.error("Failed to enqueue redownload");
@@ -3444,6 +3708,17 @@ export const useDownloadStore = create<DownloadState>()(
         !(latest.lastError && isSystemProxyConfigurationError(latest.lastError))
       ) {
         get().updateDownload(id, { status: 'failed' });
+      }
+      clearDownloadControlIntent(id, 'resume');
+    } else if (!isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)) {
+      if (downloadLifecycleOperations.get(id)?.kind !== 'pause') {
+        await invoke('pause_download', { id }).catch(() => undefined);
+        const afterDispatch = get().downloads.find(download => download.id === id);
+        if (afterDispatch && afterDispatch.status !== 'completed' && afterDispatch.status !== 'failed') {
+          get().updateDownload(id, { status: 'paused', speed: '-', eta: '-' });
+          useDownloadProgressStore.getState().clearDownloadProgress(id);
+          await commitDownloadState().catch(() => undefined);
+        }
       }
       clearDownloadControlIntent(id, 'resume');
     } else {
@@ -3746,9 +4021,10 @@ export const useDownloadStore = create<DownloadState>()(
                 && current.status !== 'failed'
                 && currentDownloadLifecycle(item.id) === preDispatchGeneration
                 && get().backendRegisteredIds.has(item.id);
+              if (!stillLive) continue;
               get().updateDownload(item.id, {
                 hasBeenDispatched: true,
-                ...(stillLive && current.status === item.status ? { status: 'queued' as const } : {})
+                ...(current.status === item.status ? { status: 'queued' as const } : {})
               });
               acceptedIds.push(item.id);
             }
@@ -3822,18 +4098,38 @@ export const useDownloadStore = create<DownloadState>()(
       .map(item => item.id);
   },
   pauseQueue: (queueId) => {
+    const inFlightStart = queueStartPromises.get(queueId);
     const activeIds = get().prepareQueuePause(new Set([queueId]));
 
     const operation = (async () => {
-      if (activeIds.length === 0) return 0;
+      const pauseBatch = async (ids: string[]) => {
+        if (ids.length === 0) return [];
+        const results = await Promise.allSettled(ids.map(id => get().pauseDownload(id)));
+        return results.filter(
+          (result): result is PromiseRejectedResult => result.status === 'rejected'
+        );
+      };
 
-      const results = await Promise.allSettled(activeIds.map(id => get().pauseDownload(id)));
-      const pausedCount = activeIds.filter(id =>
+      const rejected = await pauseBatch(activeIds);
+      const seenIds = new Set(activeIds);
+      if (inFlightStart) {
+        await inFlightStart.catch(() => undefined);
+        const lateActiveIds = get().downloads
+          .filter(item =>
+            !seenIds.has(item.id)
+            && !get().removalJobs[item.id]
+            && (item.queueId || MAIN_QUEUE_ID) === queueId
+            && (canPauseDownload(item.status) || backendDispatchPromises.has(item.id))
+          )
+          .map(item => item.id);
+        for (const id of lateActiveIds) seenIds.add(id);
+        rejected.push(...await pauseBatch(lateActiveIds));
+      }
+      const allTargetIds = Array.from(seenIds);
+      if (allTargetIds.length === 0) return 0;
+      const pausedCount = allTargetIds.filter(id =>
         get().downloads.some(download => download.id === id && download.status === 'paused')
       ).length;
-      const rejected = results.filter(
-        (result): result is PromiseRejectedResult => result.status === 'rejected'
-      );
       if (rejected.length > 0) {
         console.error(`Failed to pause ${rejected.length} downloads in queue ${queueId}`);
         syncSystemIntegrations();
@@ -3862,6 +4158,10 @@ export const useDownloadStore = create<DownloadState>()(
     const queueIds = new Set(
       get().downloads.map(item => item.queueId || MAIN_QUEUE_ID)
     );
+    for (const queueId of queueStartPromises.keys()) {
+      queueIds.add(queueId);
+    }
+    const inFlightStarts = Array.from(queueStartPromises.values());
     // Fence every queue before pauseDownload joins an in-flight startup batch.
     for (const queueId of queueIds) {
       advanceQueueControlGeneration(queueId);
@@ -3873,15 +4173,34 @@ export const useDownloadStore = create<DownloadState>()(
       )
       .map(item => item.id);
     const operation = (async () => {
-      if (activeIds.length === 0) return 0;
+      const pauseBatch = async (ids: string[]) => {
+        if (ids.length === 0) return [];
+        const results = await Promise.allSettled(ids.map(id => get().pauseDownload(id)));
+        return results.filter(
+          (result): result is PromiseRejectedResult => result.status === 'rejected'
+        );
+      };
 
-      const results = await Promise.allSettled(activeIds.map(id => get().pauseDownload(id)));
-      const pausedCount = activeIds.filter(id =>
+      const rejected = await pauseBatch(activeIds);
+      const seenIds = new Set(activeIds);
+      if (inFlightStarts.length > 0) {
+        await Promise.allSettled(inFlightStarts);
+        const lateActiveIds = get().downloads
+          .filter(item =>
+            !seenIds.has(item.id)
+            && !get().removalJobs[item.id]
+            && (canPauseDownload(item.status) || backendDispatchPromises.has(item.id))
+          )
+          .map(item => item.id);
+        for (const id of lateActiveIds) seenIds.add(id);
+        rejected.push(...await pauseBatch(lateActiveIds));
+      }
+      const allTargetIds = Array.from(seenIds);
+      if (allTargetIds.length === 0) return 0;
+
+      const pausedCount = allTargetIds.filter(id =>
         get().downloads.some(download => download.id === id && download.status === 'paused')
       ).length;
-      const rejected = results.filter(
-        (result): result is PromiseRejectedResult => result.status === 'rejected'
-      );
       syncSystemIntegrations();
       if (rejected.length > 0) {
         throw new Error(errorMessage(rejected[0].reason));
@@ -4622,12 +4941,19 @@ export const useDownloadStore = create<DownloadState>()(
             .filter(result => !result.success)
             .map(result => {
               const message = result.error || 'Backend rejected the queued download.';
+              const shutdownBlocked = isShutdownRejectionError(message);
               const destinationAccess = isRetryableDestinationAccessError(message);
               return [result.id, {
-                message: destinationAccess
-                  ? destinationAccessErrorMessage(message)
-                  : message,
-                status: destinationAccess ? 'ready' as const : 'failed' as const,
+                message: shutdownBlocked
+                  ? undefined
+                  : destinationAccess
+                    ? destinationAccessErrorMessage(message)
+                    : message,
+                status: shutdownBlocked
+                  ? 'queued' as const
+                  : destinationAccess
+                    ? 'ready' as const
+                    : 'failed' as const,
                 errorKind: destinationAccess
                   ? ('destinationAccess' as DownloadErrorKind)
                   : undefined

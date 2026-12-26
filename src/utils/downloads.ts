@@ -119,10 +119,12 @@ export const normalizeTorrentEncryptionPolicy = (
   return undefined;
 };
 
-export type TorrentFileAllocation = 'prealloc' | 'none';
+export type TorrentFileAllocation = 'prealloc' | 'falloc' | 'trunc' | 'none';
 
 export const normalizeTorrentFileAllocation = (value: unknown): TorrentFileAllocation | undefined =>
-  value === 'prealloc' || value === 'none' ? value : undefined;
+  value === 'prealloc' || value === 'falloc' || value === 'trunc' || value === 'none'
+    ? value
+    : undefined;
 
 export const MAX_TORRENT_TRACKER_TIMEOUT = 604800;
 export const MAX_TORRENT_TRACKER_INTERVAL = 604800;

@@ -46,7 +46,9 @@ export const resolveDownloadFraction = ({
   if (status === 'completed') return 1;
 
   const storedFraction = isUsableFraction(fraction) ? fraction : undefined;
-  if (status === 'verifying' && storedFraction !== undefined) return storedFraction;
+  if ((status === 'verifying' || status === 'processing') && storedFraction !== undefined) {
+    return storedFraction;
+  }
   if (storedFraction !== undefined && storedFraction > 0) return storedFraction;
 
   const hasEstimatedTotal = totalIsEstimate === true ||

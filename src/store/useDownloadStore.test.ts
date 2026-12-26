@@ -7067,4 +7067,178 @@ describe('useDownloadStore', () => {
       dispose();
     }
   });
+
+  it('keeps queued status instead of failing when backend rejects dispatch during shutdown', async () => {
+    useDownloadStore.setState({
+      downloads: [
+        {
+          id: 'shutdown-dispatch',
+          url: 'https://example.com/file.iso',
+          fileName: 'file.iso',
+          destination: '/tmp',
+          status: 'queued',
+          category: 'Other',
+          dateAdded: '',
+          queueId: MAIN_QUEUE_ID,
+          hasBeenDispatched: false
+        }
+      ] as any[]
+    });
+
+    vi.mocked(ipc.invokeCommand).mockImplementation(async (command: string) => {
+      if (command === 'enqueue_download') {
+        throw new Error('Firelink is preparing to exit');
+      }
+      return undefined as never;
+    });
+
+    await expect(dispatchItem('shutdown-dispatch')).resolves.toBe(false);
+    expect(useDownloadStore.getState().downloads[0]).toMatchObject({
+      status: 'queued',
+      hasBeenDispatched: false,
+      lastError: undefined
+    });
+  });
+
+  it('recomputes torrent bytes and fraction when expanding file selection so undownloaded files do not clamp at 100%', async () => {
+    useDownloadStore.setState({
+      downloads: [
+        {
+          id: 'torrent-select',
+          url: 'torrent:abc',
+          fileName: 'pack',
+          destination: '/tmp',
+          status: 'paused',
+          isTorrent: true,
+          fraction: 1,
+          downloadedBytes: 1_000_000,
+          totalBytes: 1_000_000,
+          size: '1 MB',
+          category: 'Torrents',
+          dateAdded: '',
+          queueId: MAIN_QUEUE_ID
+        }
+      ] as any[]
+    });
+    useDownloadProgressStore.getState().updateDownloadProgress('torrent-select', {
+      id: 'torrent-select',
+      fraction: 1,
+      speed: '0 B/s',
+      eta: '-',
+      size: '1 MB',
+      size_is_final: true,
+      downloaded_bytes: 1_000_000,
+      total_bytes: 1_000_000
+    });
+
+    vi.mocked(ipc.invokeCommand).mockImplementation(async (command: string) => {
+      if (command === 'set_torrent_file_selection') {
+        return {
+          files: [
+            { index: 1, relativePath: 'a.bin', length: 1_000_000, selected: true, completedLength: 1_000_000 },
+            { index: 2, relativePath: 'b.bin', length: 3_000_000, selected: true, completedLength: 0 }
+          ]
+        } as never;
+      }
+      return undefined as never;
+    });
+
+    await useDownloadStore.getState().setTorrentFileSelection('torrent-select', [1, 2]);
+    expect(useDownloadProgressStore.getState().progressMap['torrent-select']).toBeUndefined();
+    expect(useDownloadStore.getState().downloads[0]).toMatchObject({
+      torrentFileIndices: undefined,
+      downloadedBytes: 1_000_000,
+      totalBytes: 4_000_000,
+      fraction: 0.25
+    });
+  });
+
+  it('does not replace a native yt-dlp media site URL with a delayed raw manifest sniff', async () => {
+    const handoffId = 'm-native-yt';
+    const youtubeUrl = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+    const manifestUrl = 'https://rr1.googlevideo.com/master.m3u8';
+    useDownloadStore.getState().openAddModalWithUrls(
+      youtubeUrl,
+      youtubeUrl,
+      null,
+      null,
+      null,
+      true,
+      undefined,
+      false,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      handoffId
+    );
+
+    const disposition = await useDownloadStore.getState().handleExtensionMediaDiscoveryUpdate({
+      request_id: 'req-yt-sniff',
+      handoff_id: handoffId,
+      phase: 'discovered',
+      urls: [manifestUrl],
+      referer: youtubeUrl,
+      headers: null
+    });
+
+    expect(disposition).toBe('stale');
+    expect(useDownloadStore.getState().pendingAddUrls).toBe(youtubeUrl);
+    expect(useDownloadStore.getState().pendingAddRequestContexts[youtubeUrl]).toBeDefined();
+    expect(useDownloadStore.getState().pendingAddRequestContexts[manifestUrl]).toBeUndefined();
+  });
+
+  it('stages an already-acknowledged auto-start capture when shutdown aborts its probe', async () => {
+    const originalSettings = useSettingsStore.getState();
+    vi.mocked(useSettingsStore.getState).mockReturnValue({
+      ...originalSettings,
+      autoStartDownloads: true,
+      askWhereToSaveEachFile: false,
+      baseDownloadFolder: '/tmp/downloads',
+      perServerConnections: 8
+    });
+
+    let resolveMeta!: (value: unknown) => void;
+    const metaPromise = new Promise(resolve => {
+      resolveMeta = resolve;
+    });
+    vi.mocked(ipc.invokeCommand).mockImplementation(async (command: string) => {
+      if (command === 'fetch_metadata') return metaPromise as never;
+      return undefined as never;
+    });
+
+    try {
+      const handled = await useDownloadStore.getState().handleExtensionDownload({
+        request_id: 'req-shutdown-autostart',
+        urls: ['https://example.com/archive.tar.gz'],
+        referer: 'https://example.com',
+        silent: true,
+        filename: 'archive.tar.gz',
+        headers: null,
+        cookies: null,
+        cookie_scopes: null,
+        media: false,
+        torrent: false,
+        batch: false,
+        batch_name: null
+      });
+      expect(handled).toBe(true);
+
+      await vi.waitFor(() => {
+        expect(vi.mocked(ipc.invokeCommand).mock.calls.some(call => call[0] === 'fetch_metadata')).toBe(true);
+      });
+
+      closeDownloadWorkAdmission();
+      resolveMeta({ filename: 'archive.tar.gz', size: '50 MB', size_bytes: 50_000_000, resumable: true });
+
+      await vi.waitFor(() => {
+        expect(useDownloadStore.getState().downloads.some(
+          d => d.url === 'https://example.com/archive.tar.gz' && d.status === 'staged'
+        )).toBe(true);
+      });
+    } finally {
+      reopenDownloadWorkAdmission();
+      vi.mocked(useSettingsStore.getState).mockReturnValue(originalSettings);
+    }
+  });
 });

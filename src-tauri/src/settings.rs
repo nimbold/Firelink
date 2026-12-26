@@ -423,15 +423,35 @@ pub fn preserve_scheduler_runtime_keys(
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                let active_start_key = incoming_state
-                    .get("schedulerActiveRunSnapshot")
+                let existing_snapshot = incoming_state.get("schedulerActiveRunSnapshot");
+                let existing_snapshot_has_live_stop = existing_snapshot
+                    .and_then(|value| value.get("stopKey"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.is_empty());
+                let existing_snapshot_start = existing_snapshot
                     .and_then(|value| value.get("startKey"))
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| (!triggered_start.is_empty()).then_some(triggered_start))
-                    .unwrap_or(last_start);
-                if !active_start_key.is_empty() {
+                    .map(str::to_owned);
+                // Only rebuild `schedulerActiveRunSnapshot` when an actual
+                // scheduled run is currently active (either owning a live
+                // unretired stop snapshot, or matching an unacknowledged
+                // scheduled trigger). Never resurrect a retired prior run's
+                // stop snapshot during a manual "Run Now" session.
+                let active_start_key = if existing_snapshot_has_live_stop {
+                    existing_snapshot_start
+                } else if !triggered_start.is_empty()
+                    && existing_snapshot_start.as_deref() != Some(triggered_start.as_str())
+                {
+                    Some(triggered_start)
+                } else if existing_snapshot.is_none()
+                    && !triggered_start.is_empty()
+                {
+                    Some(triggered_start)
+                } else {
+                    None
+                };
+                if let Some(active_start_key) = active_start_key {
                     let updated_snapshot = crate::scheduler::scheduler_run_snapshot_from_fields(
                         &active_start_key,
                         &start_time,
@@ -2229,5 +2249,59 @@ mod tests {
             "portable-token"
         );
         assert_eq!(document["state"]["maxConcurrentDownloads"], 5);
+    }
+
+    #[test]
+    fn manual_run_now_config_edit_does_not_resurrect_retired_stop_snapshot() {
+        let existing = json!({
+            "state": {
+                "scheduler": {
+                    "enabled": true,
+                    "startTime": "01:00",
+                    "stopTime": "02:00",
+                    "stopTimeEnabled": true,
+                    "everyday": true,
+                    "selectedDays": [0, 1, 2, 3, 4, 5, 6],
+                    "selectedQueueIds": ["main"]
+                },
+                "schedulerRunning": true,
+                "schedulerLastStartKey": "2026-12-27@01:00",
+                "schedulerActiveRunSnapshot": {
+                    "startKey": "2026-12-27@01:00",
+                    "stopKey": null,
+                    "stopMinute": null,
+                    "queueIds": null
+                }
+            },
+            "version": 6
+        })
+        .to_string();
+        // During a manual Run Now session after an earlier scheduled run's
+        // stop snapshot was retired, editing stopTime must NOT resurrect an
+        // overdue stopKey from schedulerLastStartKey.
+        let incoming = json!({
+            "state": {
+                "scheduler": {
+                    "enabled": true,
+                    "startTime": "01:00",
+                    "stopTime": "02:30",
+                    "stopTimeEnabled": true,
+                    "everyday": true,
+                    "selectedDays": [0, 1, 2, 3, 4, 5, 6],
+                    "selectedQueueIds": ["main"]
+                },
+                "schedulerRunning": true
+            },
+            "version": 6
+        })
+        .to_string();
+
+        let merged = preserve_scheduler_runtime_keys(Some(&existing), &incoming).unwrap();
+        let document: Value = serde_json::from_str(&merged).unwrap();
+        let snapshot = &document["state"]["schedulerActiveRunSnapshot"];
+        assert!(
+            snapshot["stopKey"].is_null(),
+            "retired stop snapshot must stay retired during manual Run Now: {snapshot}"
+        );
     }
 }

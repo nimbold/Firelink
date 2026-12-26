@@ -496,10 +496,12 @@ export const AddDownloadsModal = () => {
         ?? await open({ multiple: false, filters: [{ name: 'NZB', extensions: ['nzb'] }] });
       if (typeof rawPath !== 'string' || request !== folderPickerRequestRef.current) return;
       const path = normalizeLocalNzbPath(rawPath);
-      setPendingAddModalBusy(true);
       release = beginDownloadWork();
       if (!release) return;
       if (sendToRemote && remoteUsenetServer) {
+        // Remote NZBGet RPC can span seconds on slow/unreachable hosts; do not
+        // hold pendingAddModalBusy across it and time out concurrent browser
+        // captures.
         const remoteId = await invoke('external_nzbget', {
           server: remoteUsenetServer.server,
           username: remoteUsenetServer.username,
@@ -510,6 +512,11 @@ export const AddDownloadsModal = () => {
           : urlsRef.current;
         if (explicitPath) {
           setUrls(remainingAfterRemove);
+          useDownloadStore.setState(state => ({
+            pendingAddUrls: tokenizeAddInputUrls(state.pendingAddUrls)
+              .filter(token => token !== explicitPath)
+              .join('\n')
+          }));
         }
         addToast({ message: t($ => $.settings.usenet.sent, { id: remoteId }), variant: 'success' });
         const latestStore = useDownloadStore.getState();
@@ -523,6 +530,7 @@ export const AddDownloadsModal = () => {
         }
         return;
       }
+      setPendingAddModalBusy(true);
       const store = useDownloadStore.getState();
       let group: DownloadGroup | undefined;
       if (groupChoice === 'new') {
@@ -534,21 +542,39 @@ export const AddDownloadsModal = () => {
       }
       if (request !== folderPickerRequestRef.current) return;
       const imported = await invoke('import_nzb', { path });
-      const accepted = await addDownload({
-        ...imported,
-        category: categoryForFileName(imported.fileName),
-        destination: group?.destination ?? (saveLocation.trim() || undefined),
-        groupId: group?.id,
-        dateAdded: new Date().toISOString(),
-        resumable: true,
-      }, { type: 'start-now' });
-      if (!accepted) throw new Error(useDownloadStore.getState().downloads.find(row => row.id === imported.id)?.lastError
-        || t($ => $.addDownloads.backendRejectedStart));
+      let accepted = false;
+      try {
+        accepted = await addDownload({
+          ...imported,
+          category: categoryForFileName(imported.fileName),
+          destination: group?.destination ?? (isSaveLocationManual ? (saveLocation.trim() || undefined) : undefined),
+          groupId: group?.id,
+          dateAdded: new Date().toISOString(),
+          resumable: true,
+        }, { type: 'start-now' });
+      } catch (addError) {
+        if (!useDownloadStore.getState().downloads.some(row => row.id === imported.id)) {
+          await invoke('remove_download', { id: imported.id, deleteAssets: true }).catch(() => undefined);
+        }
+        throw addError;
+      }
+      if (!accepted) {
+        if (!useDownloadStore.getState().downloads.some(row => row.id === imported.id)) {
+          await invoke('remove_download', { id: imported.id, deleteAssets: true }).catch(() => undefined);
+        }
+        throw new Error(useDownloadStore.getState().downloads.find(row => row.id === imported.id)?.lastError
+          || t($ => $.addDownloads.backendRejectedStart));
+      }
       const remainingAfterRemove = explicitPath
         ? tokenizeAddInputUrls(urlsRef.current).filter(token => token !== explicitPath).join('\n')
         : urlsRef.current;
       if (explicitPath) {
         setUrls(remainingAfterRemove);
+        useDownloadStore.setState(state => ({
+          pendingAddUrls: tokenizeAddInputUrls(state.pendingAddUrls)
+            .filter(token => token !== explicitPath)
+            .join('\n')
+        }));
       }
       addToast({ message: t($ => $.addDownloads.addedOne), variant: 'success' });
       const latestStore = useDownloadStore.getState();
@@ -936,10 +962,20 @@ export const AddDownloadsModal = () => {
         return changed ? next : current;
       });
     }
+    const nextUrls = appendRequestUrlsAfterVersion(
+      urlsRef.current,
+      pendingAddRequestContexts,
+      observedVersion
+    );
+    const nextUrlSet = new Set(tokenizeAddInputUrls(nextUrls).map(normalizeComparableUrl));
     if (!headersManuallyEditedRef.current && updatedSourceUrls.size === 1) {
       const [updatedUrl] = [...updatedSourceUrls];
       const updatedContext = pendingAddRequestContexts[updatedUrl];
-      if (updatedContext && (typeof updatedContext.headers === 'string' || updatedContext.referer)) {
+      if (
+        updatedContext
+        && nextUrlSet.has(normalizeComparableUrl(updatedUrl))
+        && (typeof updatedContext.headers === 'string' || updatedContext.referer)
+      ) {
         setHeaders(extensionHeaders(updatedContext, updatedContext.media === true));
       }
     }
@@ -1083,6 +1119,26 @@ export const AddDownloadsModal = () => {
     // so a stalled public magnet cannot consume all slots needed to validate
     // required HTTP, media, or .torrent metadata in the same Add window.
     const maxConcurrentMagnetMetadataRequests = 2;
+    const currentRowRequestKeys = new Set(
+      parsedItems.map(row => `${row.id}:${row.generation}`)
+    );
+    const activeStandardRequests = () => {
+      let count = 0;
+      for (const key of metadataRequestsRef.current) {
+        if (currentRowRequestKeys.has(key)) count += 1;
+      }
+      for (const key of playlistRequestsRef.current) {
+        if (currentRowRequestKeys.has(key)) count += 1;
+      }
+      return count;
+    };
+    const activeMagnetRequests = () => {
+      let count = 0;
+      for (const key of magnetMetadataRequestsRef.current) {
+        if (currentRowRequestKeys.has(key)) count += 1;
+      }
+      return count;
+    };
     for (const row of parsedItems) {
       const isDirectMagnetEnrichment = row.isTorrent === true
         && isMagnetUrl(row.sourceUrl)
@@ -1097,8 +1153,8 @@ export const AddDownloadsModal = () => {
         : row.isPlaylist ? playlistRequestsRef.current : metadataRequestsRef.current;
       if (requestSet.has(requestKey)) continue;
       if (isDirectMagnetEnrichment) {
-        if (magnetMetadataRequestsRef.current.size >= maxConcurrentMagnetMetadataRequests) continue;
-      } else if (metadataRequestsRef.current.size + playlistRequestsRef.current.size >= maxConcurrentMetadataRequests) {
+        if (activeMagnetRequests() >= maxConcurrentMagnetMetadataRequests) continue;
+      } else if (activeStandardRequests() >= maxConcurrentMetadataRequests) {
         continue;
       }
       requestSet.add(requestKey);
@@ -1824,9 +1880,16 @@ export const AddDownloadsModal = () => {
 
     // Enter the short busy window only after any interactive OS folder picker
     // has completed so concurrent browser captures do not time out at 2s.
+    // Re-read the live parsedItems ref after the picker resolves so metadata
+    // that finished arriving while the dialog was open is never discarded.
+    const latestParsedItems = parsedItemsRef.current;
+    if (!canSubmitMetadataRows(latestParsedItems)) {
+      finishPromptRequest();
+      return;
+    }
     setPendingAddModalBusy(true);
     setResolvedLocation(finalLocation);
-    const validatedItemsSnapshot = parsedItems.map(item => ({ ...item }));
+    const validatedItemsSnapshot = latestParsedItems.map(item => ({ ...item }));
     const submissionOptions: SubmissionOptionsSnapshot = {
       useDedicatedFolder: validatedItemsSnapshot.length > 1 && saveInDedicatedFolder,
       dedicatedFolderName,
@@ -1843,7 +1906,7 @@ export const AddDownloadsModal = () => {
       const store = useDownloadStore.getState();
       for (let i = 0; i < validatedItemsSnapshot.length; i++) {
       const item = validatedItemsSnapshot[i];
-      if (item.selected === false) continue;
+      if (item.selected === false || item.isNzb === true) continue;
       let finalFile = item.isMedia
         ? mediaFileNameForSelectedFormat(item.file, item)
         : canonicalizeDownloadFileName(item.file);
@@ -1888,12 +1951,18 @@ export const AddDownloadsModal = () => {
       if (urlMatch) {
         const urlMatchDestination = urlMatch.destination ||
           await resolveCategoryDestination(settings, urlMatch.category);
+        const canReplaceUrlMatch = !isTransferLocked(urlMatch.status);
+        const isDirectUncachedMagnet = item.isTorrent === true
+          && isMagnetUrl(item.sourceUrl)
+          && !item.torrentPath;
         newConflicts.push({
           id: item.id,
           fileName: finalFile,
           reason: { type: 'url', msg: t($ => $.addDownloads.urlAlreadyQueued) },
-          resolution: 'rename',
-          replaceAllowed: !isTransferLocked(urlMatch.status),
+          resolution: isDirectUncachedMagnet
+            ? (canReplaceUrlMatch ? 'replace' : 'skip')
+            : 'rename',
+          replaceAllowed: canReplaceUrlMatch,
           existingDownloadId: urlMatch.id,
           existingGeneration: currentDownloadLifecycleGeneration(urlMatch.id),
           existingDownloadUrl: urlMatch.url,
@@ -2027,6 +2096,10 @@ export const AddDownloadsModal = () => {
             && (!diskTargetOwner || diskTargetOwner === existingDownload.id)
           : false;
         if (existingDownload || fileExistsOnDisk || hasFirelinkOwnedTarget) {
+          const isDirectUncachedMagnet = item.isTorrent === true
+            && isMagnetUrl(item.sourceUrl)
+            && !item.torrentPath;
+          const replaceAllowed = existingDownload ? canReplaceExistingDownload : diskReplaceAllowed;
           newConflicts.push({
             id: item.id,
             fileName: finalFile,
@@ -2036,8 +2109,10 @@ export const AddDownloadsModal = () => {
                 ? t($ => $.addDownloads.existingDownloadDestination)
                 : t($ => $.addDownloads.fileExistsOnDisk)
             },
-            resolution: 'rename',
-            replaceAllowed: existingDownload ? canReplaceExistingDownload : diskReplaceAllowed,
+            resolution: isDirectUncachedMagnet
+              ? (replaceAllowed ? 'replace' : 'skip')
+              : 'rename',
+            replaceAllowed,
             ...(existingDownload ? {} : diskReplaceAllowed
               ? { replaceFingerprint: diskTargetFingerprint }
               : {}),
@@ -2281,6 +2356,7 @@ export const AddDownloadsModal = () => {
         );
         const store = useDownloadStore.getState();
         let existingItem: DownloadItem | undefined;
+        let existingItemDestination: string | undefined;
         if (conflict?.existingDownloadId) {
           existingItem = store.downloads.find(download => download.id === conflict.existingDownloadId);
           if (!existingItem || conflict.existingGeneration !== currentDownloadLifecycleGeneration(existingItem.id)) {
@@ -2290,6 +2366,7 @@ export const AddDownloadsModal = () => {
           const currentSettings = useSettingsStore.getState();
           const currentDestination = existingItem.destination ||
             await resolveCategoryDestination(currentSettings, existingItem.category);
+          existingItemDestination = currentDestination;
           const identityMatches = typeof conflict.existingDownloadUrl === 'string'
             && typeof conflict.existingDownloadFileName === 'string'
             && typeof conflict.existingDownloadDestination === 'string'
@@ -2376,7 +2453,15 @@ export const AddDownloadsModal = () => {
             || JSON.stringify(existingItem.mediaOptions ?? null) !== JSON.stringify(incomingMediaOptions ?? null));
         const mediaRouteChanged = Boolean(existingItem.isMedia) !== Boolean(item.isMedia);
         const torrentReplacement = Boolean(item.isTorrent) || Boolean(existingItem.isTorrent);
-        if (existingItem.status === 'completed' || mediaFormatChanged || mediaRouteChanged || torrentReplacement) {
+        const destinationChanged = existingItemDestination !== undefined
+          && !downloadLocationEquals(
+            existingItemDestination,
+            existingItem.fileName,
+            itemLocation,
+            finalFile,
+            platform.os
+          );
+        if (existingItem.status === 'completed' || mediaFormatChanged || mediaRouteChanged || torrentReplacement || destinationChanged) {
           // Completed replacements must remove the old file so the
           // new transfer cannot be treated as an already-complete
           // aria2 target. A media-route or format replacement must also
@@ -2430,6 +2515,58 @@ export const AddDownloadsModal = () => {
 
       for (const [itemIndex, item] of itemsToAdd.entries()) {
         if (!item) continue;
+        if (item.isNzb === true) {
+          let importedId: string | null = null;
+          try {
+            const nzbPath = normalizeLocalNzbPath(item.sourceUrl);
+            if (!usenetEnabled && remoteUsenetServer) {
+              await invoke('external_nzbget', {
+                server: remoteUsenetServer.server,
+                username: remoteUsenetServer.username,
+                path: nzbPath,
+              });
+              addedCount += 1;
+              continue;
+            }
+            if (!usenetEnabled) {
+              throw new Error(t($ => $.settings.usenet.description));
+            }
+            const imported = await invoke('import_nzb', { path: nzbPath });
+            importedId = imported.id;
+            const itemOverride = destinationOverrides[item.id] ?? destinationOverrides[itemIndex];
+            const nzbDestination = submissionGroup?.destination ?? (useSharedDestination || effectiveSubmissionOptions.useDedicatedFolder || itemOverride
+              ? await destinationForFile(
+                  imported.fileName,
+                  finalLocation,
+                  useSharedDestination,
+                  itemOverride,
+                  false,
+                  effectiveSubmissionOptions
+                )
+              : undefined);
+            const accepted = await addDownload({
+              ...imported,
+              groupId: await ensureGroupId(),
+              category: categoryForFileName(imported.fileName),
+              destination: nzbDestination,
+              dateAdded: new Date().toISOString(),
+              resumable: true,
+            }, action);
+            if (!accepted) {
+              const rejected = useDownloadStore.getState().downloads.find(download => download.id === imported.id);
+              throw new Error(rejected?.lastError || t($ => $.addDownloads.backendRejectedStart));
+            }
+            addedCount += 1;
+          } catch (e) {
+            if (importedId && !useDownloadStore.getState().downloads.some(row => row.id === importedId)) {
+              await invoke('remove_download', { id: importedId, deleteAssets: true }).catch(() => undefined);
+            }
+            console.error("Failed to add NZB:", e);
+            failedSourceUrls.add(normalizeComparableUrl(item.sourceUrl));
+            failures.push(`${item.file}: ${e instanceof Error ? e.message : String(e)}`);
+          }
+          continue;
+        }
         let allocatedId: string | null = null;
         try {
           const id = crypto.randomUUID();
@@ -2588,8 +2725,9 @@ export const AddDownloadsModal = () => {
       pendingLastUsedDownloadDirectoryRef.current = null;
       const newHandoffsArrivedDuringDuplicateReview = typeof snapshotRequestVersion === 'number'
         && useDownloadStore.getState().pendingAddRequestVersion > snapshotRequestVersion;
+      const shouldRetainPendingOrFailedRows = failures.length > 0 || newHandoffsArrivedDuringDuplicateReview;
       const shouldAdvanceModal = addedCount > 0 || updatedCount > 0 || failures.length === 0;
-      if (newHandoffsArrivedDuringDuplicateReview && shouldAdvanceModal) {
+      if (shouldRetainPendingOrFailedRows && shouldAdvanceModal) {
         const submittedSourceUrls = new Set(
           sourceItems
             .filter(item => item.selected !== false)
@@ -2602,10 +2740,17 @@ export const AddDownloadsModal = () => {
             submittedSourceUrls.add(normalizeComparableUrl(contextUrl));
           }
         }
+        // Only append genuinely new handoffs received after the submission
+        // snapshot; never resurrect URLs the user deleted from the textarea.
+        const newlyArrivedTokens = typeof snapshotRequestVersion === 'number'
+          ? Object.entries(latestStore.pendingAddRequestContexts)
+              .filter(([, context]) => (context?.version ?? 0) > snapshotRequestVersion)
+              .map(([url]) => url)
+          : [];
         const seenRemaining = new Set<string>();
         const remainingTokens = [
           ...tokenizeAddInputUrls(urlsRef.current),
-          ...tokenizeAddInputUrls(latestStore.pendingAddUrls)
+          ...newlyArrivedTokens
         ].filter(token => {
           const normalized = normalizeComparableUrl(token);
           if (submittedSourceUrls.has(normalized) || seenRemaining.has(normalized)) return false;
@@ -2613,25 +2758,23 @@ export const AddDownloadsModal = () => {
           return true;
         });
         setUrls(remainingTokens.join('\n'));
-        if (remainingTokens.length > 0) {
-          useDownloadStore.setState(state => {
-            const nextContexts: typeof state.pendingAddRequestContexts = {};
-            for (const [key, value] of Object.entries(state.pendingAddRequestContexts)) {
-              if (seenRemaining.has(key)) {
-                nextContexts[key] = value;
-              }
+        useDownloadStore.setState(state => {
+          const nextContexts: typeof state.pendingAddRequestContexts = {};
+          for (const [key, value] of Object.entries(state.pendingAddRequestContexts)) {
+            if (seenRemaining.has(normalizeComparableUrl(key))) {
+              nextContexts[key] = value;
             }
-            return {
-              pendingAddUrls: remainingTokens.join('\n'),
-              pendingAddMediaUrls: state.pendingAddMediaUrls.filter(url => seenRemaining.has(normalizeComparableUrl(url))),
-              pendingAddTorrentUrls: state.pendingAddTorrentUrls.filter(url => seenRemaining.has(normalizeComparableUrl(url))),
-              pendingAddRequestContexts: nextContexts
-            };
-          });
-        }
-        flushQueuedExtensionHandoffs(remainingTokens.length === 0);
+          }
+          return {
+            pendingAddUrls: remainingTokens.join('\n'),
+            pendingAddMediaUrls: state.pendingAddMediaUrls.filter(url => seenRemaining.has(normalizeComparableUrl(url))),
+            pendingAddTorrentUrls: state.pendingAddTorrentUrls.filter(url => seenRemaining.has(normalizeComparableUrl(url))),
+            pendingAddRequestContexts: nextContexts
+          };
+        });
+        flushQueuedExtensionHandoffs(remainingTokens.length === 0 && failures.length === 0);
       } else {
-        flushQueuedExtensionHandoffs(shouldAdvanceModal);
+        flushQueuedExtensionHandoffs(shouldAdvanceModal && failures.length === 0);
       }
       if (failures.length > 0) {
         addToast({
@@ -2685,6 +2828,17 @@ export const AddDownloadsModal = () => {
   };
 
   const updateMediaModeForRow = (index: number, mediaMode: MediaMode) => {
+    const targetRow = parsedItemsRef.current[index];
+    if (targetRow && mediaMode === 'file') {
+      latestPlaylistRequestRef.current.delete(targetRow.sourceUrl);
+      playlistMediaSelectionsRef.current.delete(targetRow.sourceUrl);
+      setPlaylistExpansions(current => {
+        if (!(targetRow.sourceUrl in current)) return current;
+        const next = { ...current };
+        delete next[targetRow.sourceUrl];
+        return next;
+      });
+    }
     setParsedItems(items => items.map((item, itemIndex) =>
       itemIndex === index ? applyMediaModeToRow(item, mediaMode) : item
     ));
@@ -3112,6 +3266,7 @@ export const AddDownloadsModal = () => {
                 <textarea
                   id="add-download-links-input"
                   aria-describedby="add-download-links-hint"
+                  disabled={isSubmitting}
                   className={`add-download-control add-download-links-input w-full h-24 p-3 text-[13px] resize-none ${
                     isRtl ? 'add-download-links-input--rtl' : ''
                   }`}

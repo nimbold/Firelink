@@ -132,6 +132,21 @@ describe('resolveDownloadFraction', () => {
     })).toBe(0);
   });
 
+  it('uses explicit fraction during processing without flashing 100% from completed download bytes', () => {
+    expect(resolveDownloadFraction({
+      fraction: 0.35,
+      downloadedBytes: 1000,
+      totalBytes: 1000,
+      status: 'processing',
+    })).toBe(0.35);
+    expect(resolveDownloadFraction({
+      fraction: 0,
+      downloadedBytes: 1000,
+      totalBytes: 1000,
+      status: 'processing',
+    })).toBe(0);
+  });
+
   it('computes dynamic remaining seed seconds from seedTime and seededSeconds', () => {
     expect(resolveTorrentSeedRemainingSeconds(60, 60, 1500)).toBe(2100);
     expect(resolveTorrentSeedRemainingSeconds(12, undefined, 100)).toBe(720);
