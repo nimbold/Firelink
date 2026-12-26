@@ -24,7 +24,7 @@
         "sha256": "60a420ad7085eb616cb6e2bdf0a7206d68ff3d37fb5a956dc44242eb2f79b66b",
         "buildFromSource": true,
         "patch": "scripts/aria2/firelink.patch",
-        "patchSha256": "42b1222c7099d45fbdc01e3b8493d9176c95ffe03f5d19a65bb9942513e5eae2",
+        "patchSha256": "54077dfbe049b98d5a71d972a1e1a7dfaaac9d8e9bf69cb3c1c8bea15658d0a3",
         "allocationTelemetry": true,
         "firelinkRouteContract": {
           "revision": "firelink-native-dns-v1",
@@ -62,7 +62,7 @@
         "sha256": "60a420ad7085eb616cb6e2bdf0a7206d68ff3d37fb5a956dc44242eb2f79b66b",
         "buildFromSource": true,
         "patch": "scripts/aria2/firelink.patch",
-        "patchSha256": "42b1222c7099d45fbdc01e3b8493d9176c95ffe03f5d19a65bb9942513e5eae2",
+        "patchSha256": "54077dfbe049b98d5a71d972a1e1a7dfaaac9d8e9bf69cb3c1c8bea15658d0a3",
         "openssl": {
           "version": "3.5.10",
           "url": "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",

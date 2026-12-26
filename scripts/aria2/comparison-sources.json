@@ -5,7 +5,7 @@
     "url": "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.xz",
     "sha256": "60a420ad7085eb616cb6e2bdf0a7206d68ff3d37fb5a956dc44242eb2f79b66b",
     "patch": "scripts/aria2/firelink.patch",
-    "patchSha256": "42b1222c7099d45fbdc01e3b8493d9176c95ffe03f5d19a65bb9942513e5eae2"
+    "patchSha256": "54077dfbe049b98d5a71d972a1e1a7dfaaac9d8e9bf69cb3c1c8bea15658d0a3"
   },
   "master": {
     "ref": "master",
