@@ -194,15 +194,90 @@ pub struct ProxyTestResult {
     pub detail: String,
 }
 
+pub(crate) fn sanitize_proxy_bypass(raw: &str) -> String {
+    let mut normalized = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => normalized.push(','),
+            c if c.is_control() => {}
+            c => normalized.push(c),
+        }
+    }
+    normalized
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub(crate) fn parse_proxy_bypass_entries(raw: &str) -> Vec<String> {
-    raw.split([',', ';', '\n', ' '])
+    raw.split([',', ';', '\r', '\n', '\t', ' '])
         .map(str::trim)
         .filter(|entry| !entry.is_empty() && !entry.chars().any(char::is_control))
         .map(|entry| entry.to_ascii_lowercase())
         .collect()
 }
 
-pub(crate) fn host_matches_proxy_bypass(host: &str, bypass_raw: &str) -> bool {
+fn split_bypass_host_and_port(rule: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = rule.strip_prefix('[') {
+        if let Some((ip, tail)) = rest.split_once(']') {
+            let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (ip, port);
+        }
+    }
+    // Only split host:port when there is a single colon (otherwise it is a bare IPv6 literal).
+    if rule.matches(':').count() == 1 {
+        if let Some((host, port_str)) = rule.split_once(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                return (host, Some(port));
+            }
+        }
+    }
+    (rule, None)
+}
+
+fn ip_matches_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
+    let Some((net_str, prefix_str)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(net_ip) = net_str
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+    else {
+        return false;
+    };
+    let Ok(prefix_len) = prefix_str.trim().parse::<u32>() else {
+        return false;
+    };
+    match (ip, net_ip) {
+        (std::net::IpAddr::V4(addr), std::net::IpAddr::V4(net)) if prefix_len <= 32 => {
+            let mask = if prefix_len == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - prefix_len)
+            };
+            (u32::from(addr) & mask) == (u32::from(net) & mask)
+        }
+        (std::net::IpAddr::V6(addr), std::net::IpAddr::V6(net)) if prefix_len <= 128 => {
+            let mask = if prefix_len == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - prefix_len)
+            };
+            (u128::from(addr) & mask) == (u128::from(net) & mask)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn host_matches_proxy_bypass_with_port(
+    host: &str,
+    port: Option<u16>,
+    bypass_raw: &str,
+) -> bool {
     let normalized_host = host
         .trim()
         .trim_start_matches('[')
@@ -212,12 +287,44 @@ pub(crate) fn host_matches_proxy_bypass(host: &str, bypass_raw: &str) -> bool {
     if normalized_host.is_empty() {
         return false;
     }
+    let parsed_ip = normalized_host.parse::<std::net::IpAddr>().ok();
     for rule in parse_proxy_bypass_entries(bypass_raw) {
         if rule == "*" {
             return true;
         }
-        let pattern = rule.trim_start_matches("*.").trim_start_matches('.');
+        if rule == "<local>" {
+            if parsed_ip.is_none() && !normalized_host.contains('.') {
+                return true;
+            }
+            continue;
+        }
+        if rule.contains('/') {
+            if let Some(ip) = parsed_ip {
+                if ip_matches_cidr(ip, &rule) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        let (rule_host, rule_port) = split_bypass_host_and_port(&rule);
+        if let Some(required_port) = rule_port {
+            if port != Some(required_port) {
+                continue;
+            }
+        }
+        let pattern = rule_host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_start_matches("*.")
+            .trim_start_matches('.')
+            .trim_end_matches('.');
         if pattern.is_empty() {
+            continue;
+        }
+        if let (Some(host_ip), Ok(rule_ip)) = (parsed_ip, pattern.parse::<std::net::IpAddr>()) {
+            if host_ip == rule_ip {
+                return true;
+            }
             continue;
         }
         if normalized_host == pattern || normalized_host.ends_with(&format!(".{pattern}")) {
@@ -227,28 +334,122 @@ pub(crate) fn host_matches_proxy_bypass(host: &str, bypass_raw: &str) -> bool {
     false
 }
 
+#[cfg(test)]
+pub(crate) fn host_matches_proxy_bypass(host: &str, bypass_raw: &str) -> bool {
+    host_matches_proxy_bypass_with_port(host, None, bypass_raw)
+}
+
+pub(crate) fn url_matches_proxy_bypass(raw_url: &str, bypass_raw: &str) -> bool {
+    if bypass_raw.trim().is_empty() {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    host_matches_proxy_bypass_with_port(host, parsed.port_or_known_default(), bypass_raw)
+}
+
 pub(crate) fn apply_proxy_bypass_for_url(
     proxy: Option<String>,
     raw_url: &str,
     bypass_raw: &str,
 ) -> Option<String> {
-    let value = proxy?;
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
-        return Some(value);
-    }
-    if bypass_raw.trim().is_empty() {
-        return Some(value);
-    }
-    let Ok(parsed) = Url::parse(raw_url) else {
-        return Some(value);
-    };
-    if let Some(host) = parsed.host_str() {
-        if host_matches_proxy_bypass(host, bypass_raw) {
-            return Some("none".to_string());
+    if let Some(ref value) = proxy {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return Some(value.clone());
         }
     }
-    Some(value)
+    if bypass_raw.trim().is_empty() {
+        return proxy;
+    }
+    if url_matches_proxy_bypass(raw_url, bypass_raw) {
+        return Some("none".to_string());
+    }
+    proxy
+}
+
+/// Format Firelink's bypass list into Aria2's `--no-proxy` comma-separated syntax.
+/// Aria2 matches `.domain` only for subdomains and `domain` only for exact hosts,
+/// so wildcard/domain rules emit both forms to match Firelink's semantics.
+pub(crate) fn aria2_no_proxy_value(bypass_raw: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_unique = |entry: String| {
+        if !entry.is_empty() && seen.insert(entry.clone()) {
+            out.push(entry);
+        }
+    };
+    for rule in parse_proxy_bypass_entries(bypass_raw) {
+        if rule == "*" || rule == "<local>" {
+            continue;
+        }
+        if rule.contains('/') {
+            // Aria2 natively supports IP/CIDR entries in `no-proxy`.
+            let (net, prefix) = match rule.split_once('/') {
+                Some(pair) => pair,
+                None => continue,
+            };
+            let clean_net = net.trim().trim_start_matches('[').trim_end_matches(']');
+            if clean_net.parse::<std::net::IpAddr>().is_ok()
+                && prefix.trim().parse::<u32>().is_ok()
+            {
+                push_unique(format!("{clean_net}/{}", prefix.trim()));
+            }
+            continue;
+        }
+        let (rule_host, rule_port) = split_bypass_host_and_port(&rule);
+        // Aria2's no-proxy does not scope by port; skip port-scoped rules here
+        // so we don't over-bypass other ports on the same host.
+        if rule_port.is_some() {
+            continue;
+        }
+        let pattern = rule_host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_start_matches("*.")
+            .trim_start_matches('.')
+            .trim_end_matches('.');
+        if pattern.is_empty() {
+            continue;
+        }
+        if pattern.parse::<std::net::IpAddr>().is_ok() {
+            push_unique(pattern.to_string());
+        } else {
+            push_unique(pattern.to_string());
+            push_unique(format!(".{pattern}"));
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.join(","))
+    }
+}
+
+/// Format Firelink's bypass list for `NO_PROXY` / `no_proxy` environment variables
+/// consumed by subprocesses like `yt-dlp`.
+pub(crate) fn env_no_proxy_value(bypass_raw: &str) -> Option<String> {
+    let entries = parse_proxy_bypass_entries(bypass_raw);
+    if entries.iter().any(|entry| entry == "*") {
+        return Some("*".to_string());
+    }
+    aria2_no_proxy_value(bypass_raw)
+}
+
+pub(crate) async fn load_proxy_bypass(app_handle: &tauri::AppHandle) -> String {
+    let app = app_handle.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::settings::load_settings(&app)
+            .ok()
+            .map(|settings| settings.proxy_bypass)
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 pub(crate) async fn effective_proxy_for_url(
@@ -256,21 +457,14 @@ pub(crate) async fn effective_proxy_for_url(
     proxy: Option<String>,
     raw_url: &str,
 ) -> Option<String> {
-    let value = proxy?;
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
-        return Some(value);
+    if let Some(ref value) = proxy {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return Some(value.clone());
+        }
     }
-    let app = app_handle.clone();
-    let bypass_raw = tokio::task::spawn_blocking(move || {
-        crate::settings::load_settings(&app)
-            .ok()
-            .map(|settings| settings.proxy_bypass)
-            .unwrap_or_default()
-    })
-    .await
-    .unwrap_or_default();
-    apply_proxy_bypass_for_url(Some(value), raw_url, &bypass_raw)
+    let bypass_raw = load_proxy_bypass(app_handle).await;
+    apply_proxy_bypass_for_url(proxy, raw_url, &bypass_raw)
 }
 
 #[tauri::command]
@@ -934,6 +1128,35 @@ mod tests {
                 bypass,
             ),
             Some("http://127.0.0.1:8080".to_string())
+        );
+        // System proxy (None / Inherited) must also honor proxy bypass rules.
+        assert_eq!(
+            apply_proxy_bypass_for_url(None, "https://files.corp.internal/archive.zip", bypass),
+            Some("none".to_string())
+        );
+        assert_eq!(
+            apply_proxy_bypass_for_url(None, "https://example.com/archive.zip", bypass),
+            None
+        );
+
+        // IPv6 literals, CIDR blocks, <local>, port-scoped rules, and newline sanitization.
+        let extended = "[::1], 192.168.0.0/16, fd00::/8, <local>, files.example:8443";
+        assert!(url_matches_proxy_bypass("http://[::1]:8080/test", extended));
+        assert!(url_matches_proxy_bypass("http://192.168.42.9/a.bin", extended));
+        assert!(!url_matches_proxy_bypass("http://10.0.0.1/a.bin", extended));
+        assert!(url_matches_proxy_bypass("http://[fd12::1]/a.bin", extended));
+        assert!(url_matches_proxy_bypass("http://intranet/file.zip", extended));
+        assert!(!url_matches_proxy_bypass("https://public.example/file.zip", extended));
+        assert!(url_matches_proxy_bypass("https://files.example:8443/a.bin", extended));
+        assert!(!url_matches_proxy_bypass("https://files.example:443/a.bin", extended));
+
+        assert_eq!(
+            sanitize_proxy_bypass("localhost\n127.0.0.1\t*.local"),
+            "localhost, 127.0.0.1, *.local"
+        );
+        assert_eq!(
+            aria2_no_proxy_value("localhost, *.corp.internal, [::1], 192.168.0.0/16, <local>, host:8080"),
+            Some("localhost,.localhost,corp.internal,.corp.internal,::1,192.168.0.0/16".to_string())
         );
     }
 }

@@ -86,7 +86,7 @@ fn normalize_download_speed_limit(value: &str) -> Option<String> {
     if trimmed == "0" {
         Some("0".to_string())
     } else {
-        crate::normalize_speed_limit_for_aria2(trimmed)
+        crate::aria2_speed_limit_wire_value(trimmed)
     }
 }
 
@@ -3918,7 +3918,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
         let normalized_limit = match limit.as_deref().map(str::trim) {
             None | Some("") => None,
             Some(raw) => Some(
-                crate::normalize_speed_limit_for_aria2(raw)
+                crate::aria2_speed_limit_wire_value(raw)
                     .ok_or_else(|| "invalid torrent upload limit".to_string())?,
             ),
         };
@@ -9361,9 +9361,17 @@ async fn prepare_normal_transfer(
     epoch: u64,
     payload: &SpawnPayload,
     fallback_flags: &Aria2FallbackFlags,
+    proxy_bypass: &str,
 ) -> Result<PreparedNormalTransfer, String> {
-    prepare_normal_transfer_with_local_override_and_flags(id, epoch, payload, false, fallback_flags)
-        .await
+    prepare_normal_transfer_with_local_override_and_flags(
+        id,
+        epoch,
+        payload,
+        false,
+        fallback_flags,
+        proxy_bypass,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -9379,6 +9387,7 @@ async fn prepare_normal_transfer_with_local_override(
         payload,
         allow_localhost,
         &Aria2FallbackFlags::default(),
+        "",
     )
     .await
 }
@@ -9410,6 +9419,7 @@ async fn prepare_normal_transfer_with_local_override_and_flags(
     payload: &SpawnPayload,
     allow_localhost: bool,
     fallback_flags: &Aria2FallbackFlags,
+    proxy_bypass: &str,
 ) -> Result<PreparedNormalTransfer, String> {
     use futures_util::StreamExt as _;
 
@@ -9457,6 +9467,7 @@ async fn prepare_normal_transfer_with_local_override_and_flags(
                     credential_origin,
                     allow_localhost,
                     fallback_flags,
+                    proxy_bypass,
                 )
                 .await;
                 NormalProbeOutcome::Http {
@@ -9767,6 +9778,7 @@ async fn probe_bounded_range_support_local_test(
         credential_origin,
         true,
         &Aria2FallbackFlags::default(),
+        "",
     )
     .await
 }
@@ -9777,6 +9789,7 @@ async fn probe_bounded_range_support_with_local_override(
     credential_origin: &reqwest::Url,
     allow_localhost: bool,
     fallback_flags: &Aria2FallbackFlags,
+    proxy_bypass: &str,
 ) -> Result<HttpTransferProbe, String> {
     crate::ensure_reqwest_crypto_provider();
 
@@ -9797,10 +9810,15 @@ async fn probe_bounded_range_support_with_local_override(
         if fallback_flags.disable_ipv6_fallback {
             builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         }
+        let hop_proxy = crate::network::apply_proxy_bypass_for_url(
+            payload.proxy.clone(),
+            current.as_str(),
+            proxy_bypass,
+        );
         let route = if allow_localhost {
             crate::network::NetworkRoute::Direct
         } else {
-            crate::network::NetworkRoute::from_proxy(payload.proxy.as_deref())
+            crate::network::NetworkRoute::from_proxy(hop_proxy.as_deref())
         };
         builder = route.configure_reqwest(builder)?;
 
@@ -11150,7 +11168,7 @@ fn apply_aria2_torrent_options(
     }
 
     if let Some(upload_limit) = payload.torrent_upload_limit.as_deref() {
-        let normalized = crate::normalize_speed_limit_for_aria2(upload_limit)
+        let normalized = crate::aria2_speed_limit_wire_value(upload_limit)
             .ok_or_else(|| "torrent upload limit must be greater than zero".to_string())?;
         options.insert("max-upload-limit".to_string(), serde_json::json!(normalized));
     }
@@ -11168,8 +11186,9 @@ fn apply_aria2_torrent_options(
     }
 
     if let Some(peer_speed_limit) = payload.torrent_peer_speed_limit.as_deref() {
-        let normalized = normalize_torrent_peer_speed_limit(Some(peer_speed_limit))
-            ?.ok_or_else(|| "torrent peer speed limit must be greater than zero".to_string())?;
+        let normalized = normalize_torrent_peer_speed_limit(Some(peer_speed_limit))?
+            .and_then(|value| crate::aria2_speed_limit_wire_value(&value))
+            .ok_or_else(|| "torrent peer speed limit must be greater than zero".to_string())?;
         options.insert(
             "bt-request-peer-speed-limit".to_string(),
             serde_json::json!(normalized),
@@ -11463,19 +11482,42 @@ impl SidecarSpawner for ProductionSpawner {
         if payload.is_torrent {
             crate::torrent::validate_output_name(&payload.filename)?;
         }
-        let socks = match (payload.is_torrent, payload.proxy.as_deref()) {
+        let proxy_bypass = crate::network::load_proxy_bypass(&self.app_handle).await;
+        let requested_non_torrent_uris = if payload.is_torrent {
+            Vec::new()
+        } else {
+            crate::collect_download_uris(&payload.url, payload.mirrors.as_deref())
+        };
+        let all_uris_bypassed = !requested_non_torrent_uris.is_empty()
+            && !proxy_bypass.trim().is_empty()
+            && requested_non_torrent_uris
+                .iter()
+                .all(|uri| crate::network::url_matches_proxy_bypass(uri, &proxy_bypass));
+        let effective_proxy = if all_uris_bypassed {
+            Some("none".to_string())
+        } else {
+            payload.proxy.clone()
+        };
+        let socks = match (payload.is_torrent, effective_proxy.as_deref()) {
             (false, proxy) => crate::socks_proxy::SocksRoute::parse(proxy)?,
             (true, _) => None,
         };
         if socks.is_none() {
-            let proxy = payload
-                .proxy
+            let proxy = effective_proxy
                 .as_deref()
                 .map(aria2_all_proxy_value)
                 .transpose()?
                 .flatten();
             if let Some(proxy) = proxy {
                 options.insert("all-proxy".to_string(), serde_json::json!(proxy));
+            }
+        }
+        if !matches!(
+            crate::network::NetworkRoute::from_proxy(effective_proxy.as_deref()),
+            crate::network::NetworkRoute::Direct
+        ) {
+            if let Some(no_proxy) = crate::network::aria2_no_proxy_value(&proxy_bypass) {
+                options.insert("no-proxy".to_string(), serde_json::json!(no_proxy));
             }
         }
         options.insert(
@@ -11499,8 +11541,7 @@ impl SidecarSpawner for ProductionSpawner {
                 // validated URI/options paths below.
                 (Vec::new(), DOWNLOAD_CONNECTIONS_MIN, DOWNLOAD_CONNECTIONS_MIN, false, None)
             } else {
-                let requested_uris =
-                    crate::collect_download_uris(&payload.url, payload.mirrors.as_deref());
+                let requested_uris = requested_non_torrent_uris;
                 if let Some(route) = socks {
                     if requested_uris.iter().any(|uri| {
                         !reqwest::Url::parse(uri)
@@ -11524,7 +11565,7 @@ impl SidecarSpawner for ProductionSpawner {
                         id,
                         attempt_epoch,
                         error.host,
-                        proxy_route_for_log(payload.proxy.as_deref()),
+                        proxy_route_for_log(effective_proxy.as_deref()),
                         requested_uris.len(),
                         requested_connections,
                         network_error_class(&error.message),
@@ -11538,6 +11579,7 @@ impl SidecarSpawner for ProductionSpawner {
                     attempt_epoch,
                     payload,
                     &fallback_flags,
+                    &proxy_bypass,
                 )
                 .await
                 {
@@ -11551,7 +11593,7 @@ impl SidecarSpawner for ProductionSpawner {
                                 .first()
                                 .map(|uri| uri_host_for_log(uri))
                                 .unwrap_or_else(|| "<unknown host>".to_string()),
-                            proxy_route_for_log(payload.proxy.as_deref()),
+                            proxy_route_for_log(effective_proxy.as_deref()),
                             requested_connections,
                             network_error_class(&error),
                             transfer_preflight_error_code(&error),

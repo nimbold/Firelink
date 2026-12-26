@@ -715,9 +715,21 @@ async fn control_handler(
         serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     match request.action.as_str() {
         "open-app" => crate::restore_main_window(&state.app_handle),
-        "pause-all" => crate::enqueue_tray_action(&state.app_handle, "pause-all"),
-        "resume-all" => crate::enqueue_tray_action(&state.app_handle, "resume-all"),
-        "toggle-speed-limit" => crate::enqueue_tray_action(&state.app_handle, "toggle-speed-limit"),
+        "pause-all" => {
+            if !crate::enqueue_tray_action(&state.app_handle, "pause-all") {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        "resume-all" => {
+            if !crate::enqueue_tray_action(&state.app_handle, "resume-all") {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        "toggle-speed-limit" => {
+            if !crate::enqueue_tray_action(&state.app_handle, "toggle-speed-limit") {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
         _ => return Err(StatusCode::BAD_REQUEST),
     }
 

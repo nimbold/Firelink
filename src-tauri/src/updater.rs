@@ -2187,6 +2187,12 @@ pub async fn install_app_update(
     proxy: Option<String>,
 ) -> Result<(), String> {
     crate::properties_window::ensure_main_window(&caller)?;
+    let proxy = crate::network::effective_proxy_for_url(
+        &app_handle,
+        proxy,
+        "https://github.com/nimbold/Firelink/releases/latest",
+    )
+    .await;
     let capability = detect_install_capability(&app_handle);
     match capability {
         UpdateInstallCapability::SelfUpdate => {

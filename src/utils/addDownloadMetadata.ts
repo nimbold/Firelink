@@ -153,6 +153,26 @@ export const isLocalNzbPath = (value: string): boolean => {
     && (value.startsWith('/') || /^[a-z]:[\\/]/i.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value));
 };
 
+export const normalizeLocalNzbPath = (value: string): string => {
+  const trimmed = value.trim();
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'file:') {
+      let decoded = decodeURIComponent(parsed.pathname);
+      // Windows file:///C:/Users/... -> C:/Users/...
+      if (/^\/[a-z]:[\\/]/i.test(decoded)) {
+        decoded = decoded.slice(1);
+      } else if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') {
+        decoded = `\\\\${parsed.hostname}${decoded.replace(/\//g, '\\')}`;
+      }
+      return decoded;
+    }
+  } catch {
+    // Native filesystem paths are returned verbatim.
+  }
+  return trimmed;
+};
+
 export const mediaOptionsFromDefaults = (
   defaults?: Partial<MediaDefaults> | null
 ): MediaPostProcessOptions => ({

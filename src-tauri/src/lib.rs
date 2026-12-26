@@ -2288,6 +2288,17 @@ fn is_media_artifact_name(name: &str, base_name: &str, base_stem: &str) -> bool 
                 if is_known_media_extension(extension) {
                     return true;
                 }
+                // Language-tagged subtitle partial artifacts (e.g. `video.en.vtt.part`, `video.en-US.srt.tmp`).
+                if let Some((lang, sub_ext)) = extension.split_once('.') {
+                    if media_options::sanitize_subtitle_lang(lang).is_some()
+                        && matches!(
+                            sub_ext.to_ascii_lowercase().as_str(),
+                            "vtt" | "srt" | "ass" | "ssa" | "ttml" | "srv1" | "srv2" | "srv3" | "json3"
+                        )
+                    {
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -4345,7 +4356,8 @@ async fn fetch_media_metadata(
 ) -> Result<MediaMetadata, String> {
     properties_window::ensure_main_window(&caller)?;
     let url = validate_http_url_route(&url)?.to_string();
-    let proxy = crate::network::effective_proxy_for_url(&app_handle, proxy, &url).await;
+    let proxy_bypass = crate::network::load_proxy_bypass(&app_handle).await;
+    let proxy = crate::network::apply_proxy_bypass_for_url(proxy, &url, &proxy_bypass);
     let cookie_browser = normalize_media_cookie_source(cookie_browser.as_deref())?;
     let cookie_browser_profile = normalize_media_cookie_browser_profile(
         cookie_browser_profile.as_deref(),
@@ -4669,7 +4681,8 @@ async fn fetch_media_playlist_metadata(
 ) -> Result<MediaPlaylistMetadata, String> {
     properties_window::ensure_main_window(&caller)?;
     let url = validate_http_url_route(&url)?.to_string();
-    let proxy = crate::network::effective_proxy_for_url(&app_handle, proxy, &url).await;
+    let proxy_bypass = crate::network::load_proxy_bypass(&app_handle).await;
+    let proxy = crate::network::apply_proxy_bypass_for_url(proxy, &url, &proxy_bypass);
     let cookie_browser = normalize_media_cookie_source(cookie_browser.as_deref())?;
     let cookie_browser_profile = normalize_media_cookie_browser_profile(
         cookie_browser_profile.as_deref(),
@@ -5460,18 +5473,19 @@ fn push_unique_path(paths: &mut Vec<std::path::PathBuf>, path: std::path::PathBu
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-fn enqueue_tray_action(app: &tauri::AppHandle, action: &'static str) {
+fn enqueue_tray_action(app: &tauri::AppHandle, action: &'static str) -> bool {
     let Some(queue) = app.try_state::<PendingTrayActionQueue>() else {
         log::error!("tray action could not be retained because its queue is unavailable");
-        return;
+        return false;
     };
     if queue.enqueue(action).is_none() {
         log::warn!("tray action was ignored because application shutdown has started");
-        return;
+        return false;
     }
     if let Err(error) = app.emit("tray-action-available", ()) {
         log::warn!("tray action is queued but its availability signal failed: {error}");
     }
+    true
 }
 
 #[tauri::command]
@@ -8301,7 +8315,8 @@ pub(crate) async fn start_media_download_internal(
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<std::path::PathBuf, String> {
     let url = validate_http_url_route(&url)?.to_string();
-    let proxy = crate::network::effective_proxy_for_url(&app_handle, proxy, &url).await;
+    let proxy_bypass = crate::network::load_proxy_bypass(&app_handle).await;
+    let proxy = crate::network::apply_proxy_bypass_for_url(proxy, &url, &proxy_bypass);
     let cookie_source = normalize_media_cookie_source(cookie_source.as_deref())?;
     let cookie_browser_profile = normalize_media_cookie_browser_profile(
         cookie_browser_profile.as_deref(),
@@ -8557,13 +8572,18 @@ pub(crate) async fn start_media_download_internal(
 
         if let Some(limit) = speed_limit
             .as_deref()
-            .and_then(normalize_speed_limit_for_aria2)
+            .and_then(aria2_speed_limit_wire_value)
         {
             cmd = cmd.arg("--limit-rate").arg(limit);
         }
 
         if let Some(proxy) = route.ytdlp_proxy_value() {
             cmd = cmd.arg("--proxy").arg(proxy);
+        }
+        if !matches!(route, crate::network::NetworkRoute::Direct) {
+            if let Some(no_proxy) = crate::network::env_no_proxy_value(&proxy_bypass) {
+                cmd = cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+            }
         }
 
         cmd = cmd.args(ytdlp_cookie_args(
@@ -8605,6 +8625,17 @@ pub(crate) async fn start_media_download_internal(
             };
             for arg in media_format_and_container_args(&resolved_format, &safe_filename) {
                 cmd = cmd.arg(arg);
+            }
+        } else if !format_fallback_used {
+            if let Some(audio_id) = normalized_media_options
+                .as_ref()
+                .and_then(|opts| opts.audio_format_id.as_deref())
+            {
+                let resolved_format =
+                    media_options::apply_preferred_audio_format("", &safe_filename, Some(audio_id));
+                for arg in media_format_and_container_args(&resolved_format, &safe_filename) {
+                    cmd = cmd.arg(arg);
+                }
             }
         }
 
@@ -17853,6 +17884,39 @@ pub(crate) fn normalize_speed_limit_for_aria2(limit: &str) -> Option<String> {
     })
 }
 
+/// Convert a normalized speed limit into an integer wire value accepted by
+/// `aria2c`'s `util::getRealSize` (which rejects decimals like `1.5M` and
+/// units above `M` like `1G`) as well as `yt-dlp --limit-rate`.
+pub(crate) fn aria2_speed_limit_wire_value(limit: &str) -> Option<String> {
+    let normalized = normalize_speed_limit_for_aria2(limit)?;
+    let (num_str, unit) = match normalized.chars().last() {
+        Some(ch @ ('K' | 'M' | 'G' | 'T')) => (&normalized[..normalized.len() - 1], ch),
+        _ => (normalized.as_str(), 'K'),
+    };
+    let amount = num_str.parse::<f64>().ok()?;
+    if !amount.is_finite() || amount <= 0.0 {
+        return None;
+    }
+    let bytes_per_sec = match unit {
+        'K' => amount * 1024.0,
+        'M' => amount * 1024.0 * 1024.0,
+        'G' => amount * 1024.0 * 1024.0 * 1024.0,
+        'T' => amount * 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    if !bytes_per_sec.is_finite() || bytes_per_sec < 1.0 || bytes_per_sec > (i64::MAX as f64) {
+        return None;
+    }
+    let bytes = bytes_per_sec.round().max(1.0) as u64;
+    if bytes >= 1024 * 1024 && bytes % (1024 * 1024) == 0 {
+        Some(format!("{}M", bytes / (1024 * 1024)))
+    } else if bytes >= 1024 && bytes % 1024 == 0 {
+        Some(format!("{}K", bytes / 1024))
+    } else {
+        Some(bytes.to_string())
+    }
+}
+
 fn normalize_torrent_overall_upload_limit(limit: Option<&str>) -> Result<Option<String>, String> {
     let Some(limit) = limit else {
         return Ok(None);
@@ -17995,7 +18059,7 @@ fn apply_aria2_torrent_global_options(
     let disk_cache = queue::normalize_aria2_disk_cache(Some(disk_cache))
         .unwrap_or_else(|_| queue::DEFAULT_ARIA2_DISK_CACHE.to_string());
     command.arg(format!("--disk-cache={disk_cache}"));
-    if let Some(limit) = overall_upload_limit.and_then(normalize_speed_limit_for_aria2) {
+    if let Some(limit) = overall_upload_limit.and_then(aria2_speed_limit_wire_value) {
         command.arg(format!("--max-overall-upload-limit={limit}"));
     }
 }
@@ -18034,7 +18098,14 @@ async fn set_torrent_overall_upload_limit(
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
     let normalized_limit = normalize_torrent_overall_upload_limit(limit.as_deref())?;
-    let limit_str = normalized_limit.as_deref().unwrap_or("0");
+    let wire_limit = normalized_limit
+        .as_deref()
+        .map(|raw| {
+            aria2_speed_limit_wire_value(raw)
+                .ok_or_else(|| "Torrent overall upload limit is invalid".to_string())
+        })
+        .transpose()?;
+    let limit_str = wire_limit.as_deref().unwrap_or("0");
     let guard = caller.app_handle().state::<Aria2DaemonGuard>();
     let Some(_handoff_guard) = state.queue_manager.try_begin_aria2_handoff() else {
         return Err("Firelink is preparing to exit".to_string());
@@ -18063,7 +18134,7 @@ async fn set_global_speed_limit(
     let normalized_limit = match limit.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(raw) => Some(
-            normalize_speed_limit_for_aria2(raw)
+            aria2_speed_limit_wire_value(raw)
                 .ok_or_else(|| "Global speed limit is invalid".to_string())?,
         ),
     };
@@ -19953,11 +20024,16 @@ fn set_tray_menu_labels(
         validate_tray_menu_label(s)?;
     }
     let clean_tooltip = tooltip
-        .map(|value| value.trim().to_string())
+        .map(|value| {
+            value
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(96)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|value| !value.is_empty());
-    if let Some(ref tip) = clean_tooltip {
-        validate_tray_menu_label(tip)?;
-    }
     let label_state = app_handle.state::<TrayMenuLabelState>();
     let current = label_state.current();
     let add_from_clipboard = match add_from_clipboard {
@@ -19985,16 +20061,19 @@ fn set_tray_menu_labels(
     };
 
     let menu_changed = current != labels;
+    let effective_tooltip = match clean_tooltip.or(clean_status) {
+        Some(ref summary) => format!("Firelink — {summary}"),
+        None => "Firelink".to_string(),
+    };
+    let tooltip_changed = label_state.update_tooltip_if_changed(effective_tooltip.clone());
     if let Some(tray) = app_handle.tray_by_id("main") {
         if menu_changed {
             let menu = build_tray_menu(&app_handle, &labels)?;
             tray.set_menu(Some(menu)).map_err(|error| error.to_string())?;
         }
-        let effective_tooltip = match clean_tooltip.or(clean_status) {
-            Some(ref summary) => format!("Firelink — {summary}"),
-            None => "Firelink".to_string(),
-        };
-        let _ = tray.set_tooltip(Some(effective_tooltip));
+        if tooltip_changed {
+            let _ = tray.set_tooltip(Some(effective_tooltip));
+        }
     }
     if menu_changed {
         label_state.replace(labels);
@@ -20674,6 +20753,7 @@ mod tests {
         reqwest_error_code,
         is_remote_torrent_source,
         normalize_speed_limit_for_aria2,
+        aria2_speed_limit_wire_value,
         normalize_torrent_overall_upload_limit,
         apply_aria2_torrent_global_options,
         apply_aria2_torrent_network_options,
@@ -24780,6 +24860,9 @@ mod tests {
         assert!(is_media_artifact_name("video.f137.mp4", "video.mp4", "video"));
         assert!(is_media_artifact_name("video.f137.mp4.part", "video.mp4", "video"));
         assert!(is_media_artifact_name("video.vtt.part", "video.mp4", "video"));
+        assert!(is_media_artifact_name("video.en.vtt.part", "video.mp4", "video"));
+        assert!(is_media_artifact_name("video.en-US.srt.tmp", "video.mkv", "video"));
+        assert!(!is_media_artifact_name("video.en.txt.part", "video.mp4", "video"));
         assert!(is_media_artifact_name("video.jpg.tmp", "video.mp4", "video"));
         assert!(!is_media_artifact_name("video.part1.rar", "video.mp4", "video"));
         assert!(!is_media_artifact_name("video.mp4.part1.rar", "video.mp4", "video"));
@@ -25502,6 +25585,14 @@ mod tests {
         );
         assert_eq!(normalize_speed_limit_for_aria2("0"), None);
         assert_eq!(normalize_speed_limit_for_aria2("bad"), None);
+
+        // Aria2 wire conversion must always emit integer values accepted by util::getRealSize.
+        assert_eq!(aria2_speed_limit_wire_value("1.5 MB/s"), Some("1536K".to_string()));
+        assert_eq!(aria2_speed_limit_wire_value("0.5M"), Some("512K".to_string()));
+        assert_eq!(aria2_speed_limit_wire_value("5M"), Some("5M".to_string()));
+        assert_eq!(aria2_speed_limit_wire_value("1G"), Some("1024M".to_string()));
+        assert_eq!(aria2_speed_limit_wire_value("1.5K"), Some("1536".to_string()));
+        assert_eq!(aria2_speed_limit_wire_value("0"), None);
     }
 
     #[test]
@@ -28918,7 +29009,7 @@ pub fn run() {
             }
             let initial_global_speed_limit = persisted_settings
                 .as_ref()
-                .and_then(|settings| normalize_speed_limit_for_aria2(&settings.global_speed_limit));
+                .and_then(|settings| aria2_speed_limit_wire_value(&settings.global_speed_limit));
             queue_manager.set_aria2_global_speed_limit(initial_global_speed_limit);
             let dispatcher_mgr = Arc::clone(&queue_manager);
             tauri::async_runtime::spawn(async move {
@@ -29235,7 +29326,7 @@ pub fn run() {
                                 &torrent_startup_settings.peer_agent,
                             );
 
-                            if let Some(limit) = normalize_speed_limit_for_aria2(&global_speed_limit) {
+                            if let Some(limit) = aria2_speed_limit_wire_value(&global_speed_limit) {
                                 cmd.arg(format!("--max-overall-download-limit={}", limit));
                             }
 

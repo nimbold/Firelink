@@ -19,6 +19,7 @@ import { isTransferActiveStatus } from '../utils/downloads';
 import {
   formatBytesPerSec,
   formatSpeedLimitBadge,
+  parseSpeedLimitToKiB,
   parseSpeedToBytesPerSec
 } from '../utils/speed';
 import type { DownloadTableStatusSummary } from './DownloadTable';
@@ -140,6 +141,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
   };
 
   const formattedLimit = formatSpeedLimitBadge(globalSpeedLimit);
+  const currentLimitKiB = parseSpeedLimitToKiB(globalSpeedLimit);
   const presets = useMemo(
     () => Array.from(new Set(speedLimitPresetValues.filter(v => Number.isFinite(v) && v > 0))).sort((a, b) => a - b),
     [speedLimitPresetValues]
@@ -162,7 +164,8 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
     setSpeedBusy(true);
     try {
       const kib = Math.max(1, Math.round(valueMb * 1024));
-      await saveGlobalSpeedLimitSettings(`${valueMb}M`, kib, 'MB/s');
+      const storageLimit = kib % 1024 === 0 ? `${kib / 1024}M` : `${kib}K`;
+      await saveGlobalSpeedLimitSettings(storageLimit, kib, 'MB/s');
       setSpeedPopoverOpen(false);
     } catch {
       // Settings persistence listener reports failures
@@ -274,8 +277,8 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
                   {t($ => $.statusBar.speedLimitUnlimited)}
                 </button>
                 {presets.map(preset => {
-                  const tag = `${preset}M`;
-                  const isCurrent = globalSpeedLimit.toUpperCase() === tag;
+                  const presetKiB = Math.max(1, Math.round(preset * 1024));
+                  const isCurrent = currentLimitKiB !== null && currentLimitKiB === presetKiB;
                   return (
                     <button
                       key={preset}

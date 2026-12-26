@@ -955,7 +955,10 @@ export const useSettingsStore = create<SettingsState>()(
           : 8080
       }),
       setProxyBypass: (proxyBypass) => set({
-        proxyBypass: proxyBypass.replace(/[\r\n\0-\x1f]/g, '')
+        proxyBypass: proxyBypass
+          .replace(/[\r\n\t]+/g, ', ')
+          .replace(/[\0-\x1f]/g, '')
+          .replace(/,\s*,+/g, ', ')
       }),
       setTorrentEnableDht: (torrentEnableDht) => set({ torrentEnableDht }),
       setTorrentEnableDht6: (torrentEnableDht6) => set({ torrentEnableDht6 }),
@@ -1411,8 +1414,10 @@ export const useSettingsStore = create<SettingsState>()(
           proxyHost: persistedString(persisted.proxyHost, currentState.proxyHost),
           proxyPort: persistedFiniteInteger(persisted.proxyPort, 1, 65_535, currentState.proxyPort),
           proxyBypass: persistedString(persisted.proxyBypass, currentState.proxyBypass)
-            .replace(/[\r\n\0-\x1f]/g, '')
-            .trim(),
+            .trim()
+            .replace(/[\r\n\t]+/g, ', ')
+            .replace(/[\0-\x1f]/g, '')
+            .replace(/,\s*,+/g, ', '),
           mediaCookieSource: isAllowedSetting(MEDIA_COOKIE_SOURCE_VALUES, persisted.mediaCookieSource)
             ? persisted.mediaCookieSource
             : 'none',

@@ -1321,6 +1321,9 @@ describe('settings load recovery', () => {
     }, current);
 
     expect(merged?.proxyBypass).toBe('localhost, 127.0.0.1, *.local');
+
+    useSettingsStore.getState().setProxyBypass('localhost\n127.0.0.1\t*.corp.internal');
+    expect(useSettingsStore.getState().proxyBypass).toBe('localhost, 127.0.0.1, *.corp.internal');
     expect(merged?.mediaDefaults).toMatchObject({
       preferredQuality: 'best',
       preferredVideoContainer: 'mkv',

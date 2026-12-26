@@ -83,11 +83,28 @@ fn normalize_expected_digest(
     let Some(raw) = expected.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    let candidate = raw
-        .split_once('=')
-        .map(|(_, digest)| digest.trim())
-        .unwrap_or(raw)
-        .to_ascii_lowercase();
+    let extracted = if let Some((lhs, rhs)) = raw.split_once('=') {
+        let lhs_trimmed = lhs.trim();
+        let rhs_trimmed = rhs.trim();
+        // Match `SHA-256=<hex>` and BSD `SHA256 (file.iso) = <hex>`, without
+        // misparsing `<hex>  file=name.iso` where `=` belongs to the filename.
+        let lhs_first = lhs_trimmed.split_whitespace().next().unwrap_or("");
+        if ChecksumAlgorithm::parse(lhs_first).is_ok() {
+            rhs_trimmed.split_whitespace().next().unwrap_or(rhs_trimmed)
+        } else {
+            raw.split_whitespace().next().unwrap_or(raw)
+        }
+    } else if let Some((lhs, rhs)) = raw.split_once(':') {
+        if ChecksumAlgorithm::parse(lhs.trim()).is_ok() {
+            rhs.trim().split_whitespace().next().unwrap_or(rhs.trim())
+        } else {
+            raw.split_whitespace().next().unwrap_or(raw)
+        }
+    } else {
+        // Standard `sha256sum` / `shasum` output: `<hex>  filename` or `<hex> *filename`.
+        raw.split_whitespace().next().unwrap_or(raw)
+    };
+    let candidate = extracted.trim().to_ascii_lowercase();
     let expected_len = algorithm.expected_hex_len();
     if candidate.len() != expected_len || !candidate.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(format!(
@@ -246,12 +263,21 @@ fn open_regular_file_nofollow(path: &Path) -> Result<File, String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = options
         .open(path)
         .map_err(|error| format!("Could not open file for checksum verification: {error}"))?;
     let opened_meta = file
         .metadata()
         .map_err(|error| format!("Could not inspect opened file for checksum verification: {error}"))?;
+    if crate::metadata_is_link_or_reparse(&opened_meta) {
+        return Err("Refusing to compute checksum for a symbolic link.".to_string());
+    }
     if !opened_meta.is_file() {
         return Err("Checksum verification is available only for regular files.".to_string());
     }
@@ -398,10 +424,7 @@ pub async fn compute_download_checksum(
         return Err("Path traversal blocked.".to_string());
     }
 
-    let allowed_paths = match crate::download_ownership::primary_path_for_id(&app_handle, &download_id)? {
-        Some(primary) => vec![primary],
-        None => crate::download_ownership::known_primary_paths(&app_handle)?,
-    };
+    let allowed_paths = crate::download_ownership::allowed_paths_for_id(&app_handle, &download_id)?;
     let authorized_path = authorize_checksum_target(&target_path, &allowed_paths)?;
 
     tokio::task::spawn_blocking(move || {
@@ -468,6 +491,29 @@ mod tests {
         )
         .expect("matching sha256");
         assert_eq!(matching.matches, Some(true));
+
+        // Also accept standard sha256sum, BSD checksum, and algo:hex formats.
+        let sum_format = format!("{}  file=name.bin", sha256.actual_digest);
+        assert_eq!(
+            compute_file_checksum(&file_path, ChecksumAlgorithm::Sha256, Some(&sum_format))
+                .expect("sha256sum format")
+                .matches,
+            Some(true)
+        );
+        let bsd_format = format!("SHA256 (sample.bin) = {}", sha256.actual_digest);
+        assert_eq!(
+            compute_file_checksum(&file_path, ChecksumAlgorithm::Sha256, Some(&bsd_format))
+                .expect("BSD checksum format")
+                .matches,
+            Some(true)
+        );
+        let colon_format = format!("sha256:{}", sha256.actual_digest);
+        assert_eq!(
+            compute_file_checksum(&file_path, ChecksumAlgorithm::Sha256, Some(&colon_format))
+                .expect("colon checksum format")
+                .matches,
+            Some(true)
+        );
 
         let sha1 = compute_file_checksum(&file_path, ChecksumAlgorithm::Sha1, None).expect("sha1");
         assert_eq!(sha1.actual_digest.len(), 40);

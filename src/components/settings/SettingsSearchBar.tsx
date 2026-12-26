@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Search, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { SettingsTab } from '../../store/useSettingsStore';
@@ -20,6 +20,9 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
 }) => {
   const { t } = useTranslation();
   const [query, setQuery] = useState('');
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
 
   const entries = useMemo<SettingsSearchEntry[]>(() => [
     { tab: 'downloads', label: t($ => $.settings.downloads.defaultConnections), keywords: 'connections segments split aria2' },
@@ -57,23 +60,75 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
       .slice(0, 8);
   }, [entries, tabLabels, trimmed]);
 
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [trimmed]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handlePointerDown);
+    return () => window.removeEventListener('mousedown', handlePointerDown);
+  }, [open]);
+
+  const selectEntry = (tab: SettingsTab) => {
+    onSelectTab(tab);
+    setQuery('');
+    setOpen(false);
+  };
+
   return (
-    <div className="relative mb-4 max-w-[360px]">
+    <div ref={containerRef} className="relative mb-4 max-w-[360px]">
       <div className="relative flex items-center">
         <Search size={13} className="pointer-events-none absolute start-2.5 text-text-muted" aria-hidden="true" />
         <input
           type="search"
           value={query}
-          onChange={event => setQuery(event.target.value)}
+          onFocus={() => setOpen(true)}
+          onChange={event => {
+            setQuery(event.target.value);
+            setOpen(true);
+          }}
+          onKeyDown={event => {
+            if (event.key === 'Escape') {
+              if (open && trimmed) {
+                event.preventDefault();
+                setOpen(false);
+              } else if (query) {
+                event.preventDefault();
+                setQuery('');
+              }
+            } else if (event.key === 'ArrowDown' && matches.length > 0) {
+              event.preventDefault();
+              setOpen(true);
+              setActiveIndex(current => (current + 1) % matches.length);
+            } else if (event.key === 'ArrowUp' && matches.length > 0) {
+              event.preventDefault();
+              setOpen(true);
+              setActiveIndex(current => (current - 1 + matches.length) % matches.length);
+            } else if (event.key === 'Enter' && open && matches.length > 0) {
+              event.preventDefault();
+              const chosen = matches[activeIndex] ?? matches[0];
+              if (chosen) selectEntry(chosen.tab);
+            }
+          }}
           placeholder={t($ => $.settings.search.placeholder)}
           aria-label={t($ => $.settings.search.placeholder)}
+          aria-expanded={open && Boolean(trimmed)}
           className="app-control w-full ps-8 pe-7 py-1.5 text-[12px]"
         />
         {query && (
           <button
             type="button"
-            onClick={() => setQuery('')}
-            aria-label="Clear"
+            onClick={() => {
+              setQuery('');
+              setOpen(false);
+            }}
+            aria-label={t($ => $.downloadTable.clearSearch)}
             className="absolute end-1.5 rounded p-0.5 text-text-muted hover:bg-item-hover hover:text-text-primary"
           >
             <X size={12} aria-hidden="true" />
@@ -81,7 +136,7 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
         )}
       </div>
 
-      {trimmed && (
+      {open && trimmed && (
         <div
           role="listbox"
           className="absolute start-0 end-0 top-full z-40 mt-1 max-h-64 overflow-y-auto rounded-lg border border-border-modal bg-modal-bg p-1 shadow-xl"
@@ -96,11 +151,12 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
                 key={`${match.tab}-${idx}`}
                 type="button"
                 role="option"
-                onClick={() => {
-                  onSelectTab(match.tab);
-                  setQuery('');
-                }}
-                className="flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-start text-[12px] text-text-primary hover:bg-item-hover"
+                aria-selected={idx === activeIndex}
+                onMouseEnter={() => setActiveIndex(idx)}
+                onClick={() => selectEntry(match.tab)}
+                className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-start text-[12px] text-text-primary ${
+                  idx === activeIndex ? 'bg-item-hover' : 'hover:bg-item-hover'
+                }`}
               >
                 <span className="truncate">{match.label}</span>
                 <span className="shrink-0 rounded bg-item-hover px-1.5 py-0.5 text-[10px] text-text-muted">

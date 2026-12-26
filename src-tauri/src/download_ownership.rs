@@ -334,6 +334,31 @@ pub fn owned_paths_for_id<R: tauri::Runtime>(
         .unwrap_or_default())
 }
 
+/// Return only the paths owned by `id` (its primary path, any tracked secondary
+/// owned paths, and any legacy queue record matching `id`). Never leaks paths
+/// belonging to other downloads.
+pub fn allowed_paths_for_id<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    id: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(record) = load_records(app_handle)?.into_iter().find(|r| r.id == id) {
+        for raw in std::iter::once(record.primary_path).chain(record.owned_paths.into_iter()) {
+            let path = PathBuf::from(raw);
+            if seen.insert(crate::platform::path_identity(&path)) {
+                paths.push(path);
+            }
+        }
+    }
+    for (legacy_id, path) in legacy_download_queue_path_records(app_handle)? {
+        if legacy_id == id && seen.insert(crate::platform::path_identity(&path)) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
 pub fn sibling_owned_paths_in_dir<R: tauri::Runtime>(
     app_handle: &tauri::AppHandle<R>,
     dir: &Path,
@@ -627,5 +652,57 @@ mod tests {
 
         assert_eq!(downloads.len(), 1);
         assert_eq!(downloads[0].id, "download-1");
+    }
+
+    #[test]
+    fn allowed_paths_for_id_isolates_records_per_download() {
+        use tauri::Manager;
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let storage_root = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let storage_layout = crate::storage::StorageLayout::resolve(
+            app.handle(),
+            crate::storage::StorageMode::Portable {
+                root: storage_root.path().to_path_buf(),
+            },
+        )
+        .unwrap();
+        app.manage(crate::db::init(&storage_layout).unwrap());
+
+        let file_a = storage_root.path().join("a.bin");
+        let extra_a = storage_root.path().join("a.extra.bin");
+        let file_b = storage_root.path().join("b.bin");
+        {
+            let db = app.state::<crate::db::DbState>();
+            let mut conn = db.lock().unwrap();
+            crate::db::set_ownership_paths(
+                &mut conn,
+                "dl-a",
+                &file_a.to_string_lossy(),
+                &[
+                    file_a.to_string_lossy().into_owned(),
+                    extra_a.to_string_lossy().into_owned(),
+                ],
+            )
+            .unwrap();
+            crate::db::set_ownership_paths(
+                &mut conn,
+                "dl-b",
+                &file_b.to_string_lossy(),
+                &[file_b.to_string_lossy().into_owned()],
+            )
+            .unwrap();
+        }
+
+        let allowed_a = super::allowed_paths_for_id(app.handle(), "dl-a").unwrap();
+        assert!(allowed_a.contains(&file_a));
+        assert!(allowed_a.contains(&extra_a));
+        assert!(!allowed_a.contains(&file_b));
+
+        // Unknown download ID must NEVER fall back to another download's files.
+        let allowed_unknown = super::allowed_paths_for_id(app.handle(), "dl-unknown").unwrap();
+        assert!(allowed_unknown.is_empty());
     }
 }

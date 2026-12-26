@@ -951,13 +951,7 @@ fn validate_settings(settings: &mut PersistedSettings) {
         *profile = profile.trim().to_string();
     }
     settings.media_defaults = crate::media_options::normalize_media_defaults(&settings.media_defaults);
-    settings.proxy_bypass = settings
-        .proxy_bypass
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .collect::<String>()
-        .trim()
-        .to_string();
+    settings.proxy_bypass = crate::network::sanitize_proxy_bypass(&settings.proxy_bypass);
     settings.main_window_size = crate::window_geometry::normalize_main_window_size(
         settings.main_window_size.as_ref(),
     );

@@ -443,12 +443,13 @@ pub fn parse_media_audio_tracks(formats_arr: &[serde_json::Value]) -> Vec<MediaA
         let codec_label = clean_audio_codec_name(format.get("acodec").and_then(|v| v.as_str()));
 
         let group_key = format!(
-            "{}:{}:{}",
+            "{}:{}",
             language.to_ascii_lowercase(),
-            if is_original { "orig" } else { "alt" },
             if is_descriptive { "desc" } else { "main" }
         );
-        let score = abr.unwrap_or(0.0) + if ext.eq_ignore_ascii_case("m4a") { 1.0 } else { 0.0 };
+        let score = abr.unwrap_or(0.0)
+            + if ext.eq_ignore_ascii_case("m4a") { 1.0 } else { 0.0 }
+            + if is_original { 1000.0 } else { 0.0 };
 
         let mut parts = vec![language.to_string()];
         if is_original {
@@ -486,11 +487,20 @@ pub fn parse_media_audio_tracks(formats_arr: &[serde_json::Value]) -> Vec<MediaA
             is_default: is_original,
         };
 
+        let existing_default = by_key.get(&group_key).is_some_and(|item| item.track.is_default);
         let replace = by_key
             .get(&group_key)
             .is_none_or(|existing| score > existing.score);
         if replace {
-            by_key.insert(group_key, Candidate { track, score });
+            let mut merged_track = track;
+            if existing_default {
+                merged_track.is_default = true;
+            }
+            by_key.insert(group_key, Candidate { track: merged_track, score });
+        } else if is_original {
+            if let Some(existing) = by_key.get_mut(&group_key) {
+                existing.track.is_default = true;
+            }
         }
     }
 
@@ -516,6 +526,29 @@ pub fn is_audio_only_filename(safe_filename: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
+fn filename_extension_lower(safe_filename: &str) -> Option<String> {
+    std::path::Path::new(safe_filename)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+}
+
+fn supports_embedded_subtitles(safe_filename: &str) -> bool {
+    match filename_extension_lower(safe_filename).as_deref() {
+        // No extension defaults to MKV in media_format_and_container_args.
+        None | Some("mkv" | "mp4" | "webm") => true,
+        _ => false,
+    }
+}
+
+fn supports_embedded_thumbnail(safe_filename: &str) -> bool {
+    match filename_extension_lower(safe_filename).as_deref() {
+        // Matches yt-dlp EmbedThumbnailPP supported containers.
+        None | Some("mp3" | "mkv" | "mka" | "ogg" | "opus" | "flac" | "m4a" | "mp4" | "m4v" | "mov") => true,
+        _ => false,
+    }
+}
+
 pub fn apply_preferred_audio_format(
     format_selector: &str,
     safe_filename: &str,
@@ -524,10 +557,18 @@ pub fn apply_preferred_audio_format(
     let Some(audio_id) = audio_format_id.and_then(sanitize_audio_format_id) else {
         return format_selector.to_string();
     };
+    let trimmed = format_selector.trim();
     if is_audio_only_filename(safe_filename) {
-        return format!("{audio_id}/{format_selector}");
+        return if trimmed.is_empty() {
+            format!("{audio_id}/bestaudio")
+        } else {
+            format!("{audio_id}/{trimmed}")
+        };
     }
-    let primary = format_selector.split('/').next().unwrap_or(format_selector).trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("best") {
+        return format!("bestvideo+{audio_id}/best");
+    }
+    let primary = trimmed.split('/').next().unwrap_or(trimmed).trim();
     if primary.is_empty() || !primary.contains('+') {
         return format_selector.to_string();
     }
@@ -535,7 +576,7 @@ pub fn apply_preferred_audio_format(
     if video_part.is_empty() {
         return format_selector.to_string();
     }
-    format!("{video_part}+{audio_id}/{format_selector}")
+    format!("{video_part}+{audio_id}/{trimmed}")
 }
 
 pub fn build_media_post_process_args(
@@ -543,20 +584,23 @@ pub fn build_media_post_process_args(
     safe_filename: &str,
 ) -> Vec<String> {
     let normalized = normalize_media_post_process_options(options);
-    let lower = safe_filename.to_ascii_lowercase();
-    let audio_only = is_audio_only_filename(&lower);
+    let ext = filename_extension_lower(safe_filename);
     let mut args = Vec::new();
 
     if normalized.subtitle_mode != MediaSubtitleMode::None && !normalized.subtitle_langs.is_empty() {
         let joined_langs = normalized.subtitle_langs.join(",");
         match normalized.subtitle_mode {
-            MediaSubtitleMode::Embed if !audio_only => {
+            MediaSubtitleMode::Embed if supports_embedded_subtitles(safe_filename) => {
                 args.push("--write-subs".to_string());
                 if normalized.include_auto_subtitles {
                     args.push("--write-auto-subs".to_string());
                 }
                 args.push("--sub-langs".to_string());
                 args.push(joined_langs);
+                if ext.as_deref() == Some("webm") {
+                    args.push("--sub-format".to_string());
+                    args.push("vtt/best".to_string());
+                }
                 args.push("--embed-subs".to_string());
             }
             MediaSubtitleMode::Sidecar => {
@@ -575,8 +619,11 @@ pub fn build_media_post_process_args(
 
     if normalized.embed_metadata {
         args.push("--embed-metadata".to_string());
+        if !normalized.embed_chapters {
+            args.push("--no-embed-chapters".to_string());
+        }
     }
-    if normalized.embed_thumbnail && !lower.ends_with(".webm") && !lower.ends_with(".wav") {
+    if normalized.embed_thumbnail && supports_embedded_thumbnail(safe_filename) {
         args.push("--embed-thumbnail".to_string());
     }
     if normalized.embed_chapters {
@@ -639,8 +686,8 @@ mod tests {
     #[test]
     fn parses_multi_audio_tracks_only_when_multiple_languages_exist() {
         let single = vec![
-            json!({"format_id": "140", "vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a", "language": "en", "abr": 128.0}),
-            json!({"format_id": "251", "vcodec": "none", "acodec": "opus", "ext": "webm", "language": "en", "abr": 160.0}),
+            json!({"format_id": "140", "vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a", "language": "en", "language_preference": -1, "abr": 128.0}),
+            json!({"format_id": "251", "vcodec": "none", "acodec": "opus", "ext": "webm", "language": "en", "language_preference": 10, "format_note": "English original", "abr": 160.0}),
         ];
         assert!(parse_media_audio_tracks(&single).is_empty());
 
@@ -686,6 +733,21 @@ mod tests {
 
         let webm_args = build_media_post_process_args(&options, "video.webm");
         assert!(!webm_args.contains(&"--embed-thumbnail".to_string()));
+        assert!(webm_args.contains(&"--sub-format".to_string()));
+        assert!(webm_args.contains(&"vtt/best".to_string()));
+
+        let aac_args = build_media_post_process_args(&options, "song.aac");
+        assert!(!aac_args.contains(&"--embed-thumbnail".to_string()));
+
+        let metadata_only = MediaPostProcessOptions {
+            embed_metadata: true,
+            embed_chapters: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_media_post_process_args(&metadata_only, "video.mkv"),
+            vec!["--embed-metadata", "--no-embed-chapters"]
+        );
 
         let audio_args = build_media_post_process_args(&options, "song.mp3");
         assert!(!audio_args.contains(&"--embed-subs".to_string()));
@@ -695,6 +757,14 @@ mod tests {
         assert_eq!(
             apply_preferred_audio_format("137+140", "video.mkv", Some("140-es")),
             "137+140-es/137+140"
+        );
+        assert_eq!(
+            apply_preferred_audio_format("best", "video.mkv", Some("140-es")),
+            "bestvideo+140-es/best"
+        );
+        assert_eq!(
+            apply_preferred_audio_format("", "video.mkv", Some("140-es")),
+            "bestvideo+140-es/best"
         );
         assert_eq!(
             apply_preferred_audio_format("18", "video.mp4", Some("140-es")),

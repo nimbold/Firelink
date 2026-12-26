@@ -13,15 +13,42 @@ interface ChecksumVerifierPanelProps {
 
 const ALGORITHMS = ['SHA-256', 'SHA-512', 'SHA-384', 'SHA-1', 'MD5'] as const;
 
-function parseInitialChecksum(raw?: string | null): { algorithm: string; digest: string } {
+const HEX_LEN_TO_ALGORITHM: Record<number, (typeof ALGORITHMS)[number]> = {
+  32: 'MD5',
+  40: 'SHA-1',
+  64: 'SHA-256',
+  96: 'SHA-384',
+  128: 'SHA-512',
+};
+
+function matchAlgorithmToken(raw: string): (typeof ALGORITHMS)[number] | undefined {
+  const token = raw.trim().toUpperCase();
+  return ALGORITHMS.find(item => item === token || item.replace('-', '') === token);
+}
+
+export function parseInitialChecksum(raw?: string | null): { algorithm: string; digest: string } {
   if (!raw || !raw.trim()) return { algorithm: 'SHA-256', digest: '' };
   const trimmed = raw.trim();
-  const sep = trimmed.indexOf('=');
-  if (sep > 0) {
-    const algo = trimmed.slice(0, sep).trim().toUpperCase();
-    const digest = trimmed.slice(sep + 1).trim();
-    const matched = ALGORITHMS.find(item => item === algo || item.replace('-', '') === algo);
-    if (matched) return { algorithm: matched, digest };
+  const eqIdx = trimmed.indexOf('=');
+  if (eqIdx > 0) {
+    const lhsFirst = trimmed.slice(0, eqIdx).trim().split(/\s+/)[0] || '';
+    const matched = matchAlgorithmToken(lhsFirst);
+    if (matched) {
+      const digest = trimmed.slice(eqIdx + 1).trim().split(/\s+/)[0] || '';
+      return { algorithm: matched, digest };
+    }
+  }
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx > 0) {
+    const matched = matchAlgorithmToken(trimmed.slice(0, colonIdx));
+    if (matched) {
+      const digest = trimmed.slice(colonIdx + 1).trim().split(/\s+/)[0] || '';
+      return { algorithm: matched, digest };
+    }
+  }
+  const firstToken = trimmed.split(/\s+/)[0] || trimmed;
+  if (/^[0-9a-f]+$/i.test(firstToken) && HEX_LEN_TO_ALGORITHM[firstToken.length]) {
+    return { algorithm: HEX_LEN_TO_ALGORITHM[firstToken.length], digest: firstToken };
   }
   return { algorithm: 'SHA-256', digest: trimmed };
 }

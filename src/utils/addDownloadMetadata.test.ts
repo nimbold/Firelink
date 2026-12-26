@@ -23,6 +23,7 @@ import {
   isMetadataRefreshableRow,
   isYtDlpDefaultMediaFormatSelected,
   isLocalNzbPath,
+  normalizeLocalNzbPath,
   isRemoteTorrentUrl,
   mediaOptionsFromDefaults,
   playlistFilePrefix,
@@ -1419,6 +1420,9 @@ describe('add download metadata workflow', () => {
   it('detects local .nzb paths and converts media defaults into post-process options', () => {
     expect(isLocalNzbPath('/Users/tester/Downloads/distro.nzb')).toBe(true);
     expect(isLocalNzbPath('C:\\Users\\tester\\Downloads\\distro.NZB')).toBe(true);
+    expect(isLocalNzbPath('file:///Users/tester/Downloads/My%20Release.nzb')).toBe(true);
+    expect(normalizeLocalNzbPath('file:///Users/tester/Downloads/My%20Release.nzb')).toBe('/Users/tester/Downloads/My Release.nzb');
+    expect(normalizeLocalNzbPath('file:///C:/Users/tester/My%20Release.nzb')).toBe('C:/Users/tester/My Release.nzb');
     expect(isLocalNzbPath('https://example.com/distro.nzb')).toBe(false);
     expect(isLocalNzbPath('/Users/tester/Downloads/file.torrent')).toBe(false);
     expect(tokenizeAddInputUrls('/Users/tester/Downloads/My Release 2026.nzb\nhttps://example.com/a.zip')).toEqual([

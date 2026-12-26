@@ -943,6 +943,12 @@ pub async fn check_for_updates(
     proxy: Option<String>,
 ) -> Result<ReleaseCheckOutcome, String> {
     crate::properties_window::ensure_main_window(&caller)?;
+    let proxy = crate::network::effective_proxy_for_url(
+        &app_handle,
+        proxy,
+        "https://api.github.com/repos/nimbold/Firelink/releases/latest",
+    )
+    .await;
     let current_version = app_handle.package_info().version.to_string();
     let install_capability = crate::updater::detect_install_capability(&app_handle);
 

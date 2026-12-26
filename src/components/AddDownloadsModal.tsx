@@ -60,6 +60,7 @@ import {
   refreshFailedMetadataRows,
   isMagnetUrl,
   isLocalNzbPath,
+  normalizeLocalNzbPath,
   mediaOptionsFromDefaults,
   selectPreferredMediaFormatIndex,
   isAddDownloadMetadataLoading,
@@ -491,9 +492,10 @@ export const AddDownloadsModal = () => {
     try {
       // Do not mark pendingAddModalBusy while waiting on the OS file picker;
       // holding it across human interaction times out concurrent browser captures.
-      const path = explicitPath
+      const rawPath = explicitPath
         ?? await open({ multiple: false, filters: [{ name: 'NZB', extensions: ['nzb'] }] });
-      if (typeof path !== 'string' || request !== folderPickerRequestRef.current) return;
+      if (typeof rawPath !== 'string' || request !== folderPickerRequestRef.current) return;
+      const path = normalizeLocalNzbPath(rawPath);
       setPendingAddModalBusy(true);
       release = beginDownloadWork();
       if (!release) return;
@@ -510,7 +512,13 @@ export const AddDownloadsModal = () => {
           setUrls(remainingAfterRemove);
         }
         addToast({ message: t($ => $.settings.usenet.sent, { id: remoteId }), variant: 'success' });
-        if (request === folderPickerRequestRef.current && remainingAfterRemove.trim() === '') {
+        const latestStore = useDownloadStore.getState();
+        if (
+          request === folderPickerRequestRef.current
+          && latestStore.pendingAddRequestVersion === requestVersionAtOpen
+          && remainingAfterRemove.trim() === ''
+          && !latestStore.pendingAddUrls.trim()
+        ) {
           shouldCloseModal = true;
         }
         return;
@@ -2358,8 +2366,14 @@ export const AddDownloadsModal = () => {
           throw new Error(t($ => $.addDownloads.cannotReplace, { file: finalFile }));
         }
         const incomingMediaFormat = mediaFormatSelectorForRow(item);
+        const incomingMediaOptions = item.isMedia && item.mediaOptions
+          ? ((item.formats?.[item.selectedFormat ?? 0]?.type === 'Audio') && item.mediaOptions.subtitleMode === 'embed'
+              ? { ...item.mediaOptions, subtitleMode: 'sidecar' as const }
+              : item.mediaOptions)
+          : undefined;
         const mediaFormatChanged = item.isMedia
-          && existingItem.mediaFormatSelector !== incomingMediaFormat;
+          && (existingItem.mediaFormatSelector !== incomingMediaFormat
+            || JSON.stringify(existingItem.mediaOptions ?? null) !== JSON.stringify(incomingMediaOptions ?? null));
         const mediaRouteChanged = Boolean(existingItem.isMedia) !== Boolean(item.isMedia);
         const torrentReplacement = Boolean(item.isTorrent) || Boolean(existingItem.isTorrent);
         if (existingItem.status === 'completed' || mediaFormatChanged || mediaRouteChanged || torrentReplacement) {

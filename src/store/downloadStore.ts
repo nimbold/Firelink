@@ -162,6 +162,9 @@ const handleLocaleChangedForTray = () => {
 
 const performPendingTrayAction = async (pending: PendingTrayAction): Promise<TrayActionExecution> => {
   if (pending.action === 'add-from-clipboard') {
+    if (useDownloadStore.getState().pendingAddModalBusy) {
+      return { failedCount: 0, operationFailed: false, persistenceFailed: false };
+    }
     try {
       const urls = await readClipboardDownloadUrls();
       if (urls.length > 0) {
@@ -215,6 +218,7 @@ const performPendingTrayAction = async (pending: PendingTrayAction): Promise<Tra
       ? canPauseDownload(download.status)
       : !acceptedIds.has(id);
   }).length;
+  syncLiveExtensionAndTrayStatus();
   return { failedCount, operationFailed, persistenceFailed: false };
 };
 

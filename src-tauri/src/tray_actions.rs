@@ -277,8 +277,14 @@ impl PendingTrayActionQueue {
             .pending
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        // Never start queued downloads via a pending "resume-all" during app quit.
-        pending.retain(|entry| entry.attempted || entry.delivery.action != "resume-all");
+        // Never start downloads, open Add modals, or flip speed limits during app quit.
+        pending.retain(|entry| {
+            entry.attempted
+                || !matches!(
+                    entry.delivery.action.as_str(),
+                    "resume-all" | "add-from-clipboard" | "toggle-speed-limit"
+                )
+        });
         !pending.is_empty()
     }
 
@@ -385,11 +391,19 @@ impl TrayMenuLabels {
     }
 }
 
-pub(crate) struct TrayMenuLabelState(Mutex<TrayMenuLabels>);
+struct TrayMenuStateInner {
+    labels: TrayMenuLabels,
+    tooltip: Option<String>,
+}
+
+pub(crate) struct TrayMenuLabelState(Mutex<TrayMenuStateInner>);
 
 impl Default for TrayMenuLabelState {
     fn default() -> Self {
-        Self(Mutex::new(TrayMenuLabels::default()))
+        Self(Mutex::new(TrayMenuStateInner {
+            labels: TrayMenuLabels::default(),
+            tooltip: None,
+        }))
     }
 }
 
@@ -398,14 +412,24 @@ impl TrayMenuLabelState {
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .labels
             .clone()
     }
 
     pub(crate) fn replace(&self, labels: TrayMenuLabels) {
-        *self
-            .0
+        self.0
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = labels;
+            .unwrap_or_else(|error| error.into_inner())
+            .labels = labels;
+    }
+
+    pub(crate) fn update_tooltip_if_changed(&self, next: String) -> bool {
+        let mut guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if guard.tooltip.as_deref() == Some(next.as_str()) {
+            return false;
+        }
+        guard.tooltip = Some(next);
+        true
     }
 }
 
@@ -483,14 +507,29 @@ mod pending_tray_action_tests {
     fn exit_barrier_keeps_pending_actions_queued_and_rejects_new_actions() {
         let queue = PendingTrayActionQueue::default();
         let pause = queue.enqueue("pause-all").unwrap();
+        queue.enqueue("add-from-clipboard").unwrap();
+        queue.enqueue("toggle-speed-limit").unwrap();
+        queue.enqueue("resume-all").unwrap();
 
         assert!(queue.close_for_exit());
         assert_eq!(queue.enqueue("resume-all"), None);
         assert_eq!(queue.peek(), Some(pause.clone()));
+        // Only pause-all survives close_for_exit; non-exit actions are discarded.
+        assert!(queue.claim(&pause.id).unwrap().should_execute);
+        assert_eq!(queue.acknowledge(&pause.id).unwrap().delivery, pause);
+        assert_eq!(queue.peek(), None);
 
-        assert!(queue.reopen_after_exit_rejected());
+        assert!(!queue.reopen_after_exit_rejected());
         assert_eq!(queue.enqueue("resume-all").unwrap().action, "resume-all");
-        assert_eq!(queue.peek(), Some(pause));
+    }
+
+    #[test]
+    fn tray_tooltip_state_deduplicates_unchanged_updates() {
+        let state = super::TrayMenuLabelState::default();
+        assert!(state.update_tooltip_if_changed("Firelink".to_string()));
+        assert!(!state.update_tooltip_if_changed("Firelink".to_string()));
+        assert!(state.update_tooltip_if_changed("Firelink — 1 active · 2 MB/s".to_string()));
+        assert!(!state.update_tooltip_if_changed("Firelink — 1 active · 2 MB/s".to_string()));
     }
 
     #[test]

@@ -1546,11 +1546,12 @@ export const PropertiesWindowApp = () => {
             {snapshot.status === 'completed' && <button type="button" className="app-button app-button-primary px-3 text-xs" disabled={pendingAction !== null || pendingTorrentCommand !== null} onClick={() => void performTorrentAction('seed')}><Play size={14} />{t($ => $.properties.torrentStartSeeding)}</button>}
             <button type="button" className="app-button px-3 text-xs" disabled={pendingAction !== null || pendingTorrentCommand !== null || snapshot.status === 'moving' || !['paused', 'completed', 'failed'].includes(snapshot.status)} onClick={() => void performTorrentAction('verify')}><RefreshCw size={14} />{t($ => $.properties.torrentVerifyNow)}</button>
           </div>}
-          {!isTorrent && snapshot.status === 'completed' && snapshot.destination && snapshot.fileName && (
+          {!isTorrent && !isUsenetReference(snapshot.url) && snapshot.status === 'completed' && snapshot.destination && snapshot.fileName && (
             <ChecksumVerifierPanel
               downloadId={snapshot.id}
               destination={snapshot.destination}
               filename={snapshot.fileName}
+              initialChecksum={snapshot.checksum}
             />
           )}
         </div>}
