@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { LINUX_DESKTOP_CATEGORIES, readDesktopEntryKeys } from './appimage-metadata.js';
 import { collectRegularFiles, sha256 } from './engine-payload-integrity.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -217,7 +218,105 @@ function findExecutable(root) {
   return executable;
 }
 
+const REQUIRED_DESKTOP_MIME_TYPES = [
+  'application/x-bittorrent',
+  'application/x-nzb',
+  'x-scheme-handler/firelink',
+  'x-scheme-handler/magnet',
+];
+
+export function findPackageDesktopEntry(root, label = 'Linux package') {
+  const applicationsDir = path.join(root, 'usr', 'share', 'applications');
+  if (!fs.existsSync(applicationsDir) || !fs.statSync(applicationsDir).isDirectory()) {
+    throw new Error(`${label} is missing usr/share/applications`);
+  }
+  const desktopEntries = fs.readdirSync(applicationsDir).filter(name => name.endsWith('.desktop'));
+  if (desktopEntries.length !== 1 || desktopEntries[0] !== 'Firelink.desktop') {
+    throw new Error(
+      `${label} expected only usr/share/applications/Firelink.desktop, found: ${desktopEntries.join(', ') || '(none)'}`
+    );
+  }
+  return path.join(applicationsDir, 'Firelink.desktop');
+}
+
+export function verifyDesktopEntryFile(desktopPath, label = 'Linux package') {
+  let stat;
+  try {
+    stat = fs.lstatSync(desktopPath);
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw new Error(`${label} is missing its desktop entry: ${desktopPath}`);
+    }
+    throw error;
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new Error(`${label} desktop entry must be a regular file: ${desktopPath}`);
+  }
+
+  const keys = readDesktopEntryKeys(fs.readFileSync(desktopPath, 'utf8'));
+  if (keys.get('Type') !== 'Application') {
+    throw new Error(`${label} desktop entry has Type=${JSON.stringify(keys.get('Type'))}; expected "Application"`);
+  }
+  if (keys.get('Name') !== 'Firelink') {
+    throw new Error(`${label} desktop entry has Name=${JSON.stringify(keys.get('Name'))}; expected "Firelink"`);
+  }
+  if (keys.get('Icon') !== 'firelink') {
+    throw new Error(`${label} desktop entry has Icon=${JSON.stringify(keys.get('Icon'))}; expected "firelink"`);
+  }
+  if (keys.get('StartupWMClass') !== 'firelink') {
+    throw new Error(
+      `${label} desktop entry has StartupWMClass=${JSON.stringify(keys.get('StartupWMClass'))}; expected "firelink"`
+    );
+  }
+  if (keys.get('Terminal') !== 'false') {
+    throw new Error(`${label} desktop entry has Terminal=${JSON.stringify(keys.get('Terminal'))}; expected "false"`);
+  }
+  if (!(keys.get('Comment') ?? '').trim()) {
+    throw new Error(`${label} desktop entry is missing a non-empty Comment`);
+  }
+  if (keys.get('Categories') !== LINUX_DESKTOP_CATEGORIES) {
+    throw new Error(
+      `${label} desktop entry has Categories=${JSON.stringify(keys.get('Categories'))}; expected ${JSON.stringify(LINUX_DESKTOP_CATEGORIES)}`
+    );
+  }
+  const execLine = keys.get('Exec') ?? '';
+  const execTokens = execLine.trim().split(/\s+/).filter(Boolean);
+  if (
+    (execTokens[0] !== 'firelink' && execTokens[0] !== '"firelink"')
+    || !execTokens.includes('%U')
+  ) {
+    throw new Error(
+      `${label} desktop entry Exec=${JSON.stringify(execLine)} must invoke firelink with %U for deep links and files`
+    );
+  }
+  const rawMimeType = keys.get('MimeType') ?? '';
+  const mimeTypes = rawMimeType.split(';');
+  if (mimeTypes.length > 0 && mimeTypes[mimeTypes.length - 1] === '') {
+    mimeTypes.pop();
+  }
+  if (mimeTypes.some(value => value === '' || value.trim() !== value)) {
+    throw new Error(
+      `${label} desktop entry MimeType=${JSON.stringify(rawMimeType)} contains an empty or malformed entry`
+    );
+  }
+  for (const requiredMime of REQUIRED_DESKTOP_MIME_TYPES) {
+    if (!mimeTypes.includes(requiredMime)) {
+      throw new Error(`${label} desktop entry MimeType is missing ${requiredMime}`);
+    }
+  }
+  return keys;
+}
+
 function verifyExtractedPackage(packageType, packageFile, target, root) {
+  let desktopFile;
+  try {
+    desktopFile = findPackageDesktopEntry(root, packageType);
+    verifyDesktopEntryFile(desktopFile, packageType);
+  } catch (error) {
+    fail(error.message);
+  }
+  run('desktop-file-validate', [desktopFile]);
+
   const sourceRoot = path.join(repoRoot, 'src-tauri', 'provisioned-engines', target);
   const packagedRoot = findPayloadRoot(root, target, packageType);
   assertPayloadMatchesSource(sourceRoot, packagedRoot, target, packageType);

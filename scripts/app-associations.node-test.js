@@ -43,6 +43,10 @@ test('declares magnet as a desktop deep-link scheme', () => {
   assert.deepEqual(tauriConfig.plugins['deep-link'].desktop.schemes, ['firelink', 'magnet']);
 });
 
+test('declares the cross-platform bundle category', () => {
+  assert.equal(tauriConfig.bundle.category, 'Utility');
+});
+
 const packagedAppPath = process.env.FIRELINK_MACOS_APP;
 
 if (packagedAppPath) {
@@ -54,6 +58,11 @@ if (packagedAppPath) {
     const plist = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', infoPlistPath], {
       encoding: 'utf8'
     }));
+    assert.equal(
+      plist.LSApplicationCategoryType,
+      'public.app-category.utilities',
+      'packaged macOS app must declare the Utilities application category'
+    );
     const urlTypes = Array.isArray(plist.CFBundleURLTypes) ? plist.CFBundleURLTypes : [];
     const schemes = urlTypes.flatMap(entry => (
       entry && typeof entry === 'object' && Array.isArray(entry.CFBundleURLSchemes)

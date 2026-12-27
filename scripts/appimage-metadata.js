@@ -5,6 +5,7 @@ import path from 'node:path';
 export const APPIMAGE_REPOSITORY = 'nimbold/Firelink';
 export const APPIMAGE_HOMEPAGE = `https://github.com/${APPIMAGE_REPOSITORY}`;
 export const APPIMAGE_NAME = 'Firelink';
+export const LINUX_DESKTOP_CATEGORIES = 'Network;FileTransfer;';
 export const APPRUN_ENV_SANITIZER_MARKER = '# firelink:sanitize-stale-appimage-env';
 
 const APPRUN_THIS_DIR_RAW_LINE = /^this_dir="\$\(readlink -f "\$\(dirname "\$0"\)"\)"$/m;
@@ -338,14 +339,19 @@ export function upsertDesktopEntryKeys(content, entries) {
 export function readDesktopEntryKeys(content) {
   const lines = String(content).replace(/\r\n/g, '\n').split('\n');
   let inDesktopEntry = false;
+  let foundDesktopEntry = false;
   const result = new Map();
   for (const line of lines) {
     const trimmed = line.trim();
     if (/^\[.+\]$/.test(trimmed)) {
       if (trimmed === '[Desktop Entry]') {
+        if (foundDesktopEntry) {
+          throw new Error('Desktop entry contains duplicate [Desktop Entry] groups.');
+        }
+        foundDesktopEntry = true;
         inDesktopEntry = true;
       } else if (inDesktopEntry) {
-        break;
+        inDesktopEntry = false;
       }
       continue;
     }
@@ -353,9 +359,17 @@ export function readDesktopEntryKeys(content) {
       continue;
     }
     const separator = line.indexOf('=');
-    if (separator > 0) {
-      result.set(line.slice(0, separator).trim(), line.slice(separator + 1));
+    if (separator <= 0) {
+      throw new Error(`Desktop entry contains malformed line in [Desktop Entry]: ${JSON.stringify(line)}`);
     }
+    const key = line.slice(0, separator).trim();
+    if (result.has(key)) {
+      throw new Error(`Desktop entry contains duplicate key ${JSON.stringify(key)} in [Desktop Entry].`);
+    }
+    result.set(key, line.slice(separator + 1));
+  }
+  if (!foundDesktopEntry) {
+    throw new Error('Desktop entry is missing a [Desktop Entry] header.');
   }
   return result;
 }
@@ -414,7 +428,19 @@ export function injectAppDirDesktopMetadata(appDir, version, options = {}) {
 }
 
 export function verifyAppDirDesktopMetadata(appDir, version, options = {}) {
-  const expected = buildAppImageDesktopEntries(version, options);
+  const { categories = LINUX_DESKTOP_CATEGORIES, ...entryOptions } = options;
+  if (
+    typeof categories !== 'string'
+    || !categories.trim()
+    || !categories.endsWith(';')
+    || /[\r\n]/.test(categories)
+  ) {
+    throw new Error(`Invalid expected desktop categories: ${JSON.stringify(categories)}`);
+  }
+  const expected = [
+    ...buildAppImageDesktopEntries(version, entryOptions),
+    ['Categories', categories],
+  ];
   const realRoot = fs.realpathSync(appDir);
   const files = collectAppDirDesktopFiles(appDir);
   for (const file of files) {

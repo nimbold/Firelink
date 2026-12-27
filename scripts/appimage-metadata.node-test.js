@@ -7,6 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import {
   APPRUN_ENV_SANITIZER_MARKER,
+  LINUX_DESKTOP_CATEGORIES,
   appImageArchForTarget,
   appImageUpdateInformation,
   canonicalAppImageFilename,
@@ -100,7 +101,7 @@ test('injectAppDirDesktopMetadata updates both symlinked and copied desktop entr
     const appsDir = path.join(appDir, 'usr', 'share', 'applications');
     fs.mkdirSync(appsDir, { recursive: true });
     const targetDesktop = path.join(appsDir, 'Firelink.desktop');
-    fs.writeFileSync(targetDesktop, '[Desktop Entry]\nName=Firelink\nCategories=Network;\n');
+    fs.writeFileSync(targetDesktop, `[Desktop Entry]\nName=Firelink\nCategories=${LINUX_DESKTOP_CATEGORIES}\n`);
     fs.symlinkSync('usr/share/applications/Firelink.desktop', path.join(appDir, 'Firelink.desktop'));
 
     const updated = injectAppDirDesktopMetadata(appDir, '1.6.2');
@@ -108,12 +109,27 @@ test('injectAppDirDesktopMetadata updates both symlinked and copied desktop entr
     verifyAppDirDesktopMetadata(appDir, '1.6.2');
     assert.throws(() => verifyAppDirDesktopMetadata(appDir, '1.6.3'), /X-AppImage-Version/);
 
-    // Replace symlink with a separate copy to verify both files get updated.
+    // Replace symlink with a separate copy to verify both files get updated and missing/empty Categories fail.
     fs.unlinkSync(path.join(appDir, 'Firelink.desktop'));
-    fs.writeFileSync(path.join(appDir, 'Firelink.desktop'), '[Desktop Entry]\nName=Firelink\n');
+    fs.writeFileSync(path.join(appDir, 'Firelink.desktop'), '[Desktop Entry]\nName=Firelink\nCategories=\n');
     const updatedCopies = injectAppDirDesktopMetadata(appDir, '1.6.3');
     assert.equal(updatedCopies.length, 2);
+    assert.throws(() => verifyAppDirDesktopMetadata(appDir, '1.6.3'), /Categories/);
+
+    fs.writeFileSync(
+      path.join(appDir, 'Firelink.desktop'),
+      `[Desktop Entry]\nName=Firelink\nCategories=${LINUX_DESKTOP_CATEGORIES}\n`,
+    );
+    injectAppDirDesktopMetadata(appDir, '1.6.3');
     verifyAppDirDesktopMetadata(appDir, '1.6.3');
+    assert.throws(
+      () => verifyAppDirDesktopMetadata(appDir, '1.6.3', { categories: '' }),
+      /Invalid expected desktop categories/,
+    );
+    assert.throws(
+      () => verifyAppDirDesktopMetadata(appDir, '1.6.3', { categories: 'Network;FileTransfer' }),
+      /Invalid expected desktop categories/,
+    );
 
     // Reject a desktop symlink escaping AppDir.
     const outside = path.join(root, 'outside.desktop');

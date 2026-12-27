@@ -23,12 +23,14 @@
         }
       },
       "deb": {
+        "desktopTemplate": "linux/Firelink.desktop.hbs",
         "recommends": ["desktop-file-utils", "xdg-utils"],
         "files": {
           "/usr/share/metainfo/com.nimbold.firelink.metainfo.xml": "linux/com.nimbold.firelink.metainfo.xml"
         }
       },
       "rpm": {
+        "desktopTemplate": "linux/Firelink.desktop.hbs",
         "recommends": ["desktop-file-utils", "xdg-utils"],
         "files": {
           "/usr/share/metainfo/com.nimbold.firelink.metainfo.xml": "linux/com.nimbold.firelink.metainfo.xml"

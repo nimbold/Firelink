@@ -22,6 +22,10 @@ import {
   verifyAppDirDesktopMetadata,
   verifyZsyncFile,
 } from './appimage-metadata.js';
+import {
+  findPackageDesktopEntry,
+  verifyDesktopEntryFile,
+} from './verify-linux-packages.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -257,6 +261,10 @@ function main() {
     mustBeDirectory(extractedPayload, 'Extracted AppImage engine payload');
     validatePayloadManifest(extractedPayload, target, 'Extracted AppImage engine');
     verifyAppDirDesktopMetadata(squashfsRoot, version, { arch, homepage, updateUrl: homepage });
+    verifyDesktopEntryFile(
+      findPackageDesktopEntry(squashfsRoot, 'Extracted AppImage'),
+      'Extracted AppImage',
+    );
     verifyAppDirAppRunSanitizer(squashfsRoot);
   } finally {
     fs.rmSync(extractRoot, { recursive: true, force: true });
