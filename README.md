@@ -9,10 +9,10 @@
 [![Latest release](https://img.shields.io/github/v/release/nimbold/Firelink?style=flat-square)](https://github.com/nimbold/Firelink/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/nimbold/Firelink/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/nimbold/Firelink/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/nimbold/Firelink?style=flat-square)](LICENSE)
-[![macOS](https://img.shields.io/badge/macOS-Apple%20silicon-111111?style=flat-square&logo=apple&logoColor=white)](#installation)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20silicon-333333?style=flat-square&logo=apple&logoColor=white)](#installation)
 [![Windows](.github/badges/windows.svg)](#installation)
 [![Linux](https://img.shields.io/badge/Linux-x64-FCC624?style=flat-square&logo=linux&logoColor=black)](#installation)
-[![RustyStore](https://img.shields.io/badge/RustyStore-Verified%20Rust-F74C00?style=flat-square&logo=rust&logoColor=white)](https://rustystore.aivaultpro.com/en/)
+[![RustyStore](https://img.shields.io/badge/RustyStore-Verified-F74C00?style=flat-square&logo=rust&logoColor=white)](https://rustystore.aivaultpro.com/en/)
 [![Donate](.github/badges/donate.svg)](#donate)
 
 <p align="center">
@@ -169,10 +169,10 @@ The Add window recognizes direct `.m3u8`, `.mpd`, `.ism`, and `.ism/manifest` UR
 Clear or non-DRM encrypted HLS (such as AES-128) is supported when accessible; DRM and protected-key workflows are unsupported.
 
 <p>
-  <a href="https://microsoftedge.microsoft.com/addons/detail/firelink-companion/kflenjkpdoamjkalhfcllhflgahledbc"><img src="https://img.shields.io/badge/Install%20from-Microsoft%20Edge%20Add--ons-0078D7?style=for-the-badge&logo=microsoftedge&logoColor=white" alt="Install from Microsoft Edge Add-ons" height="24" /></a>&nbsp;&nbsp;
-  <a href="https://addons.mozilla.org/en-US/firefox/addon/firelink-companion/"><img src="https://img.shields.io/badge/Install%20from-Firefox%20Add--ons-FF7139?style=for-the-badge&logo=firefox-browser&logoColor=white" alt="Install from Firefox Add-ons" height="24" /></a>&nbsp;&nbsp;
-  <a href="https://github.com/nimbold/Firelink-Extension#manual-chromium-installation"><img src="https://img.shields.io/badge/Manual%20install-Chromium-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Manual install for Chromium browsers" height="24" /></a>&nbsp;&nbsp;
-  <a href="https://github.com/nimbold/Firelink-Extension#safari-installation-macos-preview"><img src="https://img.shields.io/badge/Preview%20install-Safari-006CFF?style=for-the-badge&logo=safari&logoColor=white" alt="Preview install for Safari" height="24" /></a>
+  <a href="https://microsoftedge.microsoft.com/addons/detail/firelink-companion/kflenjkpdoamjkalhfcllhflgahledbc"><img src=".github/badges/edge-addons.svg" alt="Install from Microsoft Edge Add-ons" height="26" /></a>&nbsp;
+  <a href="https://addons.mozilla.org/en-US/firefox/addon/firelink-companion/"><img src="https://img.shields.io/badge/Firefox-Add--ons-FF7139?style=for-the-badge&logo=firefox-browser&logoColor=white" alt="Install from Firefox Add-ons" height="26" /></a>&nbsp;
+  <a href="https://github.com/nimbold/Firelink-Extension#manual-chromium-installation"><img src="https://img.shields.io/badge/Chromium-Manual-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Manual install for Chromium browsers" height="26" /></a>&nbsp;
+  <a href="https://github.com/nimbold/Firelink-Extension#safari-installation-macos-preview"><img src="https://img.shields.io/badge/Safari-Preview-006CFF?style=for-the-badge&logo=safari&logoColor=white" alt="Preview install for Safari" height="26" /></a>
 </p>
 
 See the [Companion README](https://github.com/nimbold/Firelink-Extension#readme) for browser installation, pairing, and privacy details.
