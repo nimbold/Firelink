@@ -398,39 +398,37 @@ export default function SchedulerView() {
     <div className="flex-1 flex h-full flex-col overflow-hidden bg-main-bg">
       <WindowDragRegion />
 
-      <div className="flex items-center gap-3 border-b border-border-color px-6 pb-4">
-        <div className="flex items-center gap-3 text-[17px] font-semibold tracking-tight text-text-primary">
-          <button
-            onClick={() => updateDraft('enabled', !draft.enabled)}
-            className={`relative inline-flex h-5 w-9 cursor-pointer items-center rounded-full transition-colors duration-200 ease-in-out focus:outline-none ${draft.enabled ? 'bg-accent' : 'bg-item-hover'}`}
-            aria-checked={draft.enabled}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border-color px-6 pb-4">
+        <div className="flex items-center gap-3 text-[17px] font-semibold tracking-tight text-text-primary shrink-0">
+          <input
+            type="checkbox"
             role="switch"
-          >
-            <span
-              className={`inline-block h-4 w-4 transform rounded-full bg-white transition duration-200 ease-in-out ${draft.enabled ? 'translate-x-4' : 'translate-x-1'}`}
-            />
-          </button>
+            checked={draft.enabled}
+            onChange={() => updateDraft('enabled', !draft.enabled)}
+            aria-label={t($ => $.scheduler.title)}
+            className="mac-switch"
+          />
           {t($ => $.scheduler.title)}
         </div>
-        <span className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+        <span className={`rounded-full px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap shrink-0 ${
           schedulerRunning ? 'bg-green-500/15 text-green-500' : 'bg-item-hover text-text-muted'
         }`}>
           {schedulerRunning ? t($ => $.scheduler.running) : nextRun}
         </span>
         {hasUnsavedChanges && (
-          <span className="rounded-full bg-orange-500/10 px-2.5 py-1 text-[11px] font-semibold text-orange-300">
+          <span className="rounded-full bg-orange-500/12 px-2.5 py-1 text-[11px] font-semibold text-orange-400 whitespace-nowrap shrink-0">
             {t($ => $.scheduler.unsavedChanges)}
           </span>
         )}
-        <div className="ml-auto flex gap-2">
-          <button onClick={runNow} className="app-button px-3 text-[11px]">
-            <Play size={14} /> {t($ => $.scheduler.runNow)}
+        <div className="ms-auto flex items-center gap-2 shrink-0">
+          <button type="button" onClick={runNow} className="app-button px-3 text-[11px] whitespace-nowrap">
+            <Play size={13} aria-hidden="true" /> {t($ => $.scheduler.runNow)}
           </button>
-          <button onClick={pauseNow} className="app-button px-3 text-[11px]">
-            <Pause size={14} /> {t($ => $.scheduler.pause)}
+          <button type="button" onClick={pauseNow} className="app-button px-3 text-[11px] whitespace-nowrap">
+            <Pause size={13} aria-hidden="true" /> {t($ => $.scheduler.pause)}
           </button>
-          <button onClick={save} className="app-button app-button-primary px-3 text-[11px]">
-            <Save size={14} /> {t($ => $.scheduler.saveSettings)}
+          <button type="button" onClick={save} className="app-button app-button-primary px-3 text-[11px] whitespace-nowrap">
+            <Save size={13} aria-hidden="true" /> {t($ => $.scheduler.saveSettings)}
           </button>
         </div>
       </div>
@@ -516,16 +514,41 @@ export default function SchedulerView() {
               <Power size={17} className="text-accent" /> {t($ => $.scheduler.afterCompletion)}
             </div>
             <p className="mb-4 text-[12px] text-text-muted">{t($ => $.scheduler.afterCompletionDescription)}</p>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {postActions.map(action => {
                 const Icon = action.icon;
+                const selected = draft.postQueueAction === action.value;
                 return (
-                  <label key={action.value} className={`flex items-center gap-3 rounded-lg border p-3 text-[13px] ${
-                    draft.postQueueAction === action.value ? 'border-accent bg-item-selected text-text-primary' : 'border-border-modal text-text-secondary'
-                  }`}>
-                    <input type="radio" name="post-action" checked={draft.postQueueAction === action.value} onChange={() => updateDraft('postQueueAction', action.value)} disabled={!draft.enabled} className="accent-accent" />
-                    <Icon size={15} />
-                    {t($ => $.scheduler.postActions[action.value])}
+                  <label
+                    key={action.value}
+                    className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-[13px] transition-colors has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-accent/60 has-[:focus-visible]:outline-offset-2 ${
+                      selected
+                        ? 'border-accent bg-accent/12 text-text-primary font-medium'
+                        : draft.enabled
+                          ? 'border-border-modal bg-bg-input/50 text-text-secondary hover:bg-item-hover hover:text-text-primary'
+                          : 'border-border-modal bg-bg-input/50 text-text-secondary'
+                    } ${draft.enabled ? 'cursor-pointer' : 'cursor-default'}`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <input
+                        type="radio"
+                        name="post-action"
+                        checked={selected}
+                        onChange={() => updateDraft('postQueueAction', action.value)}
+                        disabled={!draft.enabled}
+                        className="sr-only"
+                      />
+                      <Icon size={15} className={`shrink-0 ${selected ? 'text-accent-text' : 'text-text-muted'}`} aria-hidden="true" />
+                      <span className="truncate">{t($ => $.scheduler.postActions[action.value])}</span>
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className={`h-4 w-4 shrink-0 rounded-full border-2 flex items-center justify-center transition-colors ${
+                        selected ? 'border-accent bg-accent' : 'border-border-modal bg-transparent'
+                      }`}
+                    >
+                      {selected && <span className="h-1.5 w-1.5 rounded-full bg-accent-foreground" />}
+                    </span>
                   </label>
                 );
               })}

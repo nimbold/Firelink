@@ -212,28 +212,26 @@ export default function SpeedLimiterView() {
     <div className="flex-1 flex h-full flex-col overflow-hidden bg-main-bg">
       <WindowDragRegion />
 
-      <div className="flex items-center gap-3 border-b border-border-color px-6 pb-4">
-        <div className="flex items-center gap-3 text-[17px] font-semibold tracking-tight text-text-primary select-none">
-          <button
-            onClick={() => setEnabled(!enabled)}
-            disabled={isSaving}
-            className={`relative inline-flex h-5 w-9 cursor-pointer items-center rounded-full transition-colors duration-200 ease-in-out focus:outline-none disabled:cursor-not-allowed ${enabled ? 'bg-accent' : 'bg-item-hover'}`}
-            aria-checked={enabled}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border-color px-6 pb-4">
+        <div className="flex items-center gap-3 text-[17px] font-semibold tracking-tight text-text-primary select-none shrink-0">
+          <input
+            type="checkbox"
             role="switch"
-          >
-            <span
-              className={`inline-block h-4 w-4 transform rounded-full bg-white transition duration-200 ease-in-out ${enabled ? 'translate-x-4' : 'translate-x-1'}`}
-            />
-          </button>
+            checked={enabled}
+            disabled={isSaving}
+            onChange={() => setEnabled(!enabled)}
+            aria-label={t($ => $.speedLimiter.title)}
+            className="mac-switch"
+          />
           {t($ => $.speedLimiter.title)}
         </div>
-        <span className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
-          enabled ? 'bg-accent/15 text-accent' : 'bg-item-hover text-text-muted'
+        <span className={`rounded-full px-2.5 py-1 text-[11px] font-semibold tabular-nums whitespace-nowrap shrink-0 ${
+          enabled ? 'bg-accent/15 text-accent-text' : 'bg-item-hover text-text-muted'
         }`}>
           {enabled ? `${currentDisplayValue} ${unit}` : t($ => $.speedLimiter.unlimited)}
         </span>
-        <button onClick={() => void save()} disabled={isSaving} className="app-button app-button-primary ms-auto px-3 text-[11px] disabled:opacity-50">
-          <Save size={14} /> {t($ => $.speedLimiter.saveLimit)}
+        <button type="button" onClick={() => void save()} disabled={isSaving} className="app-button app-button-primary ms-auto px-3 text-[11px] whitespace-nowrap shrink-0 disabled:opacity-50">
+          <Save size={13} aria-hidden="true" /> {t($ => $.speedLimiter.saveLimit)}
         </button>
       </div>
 
@@ -254,7 +252,7 @@ export default function SpeedLimiterView() {
               value={value}
               disabled={!enabled || isSaving}
               onChange={event => setValue(event.target.value)}
-              className="app-control w-28 px-3 py-2 text-right font-mono"
+              className="app-control w-28 px-3 py-1.5 text-center font-mono tabular-nums"
             />
             <div className="flex rounded-md border border-border-modal bg-bg-input p-1">
               {(['KB/s', 'MB/s'] as SpeedUnit[]).map(option => (

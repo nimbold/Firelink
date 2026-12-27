@@ -91,20 +91,23 @@ export const DeleteConfirmationModal: React.FC = () => {
 
         <div className="px-5 py-4 border-t border-border-modal flex justify-end gap-3 bg-bg-modal-accent">
           <button
+            type="button"
             onClick={handleCancel}
             className="app-button px-4 py-2 rounded-lg text-sm font-medium disabled:opacity-50"
           >
             {t($ => $.actions.cancel)}
           </button>
           <button
+            type="button"
             onClick={handleRemoveFromList}
-            className="px-4 py-2 rounded-lg text-sm font-medium transition-colors bg-border-modal hover:bg-border-modal/80 text-text-primary disabled:opacity-50"
+            className="app-button px-4 py-2 rounded-lg text-sm font-medium disabled:opacity-50"
           >
             {t($ => $.dialogs.removeDownload.remove)}
           </button>
           <button
+            type="button"
             onClick={handleDeleteFile}
-            className="px-4 py-2 rounded-lg text-sm font-medium transition-colors bg-red-500/20 text-red-400 hover:bg-red-500/30 disabled:opacity-50"
+            className="app-button app-button-danger px-4 py-2 rounded-lg text-sm font-medium disabled:opacity-50"
           >
             {t($ => $.dialogs.removeDownload.deleteFile)}
           </button>

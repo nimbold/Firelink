@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
   ArrowDown,
   ArrowUp,
   CalendarClock,
+  Check,
+  ChevronRight,
   Gauge,
   Globe,
   HardDrive,
@@ -65,7 +67,9 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
   const [speedPopoverOpen, setSpeedPopoverOpen] = useState(false);
   const [speedBusy, setSpeedBusy] = useState(false);
   const [freeSpace, setFreeSpace] = useState<string>('');
+  const [popoverShiftX, setPopoverShiftX] = useState(0);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const popoverPanelRef = useRef<HTMLDivElement>(null);
   const speedTriggerRef = useRef<HTMLButtonElement>(null);
 
   const activeDownloads = useMemo(
@@ -122,8 +126,15 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
   }, [baseDownloadFolder, hasActiveDownloads]);
 
   useEffect(() => {
-    if (!speedPopoverOpen) return;
-    const handlePointerDown = (event: MouseEvent) => {
+    setSpeedPopoverOpen(false);
+  }, [activeView]);
+
+  useEffect(() => {
+    if (!speedPopoverOpen) {
+      setPopoverShiftX(0);
+      return;
+    }
+    const handlePointerDown = (event: PointerEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(event.target as Node)) {
         setSpeedPopoverOpen(false);
       }
@@ -139,13 +150,35 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
         speedTriggerRef.current?.focus();
       }
     };
-    window.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('pointerdown', handlePointerDown);
     window.addEventListener('keydown', handleKeyDown, true);
     return () => {
-      window.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [speedPopoverOpen]);
+
+  useLayoutEffect(() => {
+    if (!speedPopoverOpen) return;
+    const updatePosition = () => {
+      const panel = popoverPanelRef.current;
+      const anchor = popoverRef.current;
+      if (!panel || !anchor) return;
+      const panelWidth = panel.offsetWidth;
+      if (panelWidth <= 0) return;
+      const anchorRect = anchor.getBoundingClientRect();
+      const isRtl = getComputedStyle(anchor).direction === 'rtl';
+      const naturalLeft = isRtl ? anchorRect.right - panelWidth : anchorRect.left;
+      const margin = 8;
+      const maxLeft = Math.max(margin, window.innerWidth - panelWidth - margin);
+      const clampedLeft = Math.min(maxLeft, Math.max(margin, naturalLeft));
+      const nextShift = Math.round((clampedLeft - naturalLeft) * (isRtl ? -1 : 1));
+      setPopoverShiftX(current => (current === nextShift ? current : nextShift));
+    };
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    return () => window.removeEventListener('resize', updatePosition);
+  }, [speedPopoverOpen, totalDownBps, totalUpBps, globalSpeedLimit]);
 
   const formatStatusSummaryBytes = (value: number | null, isEstimated = false): string => {
     if (value === null) return t($ => $.downloadTable.summary.unknown);
@@ -216,15 +249,18 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
     }
   };
 
+  const showSummary = activeView === 'downloads'
+    && Boolean(downloadTableSummary && downloadTableSummary.summary.itemCount > 0);
+
   return (
     <div
       className="app-statusbar px-[14px] text-text-muted shrink-0 relative"
-      data-summary-visible={activeView === 'downloads' && downloadTableSummary ? 'true' : 'false'}
+      data-summary-visible={showSummary ? 'true' : 'false'}
     >
-      <div className="app-statusbar-left flex items-center gap-2.5 min-w-0">
+      <div className="app-statusbar-left">
         {totalDownBps > 0 || totalUpBps > 0 ? (
-          <div className="flex items-center gap-2 tabular-nums text-[11px] font-medium text-text-secondary" dir="ltr">
-            <span className="inline-flex items-center gap-0.5 text-accent">
+          <div className="flex items-center gap-2 tabular-nums text-[11px] font-medium text-text-secondary whitespace-nowrap shrink-0" dir="ltr">
+            <span className="inline-flex items-center gap-0.5 text-accent-text">
               <ArrowDown size={11} aria-hidden="true" />
               {formatBytesPerSec(totalDownBps)}
             </span>
@@ -239,15 +275,17 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
           <span className="app-statusbar-ready">{t($ => $.status.ready)}</span>
         )}
 
+        <span className="app-statusbar-sep" aria-hidden="true" />
+
         {/* Quick Speed Limiter / Turtle Mode Popover */}
-        <div className="relative" ref={popoverRef}>
+        <div className="relative shrink-0" ref={popoverRef}>
           <button
             ref={speedTriggerRef}
             type="button"
             onClick={() => setSpeedPopoverOpen(open => !open)}
-            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition-colors ${
+            className={`app-statusbar-pill ${
               formattedLimit
-                ? 'bg-accent/15 text-accent font-medium hover:bg-accent/25'
+                ? 'bg-accent/15 text-accent-text font-medium hover:bg-accent/25'
                 : 'text-text-muted hover:bg-item-hover hover:text-text-primary'
             }`}
             aria-expanded={speedPopoverOpen}
@@ -256,7 +294,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
               ? t($ => $.statusBar.speedLimitActive, { limit: formattedLimit })
               : t($ => $.statusBar.speedLimitUnlimited)}
           >
-            <Gauge size={11} aria-hidden="true" />
+            <Gauge size={12} aria-hidden="true" />
             <span className="tabular-nums">
               {formattedLimit || t($ => $.statusBar.speedLimitUnlimited)}
             </span>
@@ -264,47 +302,51 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
 
           {speedPopoverOpen && (
             <div
+              ref={popoverPanelRef}
               role="dialog"
               aria-label={t($ => $.statusBar.speedLimitTitle)}
-              className="absolute bottom-full start-0 mb-2 w-60 rounded-lg border border-border-modal bg-modal-bg p-3 shadow-xl z-50"
+              className="app-popover app-popover--from-bottom absolute bottom-full start-0 mb-2 w-[268px] max-w-[calc(100vw-16px)] max-h-[calc(100vh-56px)] flex flex-col p-3.5 z-50"
+              style={popoverShiftX !== 0 ? { marginInlineStart: `${popoverShiftX}px` } : undefined}
             >
-              <div className="flex items-center justify-between gap-2 pb-2 border-b border-border-color">
-                <span className="text-[12px] font-semibold text-text-primary flex items-center gap-1.5">
-                  <Gauge size={13} className="text-accent" aria-hidden="true" />
-                  {t($ => $.statusBar.speedLimitTitle)}
-                </span>
-                <button
-                  type="button"
-                  dir="ltr"
-                  disabled={speedBusy}
-                  onClick={() => void handleToggleLimit()}
+              <div className="flex items-center justify-between gap-2.5 pb-2.5 border-b border-border-color shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent/14 text-accent-text">
+                    <Gauge size={14} aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-[12px] font-semibold leading-tight text-text-primary truncate">
+                      {t($ => $.statusBar.speedLimitTitle)}
+                    </div>
+                    <div className="mt-0.5 text-[10.5px] leading-tight text-text-muted tabular-nums truncate">
+                      {formattedLimit || t($ => $.statusBar.speedLimitUnlimited)}
+                    </div>
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
                   role="switch"
-                  aria-checked={Boolean(formattedLimit)}
+                  checked={Boolean(formattedLimit)}
+                  disabled={speedBusy}
+                  onChange={() => void handleToggleLimit()}
                   aria-label={t($ => $.statusBar.speedLimitTitle)}
-                  className={`relative inline-flex h-4 w-7 cursor-pointer items-center rounded-full transition-colors ${
-                    formattedLimit ? 'bg-accent' : 'bg-item-hover'
-                  }`}
-                >
-                  <span
-                    className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
-                      formattedLimit ? 'translate-x-3.5' : 'translate-x-0.5'
-                    }`}
-                  />
-                </button>
+                  className="mac-switch mac-switch--sm"
+                />
               </div>
 
-              <div className="mt-2.5 flex flex-wrap gap-1.5">
+              <div className="mt-2.5 grid grid-cols-2 gap-1.5 max-h-[min(220px,45vh)] overflow-y-auto overscroll-contain pe-0.5">
                 <button
                   type="button"
                   disabled={speedBusy}
                   onClick={() => void handleClearLimit()}
-                  className={`rounded border px-2 py-1 text-[11px] transition-colors ${
+                  aria-pressed={!formattedLimit}
+                  className={`flex h-8 items-center justify-between gap-1.5 rounded-lg border px-2.5 text-[11.5px] transition-colors disabled:opacity-50 ${
                     !formattedLimit
-                      ? 'border-accent bg-accent/15 text-accent font-medium'
-                      : 'border-border-modal bg-bg-input text-text-secondary hover:bg-item-hover'
+                      ? 'border-accent bg-accent/14 text-accent-text font-semibold'
+                      : 'border-border-color bg-bg-input/80 text-text-secondary hover:border-border-modal hover:bg-item-hover hover:text-text-primary'
                   }`}
                 >
-                  {t($ => $.statusBar.speedLimitUnlimited)}
+                  <span className="truncate">{t($ => $.statusBar.speedLimitUnlimited)}</span>
+                  {!formattedLimit && <Check size={12} className="shrink-0" aria-hidden="true" />}
                 </button>
                 {presets.map(preset => {
                   const presetKiB = Math.max(1, Math.min(MAX_LIMIT_KIB, Math.round(preset * 1024)));
@@ -315,29 +357,36 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
                       type="button"
                       disabled={speedBusy}
                       onClick={() => void handleSelectPreset(preset)}
-                      className={`rounded border px-2 py-1 text-[11px] tabular-nums transition-colors ${
+                      aria-pressed={isCurrent}
+                      className={`flex h-8 items-center justify-between gap-1.5 rounded-lg border px-2.5 text-[11.5px] tabular-nums transition-colors disabled:opacity-50 ${
                         isCurrent
-                          ? 'border-accent bg-accent/15 text-accent font-medium'
-                          : 'border-border-modal bg-bg-input text-text-secondary hover:bg-item-hover'
+                          ? 'border-accent bg-accent/14 text-accent-text font-semibold'
+                          : 'border-border-color bg-bg-input/80 text-text-secondary hover:border-border-modal hover:bg-item-hover hover:text-text-primary'
                       }`}
                     >
-                      {formatPresetLabel(preset)}
+                      <span className="truncate">{formatPresetLabel(preset)}</span>
+                      {isCurrent && <Check size={12} className="shrink-0" aria-hidden="true" />}
                     </button>
                   );
                 })}
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setSpeedPopoverOpen(false);
-                  setActiveView('speedLimiter');
-                }}
-                className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded border border-border-color py-1 text-[11px] text-text-secondary hover:bg-item-hover hover:text-text-primary transition-colors"
-              >
-                <SlidersHorizontal size={11} aria-hidden="true" />
-                {t($ => $.statusBar.openSpeedLimiter)}
-              </button>
+              <div className="mt-2.5 pt-2 border-t border-border-color">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSpeedPopoverOpen(false);
+                    setActiveView('speedLimiter');
+                  }}
+                  className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[11.5px] font-medium text-text-secondary hover:bg-item-hover hover:text-text-primary transition-colors"
+                >
+                  <span className="inline-flex items-center gap-1.5 truncate">
+                    <SlidersHorizontal size={12} className="shrink-0 text-text-muted" aria-hidden="true" />
+                    <span className="truncate">{t($ => $.statusBar.openSpeedLimiter)}</span>
+                  </span>
+                  <ChevronRight size={12} className="shrink-0 text-text-muted rtl:rotate-180" aria-hidden="true" />
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -346,15 +395,16 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
           <button
             type="button"
             onClick={() => setActiveView('scheduler')}
-            className={`hidden sm:inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition-colors ${
+            className={`app-statusbar-pill app-statusbar-pill--compactable ${
               schedulerRunning
-                ? 'bg-emerald-500/15 text-emerald-500 font-medium'
+                ? 'bg-emerald-500/15 text-emerald-500 font-medium hover:bg-emerald-500/20'
                 : 'text-text-muted hover:bg-item-hover hover:text-text-primary'
             }`}
+            aria-label={t($ => $.statusBar.schedulerActive)}
             title={t($ => $.statusBar.schedulerActive)}
           >
-            <CalendarClock size={11} aria-hidden="true" />
-            <span>{t($ => $.statusBar.schedulerActive)}</span>
+            <CalendarClock size={12} aria-hidden="true" />
+            <span className="app-statusbar-pill-label">{t($ => $.statusBar.schedulerActive)}</span>
           </button>
         )}
 
@@ -365,17 +415,18 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
               setActiveSettingsTab('network');
               setActiveView('settings');
             }}
-            className="hidden md:inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-text-muted hover:bg-item-hover hover:text-text-primary transition-colors"
+            className="app-statusbar-pill app-statusbar-pill--compactable text-text-muted hover:bg-item-hover hover:text-text-primary"
+            aria-label={t($ => $.statusBar.proxyActive)}
             title={t($ => $.statusBar.proxyActive)}
           >
-            <Globe size={11} aria-hidden="true" />
-            <span>{t($ => $.statusBar.proxyActive)}</span>
+            <Globe size={12} aria-hidden="true" />
+            <span className="app-statusbar-pill-label">{t($ => $.statusBar.proxyActive)}</span>
           </button>
         )}
 
         {freeSpace && (
           <span
-            className="hidden lg:inline-flex items-center gap-1 text-[11px] text-text-muted tabular-nums"
+            className="app-statusbar-freespace tabular-nums"
             title={t($ => $.statusBar.freeSpace, { space: freeSpace })}
           >
             <HardDrive size={11} aria-hidden="true" />
@@ -385,7 +436,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
       </div>
 
       <div className="app-statusbar-summary" dir="ltr">
-        {activeView === 'downloads' && downloadTableSummary ? (
+        {showSummary && downloadTableSummary ? (
           <>
             <span className="app-statusbar-summary-metric">
               <span dir="auto">{t($ => $.downloadTable.summary.downloaded)}</span>
@@ -402,7 +453,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
         ) : null}
       </div>
 
-      <div className="app-statusbar-counters flex gap-3 tabular-nums">
+      <div className="app-statusbar-counters tabular-nums">
         <span>{t($ => $.status.active, { count: activeDownloadCount })}</span>
         <span>{t($ => $.status.queued, { count: queuedCount })}</span>
         <span>{t($ => $.status.done, { count: doneCount })}</span>

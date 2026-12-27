@@ -2756,7 +2756,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
               </button>
             </form>
           )}
-          <div className="download-table-body" style={{ minWidth: tableMinWidthWithPadding }}>
+          <div className="download-table-body" style={{ minWidth: sortedDownloads.length > 0 ? tableMinWidthWithPadding : undefined }}>
             <div className="download-table-list" ref={queueListRef}>
               <div className="download-table-list-content" ref={queueRowsContainerRef}>
                 {sortedDownloads.length === 0 ? (

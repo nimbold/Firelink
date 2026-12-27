@@ -353,3 +353,100 @@ test('bundled Fontsource v6 stylesheets stay compatible with Tauri font-src CSP 
     );
   }
 });
+
+test('UI CSS custom properties, theme tokens, and container queries stay defined across all themes', () => {
+  const indexCss = readRepoFile('src/index.css');
+
+  // 1. Every theme block must define core surface and accent tokens.
+  const requiredThemeTokens = [
+    '--bg-modal',
+    '--bg-modal-accent',
+    '--surface-overlay',
+    '--accent-color',
+    '--accent-text',
+    '--accent-foreground',
+  ];
+  for (const selector of ['.theme-light', '.theme-dark', '.theme-dracula', '.theme-nord']) {
+    const start = indexCss.indexOf(`${selector} {`);
+    assert.notEqual(start, -1, `src/index.css must define ${selector}`);
+    const block = extractBraceBlock(indexCss, indexCss.indexOf('{', start));
+    for (const token of requiredThemeTokens) {
+      assert.ok(
+        block.includes(`${token}:`),
+        `${selector} must define ${token}`,
+      );
+    }
+  }
+
+  // 2. No undefined var(--...) references in src/index.css (excluding runtime inline vars).
+  const definedVars = new Set([...indexCss.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)].map(m => m[1]));
+  const runtimeInlineVars = new Set([
+    '--properties-window-control-rail-width',
+    '--window-control-reveal-offset',
+    '--column-justify',
+  ]);
+  const undefinedVars = [];
+  for (const match of indexCss.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)/g)) {
+    const name = match[1];
+    if (!definedVars.has(name) && !runtimeInlineVars.has(name)) {
+      undefinedVars.push(name);
+    }
+  }
+  assert.deepEqual(
+    [...new Set(undefinedVars)],
+    [],
+    `Undefined CSS variables referenced in src/index.css: ${undefinedVars.join(', ')}`,
+  );
+
+  // 3. StatusBar must query ancestor app-workspace rather than self-querying.
+  assert.doesNotMatch(
+    indexCss,
+    /@container\s+app-statusbar\b/,
+    'StatusBar must query @container app-workspace instead of self-querying app-statusbar',
+  );
+
+  // 4. Theme color utility classes in src/**/*.tsx must correspond to @theme color tokens.
+  const themeStart = indexCss.indexOf('@theme {');
+  assert.notEqual(themeStart, -1, 'src/index.css must declare @theme');
+  const themeBlock = extractBraceBlock(indexCss, indexCss.indexOf('{', themeStart));
+  const themeColors = new Set(
+    [...themeBlock.matchAll(/--color-([a-zA-Z0-9_-]+)\s*:/g)].map(m => m[1]),
+  );
+
+  const forbiddenLegacyUtilities = [
+    'bg-modal-bg',
+    'bg-bg-primary',
+    'bg-bg-secondary',
+    'bg-surface-hover',
+    'border-accent-color',
+    'text-accent-color',
+    'bg-accent-color',
+  ];
+  const walkTsx = (dir) => {
+    const entries = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) entries.push(...walkTsx(fullPath));
+      else if (entry.name.endsWith('.tsx') && !entry.name.includes('.test.')) entries.push(fullPath);
+    }
+    return entries;
+  };
+  for (const file of walkTsx(path.join(repositoryRoot, 'src'))) {
+    const source = fs.readFileSync(file, 'utf8');
+    const rel = path.relative(repositoryRoot, file);
+    for (const bad of forbiddenLegacyUtilities) {
+      assert.equal(
+        new RegExp(`\\b${bad}\\b`).test(source),
+        false,
+        `${rel} must not use undefined Tailwind theme class "${bad}"`,
+      );
+    }
+    for (const m of source.matchAll(/\b(?:bg|text|border)-(bg-[a-z-]+|surface-[a-z-]+|modal-[a-z-]+)\b/g)) {
+      const token = m[1];
+      assert.ok(
+        themeColors.has(token),
+        `${rel} references undefined theme color token "${token}" (missing --color-${token} in @theme)`,
+      );
+    }
+  }
+});

@@ -1,18 +1,47 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Search, X } from 'lucide-react';
+import {
+  ChevronRight,
+  Download,
+  Folder,
+  Globe,
+  Info,
+  Key,
+  Moon,
+  Palette,
+  Puzzle,
+  Search,
+  Terminal,
+  X,
+  type LucideIcon,
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { SettingsTab } from '../../store/useSettingsStore';
+import type { NetworkSettingsSection } from '../SettingsView';
 
 interface SettingsSearchEntry {
   tab: SettingsTab;
   label: string;
   keywords: string;
+  networkSection?: NetworkSettingsSection;
+  sectionId?: string;
 }
 
 interface SettingsSearchBarProps {
   tabLabels: Record<SettingsTab, string>;
-  onSelectTab: (tab: SettingsTab) => void;
+  onSelectTab: (tab: SettingsTab, options?: { networkSection?: NetworkSettingsSection; sectionId?: string }) => void;
 }
+
+const TAB_ICONS: Record<SettingsTab, LucideIcon> = {
+  downloads: Download,
+  lookandfeel: Palette,
+  network: Globe,
+  locations: Folder,
+  sitelogins: Key,
+  power: Moon,
+  engine: Terminal,
+  integrations: Puzzle,
+  about: Info,
+};
 
 export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
   tabLabels,
@@ -22,29 +51,33 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const [open, setOpen] = useState(false);
+  const [focused, setFocused] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const listboxId = useId();
+  const isMac = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac');
 
   const entries = useMemo<SettingsSearchEntry[]>(() => [
-    { tab: 'downloads', label: t($ => $.settings.downloads.defaultConnections), keywords: 'connections segments split aria2' },
-    { tab: 'downloads', label: t($ => $.settings.downloads.automaticRetries), keywords: 'retries backoff timeout' },
+    { tab: 'downloads', label: t($ => $.settings.downloads.defaultConnections), keywords: 'connections segments split aria2 parallel concurrent speed' },
+    { tab: 'downloads', label: t($ => $.settings.downloads.automaticRetries), keywords: 'retries backoff timeout not found' },
     { tab: 'downloads', label: t($ => $.settings.downloads.adaptiveMirrorSelection), keywords: 'mirror adaptive fastest' },
-    { tab: 'downloads', label: t($ => $.settings.downloads.autoStartDownloads), keywords: 'auto start browser capture' },
+    { tab: 'downloads', label: t($ => $.settings.downloads.autoStartDownloads), keywords: 'auto start browser capture notification chime sound' },
     { tab: 'downloads', label: t($ => $.settings.downloads.clipboardLinks), keywords: 'clipboard paste monitor' },
-    { tab: 'downloads', label: t($ => $.settings.downloads.mediaDefaultsTitle), keywords: 'media video audio subtitles sponsorblock chapters thumbnail quality mp4 mkv' },
+    { tab: 'downloads', label: t($ => $.settings.downloads.mediaDefaultsTitle), keywords: 'media video audio subtitles sponsorblock chapters thumbnail quality mp4 mkv webm', sectionId: 'settings-section-media-defaults' },
     { tab: 'lookandfeel', label: t($ => $.settings.lookAndFeel.appTheme), keywords: 'theme dark light dracula nord appearance' },
-    { tab: 'lookandfeel', label: t($ => $.settings.lookAndFeel.display), keywords: 'font size density compact relaxed' },
+    { tab: 'lookandfeel', label: t($ => $.settings.lookAndFeel.display), keywords: 'font size density compact relaxed sidebar window controls layout' },
     { tab: 'lookandfeel', label: t($ => $.settings.lookAndFeel.languageAndRegion), keywords: 'language locale calendar persian hebrew rtl' },
     { tab: 'lookandfeel', label: t($ => $.settings.lookAndFeel.osIntegration), keywords: 'tray dock menu bar login autostart' },
-    { tab: 'network', label: t($ => $.settings.network.proxy), keywords: 'proxy socks5 http bypass no_proxy test' },
-    { tab: 'network', label: t($ => $.settings.network.identity), keywords: 'user agent ua browser' },
-    { tab: 'network', label: t($ => $.settings.network.torrentPeerDiscovery), keywords: 'torrent dht pex lpd ipv6' },
-    { tab: 'network', label: t($ => $.settings.network.torrentNetwork), keywords: 'torrent port listen bind external ip' },
-    { tab: 'network', label: t($ => $.settings.network.torrentResourceLimits), keywords: 'torrent seed upload cache disk open files' },
-    { tab: 'locations', label: t($ => $.settings.tabs.locations), keywords: 'folder directory save path categories subfolders' },
+    { tab: 'network', networkSection: 'general', label: t($ => $.settings.network.proxy), keywords: 'proxy socks5 http bypass no_proxy test' },
+    { tab: 'network', networkSection: 'general', label: t($ => $.settings.network.identity), keywords: 'user agent ua browser', sectionId: 'network-settings-group-general-identity' },
+    { tab: 'network', networkSection: 'discovery', label: t($ => $.settings.network.torrentPeerDiscovery), keywords: 'torrent dht pex lpd ipv6' },
+    { tab: 'network', networkSection: 'connection', label: t($ => $.settings.network.torrentNetwork), keywords: 'torrent port listen bind external ip' },
+    { tab: 'network', networkSection: 'limits', label: t($ => $.settings.network.torrentResourceLimits), keywords: 'torrent seed upload cache disk open files' },
+    { tab: 'network', networkSection: 'advanced', label: t($ => $.settings.network.torrentAdvanced), keywords: 'torrent dht timeout advanced' },
+    { tab: 'locations', label: t($ => $.settings.tabs.locations), keywords: 'folder directory save path categories subfolders ask where' },
     { tab: 'sitelogins', label: t($ => $.settings.siteLogins.title), keywords: 'login credentials password auth keychain' },
     { tab: 'power', label: t($ => $.settings.tabs.power), keywords: 'sleep display wake shutdown power' },
-    { tab: 'engine', label: t($ => $.settings.engine.title), keywords: 'aria2 yt-dlp ffmpeg quickjs cookies usenet nzbget' },
+    { tab: 'engine', label: t($ => $.settings.engine.title), keywords: 'aria2 yt-dlp ffmpeg quickjs cookies usenet nzb nzbget' },
     { tab: 'integrations', label: t($ => $.settings.integrations.title), keywords: 'browser extension companion pairing token firefox edge chrome safari' },
     { tab: 'about', label: t($ => $.settings.tabs.about), keywords: 'version update license github donate' },
   ], [t]);
@@ -66,20 +99,38 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
   }, [trimmed]);
 
   useEffect(() => {
+    const handleShortcut = (event: KeyboardEvent) => {
+      if ((event.key === 'f' || event.key === 'F') && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey) {
+        if (document.querySelector('.app-modal-backdrop, .app-modal, [role="dialog"][aria-modal="true"]')) return;
+        event.preventDefault();
+        inputRef.current?.focus();
+        inputRef.current?.select();
+        setOpen(true);
+      }
+    };
+    window.addEventListener('keydown', handleShortcut);
+    return () => window.removeEventListener('keydown', handleShortcut);
+  }, []);
+
+  useEffect(() => {
     if (!open) return;
-    const handlePointerDown = (event: MouseEvent) => {
+    const handlePointerDown = (event: PointerEvent) => {
       if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
         setOpen(false);
       }
     };
-    window.addEventListener('mousedown', handlePointerDown);
-    return () => window.removeEventListener('mousedown', handlePointerDown);
+    window.addEventListener('pointerdown', handlePointerDown);
+    return () => window.removeEventListener('pointerdown', handlePointerDown);
   }, [open]);
 
-  const selectEntry = (tab: SettingsTab) => {
-    onSelectTab(tab);
+  const selectEntry = (entry: SettingsSearchEntry) => {
+    onSelectTab(entry.tab, {
+      networkSection: entry.networkSection,
+      sectionId: entry.sectionId,
+    });
     setQuery('');
     setOpen(false);
+    inputRef.current?.blur();
   };
 
   const isExpanded = open && Boolean(trimmed);
@@ -90,20 +141,25 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
   return (
     <div
       ref={containerRef}
-      className="relative mb-4 max-w-[360px]"
+      className="relative w-full sm:w-[272px] shrink-0"
       onBlur={event => {
         if (!containerRef.current?.contains(event.relatedTarget as Node | null)) {
           setOpen(false);
+          setFocused(false);
         }
       }}
     >
-      <div className="relative flex items-center">
-        <Search size={13} className="pointer-events-none absolute start-2.5 text-text-muted" aria-hidden="true" />
+      <div className="settings-search-box">
+        <Search size={13} className="shrink-0 text-text-muted pointer-events-none" aria-hidden="true" />
         <input
+          ref={inputRef}
           type="text"
           role="combobox"
           value={query}
-          onFocus={() => setOpen(true)}
+          onFocus={() => {
+            setFocused(true);
+            setOpen(true);
+          }}
           onChange={event => {
             setQuery(event.target.value);
             setOpen(true);
@@ -118,6 +174,8 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
                 event.preventDefault();
                 event.stopPropagation();
                 setQuery('');
+              } else {
+                event.currentTarget.blur();
               }
             } else if (event.key === 'ArrowDown' && matches.length > 0) {
               event.preventDefault();
@@ -131,7 +189,7 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
               if (event.nativeEvent.isComposing || event.keyCode === 229) return;
               event.preventDefault();
               const chosen = matches[activeIndex] ?? matches[0];
-              if (chosen) selectEntry(chosen.tab);
+              if (chosen) selectEntry(chosen);
             }
           }}
           placeholder={t($ => $.settings.search.placeholder)}
@@ -140,53 +198,73 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
           aria-expanded={isExpanded}
           aria-controls={isExpanded ? listboxId : undefined}
           aria-activedescendant={activeOptionId}
-          className="app-control w-full ps-8 pe-7 py-1.5 text-[12px]"
+          className="flex-1 min-w-0 bg-transparent border-0 outline-none text-[12px] text-text-primary placeholder:text-text-muted"
         />
-        {query && (
+        {query ? (
           <button
             type="button"
             onClick={() => {
               setQuery('');
               setOpen(false);
+              inputRef.current?.focus();
             }}
             aria-label={t($ => $.downloadTable.clearSearch)}
-            className="absolute end-1.5 rounded p-0.5 text-text-muted hover:bg-item-hover hover:text-text-primary"
+            className="downloads-search-clear"
           >
             <X size={12} aria-hidden="true" />
           </button>
-        )}
+        ) : !focused ? (
+          <kbd className="settings-search-kbd" aria-hidden="true">
+            {isMac ? '⌘F' : 'Ctrl+F'}
+          </kbd>
+        ) : null}
       </div>
 
       {isExpanded && (
         <div
           id={listboxId}
           role="listbox"
-          className="absolute start-0 end-0 top-full z-40 mt-1 max-h-64 overflow-y-auto rounded-lg border border-border-modal bg-modal-bg p-1 shadow-xl"
+          className="app-popover app-popover--from-top absolute start-0 end-0 sm:start-auto sm:min-w-[320px] top-full z-40 mt-1.5 max-h-72 overflow-y-auto overscroll-contain p-1.5"
         >
           {matches.length === 0 ? (
-            <div className="px-2.5 py-2 text-[11px] text-text-muted">
+            <div className="px-3 py-2.5 text-[11.5px] text-text-muted text-center">
               {t($ => $.settings.search.noMatches)}
             </div>
           ) : (
-            matches.map((match, idx) => (
-              <button
-                key={`${match.tab}-${idx}`}
-                id={`${listboxId}-option-${idx}`}
-                type="button"
-                role="option"
-                aria-selected={idx === activeIndex}
-                onMouseEnter={() => setActiveIndex(idx)}
-                onClick={() => selectEntry(match.tab)}
-                className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-start text-[12px] text-text-primary ${
-                  idx === activeIndex ? 'bg-item-hover' : 'hover:bg-item-hover'
-                }`}
-              >
-                <span className="truncate">{match.label}</span>
-                <span className="shrink-0 rounded bg-item-hover px-1.5 py-0.5 text-[10px] text-text-muted">
-                  {tabLabels[match.tab]}
-                </span>
-              </button>
-            ))
+            matches.map((match, idx) => {
+              const Icon = TAB_ICONS[match.tab];
+              const isSelected = idx === activeIndex;
+              return (
+                <button
+                  key={`${match.tab}-${match.networkSection ?? ''}-${idx}`}
+                  id={`${listboxId}-option-${idx}`}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  onMouseDown={event => event.preventDefault()}
+                  onMouseEnter={() => setActiveIndex(idx)}
+                  onClick={() => selectEntry(match)}
+                  className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-2 text-start text-[12px] transition-colors ${
+                    isSelected
+                      ? 'bg-accent/14 text-text-primary'
+                      : 'text-text-primary hover:bg-item-hover'
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Icon
+                      size={13}
+                      className={`shrink-0 ${isSelected ? 'text-accent-text' : 'text-text-muted'}`}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate font-medium">{match.label}</span>
+                  </span>
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-item-hover px-1.5 py-0.5 text-[10px] font-medium text-text-muted">
+                    <span>{tabLabels[match.tab]}</span>
+                    <ChevronRight size={10} className="rtl:rotate-180" aria-hidden="true" />
+                  </span>
+                </button>
+              );
+            })
           )}
         </div>
       )}

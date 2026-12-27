@@ -273,7 +273,7 @@ const CategoryFolderInput = ({
           }
           setLocalValue(null);
         }}
-        className="app-control flex-1 max-w-[280px] text-[12px] px-3 py-1.5 bg-surface-overlay/50 border-border-color/50 focus:border-accent-color focus:bg-surface-overlay disabled:opacity-60 disabled:cursor-not-allowed"
+        className="app-control flex-1 max-w-[280px] text-[12px] px-3 py-1.5 bg-surface-overlay/50 border-border-color/50 focus:border-accent focus:bg-surface-overlay disabled:opacity-60 disabled:cursor-not-allowed"
         aria-label={t($ => $.settings.locations.categorySubfolder, { category: categoryLabel })}
       />
       <button
@@ -342,7 +342,63 @@ export default function SettingsView({ onOpenDonate }: SettingsViewProps = {}) {
           ? t($ => $.settings.lookAndFeel.linuxTrayDescription)
           : t($ => $.settings.lookAndFeel.defaultTrayDescription);
   const userAgentMenuRef = useRef<HTMLDivElement>(null);
+  const settingsScrollRef = useRef<HTMLDivElement>(null);
+  const pendingScrollSectionRef = useRef<string | null>(null);
   const [isUserAgentMenuOpen, setIsUserAgentMenuOpen] = useState(false);
+  const setActiveSettingsTab = settings.setActiveSettingsTab;
+
+  useEffect(() => {
+    const targetSectionId = pendingScrollSectionRef.current;
+    pendingScrollSectionRef.current = null;
+    const prefersReducedMotion = typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (targetSectionId) {
+      const frameId = window.requestAnimationFrame(() => {
+        const element = document.getElementById(targetSectionId);
+        if (element) {
+          element.scrollIntoView?.({
+            behavior: prefersReducedMotion ? 'auto' : 'smooth',
+            block: 'start',
+          });
+          return;
+        }
+        settingsScrollRef.current?.scrollTo?.({ top: 0 });
+      });
+      return () => window.cancelAnimationFrame(frameId);
+    }
+    settingsScrollRef.current?.scrollTo?.({ top: 0 });
+  }, [activeTab, networkSection]);
+
+  const handleSelectSearchTab = useCallback(
+    (tab: SettingsTab, options?: { networkSection?: NetworkSettingsSection; sectionId?: string }) => {
+      pendingScrollSectionRef.current = options?.sectionId ?? null;
+      if (tab === 'network' && options?.networkSection) {
+        setNetworkSection(options.networkSection);
+      }
+      const sameDestination = tab === activeTab
+        && (tab !== 'network' || !options?.networkSection || options.networkSection === networkSection);
+      if (sameDestination) {
+        const targetId = options?.sectionId;
+        pendingScrollSectionRef.current = null;
+        const prefersReducedMotion = typeof window.matchMedia === 'function'
+          && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (targetId) {
+          document.getElementById(targetId)?.scrollIntoView?.({
+            behavior: prefersReducedMotion ? 'auto' : 'smooth',
+            block: 'start',
+          });
+        } else {
+          settingsScrollRef.current?.scrollTo?.({
+            top: 0,
+            behavior: prefersReducedMotion ? 'auto' : 'smooth',
+          });
+        }
+        return;
+      }
+      setActiveSettingsTab(tab);
+    },
+    [activeTab, networkSection, setActiveSettingsTab]
+  );
 
   useEffect(() => {
     try {
@@ -988,6 +1044,7 @@ runEngineChecks(false);
         type="button"
         data-active={active}
         aria-current={active ? 'page' : undefined}
+        title={label}
         onClick={() => settings.setActiveSettingsTab(type)}
         className={`settings-tab-button flex min-w-0 flex-1 flex-col items-center justify-center px-1 text-center cursor-pointer ${
           active
@@ -1016,21 +1073,22 @@ runEngineChecks(false);
         </div>
 
         {/* Content Area */}
-        <div className="settings-scroll flex-1 overflow-y-auto">
+        <div ref={settingsScrollRef} className="settings-scroll flex-1 overflow-y-auto">
           <div className="settings-content-shell w-full">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className={`w-full ${activeTab === 'network' ? 'settings-content--network' : 'max-w-[760px]'}`}>
+            <div className="settings-header-row">
               <h1 className="settings-title text-text-primary">{activeTabLabel}</h1>
               <SettingsSearchBar
                 tabLabels={tabLabels}
-                onSelectTab={(tab) => settings.setActiveSettingsTab(tab)}
+                onSelectTab={handleSelectSearchTab}
               />
             </div>
             <div key={activeTab} className="settings-page-transition">
-            <div className={`settings-content ${activeTab === 'network' ? 'settings-content--network' : 'max-w-[720px]'}`}>
+            <div className={`settings-content ${activeTab === 'network' ? 'settings-content--network' : 'max-w-[760px]'}`}>
 
           {/* Downloads Pane */}
           {activeTab === 'downloads' && (
-            <div className="settings-pane max-w-[720px]">
+            <div className="settings-pane max-w-[760px]">
               <div className="mac-settings-group">
                 <div className="mac-settings-row">
                   <div className="settings-row-label">
@@ -1229,7 +1287,7 @@ runEngineChecks(false);
 
           {/* Look & Feel Pane */}
           {activeTab === 'lookandfeel' && (
-            <div className="settings-pane max-w-[720px]">
+            <div className="settings-pane max-w-[760px]">
               <h2 className="settings-section-title">{t($ => $.settings.lookAndFeel.appTheme)}</h2>
               <div className="mac-settings-group">
                 <div className="mac-settings-row settings-choice-row">
@@ -2142,117 +2200,143 @@ runEngineChecks(false);
 
           {/* Site Logins Pane */}
           {activeTab === 'sitelogins' && (
-            <div className="settings-pane space-y-6 max-w-[760px]">
-              <h3 className="text-base font-bold text-text-primary border-b border-border-color/30 pb-2">{t($ => $.settings.siteLogins.title)}</h3>
+            <div className="settings-pane max-w-[760px]">
+              <h2 className="settings-section-title">{t($ => $.settings.siteLogins.title)}</h2>
 
               {/* Site Logins List */}
-              <div className="space-y-2 max-h-[200px] overflow-y-auto border border-border-modal rounded-lg p-2 bg-item-hover/10">
+              <div className="mac-settings-group">
                 {(settings.siteLogins || []).length === 0 ? (
-                  <p className="text-center text-text-muted text-[13px] py-6">{t($ => $.settings.siteLogins.noSavedLogins)}</p>
+                  <p className="text-center text-text-muted text-[13px] py-6 px-4">{t($ => $.settings.siteLogins.noSavedLogins)}</p>
                 ) : (
-                  (settings.siteLogins || []).map((login) => (
-                    <div key={login.id} className="flex justify-between items-center p-2 rounded bg-bg-modal border border-border-modal/40">
-                      <div className="text-[13px] space-y-0.5">
-                        <p className="font-bold text-text-primary font-mono text-[11px]">{login.urlPattern}</p>
-                        <p className="text-text-secondary text-xs">{t($ => $.settings.siteLogins.user, { username: login.username })}</p>
-                      </div>
-                      <button
-                        onClick={async () => {
-                          if (!settings.keychainAccessReady) {
-                            settings.setShowKeychainModal(true);
-                            return;
-                          }
-                          try {
-                            await runSettingsPersistenceTransaction(async () => {
-                              await invoke('delete_site_login', { id: login.id });
-                              settings.removeSiteLogin(login.id);
-                            });
-                            showToast(t($ => $.settings.siteLogins.deletedCredential), 'success');
-                          } catch (error) {
-                            if (String(error).includes('Credential-store access')) {
-                              settings.setKeychainAccessReady(false);
+                  <div className="max-h-[240px] overflow-y-auto divide-y divide-border-color">
+                    {(settings.siteLogins || []).map((login) => (
+                      <div key={login.id} className="mac-settings-row border-b-0">
+                        <div className="settings-row-label min-w-0">
+                          <span className="font-mono text-[12px] font-semibold truncate">{login.urlPattern}</span>
+                          <small>{t($ => $.settings.siteLogins.user, { username: login.username })}</small>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!settings.keychainAccessReady) {
                               settings.setShowKeychainModal(true);
+                              return;
                             }
-                            showToast(t($ => $.settings.siteLogins.deleteFailed, { detail: String(error) }), 'error');
-                          }
-                        }}
-                        className="p-1.5 hover:bg-item-hover rounded-md text-text-muted hover:text-red-500"
-                        title={t($ => $.settings.siteLogins.deleteCredential)}
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    </div>
-                  ))
+                            try {
+                              await runSettingsPersistenceTransaction(async () => {
+                                await invoke('delete_site_login', { id: login.id });
+                                settings.removeSiteLogin(login.id);
+                              });
+                              showToast(t($ => $.settings.siteLogins.deletedCredential), 'success');
+                            } catch (error) {
+                              if (String(error).includes('Credential-store access')) {
+                                settings.setKeychainAccessReady(false);
+                                settings.setShowKeychainModal(true);
+                              }
+                              showToast(t($ => $.settings.siteLogins.deleteFailed, { detail: String(error) }), 'error');
+                            }
+                          }}
+                          className="app-icon-button shrink-0 text-text-muted hover:text-red-500"
+                          title={t($ => $.settings.siteLogins.deleteCredential)}
+                          aria-label={t($ => $.settings.siteLogins.deleteCredential)}
+                        >
+                          <Trash2 size={14} aria-hidden="true" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
                 )}
               </div>
 
               {/* Add Site Login Form */}
-              <div className="border-t border-border-color/30 pt-4 space-y-4">
-                <h4 className="text-[13px] font-bold text-text-primary">{t($ => $.settings.siteLogins.addTitle)}</h4>
-
+              <h2 className="settings-section-title">{t($ => $.settings.siteLogins.addTitle)}</h2>
+              <form
+                className="mac-settings-group"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void handleAddLogin();
+                }}
+              >
                 {loginError && (
-                  <p className="text-red-500 text-xs">{loginError}</p>
+                  <div className="px-4 py-2.5 border-b border-border-color bg-red-500/10 text-red-600 dark:text-red-400 text-xs" role="alert">
+                    {loginError}
+                  </div>
                 )}
 
-                <div className="grid grid-cols-[150px_1fr] items-center gap-4 text-[13px]">
-                  <label className="text-text-secondary">{t($ => $.settings.siteLogins.urlPattern)}</label>
-                  <input
-                    type="text"
-                    value={loginPattern}
-                    onChange={(e) => {
-                      setLoginPattern(e.target.value);
-                      setLoginFieldErrors(current => ({ ...current, pattern: undefined }));
-                    }}
-                    placeholder={t($ => $.settings.siteLogins.urlPatternPlaceholder)}
-                    aria-invalid={Boolean(loginFieldErrors.pattern)}
-                    className="bg-bg-input border border-border-modal rounded-md px-3 py-1.5 w-full text-text-primary focus:outline-none"
-                  />
-                  {loginFieldErrors.pattern && <p className="text-red-500 text-xs mt-1 col-start-2">{loginFieldErrors.pattern}</p>}
+                <div className="mac-settings-row">
+                  <div className="settings-row-label w-36 shrink-0">
+                    <label htmlFor="site-login-pattern">{t($ => $.settings.siteLogins.urlPattern)}</label>
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <input
+                      id="site-login-pattern"
+                      type="text"
+                      dir="ltr"
+                      value={loginPattern}
+                      onChange={(e) => {
+                        setLoginPattern(e.target.value);
+                        setLoginFieldErrors(current => ({ ...current, pattern: undefined }));
+                      }}
+                      placeholder={t($ => $.settings.siteLogins.urlPatternPlaceholder)}
+                      aria-invalid={Boolean(loginFieldErrors.pattern)}
+                      className="app-control px-3 py-1.5 w-full"
+                    />
+                    {loginFieldErrors.pattern && <p className="text-red-600 dark:text-red-400 text-xs mt-1">{loginFieldErrors.pattern}</p>}
+                  </div>
                 </div>
 
-                <div className="grid grid-cols-[150px_1fr] items-center gap-4 text-[13px]">
-                  <label className="text-text-secondary">{t($ => $.settings.siteLogins.username)}</label>
-                  <input
-                    type="text"
-                    value={loginUser}
-                    onChange={(e) => {
-                      setLoginUser(e.target.value);
-                      setLoginFieldErrors(current => ({ ...current, username: undefined }));
-                    }}
-                    placeholder={t($ => $.settings.siteLogins.usernamePlaceholder)}
-                    aria-invalid={Boolean(loginFieldErrors.username)}
-                    className="bg-bg-input border border-border-modal rounded-md px-3 py-1.5 w-full text-text-primary focus:outline-none"
-                  />
-                  {loginFieldErrors.username && <p className="text-red-500 text-xs mt-1 col-start-2">{loginFieldErrors.username}</p>}
+                <div className="mac-settings-row">
+                  <div className="settings-row-label w-36 shrink-0">
+                    <label htmlFor="site-login-username">{t($ => $.settings.siteLogins.username)}</label>
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <input
+                      id="site-login-username"
+                      type="text"
+                      value={loginUser}
+                      onChange={(e) => {
+                        setLoginUser(e.target.value);
+                        setLoginFieldErrors(current => ({ ...current, username: undefined }));
+                      }}
+                      placeholder={t($ => $.settings.siteLogins.usernamePlaceholder)}
+                      aria-invalid={Boolean(loginFieldErrors.username)}
+                      className="app-control px-3 py-1.5 w-full"
+                    />
+                    {loginFieldErrors.username && <p className="text-red-600 dark:text-red-400 text-xs mt-1">{loginFieldErrors.username}</p>}
+                  </div>
                 </div>
 
-                <div className="grid grid-cols-[150px_1fr] items-center gap-4 text-[13px]">
-                  <label className="text-text-secondary">{t($ => $.settings.siteLogins.password)}</label>
-                  <input
-                    type="password"
-                    value={loginPass}
-                    onChange={(e) => {
-                      setLoginPass(e.target.value);
-                      setLoginFieldErrors(current => ({ ...current, password: undefined }));
-                    }}
-                    placeholder={t($ => $.settings.siteLogins.passwordPlaceholder)}
-                    aria-invalid={Boolean(loginFieldErrors.password)}
-                    className="bg-bg-input border border-border-modal rounded-md px-3 py-1.5 w-full text-text-primary focus:outline-none"
-                  />
-                  {loginFieldErrors.password && <p className="text-red-500 text-xs mt-1 col-start-2">{loginFieldErrors.password}</p>}
+                <div className="mac-settings-row">
+                  <div className="settings-row-label w-36 shrink-0">
+                    <label htmlFor="site-login-password">{t($ => $.settings.siteLogins.password)}</label>
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <input
+                      id="site-login-password"
+                      type="password"
+                      value={loginPass}
+                      onChange={(e) => {
+                        setLoginPass(e.target.value);
+                        setLoginFieldErrors(current => ({ ...current, password: undefined }));
+                      }}
+                      placeholder={t($ => $.settings.siteLogins.passwordPlaceholder)}
+                      aria-invalid={Boolean(loginFieldErrors.password)}
+                      className="app-control px-3 py-1.5 w-full"
+                    />
+                    {loginFieldErrors.password && <p className="text-red-600 dark:text-red-400 text-xs mt-1">{loginFieldErrors.password}</p>}
+                  </div>
                 </div>
 
-                <div className="flex justify-end pt-2">
+                <div className="mac-settings-row justify-end bg-bg-modal-accent/60">
                   <button
-                    type="button"
-                    onClick={handleAddLogin}
+                    type="submit"
                     disabled={isSavingLogin}
-                    className="bg-accent hover:bg-accent text-accent-foreground px-4 py-1.5 rounded-lg text-xs font-semibold shadow flex items-center gap-1.5"
+                    className="app-button app-button-primary px-4 py-1.5 text-xs whitespace-nowrap disabled:opacity-50"
                   >
-                    <Plus size={14} /> {isSavingLogin ? t($ => $.settings.siteLogins.saving) : t($ => $.settings.siteLogins.addLogin)}
+                    <Plus size={14} aria-hidden="true" /> {isSavingLogin ? t($ => $.settings.siteLogins.saving) : t($ => $.settings.siteLogins.addLogin)}
                   </button>
                 </div>
-              </div>
+              </form>
             </div>
           )}
 
@@ -2261,11 +2345,11 @@ runEngineChecks(false);
 
           {/* Engine Pane */}
           {activeTab === 'engine' && (
-<div className="settings-pane space-y-6 max-w-[760px]">
-<div className="flex items-center justify-between gap-3 border-b border-border-color/30 pb-2">
-<div>
-<h3 className="text-base font-bold text-text-primary">{t($ => $.settings.engine.title)}</h3>
-<p className="text-[11px] text-text-muted mt-0.5">{t($ => $.settings.engine.description)}</p>
+<div className="settings-pane space-y-5 max-w-[760px]">
+<div className="flex flex-wrap items-center justify-between gap-3 px-1">
+<div className="min-w-0">
+<h2 className="text-[13px] font-semibold text-text-primary">{t($ => $.settings.engine.title)}</h2>
+<p className="text-[12px] text-text-muted mt-0.5">{t($ => $.settings.engine.description)}</p>
 </div>
 <button
 type="button"
@@ -2274,9 +2358,9 @@ onClick={() => {
   setUsenetRefreshToken(current => current + 1);
 }}
 disabled={isRecheckingEngines}
-className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled:opacity-60"
+className="app-button px-3 py-1.5 text-[12px] whitespace-nowrap shrink-0 disabled:opacity-60"
 >
-<RefreshCw size={13} className={isRecheckingEngines ? 'animate-spin' : ''} />
+<RefreshCw size={13} className={isRecheckingEngines ? 'animate-spin' : ''} aria-hidden="true" />
 {isRecheckingEngines ? t($ => $.settings.common.checking) : t($ => $.settings.engine.recheck)}
 </button>
 </div>
@@ -2287,9 +2371,9 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
                 return (
                   <div className="space-y-4">
                     {/* aria2 card */}
-                    <div className="border border-border-modal rounded-lg p-4 space-y-2 bg-item-hover/5">
-                      <h4 className="text-[13px] font-bold text-text-primary flex items-center gap-2 border-b border-border-modal pb-1">
-                        <Terminal size={14} className="text-accent" /> {t($ => $.settings.engine.coreDownloader)}
+                    <div className="mac-settings-group !mb-0 p-4 space-y-2.5">
+                      <h4 className="text-[13px] font-semibold text-text-primary flex items-center gap-2 border-b border-border-color pb-2">
+                        <Terminal size={14} className="text-accent-text" aria-hidden="true" /> {t($ => $.settings.engine.coreDownloader)}
                       </h4>
                       <div className="grid grid-cols-[100px_1fr] text-[13px] items-center gap-x-2">
                         <span className="text-text-secondary">{t($ => $.settings.engine.version)}</span>
@@ -2303,9 +2387,9 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
                     </div>
 
                     {/* yt-dlp / ffmpeg / quickjs card */}
-                    <div className="border border-border-modal rounded-lg p-4 space-y-2 bg-item-hover/5">
-                      <h4 className="text-[13px] font-bold text-text-primary flex items-center gap-2 border-b border-border-modal pb-1">
-                        <Terminal size={14} className="text-orange-500" /> {t($ => $.settings.engine.mediaExtractors)}
+                    <div className="mac-settings-group !mb-0 p-4 space-y-2.5">
+                      <h4 className="text-[13px] font-semibold text-text-primary flex items-center gap-2 border-b border-border-color pb-2">
+                        <Terminal size={14} className="text-orange-500" aria-hidden="true" /> {t($ => $.settings.engine.mediaExtractors)}
                       </h4>
                       {[
                         { key: 'ytdlp', item: yt, label: 'yt-dlp' },
@@ -2314,21 +2398,21 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
                       ].map(({ key, item, label }) => (
                         <div key={key}>
                           <div className="grid grid-cols-[100px_1fr_80px] text-[13px] items-center gap-x-2">
-                            <span className="text-text-secondary font-semibold">{label}:</span>
+                            <span className="text-text-secondary font-medium">{label}</span>
                             <span className="font-mono text-xs text-text-muted select-all truncate">{renderEngineVersion(item)}</span>
-                            {renderEngineStatus(item)}
+                            <span className="text-end">{renderEngineStatus(item)}</span>
                           </div>
                           {renderEngineDetails(item)}
                         </div>
                       ))}
 
-                      <div className="grid grid-cols-1 items-start gap-2 text-[13px] border-t border-border-modal/50 pt-3 mt-2 sm:grid-cols-[180px_minmax(0,1fr)] sm:items-center sm:gap-4">
-                        <label htmlFor="media-browser-cookie-source" className="text-text-secondary font-semibold">{t($ => $.settings.engine.browserCookiesSource)}</label>
+                      <div className="grid grid-cols-1 items-start gap-2 text-[13px] border-t border-border-color pt-3 mt-2 sm:grid-cols-[180px_minmax(0,1fr)] sm:items-center sm:gap-4">
+                        <label htmlFor="media-browser-cookie-source" className="text-text-secondary font-medium">{t($ => $.settings.engine.browserCookiesSource)}</label>
                         <select
                           id="media-browser-cookie-source"
                           value={mediaCookieSourceOptions.some(option => option.value === settings.mediaCookieSource) ? settings.mediaCookieSource : 'none'}
                           onChange={(e) => settings.setMediaCookieSource(e.target.value)}
-                          className="bg-bg-input border border-border-modal rounded-lg p-1.5 text-[13px] text-text-primary focus:outline-none focus:border-accent w-full"
+                          className="app-control w-full"
                         >
                           {mediaCookieSourceOptions.map(option => (
                             <option key={option.value} value={option.value} disabled={option.disabled}>
@@ -2430,19 +2514,21 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
 
           {/* Integrations Pane */}
           {activeTab === 'integrations' && (
-            <div className="settings-pane space-y-6 max-w-[760px]">
-              <div className="flex items-center gap-3 border-b border-border-color/30 pb-3">
-                <Puzzle size={28} className="text-orange-500" />
+            <div className="settings-pane space-y-5 max-w-[760px]">
+              <div className="flex items-center gap-3 px-1">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-orange-500/14 text-orange-500">
+                  <Puzzle size={20} aria-hidden="true" />
+                </span>
                 <div>
-                  <h3 className="text-base font-bold text-text-primary">{t($ => $.settings.integrations.title)}</h3>
-                  <p className="text-text-secondary text-xs">{t($ => $.settings.integrations.description)}</p>
+                  <h2 className="text-[14px] font-semibold text-text-primary">{t($ => $.settings.integrations.title)}</h2>
+                  <p className="text-text-muted text-xs mt-0.5">{t($ => $.settings.integrations.description)}</p>
                 </div>
               </div>
 
               {settings.isPairingTokenPersistent ? (
-                <div className="bg-green-500/10 border border-green-500/20 rounded-lg p-3 flex items-center gap-3">
+                <div className="bg-green-500/10 border border-green-500/20 rounded-[10px] p-3.5 flex items-center gap-3">
                   <div className="p-1.5 bg-green-500/20 rounded-full text-green-500 flex-shrink-0">
-                    <Check size={16} strokeWidth={2.5} />
+                    <Check size={16} strokeWidth={2.5} aria-hidden="true" />
                   </div>
                   <div className="flex-1">
                     <h4 className="text-sm font-semibold text-green-500 m-0">
@@ -2456,8 +2542,8 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
                   </div>
                 </div>
               ) : (
-                <div className="bg-orange-500/10 border border-orange-500/20 rounded-lg p-4 flex items-start gap-3">
-                  <ShieldAlert className="w-5 h-5 text-orange-500 flex-shrink-0 mt-0.5" />
+                <div className="bg-orange-500/10 border border-orange-500/20 rounded-[10px] p-4 flex items-start gap-3">
+                  <ShieldAlert className="w-5 h-5 text-orange-500 flex-shrink-0 mt-0.5" aria-hidden="true" />
                   <div className="flex-1">
                     <h4 className="text-sm font-semibold text-text-primary mb-1">
                       {platform.portable ? t($ => $.settings.integrations.portablePairingAvailable) : t($ => $.settings.integrations.credentialStorageNeeded)}
@@ -2467,9 +2553,10 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
                         ? t($ => $.settings.integrations.portableAvailableDescription)
                         : t($ => $.settings.integrations.credentialStorageDescription)}
                     </p>
-                    <button 
+                    <button
+                      type="button"
                       onClick={() => settings.setShowKeychainModal(true)}
-                      className="px-4 py-1.5 rounded-md text-xs font-medium transition-colors bg-accent text-accent-foreground hover:bg-accent/90 shadow-sm"
+                      className="app-button app-button-primary px-3.5 py-1.5 text-xs"
                     >
                     {platform.portable ? t($ => $.settings.integrations.reviewPortablePairing) : t($ => $.settings.integrations.grantCredentialAccess)}
                     </button>
@@ -2478,26 +2565,28 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
               )}
 
               {/* Step Guide Cards */}
-              <div className="grid grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
 
                 {/* Step 1 */}
-                <div className="border border-border-modal rounded-lg p-4 bg-item-hover/5 flex flex-col justify-between min-h-[190px]">
+                <div className="mac-settings-group !mb-0 p-4 flex flex-col justify-between gap-4 min-h-[190px]">
                   <div>
-                    <div className="flex justify-between items-center mb-2">
-                      <span className="bg-accent/25 text-accent font-bold rounded-full w-5 h-5 flex items-center justify-center text-xs">1</span>
-                      <Copy size={16} className="text-accent" />
+                    <div className="flex justify-between items-center mb-2.5">
+                      <span className="bg-accent/18 text-accent-text font-bold rounded-full w-5 h-5 flex items-center justify-center text-xs">1</span>
+                      <Copy size={15} className="text-accent-text" aria-hidden="true" />
                     </div>
-                    <h4 className="text-[13px] font-bold text-text-primary mb-1">{t($ => $.settings.integrations.copyToken)}</h4>
-                    <p className="text-text-muted text-[11px] leading-relaxed">{t($ => $.settings.integrations.tokenDescription)}</p>
+                    <h4 className="text-[13px] font-semibold text-text-primary mb-1">{t($ => $.settings.integrations.copyToken)}</h4>
+                    <p className="text-text-muted text-[11.5px] leading-relaxed">{t($ => $.settings.integrations.tokenDescription)}</p>
                   </div>
                   <div className="space-y-2">
                     <button
+                      type="button"
                       onClick={() => void copyToken()}
-                      className="w-full bg-accent hover:bg-accent text-accent-foreground font-medium py-1 px-2 rounded text-[11px] flex items-center justify-center gap-1 shadow transition-colors"
+                      className="app-button app-button-primary w-full px-2.5 py-1 text-[11.5px]"
                     >
-                      <Copy size={11} /> {t($ => $.settings.integrations.copyToken)}
+                      <Copy size={12} aria-hidden="true" /> {t($ => $.settings.integrations.copyToken)}
                     </button>
                     <button
+                      type="button"
                       onClick={async () => {
                         try {
                           await settings.regeneratePairingToken();
@@ -2506,62 +2595,64 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
                           showToast(t($ => $.settings.integrations.regenerateFailed, { detail: String(error) }), 'error');
                         }
                       }}
-                      className="w-full bg-item-hover hover:bg-item-hover/80 text-text-primary border border-border-modal font-medium py-1 px-2 rounded text-[11px] flex items-center justify-center gap-1 transition-colors"
+                      className="app-button w-full px-2.5 py-1 text-[11.5px]"
                     >
-                      <RefreshCw size={11} /> {t($ => $.settings.integrations.regenerateToken)}
+                      <RefreshCw size={12} aria-hidden="true" /> {t($ => $.settings.integrations.regenerateToken)}
                     </button>
                   </div>
                 </div>
 
                 {/* Step 2 */}
-                <div className="border border-border-modal rounded-lg p-4 bg-item-hover/5 flex flex-col justify-between min-h-[190px]">
+                <div className="mac-settings-group !mb-0 p-4 flex flex-col justify-between gap-4 min-h-[190px]">
                   <div>
-                    <div className="flex justify-between items-center mb-2">
-                      <span className="bg-orange-600/25 text-orange-500 font-bold rounded-full w-5 h-5 flex items-center justify-center text-xs">2</span>
-                      <Globe size={16} className="text-orange-500" />
+                    <div className="flex justify-between items-center mb-2.5">
+                      <span className="bg-orange-500/18 text-orange-500 font-bold rounded-full w-5 h-5 flex items-center justify-center text-xs">2</span>
+                      <Globe size={15} className="text-orange-500" aria-hidden="true" />
                     </div>
-                    <h4 className="text-[13px] font-bold text-text-primary mb-1">{t($ => $.settings.integrations.getExtension)}</h4>
-                    <p className="text-text-muted text-[11px] leading-relaxed">{t($ => $.settings.integrations.extensionDescription)}</p>
+                    <h4 className="text-[13px] font-semibold text-text-primary mb-1">{t($ => $.settings.integrations.getExtension)}</h4>
+                    <p className="text-text-muted text-[11.5px] leading-relaxed">{t($ => $.settings.integrations.extensionDescription)}</p>
                   </div>
                   <div className="space-y-2">
                     <button
                       type="button"
                       onClick={() => void openExternalUrl(FIRELINK_FIREFOX_ADDON_URL, t($ => $.settings.integrations.firefoxAddons))}
-                      className="w-full bg-item-hover hover:bg-item-hover/80 text-text-primary border border-border-modal font-medium py-1 px-2 rounded text-[11px] flex items-center justify-center gap-1 transition-colors"
+                      className="app-button w-full px-2.5 py-1 text-[11.5px]"
                     >
                       {t($ => $.settings.integrations.firefoxAddons)}
-                      <ExternalLink size={11} />
+                      <ExternalLink size={11} aria-hidden="true" />
                     </button>
                     <button
                       type="button"
                       onClick={() => void openExternalUrl(FIRELINK_EXTENSION_RELEASES_URL, t($ => $.settings.integrations.chromiumZip))}
-                      className="w-full bg-item-hover hover:bg-item-hover/80 text-text-primary border border-border-modal font-medium py-1 px-2 rounded text-[11px] flex items-center justify-center gap-1 transition-colors"
+                      className="app-button w-full px-2.5 py-1 text-[11.5px]"
                     >
                       {t($ => $.settings.integrations.chromiumZip)}
-                      <ExternalLink size={11} />
+                      <ExternalLink size={11} aria-hidden="true" />
                     </button>
                   </div>
                 </div>
 
                 {/* Step 3 */}
-                <div className="border border-border-modal rounded-lg p-4 bg-item-hover/5 flex flex-col min-h-[190px]">
-                  <div className="flex justify-between items-center mb-2">
-                    <span className="bg-green-600/25 text-green-500 font-bold rounded-full w-5 h-5 flex items-center justify-center text-xs">3</span>
-                    <Puzzle size={16} className="text-green-500" />
+                <div className="mac-settings-group !mb-0 p-4 flex flex-col min-h-[190px]">
+                  <div className="flex justify-between items-center mb-2.5">
+                    <span className="bg-green-500/18 text-green-500 font-bold rounded-full w-5 h-5 flex items-center justify-center text-xs">3</span>
+                    <Puzzle size={15} className="text-green-500" aria-hidden="true" />
                   </div>
-                  <h4 className="text-[13px] font-bold text-text-primary mb-1">{t($ => $.settings.integrations.pasteConnect)}</h4>
-                  <p className="text-text-muted text-[11px] leading-relaxed">{t($ => $.settings.integrations.pasteConnectDescription)}</p>
+                  <h4 className="text-[13px] font-semibold text-text-primary mb-1">{t($ => $.settings.integrations.pasteConnect)}</h4>
+                  <p className="text-text-muted text-[11.5px] leading-relaxed">{t($ => $.settings.integrations.pasteConnectDescription)}</p>
                 </div>
               </div>
 
               {/* Status Info */}
-              <div className="border border-border-modal/70 rounded-lg p-3 bg-item-hover/10 flex justify-between items-center text-[12px]">
-                <span className="text-text-secondary font-medium">{t($ => $.settings.integrations.extensionServerStatus)}</span>
-                <span className={`${extensionServerPort ? 'text-green-500' : 'text-orange-400'} font-semibold flex items-center gap-1`}>
-                  {extensionServerPort
-                    ? t($ => $.settings.integrations.listening, { port: extensionServerPort })
-                    : t($ => $.settings.integrations.unavailable)}
-                </span>
+              <div className="mac-settings-group !mb-0">
+                <div className="mac-settings-row text-[12px]">
+                  <span className="text-text-secondary font-medium">{t($ => $.settings.integrations.extensionServerStatus)}</span>
+                  <span className={`${extensionServerPort ? 'text-green-500' : 'text-orange-400'} font-semibold flex items-center gap-1.5 tabular-nums`}>
+                    {extensionServerPort
+                      ? t($ => $.settings.integrations.listening, { port: extensionServerPort })
+                      : t($ => $.settings.integrations.unavailable)}
+                  </span>
+                </div>
               </div>
             </div>
           )}
@@ -2579,6 +2670,7 @@ className="app-button px-3 py-1.5 text-[12px] flex items-center gap-1.5 disabled
             />
           )}
 
+            </div>
             </div>
             </div>
           </div>

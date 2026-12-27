@@ -90,7 +90,7 @@ export const AboutSettingsTab = ({
 
   return (
     <div className="settings-pane space-y-6 max-w-[760px]">
-      <div className="bg-bg-modal border border-border-modal/40 rounded-lg p-5 flex flex-wrap items-center justify-between gap-5">
+      <div className="mac-settings-group p-5 flex flex-wrap items-center justify-between gap-5">
         <div className="flex items-center gap-4 min-w-0">
           <img src={appIcon} alt={t($ => $.settings.about.firelinkIcon)} className="w-[68px] h-[68px] drop-shadow-md rounded-xl shrink-0" />
           <div className="space-y-1 min-w-0">
@@ -175,7 +175,7 @@ export const AboutSettingsTab = ({
           {manualUpdateStatus.type === 'update-available' &&
             !manualUpdateStatus.canInstallInApp &&
             manualUpdateStatus.installCapability.type === 'ManualOnly' && (
-              <p className="text-[11px] text-text-secondary pl-6">
+              <p className="text-[11px] text-text-secondary ps-6">
                 {manualReasonLabel(manualUpdateStatus.installCapability.reason)}
               </p>
             )}
@@ -183,19 +183,19 @@ export const AboutSettingsTab = ({
         </div>
       )}
 
-      <div className="space-y-2">
-        <h4 className="text-[12px] font-bold text-text-primary px-1">{t($ => $.settings.about.updates)}</h4>
-        <div className="bg-bg-modal border border-border-modal/40 rounded-lg overflow-hidden">
-          <div className="p-4 flex items-center justify-between border-b border-border-modal/40">
-            <div>
-              <p className="text-[13px] font-bold text-text-primary">{t($ => $.settings.about.checkForUpdates)}</p>
-              <p className="text-text-muted text-[11px] mt-0.5">{t($ => $.settings.about.updateDescription)}</p>
+      <div>
+        <h2 className="settings-section-title">{t($ => $.settings.about.updates)}</h2>
+        <div className="mac-settings-group">
+          <div className="mac-settings-row py-3.5">
+            <div className="settings-row-label">
+              <span className="font-medium">{t($ => $.settings.about.checkForUpdates)}</span>
+              <small>{t($ => $.settings.about.updateDescription)}</small>
             </div>
             <button
               type="button"
               onClick={onCheckForUpdates}
               disabled={isBusy}
-              className="app-button px-4 text-xs disabled:opacity-50"
+              className="app-button px-3.5 text-xs shrink-0 whitespace-nowrap disabled:opacity-50"
             >
               {isCheckingForUpdates ? (
                 <>
@@ -205,28 +205,28 @@ export const AboutSettingsTab = ({
               ) : t($ => $.settings.about.checkNow)}
             </button>
           </div>
-          <label className="p-4 flex items-center justify-between cursor-default">
-            <span className="text-[13px] font-bold text-text-primary">{t($ => $.settings.about.automaticUpdates)}</span>
-            <button
-              type="button"
+          <label className="mac-settings-row cursor-default py-3.5">
+            <div className="settings-row-label">
+              <span className="font-medium">{t($ => $.settings.about.automaticUpdates)}</span>
+            </div>
+            <input
+              type="checkbox"
               role="switch"
-              aria-checked={autoCheckUpdates}
-              onClick={() => setAutoCheckUpdates(!autoCheckUpdates)}
-              className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors duration-200 ease-in-out border border-transparent ${autoCheckUpdates ? 'bg-accent' : 'bg-border-color'}`}
-            >
-              <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow transition duration-200 ease-in-out ${autoCheckUpdates ? 'translate-x-4' : 'translate-x-0'}`} />
-            </button>
+              checked={autoCheckUpdates}
+              onChange={(event) => setAutoCheckUpdates(event.target.checked)}
+              className="mac-switch"
+            />
           </label>
         </div>
       </div>
 
-      <div className="bg-bg-modal border border-border-modal/40 rounded-lg p-4 text-[11px] space-y-3">
-        <div className="flex justify-between items-center">
-          <span className="text-text-primary font-bold">{t($ => $.settings.about.createdBy)}</span>
+      <div className="mac-settings-group p-4 text-[11px] space-y-2.5">
+        <div className="flex justify-between items-center gap-3">
+          <span className="text-text-primary font-semibold">{t($ => $.settings.about.createdBy)}</span>
           <button
             type="button"
             onClick={() => void openExternalUrl(FIRELINK_LICENSE_URL, t($ => $.settings.about.mitLicense))}
-            className="flex items-center gap-1.5 text-text-secondary hover:text-accent transition-colors font-medium"
+            className="flex items-center gap-1.5 text-text-secondary hover:text-accent-text transition-colors font-medium shrink-0"
           >
             {t($ => $.settings.about.mitLicense)}
             <ExternalLink size={12} />
@@ -235,7 +235,7 @@ export const AboutSettingsTab = ({
         <div className="text-text-muted">
           {t($ => $.settings.about.credits)}
         </div>
-        <div className="text-text-muted pt-1 border-t border-border-modal/40">
+        <div className="text-text-muted pt-2 border-t border-border-color">
           {t($ => $.settings.about.copyright)}
         </div>
       </div>

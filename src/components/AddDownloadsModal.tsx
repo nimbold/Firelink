@@ -3628,7 +3628,7 @@ export const AddDownloadsModal = () => {
                           return (
                             <div
                               key={file.index}
-                              className="flex min-w-0 items-center gap-2 rounded px-2 py-1.5 text-xs text-text-secondary hover:bg-surface-hover"
+                              className="flex min-w-0 items-center gap-2 rounded px-2 py-1.5 text-xs text-text-secondary hover:bg-item-hover"
                             >
                               <label className="flex min-w-0 flex-1 items-center gap-2">
                                 <input

@@ -61,9 +61,9 @@ export const MediaDefaultsSettingsCard: React.FC<MediaDefaultsSettingsCardProps>
   };
 
   return (
-    <>
+    <div id="settings-section-media-defaults">
       <h2 className="settings-section-title mt-6">{t($ => $.settings.downloads.mediaDefaultsTitle)}</h2>
-      <p className="mb-2 text-[12px] text-text-muted">
+      <p className="settings-section-description">
         {t($ => $.settings.downloads.mediaDefaultsDescription)}
       </p>
       <div className="mac-settings-group">
@@ -235,6 +235,6 @@ export const MediaDefaultsSettingsCard: React.FC<MediaDefaultsSettingsCardProps>
           </select>
         </div>
       </div>
-    </>
+    </div>
   );
 };

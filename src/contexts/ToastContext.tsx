@@ -229,7 +229,6 @@ const ToastItem: React.FC<{ toast: ToastState; removeToast: (id: string) => void
           style={{
             opacity: isVisible ? 1 : 0,
             transform: isVisible ? 'translateY(0) scale(1)' : 'translateY(8px) scale(0.985)',
-            transformOrigin: 'bottom right',
             transition: `opacity ${transitionTiming}, transform ${transitionTiming}, box-shadow ${transitionTiming}`,
           }}
           onMouseEnter={() => setIsHovered(true)}
@@ -237,12 +236,13 @@ const ToastItem: React.FC<{ toast: ToastState; removeToast: (id: string) => void
           onFocus={() => setIsHovered(true)}
           onBlur={() => setIsHovered(false)}
         >
-          <div className={`absolute inset-y-0 left-0 w-1 ${style.accent}`} />
+          <div className={`absolute inset-y-0 start-0 w-1 ${style.accent}`} />
           <div className={`mt-0.5 shrink-0 ${style.icon}`}>{Icon}</div>
           <div className="min-w-0 flex-1 break-words font-medium tracking-normal text-text-primary">{toast.message}</div>
           <button
+            type="button"
             onClick={() => removeToast(toast.id)}
-            className="ml-2 mt-0.5 shrink-0 rounded-md p-1 text-text-secondary opacity-70 transition-all hover:bg-item-hover hover:text-text-primary hover:opacity-100 active:scale-95"
+            className="ms-2 mt-0.5 shrink-0 rounded-md p-1 text-text-secondary opacity-70 transition-all hover:bg-item-hover hover:text-text-primary hover:opacity-100 active:scale-95"
             aria-label={t($ => $.actions.dismissNotification)}
           >
             <X className="w-4 h-4" strokeWidth={2.5} />
@@ -261,7 +261,7 @@ const getToastDuration = (toast: ToastState): number | null => {
 
 const ToastContainer: React.FC<{ toasts: ToastState[]; removeToast: (id: string) => void; removeToastCompletely: (id: string) => void }> = ({ toasts, removeToast, removeToastCompletely }) => {
   return (
-    <div className="fixed bottom-8 left-4 right-4 z-[100] flex flex-col items-end pointer-events-none sm:left-auto sm:right-6 sm:w-full sm:max-w-[420px]">
+    <div className="fixed bottom-10 inset-x-4 z-[100] flex flex-col items-end pointer-events-none sm:start-auto sm:end-6 sm:w-full sm:max-w-[420px]">
       {toasts.map(toast => (
         <ToastItem key={toast.id} toast={toast} removeToast={removeToast} removeToastCompletely={removeToastCompletely} />
       ))}

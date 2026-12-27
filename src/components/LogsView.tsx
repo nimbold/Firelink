@@ -332,18 +332,18 @@ export default function LogsView() {
       <WindowDragRegion />
 
       {/* Toolbar */}
-      <div className="logs-toolbar flex items-center justify-between px-4 py-2 shrink-0">
-        <div className="flex items-center gap-2 text-text-secondary">
-          <Terminal size={16} strokeWidth={1.8} />
-          <span className="text-[13px] font-semibold text-text-primary">{t($ => $.logs.title)}</span>
-          <span className="text-[11px] text-text-muted">{t($ => $.logs.entries, { count: filteredLogs.length })}</span>
-          <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-            logsEnabled ? 'bg-accent/15 text-accent' : 'bg-item-hover text-text-muted'
+      <div className="logs-toolbar flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-2 shrink-0">
+        <div className="flex items-center gap-2 text-text-secondary shrink-0">
+          <Terminal size={16} strokeWidth={1.8} className="shrink-0" aria-hidden="true" />
+          <span className="text-[13px] font-semibold text-text-primary whitespace-nowrap">{t($ => $.logs.title)}</span>
+          <span className="text-[11px] text-text-muted whitespace-nowrap tabular-nums">{t($ => $.logs.entries, { count: filteredLogs.length })}</span>
+          <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap ${
+            logsEnabled ? 'bg-accent/15 text-accent-text' : 'bg-item-hover text-text-muted'
           }`}>
             {logsEnabled ? t($ => $.logs.collecting) : t($ => $.logs.off)}
           </span>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="downloads-search-box">
             <Search size={13} className="downloads-search-icon" aria-hidden="true" />
             <input
@@ -380,13 +380,13 @@ export default function LogsView() {
               </button>
             ) : null}
           </div>
-          <div className="flex items-center gap-1.5">
-            <Filter size={13} className="text-text-muted" aria-hidden="true" />
+          <div className="flex items-center gap-1.5 shrink-0">
+            <Filter size={13} className="text-text-muted shrink-0" aria-hidden="true" />
             <select
               value={levelFilter}
               aria-label={t($ => $.logs.filterByLevel)}
               onChange={e => setLevelFilter(e.target.value as LogEntry['level'] | 'All')}
-              className="bg-bg-input border border-border-modal rounded px-1.5 py-0.5 text-[11px] text-text-primary focus:outline-none focus:border-accent"
+              className="app-control min-h-[26px] px-2 py-0.5 text-[11px] whitespace-nowrap"
             >
               <option value="All">{t($ => $.logs.allLevels)}</option>
               <option value="Error">{t($ => $.logs.levels.error)}</option>
@@ -396,12 +396,12 @@ export default function LogsView() {
               <option value="Trace">{t($ => $.logs.levels.trace)}</option>
             </select>
           </div>
-          <div className="w-[1px] h-4 bg-border-modal mx-0.5" />
+          <div className="w-[1px] h-4 bg-border-modal mx-0.5 shrink-0" />
           <button
             type="button"
             onClick={handleToggleLogging}
             disabled={isToggling}
-            className={`app-icon-button disabled:cursor-not-allowed disabled:opacity-50 ${logsEnabled ? 'text-accent' : ''}`}
+            className={`app-icon-button shrink-0 disabled:cursor-not-allowed disabled:opacity-50 ${logsEnabled ? 'text-accent-text' : ''}`}
             aria-label={logsEnabled ? t($ => $.logs.pauseLogging) : t($ => $.logs.enableLogging)}
             title={logsEnabled ? t($ => $.logs.pauseLogging) : t($ => $.logs.enableLogging)}
           >
@@ -411,7 +411,7 @@ export default function LogsView() {
             type="button"
             onClick={handleClear}
             disabled={isClearing}
-            className="app-icon-button disabled:cursor-not-allowed disabled:opacity-50"
+            className="app-icon-button shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
             aria-label={t($ => $.logs.clearDisplayed)}
             title={t($ => $.logs.clearDisplayed)}
           >
@@ -420,7 +420,7 @@ export default function LogsView() {
           <button
             type="button"
             onClick={handleExport}
-            className="app-button px-3 text-[11px] gap-1.5"
+            className="app-button px-3 text-[11px] gap-1.5 whitespace-nowrap shrink-0"
             aria-label={t($ => $.logs.export)}
             title={t($ => $.logs.export)}
           >
