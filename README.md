@@ -12,6 +12,7 @@
 [![macOS](https://img.shields.io/badge/macOS-Apple%20silicon-111111?style=flat-square&logo=apple&logoColor=white)](#installation)
 [![Windows](.github/badges/windows.svg)](#installation)
 [![Linux](https://img.shields.io/badge/Linux-x64-FCC624?style=flat-square&logo=linux&logoColor=black)](#installation)
+[![RustyStore](https://img.shields.io/badge/RustyStore-Verified%20Rust-F74C00?style=flat-square&logo=rust&logoColor=white)](https://rustystore.aivaultpro.com/en/)
 [![Donate](.github/badges/donate.svg)](#donate)
 
 <p align="center">
@@ -252,6 +253,12 @@ Optional engine:
 - [NZBGet](https://github.com/nzbgetcom/nzbget) — GPL-2.0-or-later. Distributed separately and installed on request for Usenet support. See [third-party notices](THIRD_PARTY_NOTICES.md#optional-nzbget-engine) for source and license details.
 
 Font licenses, engine versions, source references, and third-party notices are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Listed on:
+
+<p>
+  <a href="https://rustystore.aivaultpro.com/en/"><img src="https://rustystore.aivaultpro.com/badge-listed.png" alt="Verified Rust on RustyStore" width="150" /></a>
+</p>
 
 ## License
 
