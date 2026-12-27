@@ -4750,19 +4750,20 @@ impl<R: tauri::Runtime> QueueManager<R> {
         let removal_requested = self.removal_requested(&id);
         let _admission_gate = self.admission_gate.lock().await;
 
-        let mut ownership = self.queue_permit_ownership.lock().await;
-        let Some(owned) = ownership
-            .get(&id)
-            .filter(|owned| owned.lifecycle_generation == generation)
-            .cloned()
-        else {
+        let owned = {
+            let ownership = self.queue_permit_ownership.lock().await;
+            ownership
+                .get(&id)
+                .filter(|owned| owned.lifecycle_generation == generation)
+                .cloned()
+        };
+        let Some(owned) = owned else {
             self.pending_order_ordinals
                 .lock()
                 .await
                 .remove(&(id.clone(), generation));
-            drop(ownership);
-            drop(_admission_gate);
             drop(unparked_permit);
+            drop(_admission_gate);
             return false;
         };
 
@@ -4783,29 +4784,6 @@ impl<R: tauri::Runtime> QueueManager<R> {
             .get(&id)
             .is_some_and(|cancelled| *cancelled >= generation);
         let should_restore = registered && !cancelled && !removal_requested;
-
-        ownership.remove(&id);
-        drop(ownership);
-
-        let active_generation = self
-            .active_permit_generations
-            .lock()
-            .await
-            .get(&id)
-            .copied();
-        let remove_active_permit = active_generation == Some(generation)
-            || (owned.active && active_generation.is_none());
-        let active_permit = if remove_active_permit {
-            if active_generation == Some(generation) {
-                self.active_permit_generations.lock().await.remove(&id);
-            }
-            self.active_permits.lock().await.remove(&id)
-        } else {
-            None
-        };
-        if remove_active_permit {
-            self.active_kinds.lock().await.remove(&id);
-        }
 
         let order_key = (id.clone(), generation);
         let mut pending_ordinals = self.pending_order_ordinals.lock().await;
@@ -4839,8 +4817,30 @@ impl<R: tauri::Runtime> QueueManager<R> {
         }
         drop(pending_ordinals);
 
-        drop(active_permit);
+        // Return any unparked permit and clear queue ownership before removing
+        // and synchronously dropping the parked permit under `active_permits`.
+        // That guarantees any observer seeing `!has_active_permit(id)` also
+        // sees the restored pending task, empty ownership, and returned slot.
         drop(unparked_permit);
+        self.queue_permit_ownership.lock().await.remove(&id);
+
+        let active_generation = self
+            .active_permit_generations
+            .lock()
+            .await
+            .get(&id)
+            .copied();
+        let remove_active_permit = active_generation == Some(generation)
+            || (owned.active && active_generation.is_none());
+        if remove_active_permit {
+            if active_generation == Some(generation) {
+                self.active_permit_generations.lock().await.remove(&id);
+            }
+            self.active_kinds.lock().await.remove(&id);
+            let mut permits = self.active_permits.lock().await;
+            drop(permits.remove(&id));
+        }
+
         drop(_admission_gate);
         self.notify.notify_waiters();
         if remove_active_permit {
@@ -13850,6 +13850,74 @@ mod tests {
 
         dispatcher.abort();
         app.handle().unlisten(listener);
+    }
+
+    #[tokio::test]
+    async fn restore_dispatch_task_keeps_active_permit_until_pending_and_semaphore_are_restored() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let spawner = Arc::new(UnavailableAria2Spawner::new(false));
+        let manager = Arc::new(QueueManager::test_new(
+            app.handle().clone(),
+            1,
+            spawner,
+        ));
+        enqueue_test_task(&manager, "restore-order", "main", TaskKind::Aria2, 5).await;
+
+        let (permit, task, pending_index, previous_cursor, pending_ordinal, handoff_guard) =
+            manager
+                .try_admit_next_task()
+                .await
+                .expect("queued task should be admitted");
+        manager
+            .activate_admitted_permit("restore-order", 5, permit)
+            .await
+            .expect("admitted permit should activate");
+        assert!(manager.has_active_permit("restore-order").await);
+        assert_eq!(manager.available_permits(), 0);
+
+        // Hold `pending` so restore_dispatch_task_to_pending pauses right before
+        // reinserting the task. While blocked there, the task must not appear
+        // permit-free while the semaphore slot is still unreleased.
+        let pending_guard = manager.pending.lock().await;
+        let restore_manager = Arc::clone(&manager);
+        let restore = tokio::spawn(async move {
+            let restored = restore_manager
+                .restore_dispatch_task_to_pending(
+                    pending_index,
+                    pending_ordinal,
+                    task,
+                    previous_cursor,
+                    None,
+                )
+                .await;
+            drop(handoff_guard);
+            restored
+        });
+
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            manager.has_active_permit("restore-order").await,
+            "active_permits must not be cleared before pending and semaphore slot are restored"
+        );
+        assert!(
+            manager
+                .queue_permit_ownership
+                .lock()
+                .await
+                .contains_key("restore-order"),
+            "queue_permit_ownership must remain intact while restore is blocked on pending"
+        );
+        drop(pending_guard);
+
+        assert!(restore.await.expect("restore task should complete"));
+        assert!(!manager.has_active_permit("restore-order").await);
+        assert_eq!(manager.available_permits(), 1);
+        assert!(manager.queue_permit_ownership.lock().await.is_empty());
+        assert_eq!(manager.pending_order(None).await, ["restore-order"]);
     }
 
     #[tokio::test]
