@@ -32,49 +32,49 @@ The app bundles its core download and media engines, so you can start downloadin
 
 ### Transfers & media
 
-- ⚡ **Segmented downloads** — HTTP/HTTPS acceleration with dynamic segment stealing, retries, speed limits, and live connection controls.
+- ⚡ **Segmented downloads** — HTTP/HTTPS acceleration with dynamic segment stealing, outlier recovery, retries, speed limits, and live connection controls.
 - 🌐 **Multi-mirror downloads** — Split segments across active sources, probe mirrors before starting, and edit mirrors in Properties.
-- 🎬 **Media and playlists** — Bundled yt-dlp, FFmpeg, and QuickJS-ng for direct manifests, browser-discovered streams, and custom browser cookie profiles.
-- 🧲 **BitTorrent** — `.torrent` files, magnet links, and browser handoffs with file selection, web seeds, and seeding controls.
-- 📰 **Optional Usenet** — Install NZBGet when you need it, or send NZB files to a server you already run.
+- 🎬 **Media, playlists & post-processing** — Bundled yt-dlp, FFmpeg, and QuickJS-ng with subtitles, multi-audio track selection, metadata/thumbnail/chapter embedding, SponsorBlock, persistent Media Defaults, browser-discovered streams, and custom cookie profiles.
+- 🧲 **BitTorrent** — `.torrent` files, magnet links, and browser handoffs with file selection, one-click sequential preview, web seeds, and seeding controls.
+- 📰 **Optional Usenet** — Install NZBGet on demand or connect a saved server, with direct `.nzb` file associations, drag-and-drop, and browser handoff.
 
 ### Organization & workflow
 
-- ➕ **Add window** — Preview metadata, handle duplicates, choose destinations, or drop links, text, and `.torrent` files directly into Firelink.
+- ➕ **Add window** — Preview metadata, configure media options, resolve duplicates, pick destinations, or drop links, text, `.torrent`, and `.nzb` files directly into Firelink.
 - 📋 **Persistent queues** — Pause, resume, retry, redownload, and schedule transfers with categories and custom save locations.
-- 📁 **Reusable download groups** — Name a batch in the Add window, choose its folder, or assign existing downloads from the list.
-- 🔍 **Search and bulk actions** — Jump to search in downloads or logs with **Cmd/Ctrl+F**, or multi-select transfers to resume, pause, or remove them together.
-- 📊 **Download and Torrent Properties** — Live transfer details, allocation and resume status, Torrent diagnostics, and data relocation.
+- 📁 **Reusable download groups** — Group batches into named folders in the Add window, assign existing transfers, and pause or resume entire groups at once.
+- 🔍 **Search & bulk actions** — Press **Cmd/Ctrl+F** to search downloads, logs, or Settings; multi-select transfers to resume, pause, retry failed, copy URLs, or remove together.
+- 📊 **Properties & checksum verifier** — Live transfer details, allocation and resume status, Torrent diagnostics, data relocation, and local `SHA-256`/`SHA-512`/`SHA-384`/`SHA-1`/`MD5` verification.
+- 📈 **Live status bar & Turtle Mode** — Track total down/up speeds, active counts, free disk space, and Scheduler/Proxy pills, or toggle saved speed-limit presets in one click.
 
 ### Desktop & integration
 
 - 🔄 **In-app updates** — Ed25519-verified updates with skipped-release notes, automatic transfer pausing, database backups, and Linux AppImage `.zsync` metadata.
-- 🧩 **Browser handoff** — Capture downloads, media, and Torrents from Firefox, Edge, Chromium, and Safari (macOS preview) with optional capture rules and auto-start.
-- 🎨 **Customizable display** — Sortable and reorderable columns, window styles, multilingual fonts, localized dates, and RTL support.
-- 🖥️ **Desktop controls** — Launch at login, tray and macOS menu-bar-only mode, notifications, sounds, sleep prevention, SOCKS5/HTTP proxies, and secure credential storage.
+- 🧩 **Browser handoff & live popup** — Capture downloads, media, Torrents, and `.nzb` files from Firefox, Edge, Chromium, and Safari (macOS preview) with capture/exclusion rules, auto-start, and live popup transfer controls.
+- 🎨 **Customizable display** — Toggleable, sortable, and reorderable table columns, 4 themes (Light, Dark, Dracula, Nord), window styles, multilingual fonts, localized dates, and RTL support.
+- 🖥️ **Desktop & network controls** — Launch at login, rich tray and macOS menu-bar-only mode, notifications, sleep prevention, SOCKS5/HTTP proxies with bypass lists and reachability testing, and secure credential storage.
 
 <details>
 <summary><strong>Optional Usenet setup</strong></summary>
 
-Usenet is off by default. To set it up, open **Settings → Engine → Usenet downloads** and choose how you want to use NZBGet.
+Usenet is off by default. Open **Settings → Engine → Usenet downloads** to choose how you want to use NZBGet:
 
-- **Managed by Firelink** — Install NZBGet on demand, then enter your Usenet provider's server, TLS port, username, password, and connection count. You can also install from a verified ZIP if you already have the package. Firelink runs NZBGet as a separate process and manages its queue for your Firelink downloads. On Windows Portable, its files are stored in portable app data.
-- **Existing server** — Save, test a connection to, or choose an NZB file to submit to a server you already run. Use HTTPS for remote servers. HTTP is allowed for loopback addresses. The server owns its queue and saved files, and Firelink stores saved passwords in your system credential store.
-
-Disabling Usenet keeps your provider settings and download records. When Usenet is disabled, you can uninstall the managed engine, forget its saved password, or clear the provider settings separately. Saved existing-server settings and passwords can also be forgotten or cleared from the Existing server panel. If sending an NZB to an existing server times out, check that server's queue before trying again because it may already have accepted the job.
+- **Managed by Firelink** — Install NZBGet on demand (or from a verified ZIP) and enter your provider's server, TLS port, credentials, and connections. Firelink manages the process and queue; Windows Portable keeps its files in `data/`.
+- **Existing server** — Save, test, and send `.nzb` files to a server you already run (HTTPS for remote servers, HTTP allowed for loopback). Saved passwords are stored in your system credential store.
+- **Cleanup & safety** — Disabling Usenet keeps your records and settings; you can uninstall the engine, forget saved passwords, or clear settings independently. If sending an NZB to an existing server times out, check that server's queue before retrying.
 
 </details>
 
 ## Status
 
-Firelink `1.6.4` saves existing NZBGet server settings and credentials across restarts, fixes Windows Portable credential access after restarts and updates, and hardens keychain responsiveness and update checks.
+Firelink `1.6.5` adds media subtitles, multi-audio track selection, post-processing, and Media Defaults, an interactive live status bar, a built-in checksum verifier, Settings search, proxy bypass and testing, first-class `.nzb` support, and live browser popup controls.
 
-Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.6.4 pairs with [Companion 2.2.10](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.10).
+Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.6.5 pairs with [Companion 2.2.11](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.11).
 
 Current stack and engine baseline:
 
 - **Desktop**: Tauri 2.13, Rust (Edition 2024), React 19, TypeScript, Zustand, and SQLite.
-- **Bundled engines**: `aria2 1.37.0` (Firelink native-async DNS and network target policy patch set), `yt-dlp 2026.12.12`, `QuickJS-ng 0.19.0`, and `FFmpeg 9.1`.
+- **Bundled engines**: `aria2 1.37.0` (Firelink native-async DNS, network target policy, and connection-pool patch set), `yt-dlp 2026.12.12`, `QuickJS-ng 0.19.0`, and `FFmpeg 9.1`.
 - **Platforms & CI**: Maintained for macOS Apple silicon, Windows 10 22H2+ x64, and Linux x64, with frontend checks on Node 22, 24, and 26.
 
 See the [changelog](CHANGELOG.md) for release history.
@@ -161,7 +161,7 @@ Only use these steps for Firelink downloaded from the [official GitHub release p
 
 ## Browser integration
 
-Firelink Companion sends browser downloads, links, detected media, magnets, and Torrent files to Firelink across Firefox, Edge, Chromium, and Safari (macOS preview). Get the [latest Companion release](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension).
+Firelink Companion sends browser downloads, links, detected media, magnets, `.torrent`, and `.nzb` files to Firelink across Firefox, Edge, Chromium, and Safari (macOS preview), with live transfer controls in the popup. Get the [latest Companion release](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension).
 
 Captured links open Firelink's Add window for review by default, or start automatically when enabled in **Settings → Downloads**.
 

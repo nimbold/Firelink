@@ -5,6 +5,56 @@ All notable changes to Firelink will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.5] - 2026-12-27
+
+Update directly in-app from Firelink 1.6.4. This release brings media subtitles, multi-audio track selection, post-processing, and Media Defaults, an interactive live status bar, a built-in file checksum verifier, Settings search, proxy bypass and reachability testing, first-class `.nzb` handling, live browser popup controls, and major transfer and UI polish.
+
+### New features
+
+- **Media subtitles, audio track selection, post-processing & Media Defaults** (advancing [#40](https://github.com/nimbold/Firelink/issues/40))
+  - Embed subtitles or save them as sidecar `.srt` files, choose subtitle languages (with optional auto-generated captions), and select your preferred audio track when multiple tracks are available.
+  - Embed video metadata, cover thumbnails, and chapters automatically, or use SponsorBlock to mark chapters or remove sponsored segments.
+  - Save **Default Media Preferences** (preferred quality, video container, audio format, subtitles, and post-processing) in **Settings → Downloads** so the Add window pre-fills them automatically.
+- **Interactive live status bar & expanded tray controls**
+  - View total live download and upload speeds, active/queued/completed counts, free disk space on your download drive, and quick **Scheduler** and **Proxy** indicators at the bottom of the window.
+  - Click the speed limit pill to toggle global speed limits ("Turtle Mode") or switch saved presets in one click.
+  - Use expanded tray actions (**Add Link from Clipboard**, **Enable/Disable Speed Limit**, live active transfer summary in the tooltip, **Pause All**, and **Resume All**).
+- **Built-in file checksum verifier**
+  - Compute or verify completed downloads right inside the Properties window using `SHA-256`, `SHA-512`, `SHA-384`, `SHA-1`, or `MD5`.
+  - Paste standard checksum strings (including `sha256sum` and BSD formats) to auto-detect the hash algorithm and confirm file integrity locally.
+- **Settings search**
+  - Search across all Settings tabs from the search bar or press **Cmd/Ctrl+F** in Settings to jump straight to any setting or section.
+- **Proxy bypass list & connection test**
+  - Configure hosts, domains, wildcards, or local addresses to bypass your proxy across downloads, media, Usenet, and update checks.
+  - Test proxy reachability and latency directly in **Settings → Network** with **Test Proxy**.
+- **First-class `.nzb` file support**
+  - Open `.nzb` files from your file manager, drag and drop them into Firelink, or send them from Firelink Companion.
+  - Review `.nzb` files in the Add window and send them to your managed NZBGet engine or your saved remote NZBGet server.
+- **Live browser extension controls & status sync**
+  - Pair with [Firelink Companion `2.2.11`](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.11) to monitor active transfers and live speed in the browser popup and trigger **Pause all**, **Resume all**, **Open app**, or toggle the global speed limit from your browser.
+- **Quick torrent preview & table productivity actions**
+  - Prioritize the first and last 5 MB of a torrent with a single toggle in Properties to preview media files sooner.
+  - Show or hide individual table columns from the header menu, copy URLs or retry failed transfers in bulk, and pause or resume an entire download group at once.
+
+### Improvements
+
+- **Steadier segmented downloads & faster tail recovery:** Keep connection pools active when a single server connection hiccups, recycle slow outlier connections without burning retries, and finish remaining tail pieces faster after fast peers complete.
+- **Cleaner, more consistent interface across all themes:** Standardized surfaces, switches, controls, radio cards, and contrast across Light, Dark, Dracula, and Nord themes in Settings, Scheduler, Speed Limiter, Logs, and confirmation dialogs, plus Enter-to-submit for adding Site Logins and refined RTL support.
+- **Faster startup and tray quit:** Tightened shutdown cleanup, skipped unnecessary idle writes, and deferred background power setup so launching and quitting Firelink feels snappier.
+- **Updated bundled engines, security dependencies & RustyStore listing:** Upgraded bundled `QuickJS-ng` to `0.19.0`, rebuilt macOS FFmpeg (`9.1`) with LAME `4.1`, refreshed bundled fonts (`Fontsource v6`), `i18next`, keyring, and Rust dependencies (including upstream security fixes), and verified Firelink on [RustyStore](https://rustystore.aivaultpro.com/en/) (thanks to [#54](https://github.com/nimbold/Firelink/issues/54)).
+
+### Fixes
+
+- **Downloads stuck in "Removing":** Fixed a background removal crash that could leave deleted downloads stuck in **Removing** across restarts, and made permanent deletion checks faster and more reliable.
+- **Torrent, magnet & media progress accuracy:** Fixed direct magnet downloads freezing at `0%`, improved partial Torrent verification and file-selection progress, stabilized multi-track media processing progress, and eliminated file-allocation status flicker.
+- **Queue, pause, retry & speed limit reliability:** Fixed fractional and large speed limit conversions for Aria2, preserved partial downloads on `HTTP 403` step-downs, kept private magnets from using public trackers, and resolved queue start/pause/drag-reorder, shutdown-pause, and legacy download-group migration races.
+- **Scheduler & power reliability:** Woke hidden windows reliably for missed scheduled runs, stopped retired stop-schedules from re-triggering, and hardened sleep, restart, and shutdown handling across macOS, Windows, and Linux.
+- **Add window & media runtime reliability:** Fixed media-mode overrides, clipboard/modal races, and macOS path handling in the Add window, and hardened JavaScript runtime discovery for `yt-dlp` so paused or cancelled media jobs exit cleanly.
+
+### Compatibility
+
+- Use the [latest Firelink Companion (`2.2.11`)](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension) with Firelink `1.6.5`.
+
 ## [1.6.4] - 2026-12-23
 
 Update directly in-app from Firelink 1.6.3. This release saves existing NZBGet server settings and credentials across restarts, fixes Windows Portable credential access after restarts and updates, and improves keychain responsiveness and update checks.
