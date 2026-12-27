@@ -62,7 +62,10 @@ import {
   moveSelectedBlockToIndex
 } from '../utils/queueOrdering';
 import { selectContextMenuTarget, updateDownloadSelection } from '../utils/downloadSelection';
-import { isInvalidMediaCookieBrowserProfileError } from '../utils/downloadErrors';
+import {
+  isInvalidMediaCookieBrowserProfileError,
+  isMediaCookiePermissionDeniedError,
+} from '../utils/downloadErrors';
 import { createColumnResizeSession } from '../utils/columnResize';
 import { clampFloatingPosition } from '../utils/floatingPosition';
 import { FloatingQueueSubmenu } from './FloatingQueueSubmenu';
@@ -2195,7 +2198,9 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
         throw new Error(reason
           ? isInvalidMediaCookieBrowserProfileError(reason)
             ? t($ => $.addDownloads.cookieBrowserProfileInvalid)
-            : reason
+            : isMediaCookiePermissionDeniedError(reason)
+              ? t($ => isMac ? $.addDownloads.cookieBrowserPermissionDeniedMacos : $.addDownloads.cookieBrowserPermissionDenied)
+              : reason
           : t($ => $.downloadTable.backendRejectedStart));
       }
     } catch (error) {

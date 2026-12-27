@@ -72,6 +72,9 @@ describe('add download metadata workflow', () => {
     expect(classifyMediaMetadataError(
       'MEDIA_COOKIE_PROFILE_INVALID: browser profile folder is missing or inaccessible'
     )).toBe('cookie-profile');
+    expect(classifyMediaMetadataError(
+      'MEDIA_COOKIE_PERMISSION_DENIED: Firelink does not have macOS permission to read Firefox cookies.'
+    )).toBe('cookie-permission');
   });
 
   it('keeps the stable source URL instead of persisting a resolved redirect', () => {

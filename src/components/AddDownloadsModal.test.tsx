@@ -739,4 +739,34 @@ describe('AddDownloadsModal link review and dispatch', () => {
     expect(heading).toBeDefined();
     expect(textOf(heading)).toContain('properties.discardChanges');
   });
+
+  it('shows macOS browser-cookie permission guidance and Privacy & Security button when cookie access is blocked', async () => {
+    const platformMod = await import('../utils/platform');
+    vi.mocked(platformMod.getPlatformInfo).mockResolvedValue({ os: 'macos' } as never);
+    testState.resetHooks();
+    renderUntilStable();
+
+    testState.fetchMediaMetadata.mockRejectedValue(
+      new Error('MEDIA_COOKIE_PERMISSION_DENIED: Firelink does not have macOS permission to read Firefox cookies.')
+    );
+
+    await enterLink('https://www.youtube.com/watch?v=NC7cdxtXChU');
+    expect(previewRows()).toHaveLength(1);
+    previewRows()[0].props.onSelectDetails();
+    await waitForPostcondition(() => Boolean(chooseButton('addDownloads.openPrivacySettings')));
+
+    const rowDetailsText = textOf(previewRows()[0].props.details);
+    expect(rowDetailsText).toContain('addDownloads.cookieBrowserPermissionDeniedMacos');
+    expect(rowDetailsText).not.toContain('addDownloads.youtubeBotBlocked');
+
+    const modalText = textOf(tree);
+    expect(modalText).toContain('addDownloads.cookieBrowserPermissionDeniedMacos');
+
+    const privacyButton = chooseButton('addDownloads.openPrivacySettings');
+    expect(privacyButton).toBeDefined();
+    await privacyButton.props.onClick();
+    expect(testState.invoke).toHaveBeenCalledWith('open_browser_cookie_access_settings');
+
+    vi.mocked(platformMod.getPlatformInfo).mockResolvedValue({ os: 'linux' } as never);
+  });
 });

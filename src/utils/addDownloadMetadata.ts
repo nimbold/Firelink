@@ -23,6 +23,7 @@ export type MetadataBlockedReason =
   | 'unsafe-url'
   | 'cookie-file'
   | 'cookie-profile'
+  | 'cookie-permission'
   | 'youtube-bot'
   | 'youtube-auth'
   | 'youtube-po-token'
@@ -39,6 +40,7 @@ export const classifyMediaMetadataError = (message: string): Exclude<MetadataBlo
   if (lower.includes('[zoom') && lower.includes('passcode')) return 'zoom-passcode';
   if (lower.includes('media_cookie_file_invalid')) return 'cookie-file';
   if (lower.includes('media_cookie_profile_invalid')) return 'cookie-profile';
+  if (lower.includes('media_cookie_permission_denied')) return 'cookie-permission';
   if (
     lower.includes('po token')
     || lower.includes('po_token')

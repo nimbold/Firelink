@@ -42,6 +42,10 @@ import {
   getBrowserCookieSourceOptions,
   isMediaCookieSourceSupported
 } from '../utils/mediaCookieSources';
+import {
+  isInvalidMediaCookieBrowserProfileError,
+  isMediaCookiePermissionDeniedError,
+} from '../utils/downloadErrors';
 import { normalizeCustomProxy } from '../store/useDownloadStore';
 import {
   DEFAULT_TORRENT_DHT_MESSAGE_TIMEOUT,
@@ -345,7 +349,25 @@ export default function SettingsView({ onOpenDonate }: SettingsViewProps = {}) {
   const settingsScrollRef = useRef<HTMLDivElement>(null);
   const pendingScrollSectionRef = useRef<string | null>(null);
   const [isUserAgentMenuOpen, setIsUserAgentMenuOpen] = useState(false);
+  const browserCookieAccessRequestIdRef = useRef(0);
+  const [browserCookieAccessStatus, setBrowserCookieAccessStatus] = useState<
+    | { state: 'idle' }
+    | { state: 'checking' }
+    | { state: 'accessible' | 'permissionDenied' | 'notFound'; browser: string }
+    | { state: 'error'; message: string }
+  >({ state: 'idle' });
   const setActiveSettingsTab = settings.setActiveSettingsTab;
+  const activeMediaCookieProfilePath = settings.mediaCookieSource !== 'none'
+    ? settings.mediaCookieBrowserProfiles[settings.mediaCookieSource] ?? ''
+    : '';
+
+  useEffect(() => {
+    browserCookieAccessRequestIdRef.current += 1;
+    setBrowserCookieAccessStatus({ state: 'idle' });
+    return () => {
+      browserCookieAccessRequestIdRef.current += 1;
+    };
+  }, [settings.mediaCookieSource, activeMediaCookieProfilePath]);
 
   useEffect(() => {
     const targetSectionId = pendingScrollSectionRef.current;
@@ -903,6 +925,43 @@ runEngineChecks(false);
       }
     } catch {
       console.error('Failed to select media browser profile folder.');
+    }
+  };
+
+  const handleCheckBrowserCookieAccess = async () => {
+    const browser = settings.mediaCookieSource;
+    if (browser === 'none' || !mediaCookieSourceSupported) return;
+    const requestId = browserCookieAccessRequestIdRef.current + 1;
+    browserCookieAccessRequestIdRef.current = requestId;
+    setBrowserCookieAccessStatus({ state: 'checking' });
+    try {
+      const result = await invoke('check_media_cookie_browser_access', {
+        cookieBrowser: browser,
+        cookieBrowserProfile: settings.mediaCookieBrowserProfiles[browser]?.trim() || null
+      });
+      if (browserCookieAccessRequestIdRef.current !== requestId) return;
+      setBrowserCookieAccessStatus({ state: result.state, browser: result.browser });
+    } catch (error) {
+      if (browserCookieAccessRequestIdRef.current !== requestId) return;
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      if (isMediaCookiePermissionDeniedError(rawMessage)) {
+        setBrowserCookieAccessStatus({ state: 'permissionDenied', browser });
+        return;
+      }
+      setBrowserCookieAccessStatus({
+        state: 'error',
+        message: isInvalidMediaCookieBrowserProfileError(rawMessage)
+          ? t($ => $.addDownloads.cookieBrowserProfileInvalid)
+          : rawMessage
+      });
+    }
+  };
+
+  const handleOpenBrowserCookieAccessSettings = async () => {
+    try {
+      await invoke('open_browser_cookie_access_settings');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error), 'error');
     }
   };
 
@@ -2428,6 +2487,51 @@ className="app-button px-3 py-1.5 text-[12px] whitespace-nowrap shrink-0 disable
                         </select>
                       </div>
                       <p className="text-text-muted text-xs mt-1">{t($ => $.settings.engine.cookieDescription)}</p>
+                      {settings.mediaCookieSource !== 'none' && mediaCookieSourceSupported && (
+                        <div className="mt-2 space-y-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              className="app-button px-2.5 py-1.5 text-xs"
+                              onClick={() => void handleCheckBrowserCookieAccess()}
+                              disabled={browserCookieAccessStatus.state === 'checking'}
+                            >
+                              {browserCookieAccessStatus.state === 'checking'
+                                ? t($ => $.settings.engine.checkingBrowserCookieAccess)
+                                : t($ => $.settings.engine.checkBrowserCookieAccess)}
+                            </button>
+                            {platform.os === 'macos' && (
+                              <button
+                                type="button"
+                                className="app-button px-2.5 py-1.5 text-xs"
+                                onClick={() => void handleOpenBrowserCookieAccessSettings()}
+                              >
+                                {t($ => $.settings.engine.openMacosPrivacySettings)}
+                              </button>
+                            )}
+                          </div>
+                          {browserCookieAccessStatus.state === 'accessible' && (
+                            <p className="text-xs text-green-500">
+                              {t($ => $.settings.engine.browserCookieAccessGranted)}
+                            </p>
+                          )}
+                          {browserCookieAccessStatus.state === 'permissionDenied' && (
+                            <p className="text-xs text-red-400">
+                              {platform.os === 'macos'
+                                ? t($ => $.settings.engine.browserCookieAccessDeniedMacos)
+                                : t($ => $.settings.engine.browserCookieAccessDenied)}
+                            </p>
+                          )}
+                          {browserCookieAccessStatus.state === 'notFound' && (
+                            <p className="text-xs text-amber-400">
+                              {t($ => $.settings.engine.browserCookieAccessNotFound)}
+                            </p>
+                          )}
+                          {browserCookieAccessStatus.state === 'error' && (
+                            <p className="text-xs text-red-400">{browserCookieAccessStatus.message}</p>
+                          )}
+                        </div>
+                      )}
                       <div className="border-t border-border-modal/50 pt-3 mt-2 space-y-2 text-[13px]">
                         <div className="min-w-0">
                           <label className="text-text-secondary font-semibold">

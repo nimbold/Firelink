@@ -332,10 +332,36 @@ export const AddDownloadsModal = () => {
     }))
   );
 
+  const [platformOs, setPlatformOs] = useState<string>('unknown');
+  useEffect(() => {
+    let disposed = false;
+    void getPlatformInfo()
+      .then(info => {
+        if (!disposed) setPlatformOs(info.os);
+      })
+      .catch(() => {});
+    return () => { disposed = true; };
+  }, []);
+
+  const handleOpenBrowserCookieAccessSettings = useCallback(async () => {
+    try {
+      await invoke('open_browser_cookie_access_settings');
+    } catch (error) {
+      addToast({
+        message: error instanceof Error ? error.message : String(error),
+        variant: 'error'
+      });
+    }
+  }, [addToast]);
+
   const mediaMetadataErrorLabel = (reason: AddDownloadDraftRow['metadataBlockedReason']): string => {
     switch (reason) {
       case 'cookie-file': return t($ => $.addDownloads.cookieFileInvalid);
       case 'cookie-profile': return t($ => $.addDownloads.cookieBrowserProfileInvalid);
+      case 'cookie-permission':
+        return t($ => platformOs === 'macos'
+          ? $.addDownloads.cookieBrowserPermissionDeniedMacos
+          : $.addDownloads.cookieBrowserPermissionDenied);
       case 'youtube-bot': return t($ => $.addDownloads.youtubeBotBlocked);
       case 'youtube-auth': return t($ => $.addDownloads.youtubeAuthenticationRequired);
       case 'vimeo-auth': return t($ => $.addDownloads.vimeoAuthenticationRequired);
@@ -3487,11 +3513,13 @@ export const AddDownloadsModal = () => {
                                   ? item.status === 'metadata-error'
                                     ? item.metadataBlockedReason === 'unsafe-url'
                                       ? t($ => $.addDownloads.unsafeUrl)
-                                      : item.isPlaylist
-                                        ? t($ => $.addDownloads.playlistFailed)
-                                        : item.isMedia
-                                          ? mediaMetadataErrorLabel(item.metadataBlockedReason)
-                                          : t($ => $.addDownloads.fallback)
+                                      : item.metadataBlockedReason === 'cookie-permission'
+                                        ? mediaMetadataErrorLabel(item.metadataBlockedReason)
+                                        : item.isPlaylist
+                                          ? t($ => $.addDownloads.playlistFailed)
+                                          : item.isMedia
+                                            ? mediaMetadataErrorLabel(item.metadataBlockedReason)
+                                            : t($ => $.addDownloads.fallback)
                                     : t($ => $.addDownloads.metadataFailed)
                                   : item.status === 'invalid'
                                     ? t($ => $.addDownloads.invalid)
@@ -4128,8 +4156,22 @@ export const AddDownloadsModal = () => {
                     />
                     </div>
                   ) : (
-                    <div className="flex flex-col items-center justify-center py-4 relative z-10">
-                      <span className="text-xs text-red-400 font-medium">{t($ => $.addDownloads.metadataUnavailable)}</span>
+                    <div className="flex flex-col items-center justify-center py-4 gap-3 relative z-10 text-center">
+                      <span className="text-xs text-red-400 font-medium">
+                        {parsedItems[selectedItemIndex].metadataBlockedReason === 'cookie-permission'
+                          ? mediaMetadataErrorLabel('cookie-permission')
+                          : t($ => $.addDownloads.metadataUnavailable)}
+                      </span>
+                      {parsedItems[selectedItemIndex].metadataBlockedReason === 'cookie-permission'
+                        && platformOs === 'macos' && (
+                        <button
+                          type="button"
+                          className="app-button px-3 py-1.5 text-xs"
+                          onClick={() => void handleOpenBrowserCookieAccessSettings()}
+                        >
+                          <Shield size={13} aria-hidden="true" /> {t($ => $.addDownloads.openPrivacySettings)}
+                        </button>
+                      )}
                     </div>
                   )}
 

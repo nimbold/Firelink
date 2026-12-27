@@ -2424,6 +2424,34 @@ fn append_ytdlp_http_headers(
     Ok(())
 }
 
+fn is_browser_cookie_path_permission_error(lower: &str) -> bool {
+    let is_permission_err = lower.contains("operation not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("not permitted to read");
+    if !is_permission_err {
+        return false;
+    }
+    lower.contains("cookies.sqlite")
+        || lower.contains("cookies.binarycookies")
+        || lower.contains("/cookies'")
+        || lower.contains("/cookies\"")
+        || lower.contains("\\cookies'")
+        || lower.contains("\\cookies\"")
+        || lower.contains("firefox/profiles")
+        || lower.contains("firefox\\profiles")
+        || lower.contains("cookie database")
+        || lower.contains("cookies database")
+        || lower.contains("extracting cookies from")
+        || lower.contains("com.apple.safari")
+        || lower.contains("google/chrome")
+        || lower.contains("brave-browser")
+        || lower.contains("microsoft edge")
+        || lower.contains("com.operasoftware.opera")
+        || lower.contains("vivaldi")
+        || lower.contains("naver/whale")
+}
+
 fn is_browser_cookie_extraction_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     let missing_cookie_database =
@@ -2438,7 +2466,430 @@ fn is_browser_cookie_extraction_error(message: &str) -> bool {
         // database exception behind this message. This classifier is only
         // consulted after a browser-cookie attempt has failed.
         || lower.contains("failed to load cookies")
+        || is_browser_cookie_path_permission_error(&lower)
         || missing_cookie_database
+}
+
+const MEDIA_COOKIE_PERMISSION_DENIED_PREFIX: &str = "MEDIA_COOKIE_PERMISSION_DENIED:";
+
+fn media_cookie_browser_display_name(browser: &str) -> &'static str {
+    match browser.trim().to_ascii_lowercase().as_str() {
+        "safari" => "Safari",
+        "chrome" => "Chrome",
+        "chromium" => "Chromium",
+        "firefox" => "Firefox",
+        "edge" => "Edge",
+        "brave" => "Brave",
+        "opera" => "Opera",
+        "vivaldi" => "Vivaldi",
+        "whale" => "Whale",
+        _ => "browser",
+    }
+}
+
+fn media_cookie_permission_denied_error(browser: &str, platform: &str) -> String {
+    let display = media_cookie_browser_display_name(browser);
+    if platform == "macos" {
+        format!(
+            "{MEDIA_COOKIE_PERMISSION_DENIED_PREFIX} Firelink does not have macOS permission to read {display} cookies. Allow Firelink in System Settings > Privacy & Security > Full Disk Access (if you updated Firelink, remove and re-add it), or choose a Netscape cookie file."
+        )
+    } else {
+        format!(
+            "{MEDIA_COOKIE_PERMISSION_DENIED_PREFIX} Firelink does not have permission to read {display} cookies. Check browser profile permissions or choose a Netscape cookie file."
+        )
+    }
+}
+
+fn is_browser_cookie_permission_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("operation not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("not permitted to read")
+}
+
+fn is_media_auth_or_cookie_required_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    is_media_cookie_rejection_error(error)
+        || lower.contains("not a bot")
+        || lower.contains("automated queries")
+        || lower.contains("bot detection")
+        || lower.contains("sign in")
+        || lower.contains("login required")
+        || lower.contains("authentication")
+        || lower.contains("age-restricted")
+        || lower.contains("private video")
+        || lower.contains("members-only")
+        || lower.contains("only works when logged-in")
+        || lower.contains("proof of origin token")
+        || lower.contains("po_token")
+        || lower.contains("use --cookies-from-browser")
+        || lower.contains("use --cookies")
+}
+
+fn resolve_error_after_browser_cookie_fallback(
+    cookie_browser: Option<&str>,
+    browser_permission_denied: bool,
+    fallback_error: String,
+    platform: &str,
+) -> String {
+    if browser_permission_denied && is_media_auth_or_cookie_required_error(&fallback_error) {
+        if let Some(browser) = cookie_browser.filter(|b| media_cookie_browser_is_active(Some(b))) {
+            return media_cookie_permission_denied_error(browser, platform);
+        }
+    }
+    fallback_error
+}
+
+fn default_media_cookie_browser_paths_for_platform(
+    browser: &str,
+    platform: &str,
+    home: Option<&Path>,
+    app_data: Option<&Path>,
+    local_app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    let browser = browser.trim().to_ascii_lowercase();
+    let mut paths = Vec::new();
+    match platform {
+        "macos" => {
+            if let Some(home) = home {
+                let app_support = home.join("Library").join("Application Support");
+                match browser.as_str() {
+                    "firefox" => paths.push(app_support.join("Firefox").join("Profiles")),
+                    "safari" => {
+                        paths.push(
+                            home.join("Library")
+                                .join("Containers")
+                                .join("com.apple.Safari")
+                                .join("Data")
+                                .join("Library")
+                                .join("Cookies")
+                                .join("Cookies.binarycookies"),
+                        );
+                        paths.push(
+                            home.join("Library")
+                                .join("Cookies")
+                                .join("Cookies.binarycookies"),
+                        );
+                    }
+                    "chrome" => paths.push(app_support.join("Google").join("Chrome")),
+                    "chromium" => paths.push(app_support.join("Chromium")),
+                    "edge" => paths.push(app_support.join("Microsoft Edge")),
+                    "brave" => paths.push(app_support.join("BraveSoftware").join("Brave-Browser")),
+                    "opera" => paths.push(app_support.join("com.operasoftware.Opera")),
+                    "vivaldi" => paths.push(app_support.join("Vivaldi")),
+                    "whale" => paths.push(app_support.join("Naver").join("Whale")),
+                    _ => {}
+                }
+            }
+        }
+        "linux" => {
+            if let Some(home) = home {
+                let config = home.join(".config");
+                match browser.as_str() {
+                    "firefox" => {
+                        paths.push(home.join(".mozilla").join("firefox"));
+                        paths.push(
+                            home.join("snap")
+                                .join("firefox")
+                                .join("common")
+                                .join(".mozilla")
+                                .join("firefox"),
+                        );
+                        paths.push(
+                            home.join(".var")
+                                .join("app")
+                                .join("org.mozilla.firefox")
+                                .join(".mozilla")
+                                .join("firefox"),
+                        );
+                    }
+                    "chrome" => paths.push(config.join("google-chrome")),
+                    "chromium" => paths.push(config.join("chromium")),
+                    "edge" => paths.push(config.join("microsoft-edge")),
+                    "brave" => paths.push(config.join("BraveSoftware").join("Brave-Browser")),
+                    "opera" => paths.push(config.join("opera")),
+                    "vivaldi" => paths.push(config.join("vivaldi")),
+                    "whale" => paths.push(config.join("naver-whale")),
+                    _ => {}
+                }
+            }
+        }
+        "windows" => match browser.as_str() {
+            "firefox" => {
+                if let Some(app_data) = app_data {
+                    paths.push(app_data.join("Mozilla").join("Firefox").join("Profiles"));
+                }
+            }
+            "opera" => {
+                if let Some(app_data) = app_data {
+                    paths.push(app_data.join("Opera Software").join("Opera Stable"));
+                }
+            }
+            "chrome" => {
+                if let Some(local) = local_app_data {
+                    paths.push(local.join("Google").join("Chrome").join("User Data"));
+                }
+            }
+            "chromium" => {
+                if let Some(local) = local_app_data {
+                    paths.push(local.join("Chromium").join("User Data"));
+                }
+            }
+            "edge" => {
+                if let Some(local) = local_app_data {
+                    paths.push(local.join("Microsoft").join("Edge").join("User Data"));
+                }
+            }
+            "brave" => {
+                if let Some(local) = local_app_data {
+                    paths.push(
+                        local
+                            .join("BraveSoftware")
+                            .join("Brave-Browser")
+                            .join("User Data"),
+                    );
+                }
+            }
+            "vivaldi" => {
+                if let Some(local) = local_app_data {
+                    paths.push(local.join("Vivaldi").join("User Data"));
+                }
+            }
+            "whale" => {
+                if let Some(local) = local_app_data {
+                    paths.push(local.join("Naver").join("Naver Whale").join("User Data"));
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    paths
+}
+
+fn probe_readable_file(path: &Path) -> crate::ipc::MediaCookieBrowserAccessState {
+    // Check metadata before opening so a FIFO, socket, or special device file
+    // can never block the probe thread on open(2).
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return crate::ipc::MediaCookieBrowserAccessState::NotFound,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return crate::ipc::MediaCookieBrowserAccessState::PermissionDenied;
+        }
+        Err(_) => return crate::ipc::MediaCookieBrowserAccessState::NotFound,
+    }
+    match std::fs::File::open(path) {
+        Ok(_) => crate::ipc::MediaCookieBrowserAccessState::Accessible,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            crate::ipc::MediaCookieBrowserAccessState::PermissionDenied
+        }
+        Err(_) => crate::ipc::MediaCookieBrowserAccessState::NotFound,
+    }
+}
+
+fn probe_cookie_files_in_dir(
+    dir: &Path,
+    rel_paths: &[&[&str]],
+    saw_permission_denied: &mut bool,
+) -> bool {
+    for rel in rel_paths {
+        let mut file_path = dir.to_path_buf();
+        for segment in *rel {
+            file_path.push(segment);
+        }
+        match probe_readable_file(&file_path) {
+            crate::ipc::MediaCookieBrowserAccessState::Accessible => return true,
+            crate::ipc::MediaCookieBrowserAccessState::PermissionDenied => {
+                *saw_permission_denied = true;
+            }
+            crate::ipc::MediaCookieBrowserAccessState::NotFound => {}
+        }
+    }
+    false
+}
+
+fn probe_media_cookie_browser_access_in_paths(
+    browser: &str,
+    paths: &[PathBuf],
+) -> crate::ipc::MediaCookieBrowserAccessState {
+    use crate::ipc::MediaCookieBrowserAccessState;
+    const MAX_PROFILE_ENTRIES: usize = 512;
+
+    let browser = browser.trim().to_ascii_lowercase();
+    let mut saw_permission_denied = false;
+
+    for candidate in paths {
+        if browser == "safari" {
+            match probe_readable_file(candidate) {
+                MediaCookieBrowserAccessState::Accessible => {
+                    return MediaCookieBrowserAccessState::Accessible;
+                }
+                MediaCookieBrowserAccessState::PermissionDenied => {
+                    saw_permission_denied = true;
+                }
+                MediaCookieBrowserAccessState::NotFound => {
+                    if let Some(parent) = candidate.parent() {
+                        if let Err(error) = std::fs::read_dir(parent) {
+                            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                                saw_permission_denied = true;
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        let entries = match std::fs::read_dir(candidate) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                saw_permission_denied = true;
+                continue;
+            }
+            Err(_) => continue,
+        };
+
+        let direct_cookie_files: &[&[&str]] = if browser == "firefox" {
+            &[&["cookies.sqlite"]]
+        } else {
+            &[&["Cookies"], &["Network", "Cookies"]]
+        };
+
+        if probe_cookie_files_in_dir(candidate, direct_cookie_files, &mut saw_permission_denied) {
+            return MediaCookieBrowserAccessState::Accessible;
+        }
+
+        // Chromium User Data directories routinely hold 100+ cache/component entries
+        // before profile folders appear in readdir order. Probe `Default` eagerly so
+        // it is never skipped regardless of directory listing order.
+        if browser != "firefox" {
+            let default_profile = candidate.join("Default");
+            if probe_cookie_files_in_dir(
+                &default_profile,
+                direct_cookie_files,
+                &mut saw_permission_denied,
+            ) {
+                return MediaCookieBrowserAccessState::Accessible;
+            }
+        }
+
+        for entry in entries.take(MAX_PROFILE_ENTRIES) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    saw_permission_denied = true;
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let child_path = entry.path();
+            let is_dir = match entry.file_type() {
+                Ok(ft) => ft.is_dir(),
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    saw_permission_denied = true;
+                    continue;
+                }
+                Err(_) => false,
+            };
+            if !is_dir {
+                continue;
+            }
+            if probe_cookie_files_in_dir(&child_path, direct_cookie_files, &mut saw_permission_denied)
+            {
+                return MediaCookieBrowserAccessState::Accessible;
+            }
+            // If the user selected Firefox's top-level folder (containing `Profiles/`),
+            // check one level inside `Profiles/` as well.
+            if browser == "firefox"
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("profiles")
+            {
+                match std::fs::read_dir(&child_path) {
+                    Ok(nested_entries) => {
+                        for nested in nested_entries.take(MAX_PROFILE_ENTRIES) {
+                            let nested = match nested {
+                                Ok(nested) => nested,
+                                Err(error)
+                                    if error.kind() == std::io::ErrorKind::PermissionDenied =>
+                                {
+                                    saw_permission_denied = true;
+                                    continue;
+                                }
+                                Err(_) => continue,
+                            };
+                            if nested.file_type().is_ok_and(|ft| ft.is_dir())
+                                && probe_cookie_files_in_dir(
+                                    &nested.path(),
+                                    direct_cookie_files,
+                                    &mut saw_permission_denied,
+                                )
+                            {
+                                return MediaCookieBrowserAccessState::Accessible;
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        saw_permission_denied = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    if saw_permission_denied {
+        MediaCookieBrowserAccessState::PermissionDenied
+    } else {
+        MediaCookieBrowserAccessState::NotFound
+    }
+}
+
+fn probe_media_cookie_browser_access(
+    browser: &str,
+    profile: Option<&str>,
+) -> crate::ipc::MediaCookieBrowserAccessState {
+    let paths = if let Some(profile) = profile.map(str::trim).filter(|value| !value.is_empty()) {
+        vec![PathBuf::from(profile)]
+    } else {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        let app_data = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join("AppData").join("Roaming")));
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join("AppData").join("Local")));
+        default_media_cookie_browser_paths_for_platform(
+            browser,
+            std::env::consts::OS,
+            home.as_deref(),
+            app_data.as_deref(),
+            local_app_data.as_deref(),
+        )
+    };
+    probe_media_cookie_browser_access_in_paths(browser, &paths)
+}
+
+async fn is_browser_cookie_permission_denied(
+    browser: &str,
+    profile: Option<&str>,
+    error: &str,
+) -> bool {
+    if is_browser_cookie_permission_error_message(error) {
+        return true;
+    }
+    let browser = browser.to_string();
+    let profile = profile.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        probe_media_cookie_browser_access(&browser, profile.as_deref())
+            == crate::ipc::MediaCookieBrowserAccessState::PermissionDenied
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn is_netscape_cookie_file_error(message: &str) -> bool {
@@ -4614,16 +5065,30 @@ async fn fetch_media_metadata(
                 false,
             ) =>
         {
-            log::warn!(
-                "yt-dlp could not read browser cookies from {}; trying the configured cookie fallback",
-                cookie_browser.as_deref().unwrap_or("selected browser")
-            );
+            let browser_label = cookie_browser.as_deref().unwrap_or("selected browser");
+            let browser_permission_denied = is_browser_cookie_permission_denied(
+                browser_label,
+                cookie_browser_profile.as_deref(),
+                &error,
+            )
+            .await;
+            if browser_permission_denied {
+                log::warn!(
+                    "yt-dlp could not read browser cookies from {} (permission denied by OS); trying the configured cookie fallback",
+                    browser_label
+                );
+            } else {
+                log::warn!(
+                    "yt-dlp could not read browser cookies from {}; trying the configured cookie fallback",
+                    browser_label
+                );
+            }
             let cookie_file_fallback =
                 match browser_cookie_fallback(cookie_file.as_deref(), &error) {
                 Some(BrowserCookieFallback::NetscapeFile(cookie_file)) => Some(cookie_file),
                 Some(BrowserCookieFallback::CookieFree) | None => None,
             };
-            if let Some(cookie_file_fallback) = cookie_file_fallback {
+            let fallback_result = if let Some(cookie_file_fallback) = cookie_file_fallback {
                 let file_cache_key = media_metadata_cache_key(
                     &url,
                     &Some(cookie_file_fallback.clone()),
@@ -4716,7 +5181,15 @@ async fn fetch_media_metadata(
                     proxy,
                 )
                 .await
-            }
+            };
+            fallback_result.map_err(|fallback_error| {
+                resolve_error_after_browser_cookie_fallback(
+                    cookie_browser.as_deref(),
+                    browser_permission_denied,
+                    fallback_error,
+                    std::env::consts::OS,
+                )
+            })
         }
         Err(error)
             if cookie_browser.is_none()
@@ -4964,16 +5437,30 @@ async fn fetch_media_playlist_metadata(
                 false,
             ) =>
         {
-            log::warn!(
-                "yt-dlp could not read browser cookies from {}; trying the configured playlist-cookie fallback",
-                cookie_browser.as_deref().unwrap_or("selected browser")
-            );
+            let browser_label = cookie_browser.as_deref().unwrap_or("selected browser");
+            let browser_permission_denied = is_browser_cookie_permission_denied(
+                browser_label,
+                cookie_browser_profile.as_deref(),
+                &error,
+            )
+            .await;
+            if browser_permission_denied {
+                log::warn!(
+                    "yt-dlp could not read browser cookies from {} (permission denied by OS); trying the configured playlist-cookie fallback",
+                    browser_label
+                );
+            } else {
+                log::warn!(
+                    "yt-dlp could not read browser cookies from {}; trying the configured playlist-cookie fallback",
+                    browser_label
+                );
+            }
             let cookie_file_fallback =
                 match browser_cookie_fallback(cookie_file.as_deref(), &error) {
                 Some(BrowserCookieFallback::NetscapeFile(cookie_file)) => Some(cookie_file),
                 Some(BrowserCookieFallback::CookieFree) | None => None,
             };
-            if let Some(cookie_file_fallback) = cookie_file_fallback {
+            let fallback_result = if let Some(cookie_file_fallback) = cookie_file_fallback {
                 match fetch_media_playlist_metadata_uncached(
                     app_handle.clone(),
                     url.clone(),
@@ -5026,7 +5513,15 @@ async fn fetch_media_playlist_metadata(
                     proxy,
                 )
                 .await
-            }
+            };
+            fallback_result.map_err(|fallback_error| {
+                resolve_error_after_browser_cookie_fallback(
+                    cookie_browser.as_deref(),
+                    browser_permission_denied,
+                    fallback_error,
+                    std::env::consts::OS,
+                )
+            })
         }
         Err(error)
             if cookie_browser.is_none()
@@ -8501,11 +8996,31 @@ fn normalize_media_cookie_browser_profile(
     }
 
     let path = Path::new(profile);
-    let browser_profile_is_valid = path.is_absolute()
-        && if cookie_browser.is_some_and(|browser| browser.eq_ignore_ascii_case("safari")) {
-            path.is_file()
+    if !path.is_absolute() {
+        return Err(format!(
+            "{MEDIA_COOKIE_PROFILE_INVALID_PREFIX} browser profile path is missing or inaccessible"
+        ));
+    }
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            // An absolute custom profile path blocked by OS privacy controls
+            // (such as macOS TCC on Safari's Cookies.binarycookies) should flow
+            // through the normal browser-cookie fallback pipeline rather than
+            // failing early and blocking Netscape-file or cookie-free retries.
+            return Ok(Some(profile.to_string()));
+        }
+        Err(_) => {
+            return Err(format!(
+                "{MEDIA_COOKIE_PROFILE_INVALID_PREFIX} browser profile path is missing or inaccessible"
+            ));
+        }
+    };
+    let browser_profile_is_valid =
+        if cookie_browser.is_some_and(|browser| browser.eq_ignore_ascii_case("safari")) {
+            metadata.is_file()
         } else {
-            path.is_dir()
+            metadata.is_dir()
         };
     if !browser_profile_is_valid {
         return Err(format!(
@@ -8565,16 +9080,9 @@ fn normalize_media_cookie_file_for_request(
 }
 
 fn ytdlp_cookie_browser_arg(browser: &str, profile: Option<&str>) -> String {
-    let trimmed = browser.trim();
-    let browser = if trimmed.eq_ignore_ascii_case("safari") {
-        "safari".to_string()
-    } else {
-        trimmed.to_ascii_lowercase()
-    };
+    let browser = browser.trim().to_ascii_lowercase();
     if let Some(profile) = profile.map(str::trim).filter(|profile| !profile.is_empty()) {
         format!("{browser}:{profile}")
-    } else if browser == "safari" {
-        "safari:".to_string()
     } else {
         browser
     }
@@ -8793,6 +9301,7 @@ pub(crate) async fn start_media_download_internal(
         None
     };
     let mut browser_cookie_fallback_used = false;
+    let mut browser_cookie_permission_denied = false;
     let mut file_cookie_fallback_used = effective_cookie_file.is_some();
     let mut info_json_fallback_used = false;
     let mut effective_format_selector = format_selector.clone();
@@ -9412,10 +9921,23 @@ pub(crate) async fn start_media_download_internal(
         )
         {
             let source = effective_cookie_source.clone().unwrap_or_default();
-            log::warn!(
-                "yt-dlp could not read browser cookies from {}; trying the configured media-cookie fallback",
-                source
-            );
+            browser_cookie_permission_denied = is_browser_cookie_permission_denied(
+                &source,
+                effective_cookie_browser_profile.as_deref(),
+                &failure_reason,
+            )
+            .await;
+            if browser_cookie_permission_denied {
+                log::warn!(
+                    "yt-dlp could not read browser cookies from {} (permission denied by OS); trying the configured media-cookie fallback",
+                    source
+                );
+            } else {
+                log::warn!(
+                    "yt-dlp could not read browser cookies from {}; trying the configured media-cookie fallback",
+                    source
+                );
+            }
             effective_cookie_source = None;
             effective_cookie_browser_profile = None;
             browser_cookie_fallback_used = true;
@@ -9615,7 +10137,12 @@ pub(crate) async fn start_media_download_internal(
             }
         }
         if !(transient && strikes_left) {
-            return Err(failure_reason);
+            return Err(resolve_error_after_browser_cookie_fallback(
+                cookie_source.as_deref(),
+                browser_cookie_permission_denied,
+                failure_reason,
+                std::env::consts::OS,
+            ));
         }
 
         let reason = failure_reason.clone();
@@ -18978,6 +19505,56 @@ fn open_automation_settings(
 }
 
 #[tauri::command]
+async fn check_media_cookie_browser_access(
+    caller: tauri::WebviewWindow,
+    cookie_browser: Option<String>,
+    cookie_browser_profile: Option<String>,
+) -> Result<crate::ipc::MediaCookieBrowserAccessStatus, String> {
+    properties_window::ensure_main_window(&caller)?;
+    let Some(browser) = normalize_media_cookie_source(cookie_browser.as_deref())? else {
+        return Err("No browser cookie source is selected".to_string());
+    };
+    let browser_for_probe = browser.clone();
+    let state = tokio::task::spawn_blocking(move || -> Result<crate::ipc::MediaCookieBrowserAccessState, String> {
+        let profile = normalize_media_cookie_browser_profile(
+            cookie_browser_profile.as_deref(),
+            Some(browser_for_probe.as_str()),
+        )?;
+        Ok(probe_media_cookie_browser_access(
+            &browser_for_probe,
+            profile.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|_| "Browser cookie access check did not complete".to_string())??;
+    Ok(crate::ipc::MediaCookieBrowserAccessStatus { browser, state })
+}
+
+#[tauri::command]
+#[allow(unused_variables)]
+fn open_browser_cookie_access_settings(
+    caller: tauri::WebviewWindow,
+    app_handle: tauri::AppHandle,
+) -> Result<(), String> {
+    properties_window::ensure_main_window(&caller)?;
+    #[cfg(target_os = "macos")]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        app_handle
+            .opener()
+            .open_url(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+                None::<String>,
+            )
+            .map_err(|e| format!("Failed to open Privacy & Security settings: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    Err("Browser cookie privacy settings are only available on macOS".to_string())
+}
+
+#[tauri::command]
 fn get_free_space(
     caller: tauri::WebviewWindow,
     app_handle: tauri::AppHandle,
@@ -21552,11 +22129,15 @@ mod tests {
         build_media_format_options,
         collect_download_uris, drain_media_output_lines, filename_from_content_disposition,
         filename_from_url_disposition_query, filename_from_url_path, is_excluded_yt_dlp_format,
-        is_browser_cookie_extraction_error, is_netscape_cookie_file_error,
+        is_browser_cookie_extraction_error, is_browser_cookie_permission_error_message,
+        is_media_auth_or_cookie_required_error, is_netscape_cookie_file_error,
         media_cookie_browser_is_active, json_lower,
         media_cookie_cache_identity, media_metadata_cache_key,
         normalize_media_cookie_browser_profile,
         normalize_media_cookie_source_for_platform,
+        default_media_cookie_browser_paths_for_platform,
+        probe_media_cookie_browser_access_in_paths,
+        resolve_error_after_browser_cookie_fallback,
         media_output_template, media_progress_args, media_progress_event_totals,
         media_progress_event_totals_for_track, is_media_processing_line,
         media_progress_speed,
@@ -26878,6 +27459,18 @@ mod tests {
         assert!(is_browser_cookie_extraction_error(
             "ERROR: custom safari cookies database not found"
         ));
+        assert!(is_browser_cookie_extraction_error(
+            "ERROR: [Errno 13] Permission denied: '<HOME>/Library/Application Support/Firefox/Profiles/abc.default/cookies.sqlite'"
+        ));
+        assert!(is_browser_cookie_extraction_error(
+            "ERROR: [Errno 1] Operation not permitted: '<HOME>/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies'"
+        ));
+        assert!(is_browser_cookie_extraction_error(
+            "ERROR: [Errno 13] Permission denied: '<HOME>/Library/Application Support/Google/Chrome/Default/Cookies'"
+        ));
+        assert!(!is_browser_cookie_extraction_error(
+            "ERROR: [Errno 13] Permission denied: '<HOME>/Downloads/Movies/video.mp4.part'"
+        ));
         assert!(!is_browser_cookie_extraction_error(
             "WARNING: find-generic-password failed\nERROR: Sign in to confirm you are not a bot"
         ));
@@ -27022,6 +27615,217 @@ mod tests {
             media_cookie_cache_identity(&cookie_file, &Some(" NONE ".to_string()), &None),
             (cookie_file.clone(), None, None)
         );
+    }
+
+    #[test]
+    fn browser_cookie_permission_denial_surfaces_instead_of_misleading_youtube_bot_error() {
+        let youtube_bot = "yt-dlp failed while fetching media metadata: ERROR: [youtube] NC7cdxtXChU: Sign in to confirm you\u{2019}re not a bot.";
+        let macos_resolved = resolve_error_after_browser_cookie_fallback(
+            Some("firefox"),
+            true,
+            youtube_bot.to_string(),
+            "macos",
+        );
+        assert!(macos_resolved.starts_with("MEDIA_COOKIE_PERMISSION_DENIED:"));
+        assert!(macos_resolved.contains("Firefox"));
+        assert!(macos_resolved.contains("Full Disk Access"));
+        assert!(!macos_resolved.contains("/Users/"));
+
+        let linux_resolved = resolve_error_after_browser_cookie_fallback(
+            Some("firefox"),
+            true,
+            youtube_bot.to_string(),
+            "linux",
+        );
+        assert!(linux_resolved.starts_with("MEDIA_COOKIE_PERMISSION_DENIED:"));
+        assert!(linux_resolved.contains("Firefox"));
+        assert!(!linux_resolved.contains("Full Disk Access"));
+
+        // Unrelated failures (offline/deleted video) must not be misattributed to cookie permissions.
+        let unavailable = "yt-dlp failed while fetching media metadata: ERROR: [youtube] xyz: Video unavailable";
+        assert_eq!(
+            resolve_error_after_browser_cookie_fallback(
+                Some("firefox"),
+                true,
+                unavailable.to_string(),
+                "macos",
+            ),
+            unavailable
+        );
+
+        // When the browser simply does not exist (not permission denied), keep the YouTube error.
+        assert_eq!(
+            resolve_error_after_browser_cookie_fallback(
+                Some("firefox"),
+                false,
+                youtube_bot.to_string(),
+                "macos",
+            ),
+            youtube_bot
+        );
+
+        // Inactive browser sources never turn into browser permission errors.
+        assert_eq!(
+            resolve_error_after_browser_cookie_fallback(
+                Some("none"),
+                true,
+                youtube_bot.to_string(),
+                "macos",
+            ),
+            youtube_bot
+        );
+
+        assert!(is_browser_cookie_permission_error_message(
+            "ERROR: [Errno 1] Operation not permitted: '/tmp/Firefox/Profiles'"
+        ));
+        assert!(is_browser_cookie_permission_error_message(
+            "Permission denied while reading cookies.sqlite"
+        ));
+        assert!(!is_browser_cookie_permission_error_message(
+            "ERROR: Sign in to confirm you are not a bot"
+        ));
+        assert!(is_media_auth_or_cookie_required_error(youtube_bot));
+        assert!(is_media_auth_or_cookie_required_error(
+            "ERROR: [vimeo] The web client only works when logged-in."
+        ));
+        assert!(!is_media_auth_or_cookie_required_error(unavailable));
+    }
+
+    #[test]
+    fn default_browser_cookie_paths_match_platform_locations() {
+        let home = std::path::PathBuf::from("/Users/test");
+        let firefox_macos = default_media_cookie_browser_paths_for_platform(
+            "firefox",
+            "macos",
+            Some(&home),
+            None,
+            None,
+        );
+        assert_eq!(
+            firefox_macos,
+            vec![home.join("Library/Application Support/Firefox/Profiles")]
+        );
+
+        let safari_macos = default_media_cookie_browser_paths_for_platform(
+            "safari",
+            "macos",
+            Some(&home),
+            None,
+            None,
+        );
+        assert_eq!(
+            safari_macos[0],
+            home.join("Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies")
+        );
+
+        let chrome_macos = default_media_cookie_browser_paths_for_platform(
+            "chrome",
+            "macos",
+            Some(&home),
+            None,
+            None,
+        );
+        assert_eq!(
+            chrome_macos,
+            vec![home.join("Library/Application Support/Google/Chrome")]
+        );
+    }
+
+    #[test]
+    fn probe_media_cookie_browser_access_distinguishes_accessible_not_found_and_permission_denied() {
+        use crate::ipc::MediaCookieBrowserAccessState;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let profiles_root = temp_dir.path().join("Profiles");
+        let empty_default = profiles_root.join("oz3ggqdd.default");
+        let active_beta = profiles_root.join("wfptujap.default-beta");
+        std::fs::create_dir_all(&empty_default).unwrap();
+        std::fs::create_dir_all(&active_beta).unwrap();
+
+        // Empty profiles without cookies.sqlite report NotFound.
+        assert_eq!(
+            probe_media_cookie_browser_access_in_paths("firefox", &[profiles_root.clone()]),
+            MediaCookieBrowserAccessState::NotFound
+        );
+
+        // Once an active profile has cookies.sqlite, probe succeeds even if another profile is empty.
+        std::fs::write(active_beta.join("cookies.sqlite"), b"fixture").unwrap();
+        assert_eq!(
+            probe_media_cookie_browser_access_in_paths("firefox", &[profiles_root.clone()]),
+            MediaCookieBrowserAccessState::Accessible
+        );
+
+        // Direct profile path also reports Accessible.
+        assert_eq!(
+            probe_media_cookie_browser_access_in_paths("firefox", &[active_beta]),
+            MediaCookieBrowserAccessState::Accessible
+        );
+
+        // Chromium layout (Default/Network/Cookies) reports Accessible even when
+        // 80+ unrelated directories/files precede `Default` in User Data.
+        let chrome_root = temp_dir.path().join("Chrome");
+        let chrome_network = chrome_root.join("Default").join("Network");
+        std::fs::create_dir_all(&chrome_network).unwrap();
+        for i in 0..80 {
+            std::fs::create_dir_all(chrome_root.join(format!("AAA_Component_{i:03}"))).unwrap();
+        }
+        std::fs::write(chrome_network.join("Cookies"), b"fixture").unwrap();
+        assert_eq!(
+            probe_media_cookie_browser_access_in_paths("chrome", &[chrome_root]),
+            MediaCookieBrowserAccessState::Accessible
+        );
+
+        // Top-level Firefox folder containing `Profiles/<profile>/cookies.sqlite` reports Accessible.
+        let firefox_top = temp_dir.path().join("FirefoxTop");
+        let nested_profile = firefox_top.join("Profiles").join("abc.default-release");
+        std::fs::create_dir_all(&nested_profile).unwrap();
+        std::fs::write(nested_profile.join("cookies.sqlite"), b"fixture").unwrap();
+        assert_eq!(
+            probe_media_cookie_browser_access_in_paths("firefox", &[firefox_top]),
+            MediaCookieBrowserAccessState::Accessible
+        );
+
+        // Safari cookie database file reports Accessible.
+        let safari_db = temp_dir.path().join("Cookies.binarycookies");
+        std::fs::write(&safari_db, b"fixture").unwrap();
+        assert_eq!(
+            probe_media_cookie_browser_access_in_paths("safari", &[safari_db]),
+            MediaCookieBrowserAccessState::Accessible
+        );
+
+        // Nonexistent browser directory reports NotFound.
+        assert_eq!(
+            probe_media_cookie_browser_access_in_paths(
+                "firefox",
+                &[temp_dir.path().join("missing-firefox")],
+            ),
+            MediaCookieBrowserAccessState::NotFound
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_dir = temp_dir.path().join("LockedFirefoxProfiles");
+            std::fs::create_dir_all(&locked_dir).unwrap();
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let result = probe_media_cookie_browser_access_in_paths("firefox", &[locked_dir.clone()]);
+            // Restore permissions before asserting so tempdir cleanup always succeeds.
+            let _ = std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o700));
+            // Root (uid 0) bypasses POSIX mode 000 checks in containers; verify for non-root users.
+            if unsafe { libc::geteuid() } != 0 {
+                assert_eq!(result, MediaCookieBrowserAccessState::PermissionDenied);
+            }
+
+            // A Unix FIFO masquerading as a Safari cookie database must return NotFound
+            // immediately without blocking on open(2).
+            let fifo_path = temp_dir.path().join("Cookies.binarycookies.fifo");
+            let c_path = std::ffi::CString::new(fifo_path.to_string_lossy().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            assert_eq!(
+                probe_media_cookie_browser_access_in_paths("safari", &[fifo_path]),
+                MediaCookieBrowserAccessState::NotFound
+            );
+        }
     }
 
     #[test]
@@ -27186,8 +27990,8 @@ mod tests {
 
     #[test]
     fn ytdlp_cookie_browser_arg_formats_safari_and_other_browsers() {
-        assert_eq!(ytdlp_cookie_browser_arg("safari", None), "safari:");
-        assert_eq!(ytdlp_cookie_browser_arg(" Safari ", None), "safari:");
+        assert_eq!(ytdlp_cookie_browser_arg("safari", None), "safari");
+        assert_eq!(ytdlp_cookie_browser_arg(" Safari ", None), "safari");
         assert_eq!(ytdlp_cookie_browser_arg("chrome", None), "chrome");
         assert_eq!(ytdlp_cookie_browser_arg(" Firefox ", None), "firefox");
         assert_eq!(ytdlp_cookie_browser_arg("opera", None), "opera");
@@ -31868,6 +32672,8 @@ pub fn run() {
         get_ytdlp_engine_status,
         get_ffmpeg_engine_status,
         get_quickjs_engine_status,
+        check_media_cookie_browser_access,
+        open_browser_cookie_access_settings,
     ]);
     let media_startup_handler: FirelinkInvokeHandler = Box::new(tauri::generate_handler![
         pause_download,
@@ -32051,7 +32857,9 @@ pub fn run() {
                 "get_aria2_engine_status"
                 | "get_ytdlp_engine_status"
                 | "get_ffmpeg_engine_status"
-                | "get_quickjs_engine_status" => engine_handler(invoke),
+                | "get_quickjs_engine_status"
+                | "check_media_cookie_browser_access"
+                | "open_browser_cookie_access_settings" => engine_handler(invoke),
                 "pause_download"
                 | "resume_download"
                 | "fetch_metadata"

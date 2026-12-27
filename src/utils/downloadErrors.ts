@@ -31,4 +31,8 @@ export const classifyDownloadError = (message: unknown): DownloadErrorKind | und
 
 export const isInvalidMediaCookieBrowserProfileError = (message: unknown): boolean =>
   typeof message === 'string'
-  && message.toLowerCase().startsWith('media_cookie_profile_invalid:');
+  && message.trim().toLowerCase().startsWith('media_cookie_profile_invalid:');
+
+export const isMediaCookiePermissionDeniedError = (message: unknown): boolean =>
+  typeof message === 'string'
+  && message.trim().toLowerCase().startsWith('media_cookie_permission_denied:');

@@ -1123,3 +1123,20 @@ pub struct DownloadRemovalJob {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../src/bindings/")]
 pub enum DownloadRemovalPhase { Pending, Running, Failed, Completed }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/bindings/")]
+pub enum MediaCookieBrowserAccessState {
+    Accessible,
+    PermissionDenied,
+    NotFound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/bindings/")]
+pub struct MediaCookieBrowserAccessStatus {
+    pub browser: String,
+    pub state: MediaCookieBrowserAccessState,
+}

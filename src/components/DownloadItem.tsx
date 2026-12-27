@@ -22,7 +22,10 @@ import {
   resolveTorrentSeedRemainingSeconds,
 } from '../utils/downloadProgress';
 import { isTorrentWaitingForPeers } from '../utils/torrentPresentation';
-import { isInvalidMediaCookieBrowserProfileError } from '../utils/downloadErrors';
+import {
+  isInvalidMediaCookieBrowserProfileError,
+  isMediaCookiePermissionDeniedError,
+} from '../utils/downloadErrors';
 import {
   COLUMN_ALIGNMENT_JUSTIFY,
   getDownloadActionPosition,
@@ -281,9 +284,12 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
         ? t($ => $.downloads.errors.nameResolutionFailed)
         : downloadStatusLabel
     : downloadStatusLabel;
+  const isMac = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac');
   const visibleLastError = isInvalidMediaCookieBrowserProfileError(download.lastError)
     ? t($ => $.addDownloads.cookieBrowserProfileInvalid)
-    : download.lastError;
+    : isMediaCookiePermissionDeniedError(download.lastError)
+      ? t($ => isMac ? $.addDownloads.cookieBrowserPermissionDeniedMacos : $.addDownloads.cookieBrowserPermissionDenied)
+      : download.lastError;
   const downloadedSizeLabel = sizeDisplay.totalIsEstimate
     ? t($ => $.downloads.size.downloadedOfApproximate, {
       downloaded: sizeDisplay.downloaded ?? '',

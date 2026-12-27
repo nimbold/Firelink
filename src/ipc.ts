@@ -13,6 +13,7 @@ import type { ExtensionMediaDiscoveryUpdate } from './bindings/ExtensionMediaDis
 import type { ExtensionCookieScope } from './bindings/ExtensionCookieScope';
 import type { MediaMetadata } from './bindings/MediaMetadata';
 import type { MediaPlaylistMetadata } from './bindings/MediaPlaylistMetadata';
+import type { MediaCookieBrowserAccessStatus } from './bindings/MediaCookieBrowserAccessStatus';
 import type { MetadataResponse } from './bindings/MetadataResponse';
 import type { EngineStatusItem } from './bindings/EngineStatusItem';
 import type { PostQueueAction } from './bindings/PostQueueAction';
@@ -43,6 +44,7 @@ export type { LoginStartStatus } from './bindings/LoginStartStatus';
 export type { ChecksumVerificationResult } from './bindings/ChecksumVerificationResult';
 export type { ExtensionDesktopStatus } from './bindings/ExtensionDesktopStatus';
 export type { ProxyTestResult } from './bindings/ProxyTestResult';
+export type { MediaCookieBrowserAccessStatus } from './bindings/MediaCookieBrowserAccessStatus';
 
 export type TrayActionName = 'pause-all' | 'resume-all' | 'add-from-clipboard' | 'toggle-speed-limit';
 export type PendingTrayAction = { id: string; action: TrayActionName };
@@ -193,6 +195,11 @@ type CommandMap = {
   request_automation_permission: { args: undefined; result: void };
   check_automation_permission: { args: undefined; result: void };
   open_automation_settings: { args: undefined; result: void };
+  check_media_cookie_browser_access: {
+    args: { cookieBrowser: string | null; cookieBrowserProfile?: string | null };
+    result: MediaCookieBrowserAccessStatus;
+  };
+  open_browser_cookie_access_settings: { args: undefined; result: void };
   get_free_space: { args: { path: string }; result: string };
   set_keychain_password: { args: { id: string; password: string }; result: void };
   get_keychain_password: { args: { id: string }; result: string };
