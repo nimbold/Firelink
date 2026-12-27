@@ -26,6 +26,28 @@ function matchAlgorithmToken(raw: string): (typeof ALGORITHMS)[number] | undefin
   return ALGORITHMS.find(item => item === token || item.replace('-', '') === token);
 }
 
+function detectAlgorithmFromInput(raw: string): (typeof ALGORITHMS)[number] | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx > 0) {
+    const matched = matchAlgorithmToken(trimmed.slice(0, colonIdx));
+    if (matched) return matched;
+  }
+  const eqIdx = trimmed.indexOf('=');
+  if (eqIdx > 0) {
+    const lhs = trimmed.slice(0, eqIdx).trim();
+    const lhsToken = lhs.split(/[\s(]+/)[0] || '';
+    const matched = matchAlgorithmToken(lhsToken);
+    if (matched) return matched;
+  }
+  const firstToken = trimmed.replace(/^\\/, '').split(/\s+/)[0] || '';
+  if (/^[0-9a-f]+$/i.test(firstToken) && HEX_LEN_TO_ALGORITHM[firstToken.length]) {
+    return HEX_LEN_TO_ALGORITHM[firstToken.length];
+  }
+  return undefined;
+}
+
 export function parseInitialChecksum(raw?: string | null): { algorithm: string; digest: string } {
   if (!raw || !raw.trim()) return { algorithm: 'SHA-256', digest: '' };
   const trimmed = raw.trim();
@@ -159,10 +181,19 @@ export const ChecksumVerifierPanel: React.FC<ChecksumVerifierPanelProps> = ({
 
         <input
           type="text"
+          dir="ltr"
           value={expected}
-          onChange={event => setExpected(event.target.value)}
+          onChange={event => {
+            const nextValue = event.target.value;
+            setExpected(nextValue);
+            setResult(null);
+            setError(null);
+            const detected = detectAlgorithmFromInput(nextValue);
+            if (detected) setAlgorithm(detected);
+          }}
           disabled={computing}
           placeholder={t($ => $.properties.checksumExpectedPlaceholder)}
+          aria-label={t($ => $.properties.checksumExpectedPlaceholder)}
           className="app-control min-w-[200px] flex-1 font-mono text-xs"
         />
 

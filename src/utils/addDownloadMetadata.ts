@@ -189,6 +189,23 @@ export const mediaOptionsFromDefaults = (
   sponsorBlock: defaults?.sponsorBlock ?? 'off',
 });
 
+const parseMediaFormatHeight = (quality?: string): number | null => {
+  if (!quality) return null;
+  const trimmed = quality.trim().toLowerCase();
+  const dimMatch = trimmed.match(/\b\d{2,5}x(\d{2,5})\b/);
+  if (dimMatch) {
+    const h = Number.parseInt(dimMatch[1], 10);
+    return Number.isFinite(h) && h > 0 ? h : null;
+  }
+  const pMatch = trimmed.match(/(?:^|\b)(\d{2,5})p\b/);
+  if (pMatch) {
+    const h = Number.parseInt(pMatch[1], 10);
+    return Number.isFinite(h) && h > 0 ? h : null;
+  }
+  const plain = Number.parseInt(trimmed, 10);
+  return Number.isFinite(plain) && plain > 0 ? plain : null;
+};
+
 export const selectPreferredMediaFormatIndex = (
   formats: AddMediaFormat[],
   defaults?: Partial<MediaDefaults> | null
@@ -208,37 +225,52 @@ export const selectPreferredMediaFormatIndex = (
 
   const container = (defaults.preferredVideoContainer || 'mkv').toLowerCase();
   const videoFormats = formats
-    .map((format, index) => ({ format, index }))
+    .map((format, index) => ({
+      format,
+      index,
+      height: parseMediaFormatHeight(format.quality),
+    }))
     .filter(({ format }) => format.type !== 'Audio');
   if (videoFormats.length === 0) return 0;
 
+  const rankedVideo = [...videoFormats].sort((left, right) => {
+    const heightDiff = (right.height ?? -1) - (left.height ?? -1);
+    if (heightDiff !== 0) return heightDiff;
+    return left.index - right.index;
+  });
+
   if (!defaults.preferredQuality || defaults.preferredQuality === 'best') {
-    const bestHeight = videoFormats[0]?.format.quality;
-    const bestContainerMatch = videoFormats.find(
-      ({ format }) => format.quality === bestHeight && format.ext.toLowerCase() === container
+    const top = rankedVideo[0];
+    const bestContainerMatch = rankedVideo.find(
+      candidate =>
+        candidate.height === top.height
+        && candidate.format.ext.toLowerCase() === container
     );
-    return bestContainerMatch ? bestContainerMatch.index : videoFormats[0].index;
+    return bestContainerMatch ? bestContainerMatch.index : top.index;
   }
 
-  const targetHeight = Number.parseInt(defaults.preferredQuality.replace(/p$/i, ''), 10);
-  if (Number.isFinite(targetHeight)) {
-    const exact = videoFormats.find(
-      ({ format }) => format.quality === `${targetHeight}p` && format.ext.toLowerCase() === container
+  const targetHeight = parseMediaFormatHeight(defaults.preferredQuality);
+  if (targetHeight !== null) {
+    const exact = rankedVideo.find(
+      candidate =>
+        candidate.height === targetHeight
+        && candidate.format.ext.toLowerCase() === container
     );
     if (exact) return exact.index;
-    const sameHeight = videoFormats.find(({ format }) => format.quality === `${targetHeight}p`);
+    const sameHeight = rankedVideo.find(candidate => candidate.height === targetHeight);
     if (sameHeight) return sameHeight.index;
-    const belowOrEqual = videoFormats.find(({ format }) => {
-      const h = Number.parseInt((format.quality || '').replace(/p$/i, ''), 10);
-      return Number.isFinite(h) && h <= targetHeight && format.ext.toLowerCase() === container;
-    }) ?? videoFormats.find(({ format }) => {
-      const h = Number.parseInt((format.quality || '').replace(/p$/i, ''), 10);
-      return Number.isFinite(h) && h <= targetHeight;
-    });
+    const belowOrEqual = rankedVideo.find(
+      candidate =>
+        candidate.height !== null
+        && candidate.height <= targetHeight
+        && candidate.format.ext.toLowerCase() === container
+    ) ?? rankedVideo.find(
+      candidate => candidate.height !== null && candidate.height <= targetHeight
+    );
     if (belowOrEqual) return belowOrEqual.index;
   }
 
-  return videoFormats[0].index;
+  return rankedVideo[0].index;
 };
 
 const isLocalTorrentPath = (value: string): boolean => {
@@ -566,6 +598,9 @@ export const reconcileDownloadRows = (
           // transition lets a later refresh resurrect an old format choice.
           formats: undefined,
           selectedFormat: undefined,
+          mediaSubtitles: undefined,
+          mediaAudioTracks: undefined,
+          mediaOptions: undefined,
           mediaFormatFallback: undefined,
           isPlaylist: input.isPlaylist,
           playlistSourceUrl: input.playlistSourceUrl,
@@ -712,6 +747,9 @@ export const applyMediaModeToRow = (
     resumable: undefined,
     formats: undefined,
     selectedFormat: undefined,
+    mediaSubtitles: undefined,
+    mediaAudioTracks: undefined,
+    mediaOptions: undefined,
     mediaFormatFallback: undefined,
     playlistError: undefined,
     metadataBlockedReason: undefined

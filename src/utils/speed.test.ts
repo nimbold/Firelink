@@ -29,11 +29,19 @@ describe('speed and proxy bypass helpers', () => {
   it('formats persisted speed limit badges and parses KiB consistently', () => {
     expect(formatSpeedLimitBadge('5M')).toBe('5 MB/s');
     expect(formatSpeedLimitBadge('512K')).toBe('512 KB/s');
+    expect(formatSpeedLimitBadge('512')).toBe('512 KB/s');
     expect(formatSpeedLimitBadge('1G')).toBe('1 GB/s');
+    expect(formatSpeedLimitBadge('2T')).toBe('2 TB/s');
+    expect(formatSpeedLimitBadge('0')).toBe('');
+    expect(formatSpeedLimitBadge('0B')).toBe('');
     expect(formatSpeedLimitBadge('')).toBe('');
     expect(parseSpeedLimitToKiB('2.5M')).toBe(2560);
     expect(parseSpeedLimitToKiB('2560K')).toBe(2560);
     expect(parseSpeedLimitToKiB('0.5M')).toBe(512);
+    expect(parseSpeedLimitToKiB('0')).toBeNull();
+    expect(parseSpeedLimitToKiB('0B')).toBeNull();
+    expect(parseSpeedLimitToKiB('512B')).toBe(1);
+    expect(parseSpeedLimitToKiB('1T')).toBe(1024 * 1024 * 1024);
     expect(parseSpeedLimitToKiB('')).toBeNull();
   });
 
@@ -55,5 +63,12 @@ describe('speed and proxy bypass helpers', () => {
     expect(hostMatchesProxyBypass('http://intranet/a.zip', extended)).toBe(true);
     expect(hostMatchesProxyBypass('https://files.example:8443/a.zip', extended)).toBe(true);
     expect(hostMatchesProxyBypass('https://files.example/a.zip', extended)).toBe(false);
+
+    // Reject IPv4 suffix matching and malformed bracketed IPv6 port rules.
+    expect(hostMatchesProxyBypass('http://10.192.168.1/a.zip', '192.168.1')).toBe(false);
+    expect(hostMatchesProxyBypass('http://10.192.168.1/a.zip', '.192.168.1')).toBe(false);
+    expect(hostMatchesProxyBypass('http://10.192.168.1/a.zip', '*.192.168.1')).toBe(false);
+    expect(hostMatchesProxyBypass('http://[::1]:8080/a.zip', '[::1]:99999')).toBe(false);
+    expect(hostMatchesProxyBypass('http://[::1]:8080/a.zip', '[::1]garbage')).toBe(false);
   });
 });

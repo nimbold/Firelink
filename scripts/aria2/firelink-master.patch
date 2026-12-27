@@ -41,7 +41,7 @@ index 9843994..93781cd 100644
    # Creating dll needs this
    EXTRALDFLAGS="$EXTRALDFLAGS -no-undefined"
 diff --git a/src/AbstractCommand.cc b/src/AbstractCommand.cc
-index 1502d57..15681ed 100644
+index 1502d57..c5e98b7 100644
 --- a/src/AbstractCommand.cc
 +++ b/src/AbstractCommand.cc
 @@ -67,6 +67,7 @@
@@ -52,7 +52,21 @@ index 1502d57..15681ed 100644
  #ifdef ENABLE_ASYNC_DNS
  #  include "AsyncNameResolver.h"
  #  include "AsyncNameResolverMan.h"
-@@ -209,12 +210,8 @@ bool AbstractCommand::execute()
+@@ -107,6 +108,13 @@ AbstractCommand::AbstractCommand(
+   requestGroup_->increaseNumCommand();
+ #ifdef ENABLE_ASYNC_DNS
+   configureAsyncNameResolverMan(asyncNameResolverMan_.get(), e_->getOption());
++  if (getOption()->getAsBool(PREF_DISABLE_IPV6)) {
++    asyncNameResolverMan_->setIPv6(false);
++  }
++  if (getOption()->defined(PREF_DNS_RESOLVER)) {
++    asyncNameResolverMan_->setNativeResolver(
++        getOption()->get(PREF_DNS_RESOLVER) != V_CARES);
++  }
+ #endif // ENABLE_ASYNC_DNS
+ }
+ 
+@@ -209,12 +217,8 @@ bool AbstractCommand::execute()
                           " - It seems previously assigned segments"
                           " are canceled. Restart.",
                           getCuid()));
@@ -67,22 +81,41 @@ index 1502d57..15681ed 100644
          return prepareForRetry(0);
        }
  
-@@ -269,6 +266,14 @@ bool AbstractCommand::execute()
+@@ -269,7 +273,21 @@ bool AbstractCommand::execute()
            }
            segments_.push_back(segment);
          }
-+        if (segments_.empty() && !requestGroup_->p2pInvolved() &&
++        const bool allowSegmentSteal =
++            segments_.empty() && !requestGroup_->p2pInvolved() &&
 +            getDownloadContext()->getFileEntries().size() == 1 &&
 +            e_->getRequestGroupMan()->getMaxOverallDownloadSpeedLimit() == 0 &&
-+            requestGroup_->getMaxDownloadSpeedLimit() == 0) {
++            requestGroup_->getMaxDownloadSpeedLimit() == 0;
++        if (allowSegmentSteal && req_) {
 +          if (auto stolen = sm->stealSlowSegment(getCuid())) {
 +            segments_.push_back(stolen);
 +          }
 +        }
          if (segments_.empty()) {
++          if (allowSegmentSteal && canStealOnEmptySegments() &&
++              sm->hasStealSlowSegmentCandidate(getCuid())) {
++            return executeInternal();
++          }
            // TODO socket could be pooled here if pipelining is
            // enabled...  Hmm, I don't think if pipelining is enabled
-@@ -322,15 +327,28 @@ bool AbstractCommand::execute()
+           // it does not go here.
+@@ -309,8 +327,9 @@ bool AbstractCommand::execute()
+           req_->getHost(), req_->getProtocol());
+       ss->setError();
+ 
+-      throw DL_RETRY_EX(
+-          fmt(MSG_NETWORK_PROBLEM, socket_->getSocketError().c_str()));
++      throw DL_RETRY_EX2(
++          fmt(MSG_NETWORK_PROBLEM, socket_->getSocketError().c_str()),
++          error_code::NETWORK_PROBLEM);
+     }
+ 
+     if (checkPoint_.difference(global::wallclock()) >= timeout_) {
+@@ -322,15 +341,28 @@ bool AbstractCommand::execute()
        // empty.
        if (!req_->getConnectedAddr().empty()) {
          // Purging IP address cache to renew IP address.
@@ -106,30 +139,31 @@ index 1502d57..15681ed 100644
 +                               req_->getConnectedAddr(),
 +                               req_->getConnectedPort());
 +        }
++      }
++      if (isRouteAwareNetworkPolicy()) {
++        req_->clearRouteResolvedAddresses();
        }
 -      if (e_->findCachedIPAddress(req_->getConnectedHostname(),
 -                                  req_->getConnectedPort())
 -              .empty()) {
-+      if (isRouteAwareNetworkPolicy()) {
-+        req_->clearRouteResolvedAddresses();
-+      }
 +      else if (e_->findCachedIPAddress(req_->getConnectedHostname(),
 +                                       req_->getConnectedPort())
 +                   .empty()) {
          A2_LOG_DEBUG(fmt("CUID#%" PRId64 " - All IP addresses were marked bad."
                           " Removing Entry.",
                           getCuid()));
-@@ -386,7 +404,8 @@ bool AbstractCommand::execute()
+@@ -386,7 +418,9 @@ bool AbstractCommand::execute()
        return true;
      }
  
 -    if (err.getErrorCode() == error_code::HTTP_SERVICE_UNAVAILABLE) {
 +    if (err.getErrorCode() == error_code::HTTP_SERVICE_UNAVAILABLE ||
++        err.getErrorCode() == error_code::HTTP_PROTOCOL_ERROR ||
 +        err.getErrorCode() == error_code::TOO_SLOW_DOWNLOAD_SPEED) {
        Timer wakeTime(global::wallclock());
        wakeTime.advance(
            std::chrono::seconds(getOption()->getAsInt(PREF_RETRY_WAIT)));
-@@ -441,6 +460,7 @@ bool AbstractCommand::prepareForRetry(time_t wait)
+@@ -441,6 +475,7 @@ bool AbstractCommand::prepareForRetry(time_t wait)
      getSegmentMan()->cancelSegment(getCuid());
    }
    if (req_) {
@@ -137,7 +171,7 @@ index 1502d57..15681ed 100644
      // Reset persistentConnection and maxPipelinedRequest to handle
      // the situation where remote server returns Connection: close
      // after several pipelined requests.
-@@ -760,17 +780,27 @@ std::string AbstractCommand::resolveHostname(std::vector<std::string>& addrs,
+@@ -760,17 +795,27 @@ std::string AbstractCommand::resolveHostname(std::vector<std::string>& addrs,
                                               const std::string& hostname,
                                               uint16_t port)
  {
@@ -171,7 +205,16 @@ index 1502d57..15681ed 100644
    }
  
    std::string ipaddr;
-@@ -815,6 +845,11 @@ std::string AbstractCommand::resolveHostname(std::vector<std::string>& addrs,
+@@ -808,13 +853,19 @@ std::string AbstractCommand::resolveHostname(std::vector<std::string>& addrs,
+   {
+     NameResolver res;
+     res.setSocktype(SOCK_STREAM);
+-    if (e_->getOption()->getAsBool(PREF_DISABLE_IPV6)) {
++    if (e_->getOption()->getAsBool(PREF_DISABLE_IPV6) ||
++        getOption()->getAsBool(PREF_DISABLE_IPV6)) {
+       res.setFamily(AF_INET);
+     }
+     res.resolve(addrs, hostname);
    }
    A2_LOG_INFO(fmt(MSG_NAME_RESOLUTION_COMPLETE, getCuid(), hostname.c_str(),
                    strjoin(std::begin(addrs), std::end(addrs), ", ").c_str()));
@@ -183,13 +226,13 @@ index 1502d57..15681ed 100644
    for (const auto& addr : addrs) {
      e_->cacheIPAddress(hostname, addr, port);
    }
-@@ -822,6 +857,26 @@ std::string AbstractCommand::resolveHostname(std::vector<std::string>& addrs,
+@@ -822,6 +873,26 @@ std::string AbstractCommand::resolveHostname(std::vector<std::string>& addrs,
    return ipaddr;
  }
  
 +void AbstractCommand::validateNetworkTarget() const
 +{
-+  if (!network::isFirelinkPolicyEnabled(getOption().get())) {
++  if (!isRouteAwareNetworkPolicy()) {
 +    return;
 +  }
 +
@@ -210,7 +253,7 @@ index 1502d57..15681ed 100644
  void AbstractCommand::prepareForNextAction(
      std::unique_ptr<CheckIntegrityEntry> checkEntry)
  {
-@@ -842,7 +897,31 @@ bool AbstractCommand::checkIfConnectionEstablished(
+@@ -842,7 +913,32 @@ bool AbstractCommand::checkIfConnectionEstablished(
      return true;
    }
  
@@ -237,17 +280,40 @@ index 1502d57..15681ed 100644
 +          ->getOrCreateServerStat(req_->getHost(), req_->getProtocol())
 +          ->setError();
 +    }
-+    throw DL_RETRY_EX(fmt(MSG_ESTABLISHING_CONNECTION_FAILED, error.c_str()));
++    throw DL_RETRY_EX2(fmt(MSG_ESTABLISHING_CONNECTION_FAILED, error.c_str()),
++                       error_code::NETWORK_PROBLEM);
 +  }
 +
    e_->markBadIPAddress(connectedHostname, connectedAddr, connectedPort);
    if (e_->findCachedIPAddress(connectedHostname, connectedPort).empty()) {
      e_->removeCachedIPAddress(connectedHostname, connectedPort);
+@@ -853,7 +949,8 @@ bool AbstractCommand::checkIfConnectionEstablished(
+           ->getOrCreateServerStat(req_->getHost(), req_->getProtocol())
+           ->setError();
+     }
+-    throw DL_RETRY_EX(fmt(MSG_ESTABLISHING_CONNECTION_FAILED, error.c_str()));
++    throw DL_RETRY_EX2(fmt(MSG_ESTABLISHING_CONNECTION_FAILED, error.c_str()),
++                       error_code::NETWORK_PROBLEM);
+   }
+ 
+   A2_LOG_INFO(fmt(MSG_CONNECT_FAILED_AND_RETRY, getCuid(),
 diff --git a/src/AbstractCommand.h b/src/AbstractCommand.h
-index 1cb366d..aa18282 100644
+index 1cb366d..20c0651 100644
 --- a/src/AbstractCommand.h
 +++ b/src/AbstractCommand.h
-@@ -138,6 +138,11 @@ public:
+@@ -130,6 +130,11 @@ public:
+     return segments_;
+   }
+ 
++  void addSegment(const std::shared_ptr<Segment>& segment)
++  {
++    segments_.push_back(segment);
++  }
++
+   // Resolves hostname.  The resolved addresses are stored in addrs
+   // and first element is returned.  If resolve is not finished,
+   // return empty string. In this case, call this function with same
+@@ -138,6 +143,11 @@ public:
    std::string resolveHostname(std::vector<std::string>& addrs,
                                const std::string& hostname, uint16_t port);
  
@@ -259,7 +325,7 @@ index 1cb366d..aa18282 100644
    void tryReserved();
  
    void setReadCheckSocket(const std::shared_ptr<SocketCore>& socket);
-@@ -202,6 +207,8 @@ public:
+@@ -202,6 +212,8 @@ public:
  
    const std::shared_ptr<Option>& getOption() const;
  
@@ -268,6 +334,50 @@ index 1cb366d..aa18282 100644
    const std::shared_ptr<DownloadContext>& getDownloadContext() const;
    const std::shared_ptr<SegmentMan>& getSegmentMan() const;
    const std::shared_ptr<PieceStorage>& getPieceStorage() const;
+@@ -223,6 +235,11 @@ protected:
+   // executeInternal() unconditionally
+   virtual bool noCheck() const { return false; }
+ 
++  // Returns true if the derived class acquires its own Request inside
++  // executeInternal() and should attempt segment stealing only after
++  // confirming an awake Request is available.
++  virtual bool canStealOnEmptySegments() const { return false; }
++
+ public:
+   AbstractCommand(
+       cuid_t cuid, const std::shared_ptr<Request>& req,
+diff --git a/src/AbstractHttpServerResponseCommand.cc b/src/AbstractHttpServerResponseCommand.cc
+index 928d505..4593462 100644
+--- a/src/AbstractHttpServerResponseCommand.cc
++++ b/src/AbstractHttpServerResponseCommand.cc
+@@ -97,7 +97,9 @@ void AbstractHttpServerResponseCommand::updateReadWriteCheck()
+ 
+ bool AbstractHttpServerResponseCommand::execute()
+ {
+-  if (e_->getRequestGroupMan()->downloadFinished() || e_->isHaltRequested()) {
++  const bool halting =
++      e_->getRequestGroupMan()->downloadFinished() || e_->isHaltRequested();
++  if (halting && httpServer_->sendBufferIsEmpty()) {
+     return true;
+   }
+   try {
+@@ -116,11 +118,14 @@ bool AbstractHttpServerResponseCommand::execute()
+   if (httpServer_->sendBufferIsEmpty()) {
+     A2_LOG_INFO(fmt("CUID#%" PRId64 " - HttpServer: all response transmitted.",
+                     getCuid()));
+-    afterSend(httpServer_, e_);
++    if (!halting) {
++      afterSend(httpServer_, e_);
++    }
+     return true;
+   }
+   else {
+-    if (timeoutTimer_.difference(global::wallclock()) >= 30_s) {
++    const auto responseTimeout = halting ? 1_s : 30_s;
++    if (timeoutTimer_.difference(global::wallclock()) >= responseTimeout) {
+       A2_LOG_INFO(fmt("CUID#%" PRId64
+                       " - HttpServer: Timeout while transmitting response.",
+                       getCuid()));
 diff --git a/src/ApiCallbackDownloadEventListener.cc b/src/ApiCallbackDownloadEventListener.cc
 index 5e31e29..4a3f80f 100644
 --- a/src/ApiCallbackDownloadEventListener.cc
@@ -870,19 +980,74 @@ index 5d1566b..909a4e7 100644
    return true;
  }
 diff --git a/src/CreateRequestCommand.cc b/src/CreateRequestCommand.cc
-index 2b4bf51..d17e8a6 100644
+index 2b4bf51..e0cd8fd 100644
 --- a/src/CreateRequestCommand.cc
 +++ b/src/CreateRequestCommand.cc
-@@ -109,6 +109,9 @@ bool CreateRequestCommand::executeInternal()
+@@ -67,6 +67,7 @@ CreateRequestCommand::CreateRequestCommand(cuid_t cuid,
+ 
+ bool CreateRequestCommand::executeInternal()
+ {
++  const bool stealOnly = getPieceStorage() && getSegments().empty();
+   if (getSegments().empty()) {
+     setFileEntry(getDownloadContext()->findFileEntryByOffset(0));
+   }
+@@ -92,6 +93,13 @@ bool CreateRequestCommand::executeInternal()
+                                      ? Request::METHOD_HEAD
+                                      : Request::METHOD_GET));
+   if (!getRequest()) {
++    if (stealOnly) {
++      if (getSegmentMan()->allSegmentsIgnored()) {
++        getDownloadEngine()->setRefreshInterval(std::chrono::milliseconds(0));
++        return true;
++      }
++      return prepareForRetry(1);
++    }
+     if (getSegmentMan()) {
+       getSegmentMan()->ignoreSegmentFor(getFileEntry());
+     }
+@@ -109,6 +117,9 @@ bool CreateRequestCommand::executeInternal()
    }
    else if (getRequest()->getWakeTime() > global::wallclock()) {
      A2_LOG_DEBUG("This request object is still sleeping.");
-+    if (getSegmentMan()) {
++    if (!stealOnly && getSegmentMan()) {
 +      getSegmentMan()->cancelSegment(getCuid());
 +    }
      getFileEntry()->poolRequest(getRequest());
      // Reset request of this command. Without this, request is doubly
      // counted (1 for pooled and another one in this command) and
+@@ -118,6 +129,20 @@ bool CreateRequestCommand::executeInternal()
+     return false;
+   }
+ 
++  if (stealOnly) {
++    auto stolen = getSegmentMan()->stealSlowSegment(getCuid());
++    if (!stolen) {
++      getFileEntry()->poolRequest(getRequest());
++      resetRequest();
++      if (getSegmentMan()->allSegmentsIgnored()) {
++        getDownloadEngine()->setRefreshInterval(std::chrono::milliseconds(0));
++        return true;
++      }
++      return prepareForRetry(1);
++    }
++    addSegment(stolen);
++  }
++
+   getDownloadEngine()->setNoWait(true);
+   getDownloadEngine()->addCommand(
+       InitiateConnectionCommandFactory::createInitiateConnectionCommand(
+diff --git a/src/CreateRequestCommand.h b/src/CreateRequestCommand.h
+index 5b8fd81..cb6f708 100644
+--- a/src/CreateRequestCommand.h
++++ b/src/CreateRequestCommand.h
+@@ -52,6 +52,7 @@ public:
+ 
+ protected:
+   virtual bool executeInternal() CXX11_OVERRIDE;
++  virtual bool canStealOnEmptySegments() const CXX11_OVERRIDE { return true; }
+ };
+ 
+ } // namespace aria2
 diff --git a/src/DHTEntryPointNameResolveCommand.cc b/src/DHTEntryPointNameResolveCommand.cc
 index 35ceee0..93b08df 100644
 --- a/src/DHTEntryPointNameResolveCommand.cc
@@ -1315,7 +1480,7 @@ index d107a53..497c684 100644
      {
        auto command = make_unique<DHTInteractionCommand>(e->newCUID(), e);
 diff --git a/src/DownloadCommand.cc b/src/DownloadCommand.cc
-index 2db41e4..1e51608 100644
+index 2db41e4..5d2a4a8 100644
 --- a/src/DownloadCommand.cc
 +++ b/src/DownloadCommand.cc
 @@ -95,6 +95,7 @@ DownloadCommand::DownloadCommand(
@@ -1326,7 +1491,46 @@ index 2db41e4..1e51608 100644
    peerStat_->downloadStart();
    getSegmentMan()->registerPeerStat(peerStat_);
  
-@@ -306,6 +307,12 @@ void DownloadCommand::checkLowestDownloadSpeed() const
+@@ -231,7 +232,7 @@ bool DownloadCommand::executeInternal()
+   }
+ 
+   if (!segmentPartComplete && eof) {
+-    throw DL_RETRY_EX(EX_GOT_EOF);
++    throw DL_RETRY_EX2(EX_GOT_EOF, error_code::NETWORK_PROBLEM);
+   }
+ 
+   if (segmentPartComplete) {
+@@ -287,6 +288,29 @@ bool DownloadCommand::executeInternal()
+   }
+   else {
+     checkLowestDownloadSpeed();
++    if (!getRequestGroup()->p2pInvolved() &&
++        getDownloadContext()->getFileEntries().size() == 1 &&
++        getDownloadEngine()
++                ->getRequestGroupMan()
++                ->getMaxOverallDownloadSpeedLimit() == 0 &&
++        getRequestGroup()->getMaxDownloadSpeedLimit() == 0 &&
++        getRequest() &&
++        getRequest()->getOutlierShedCount() < Request::MAX_OUTLIER_SHEDS &&
++        getSegmentMan()->isSlowOutlier(getCuid(), segment)) {
++      getRequest()->addOutlierShedCount();
++      getRequest()->resetRedirectCount();
++      getRequest()->resetUri();
++      Timer wakeTime(global::wallclock());
++      wakeTime.advance(std::chrono::seconds(
++          std::min(4, 1 << (getRequest()->getOutlierShedCount() - 1))));
++      getRequest()->setWakeTime(wakeTime);
++      getSegmentMan()->recordOutlierShed(getCuid());
++      A2_LOG_INFO(fmt("CUID#%" PRId64
++                      " - Shedding slow outlier connection to reconnect (%d/%d).",
++                      getCuid(), getRequest()->getOutlierShedCount(),
++                      Request::MAX_OUTLIER_SHEDS));
++      return prepareForRetry(0);
++    }
+     setWriteCheckSocketIf(getSocket(), shouldEnableWriteCheck());
+     checkSocketRecvBuffer();
+     addCommandSelf();
+@@ -306,6 +330,12 @@ void DownloadCommand::checkLowestDownloadSpeed() const
            startupIdleTime_) {
      int nowSpeed = peerStat_->calculateDownloadSpeed();
      if (nowSpeed <= lowestDownloadSpeedLimit_) {
@@ -1339,7 +1543,7 @@ index 2db41e4..1e51608 100644
        throw DL_ABORT_EX2(fmt(EX_TOO_SLOW_DOWNLOAD_SPEED, nowSpeed,
                               lowestDownloadSpeedLimit_,
                               getRequest()->getHost().c_str()),
-@@ -316,6 +323,11 @@ void DownloadCommand::checkLowestDownloadSpeed() const
+@@ -316,6 +346,12 @@ void DownloadCommand::checkLowestDownloadSpeed() const
  
  bool DownloadCommand::prepareForNextSegment()
  {
@@ -1347,10 +1551,19 @@ index 2db41e4..1e51608 100644
 +    // Only clear prior retry strikes after a full segment has passed hash
 +    // validation and lowest-speed checks.
 +    getRequest()->resetTryCount();
++    getRequest()->resetOutlierShedCount();
 +  }
    if (getRequestGroup()->downloadFinished()) {
      // Remove in-flight request here.
      getFileEntry()->poolRequest(getRequest());
+@@ -405,6 +441,7 @@ void DownloadCommand::completeSegment(cuid_t cuid,
+ {
+   flushWrDiskCacheEntry(getPieceStorage()->getWrDiskCache(), segment);
+   getSegmentMan()->completeSegment(cuid, segment);
++  getSegmentMan()->recordFastCompletion(peerStat_);
+ }
+ 
+ void DownloadCommand::installStreamFilter(
 diff --git a/src/DownloadEngine.cc b/src/DownloadEngine.cc
 index 8f392d1..a83866f 100644
 --- a/src/DownloadEngine.cc
@@ -1617,6 +1830,88 @@ index 2119218..435e687 100644
  
  public:
    FileAllocationCommand(cuid_t cuid, RequestGroup* requestGroup,
+diff --git a/src/FileEntry.cc b/src/FileEntry.cc
+index 0de1644..6827002 100644
+--- a/src/FileEntry.cc
++++ b/src/FileEntry.cc
+@@ -36,6 +36,8 @@
+ 
+ #include <cassert>
+ #include <algorithm>
++#include <map>
++#include <set>
+ 
+ #include "util.h"
+ #include "URISelector.h"
+@@ -407,6 +409,21 @@ void FileEntry::extractURIResult(std::deque<URIResult>& res,
+   uriResults_.erase(uriResults_.begin(), i);
+ }
+ 
++namespace {
++bool isTransientPoolError(error_code::Value code)
++{
++  switch (code) {
++  case error_code::TIME_OUT:
++  case error_code::NETWORK_PROBLEM:
++  case error_code::HTTP_SERVICE_UNAVAILABLE:
++  case error_code::TOO_SLOW_DOWNLOAD_SPEED:
++    return true;
++  default:
++    return false;
++  }
++}
++} // namespace
++
+ void FileEntry::reuseUri(const std::vector<std::string>& ignore)
+ {
+   if (A2_LOG_DEBUG_ENABLED) {
+@@ -418,9 +435,43 @@ void FileEntry::reuseUri(const std::vector<std::string>& ignore)
+   std::sort(uris.begin(), uris.end());
+   uris.erase(std::unique(uris.begin(), uris.end()), uris.end());
+ 
+-  std::vector<std::string> errorUris(uriResults_.size());
+-  std::transform(uriResults_.begin(), uriResults_.end(), errorUris.begin(),
+-                 std::mem_fn(&URIResult::getURI));
++  std::set<std::string> activeUris;
++  for (const auto& req : inFlightRequests_) {
++    if (req && !req->removalRequested()) {
++      activeUris.insert(req->getUri());
++    }
++  }
++  std::map<std::string, size_t> transientErrorCounts;
++  std::map<std::string, size_t> serviceUnavailableCounts;
++  std::set<std::string> permanentErrorUris;
++  for (const auto& res : uriResults_) {
++    if (isTransientPoolError(res.getResult())) {
++      ++transientErrorCounts[res.getURI()];
++      if (res.getResult() == error_code::HTTP_SERVICE_UNAVAILABLE) {
++        ++serviceUnavailableCounts[res.getURI()];
++      }
++    }
++    else {
++      permanentErrorUris.insert(res.getURI());
++    }
++  }
++  const size_t maxTransientAborts =
++      static_cast<size_t>(std::max(2, maxConnectionPerServer_));
++  constexpr size_t kMaxServiceUnavailableAborts = 2;
++  std::vector<std::string> errorUris;
++  errorUris.reserve(uriResults_.size());
++  for (const auto& res : uriResults_) {
++    const std::string& uri = res.getURI();
++    // Preserve a URI for connection-pool replenishment when sibling slots are
++    // actively downloading from it and only bounded transient errors occurred.
++    // Apply a tighter bound to HTTP 5xx/503 responses so busy servers are not
++    // amplified with repeated slot replacements.
++    if (permanentErrorUris.count(uri) > 0 || activeUris.count(uri) == 0 ||
++        transientErrorCounts[uri] > maxTransientAborts ||
++        serviceUnavailableCounts[uri] > kMaxServiceUnavailableAborts) {
++      errorUris.push_back(uri);
++    }
++  }
+   std::sort(errorUris.begin(), errorUris.end());
+   errorUris.erase(std::unique(errorUris.begin(), errorUris.end()),
+                   errorUris.end());
 diff --git a/src/FirelinkCapabilities.cc b/src/FirelinkCapabilities.cc
 new file mode 100644
 index 0000000..202b866
@@ -1816,7 +2111,7 @@ index 74c74b7..eba36dd 100644
        return make_unique<HttpRequestCommand>(
            getCuid(), getRequest(), getFileEntry(), getRequestGroup(),
 diff --git a/src/HttpSkipResponseCommand.cc b/src/HttpSkipResponseCommand.cc
-index a722d77..0ef3ade 100644
+index a722d77..b645c51 100644
 --- a/src/HttpSkipResponseCommand.cc
 +++ b/src/HttpSkipResponseCommand.cc
 @@ -198,6 +198,7 @@ bool HttpSkipResponseCommand::processResponse()
@@ -1827,17 +2122,33 @@ index a722d77..0ef3ade 100644
      return prepareForRetry(0);
    }
  
-@@ -220,10 +221,11 @@ bool HttpSkipResponseCommand::processResponse()
+@@ -220,10 +221,27 @@ bool HttpSkipResponseCommand::processResponse()
        }
        throw DL_RETRY_EX2(MSG_RESOURCE_NOT_FOUND,
                           error_code::RESOURCE_NOT_FOUND);
 +    case 429:
++      // Rate limit: back off with retry-wait if enabled, but report as
++      // HTTP_PROTOCOL_ERROR so FileEntry::reuseUri does not replenish extra
++      // parallel connections against a rate-limiting server.
++      if (getOption()->getAsInt(PREF_RETRY_WAIT) > 0) {
++        throw DL_RETRY_EX2(fmt(EX_BAD_STATUS, statusCode),
++                           error_code::HTTP_PROTOCOL_ERROR);
++      }
++      throw DL_ABORT_EX2(fmt(EX_BAD_STATUS, statusCode),
++                         error_code::HTTP_PROTOCOL_ERROR);
++    case 408:
++    case 500:
      case 502:
      case 503:
 -      // Only retry if pretry-wait > 0. Hammering 'busy' server is not
 -      // a good idea.
-+      // Only retry if retry-wait > 0. Hammering a rate-limited or busy server
-+      // without backoff is not a good idea.
++    case 520:
++    case 521:
++    case 522:
++    case 523:
++    case 524:
++      // Only retry if retry-wait > 0. Hammering a busy server without backoff
++      // is not a good idea.
        if (getOption()->getAsInt(PREF_RETRY_WAIT) > 0) {
          throw DL_RETRY_EX2(fmt(EX_BAD_STATUS, statusCode),
                             error_code::HTTP_SERVICE_UNAVAILABLE);
@@ -3375,7 +3686,7 @@ index 0000000..bbabe9e
 +
 +#endif // D_NETWORK_TARGET_POLICY_H
 diff --git a/src/OptionHandlerFactory.cc b/src/OptionHandlerFactory.cc
-index 000426b..851524d 100644
+index 000426b..0da999f 100644
 --- a/src/OptionHandlerFactory.cc
 +++ b/src/OptionHandlerFactory.cc
 @@ -99,12 +99,39 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
@@ -3418,7 +3729,16 @@ index 000426b..851524d 100644
  #endif // ENABLE_ASYNC_DNS
    {
      OptionHandler* op(new BooleanOptionHandler(
-@@ -499,7 +526,7 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
+@@ -225,6 +252,8 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
+ #endif // !defined(__MINGW32__) || defined(__MINGW64__)
+                                                OptionHandler::OPT_ARG));
+     op->addTag(TAG_ADVANCED);
++    op->setInitialOption(true);
++    op->setChangeOptionForReserved(true);
+     handlers.push_back(op);
+   }
+   {
+@@ -499,7 +528,7 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
    }
    {
      OptionHandler* op(new UnitNumberOptionHandler(
@@ -3427,7 +3747,7 @@ index 000426b..851524d 100644
      op->addTag(TAG_BASIC);
      op->addTag(TAG_FTP);
      op->addTag(TAG_HTTP);
-@@ -903,7 +930,7 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
+@@ -903,7 +932,7 @@ std::vector<OptionHandler*> OptionHandlerFactory::createOptionHandlers()
    }
    {
      OptionHandler* op(new UnitNumberOptionHandler(
@@ -3512,7 +3832,7 @@ index 9f3ddb2..7694370 100644
  #ifdef HAVE_LIBSSH2
  #  include <libssh2.h>
 diff --git a/src/Request.cc b/src/Request.cc
-index 9fea222..16e4cec 100644
+index 9fea222..1866307 100644
 --- a/src/Request.cc
 +++ b/src/Request.cc
 @@ -34,6 +34,7 @@
@@ -3523,7 +3843,15 @@ index 9fea222..16e4cec 100644
  #include <cassert>
  #include <utility>
  
-@@ -62,6 +63,7 @@ Request::Request()
+@@ -55,6 +56,7 @@ const std::string Request::DEFAULT_FILE = "index.html";
+ Request::Request()
+     : method_(METHOD_GET),
+       tryCount_(0),
++      outlierShedCount_(0),
+       redirectCount_(0),
+       supportsPersistentConnection_(true),
+       keepAliveHint_(false),
+@@ -62,6 +64,7 @@ Request::Request()
        maxPipelinedRequest_(1),
        removalRequested_(false),
        connectedPort_(0),
@@ -3531,7 +3859,7 @@ index 9fea222..16e4cec 100644
        wakeTime_(global::wallclock())
  {
  }
-@@ -84,6 +86,7 @@ std::string removeFragment(const std::string& uri)
+@@ -84,6 +87,7 @@ std::string removeFragment(const std::string& uri)
  bool Request::setUri(const std::string& uri)
  {
    supportsPersistentConnection_ = true;
@@ -3539,7 +3867,7 @@ index 9fea222..16e4cec 100644
    uri_ = uri;
    return parseUri(uri_);
  }
-@@ -91,6 +94,7 @@ bool Request::setUri(const std::string& uri)
+@@ -91,6 +95,7 @@ bool Request::setUri(const std::string& uri)
  bool Request::resetUri()
  {
    supportsPersistentConnection_ = true;
@@ -3547,7 +3875,7 @@ index 9fea222..16e4cec 100644
    setConnectedAddrInfo(A2STR::NIL, A2STR::NIL, 0);
    return parseUri(uri_);
  }
-@@ -103,6 +107,7 @@ void Request::setReferer(const std::string& uri)
+@@ -103,6 +108,7 @@ void Request::setReferer(const std::string& uri)
  bool Request::redirectUri(const std::string& uri)
  {
    supportsPersistentConnection_ = true;
@@ -3555,7 +3883,7 @@ index 9fea222..16e4cec 100644
    ++redirectCount_;
    if (uri.empty()) {
      return false;
-@@ -199,4 +204,61 @@ void Request::setConnectedAddrInfo(const std::string& hostname,
+@@ -199,4 +205,61 @@ void Request::setConnectedAddrInfo(const std::string& hostname,
    connectedPort_ = port;
  }
  
@@ -3618,7 +3946,7 @@ index 9fea222..16e4cec 100644
 +
  } // namespace aria2
 diff --git a/src/Request.h b/src/Request.h
-index cd28efb..43388d1 100644
+index cd28efb..6241be3 100644
 --- a/src/Request.h
 +++ b/src/Request.h
 @@ -38,6 +38,7 @@
@@ -3629,7 +3957,7 @@ index cd28efb..43388d1 100644
  
  #include "TimerA2.h"
  #include "uri.h"
-@@ -59,6 +60,14 @@ private:
+@@ -59,7 +60,16 @@ private:
    std::string connectedHostname_;
    std::string connectedAddr_;
  
@@ -3642,9 +3970,21 @@ index cd28efb..43388d1 100644
 +  std::vector<std::string> routeResolvedAddresses_;
 +
    int tryCount_;
++  int outlierShedCount_;
    int redirectCount_;
    // whether or not the server supports persistent connection
-@@ -159,6 +168,20 @@ public:
+   bool supportsPersistentConnection_;
+@@ -89,6 +99,9 @@ public:
+   void resetTryCount() { tryCount_ = 0; }
+   void addTryCount() { ++tryCount_; }
+   int getTryCount() const { return tryCount_; }
++  void resetOutlierShedCount() { outlierShedCount_ = 0; }
++  void addOutlierShedCount() { ++outlierShedCount_; }
++  int getOutlierShedCount() const { return outlierShedCount_; }
+   void resetRedirectCount();
+   int getRedirectCount() const { return redirectCount_; }
+   // Returns URI passed by setUri()
+@@ -159,6 +172,20 @@ public:
    void setConnectedAddrInfo(const std::string& hostname,
                              const std::string& addr, uint16_t port);
  
@@ -3665,10 +4005,41 @@ index cd28efb..43388d1 100644
    const std::string& getConnectedHostname() const { return connectedHostname_; }
  
    const std::string& getConnectedAddr() const { return connectedAddr_; }
+@@ -173,6 +200,7 @@ public:
+   static const std::string METHOD_HEAD;
+ 
+   static const int MAX_REDIRECT = 20;
++  static const int MAX_OUTLIER_SHEDS = 3;
+ 
+   static const std::string DEFAULT_FILE;
+ };
 diff --git a/src/RequestGroup.cc b/src/RequestGroup.cc
-index fd6801f..4482679 100644
+index fd6801f..75b5d1e 100644
 --- a/src/RequestGroup.cc
 +++ b/src/RequestGroup.cc
+@@ -347,9 +347,10 @@ void RequestGroup::createInitialCommand(
+             downloadContext_, pieceStorage_, peerStorage, btAnnounce, btRuntime,
+             (progressInfoFile ? progressInfoFile : progressInfoFile_)));
+ 
++    const bool ipv6Disabled = e->getOption()->getAsBool(PREF_DISABLE_IPV6) ||
++                              option_->getAsBool(PREF_DISABLE_IPV6);
+     if (option_->getAsBool(PREF_ENABLE_DHT) ||
+-        (!e->getOption()->getAsBool(PREF_DISABLE_IPV6) &&
+-         option_->getAsBool(PREF_ENABLE_DHT6))) {
++        (!ipv6Disabled && option_->getAsBool(PREF_ENABLE_DHT6))) {
+ 
+       if (option_->getAsBool(PREF_ENABLE_DHT)) {
+         std::vector<std::unique_ptr<Command>> c, rc;
+@@ -361,8 +362,7 @@ void RequestGroup::createInitialCommand(
+         }
+       }
+ 
+-      if (!e->getOption()->getAsBool(PREF_DISABLE_IPV6) &&
+-          option_->getAsBool(PREF_ENABLE_DHT6)) {
++      if (!ipv6Disabled && option_->getAsBool(PREF_ENABLE_DHT6)) {
+         std::vector<std::unique_ptr<Command>> c, rc;
+         std::tie(c, rc) = DHTSetup().setup(e, AF_INET6);
+ 
 @@ -381,6 +381,7 @@ void RequestGroup::createInitialCommand(
            command->setTaskFactory(data.taskFactory.get());
            command->setRoutingTable(data.routingTable.get());
@@ -3826,7 +4197,7 @@ index c224920..8f622ad 100644
  }
  } // namespace
 diff --git a/src/SegmentMan.cc b/src/SegmentMan.cc
-index 1e7acf9..bf16ef8 100644
+index 1e7acf9..f4805bc 100644
 --- a/src/SegmentMan.cc
 +++ b/src/SegmentMan.cc
 @@ -59,7 +59,7 @@
@@ -3838,25 +4209,41 @@ index 1e7acf9..bf16ef8 100644
  {
  }
  
-@@ -282,6 +282,121 @@ std::shared_ptr<Segment> SegmentMan::getCleanSegmentIfOwnerIsIdle(cuid_t cuid,
+@@ -282,6 +282,246 @@ std::shared_ptr<Segment> SegmentMan::getCleanSegmentIfOwnerIsIdle(cuid_t cuid,
    return nullptr;
  }
  
-+std::shared_ptr<Segment> SegmentMan::stealSlowSegment(cuid_t cuid)
++namespace {
++int64_t minSegmentRemainingForRecovery(int64_t segLen)
 +{
++  return std::max<int64_t>(16 * 1024, std::min<int64_t>(64 * 1024, segLen / 2));
++}
++} // namespace
++
++bool SegmentMan::findSlowSegmentCandidate(
++    cuid_t cuid, cuid_t& slowCuid, std::shared_ptr<Segment>& targetSegment,
++    size_t& targetIndex, int& referenceSpeed) const
++{
++  slowCuid = 0;
++  targetSegment.reset();
++  targetIndex = 0;
++  referenceSpeed = 0;
++
 +  if (!downloadContext_ || usedSegmentEntries_.empty()) {
-+    return nullptr;
++    return false;
 +  }
 +  const Timer& now = global::wallclock();
++  auto evictedItr = recentEvictedCuids_.find(cuid);
++  if (evictedItr != recentEvictedCuids_.end() &&
++      evictedItr->second.difference(now) < std::chrono::seconds(10)) {
++    return false;
++  }
 +  int fastestActiveSpeed = 0;
 +  for (const auto& entry : usedSegmentEntries_) {
 +    std::shared_ptr<PeerStat> ps = getPeerStat(entry->cuid);
 +    if (ps && ps->getStatus() == NetStat::ACTIVE &&
 +        ps->getDownloadStartTime().difference(now) >= std::chrono::seconds(3)) {
-+      int speed = ps->calculateNewestDownloadSpeed(3);
-+      if (speed == 0) {
-+        speed = ps->calculateDownloadSpeed();
-+      }
++      const int speed = ps->calculateNewestDownloadSpeed(3);
 +      if (speed > fastestActiveSpeed) {
 +        fastestActiveSpeed = speed;
 +      }
@@ -3866,8 +4253,7 @@ index 1e7acf9..bf16ef8 100644
 +    if (callerPs->getStatus() == NetStat::IDLE ||
 +        callerPs->getDownloadStartTime().difference(now) >=
 +            std::chrono::seconds(3)) {
-+      int callerSpeed = std::max(callerPs->calculateNewestDownloadSpeed(3),
-+                                 callerPs->calculateDownloadSpeed());
++      const int callerSpeed = callerPs->calculateNewestDownloadSpeed(3);
 +      if (callerSpeed > fastestActiveSpeed) {
 +        fastestActiveSpeed = callerSpeed;
 +      }
@@ -3880,15 +4266,17 @@ index 1e7acf9..bf16ef8 100644
 +      break;
 +    }
 +  }
-+  if (fastestActiveSpeed < 32 * 1024 && !hasFastCompletedPeer) {
-+    return nullptr;
++  const int recentCompletedSpeed =
++      (lastFastCompletionSpeed_ >= 32 * 1024 &&
++       lastFastCompletionTime_.difference(now) <= std::chrono::seconds(10))
++          ? lastFastCompletionSpeed_
++          : 0;
++  referenceSpeed = std::max(fastestActiveSpeed, recentCompletedSpeed);
++  if (referenceSpeed < 32 * 1024 && !hasFastCompletedPeer) {
++    return false;
 +  }
 +
-+  cuid_t slowCuid = 0;
-+  std::shared_ptr<Segment> targetSegment;
-+  size_t targetIndex = 0;
 +  int64_t worstEtaSeconds = -1;
-+  constexpr int64_t kMinStealRemainingBytes = 64 * 1024;
 +  constexpr int64_t kMinStealEtaSeconds = 2;
 +
 +  for (const auto& entry : usedSegmentEntries_) {
@@ -3900,7 +4288,7 @@ index 1e7acf9..bf16ef8 100644
 +      continue;
 +    }
 +    int64_t remaining = segLen - entry->segment->getWrittenLength();
-+    if (remaining < kMinStealRemainingBytes) {
++    if (remaining < minSegmentRemainingForRecovery(segLen)) {
 +      continue;
 +    }
 +    size_t idx = entry->segment->getIndex();
@@ -3922,14 +4310,14 @@ index 1e7acf9..bf16ef8 100644
 +      targetIndex = idx;
 +      break;
 +    }
-+    if (fastestActiveSpeed < 32 * 1024) {
++    if (referenceSpeed < 32 * 1024) {
 +      continue;
 +    }
 +    if (ps->getDownloadStartTime().difference(now) < std::chrono::seconds(3)) {
 +      continue;
 +    }
 +    int64_t ownerSpeed = ps->calculateNewestDownloadSpeed(3);
-+    if (ownerSpeed > static_cast<int64_t>(fastestActiveSpeed) / 3) {
++    if (ownerSpeed > static_cast<int64_t>(referenceSpeed) / 3) {
 +      continue;
 +    }
 +    int64_t eta = remaining / std::max<int64_t>(ownerSpeed, 1);
@@ -3944,23 +4332,131 @@ index 1e7acf9..bf16ef8 100644
 +    }
 +  }
 +
-+  if (slowCuid == 0 || !targetSegment) {
++  return slowCuid != 0 && static_cast<bool>(targetSegment);
++}
++
++bool SegmentMan::hasStealSlowSegmentCandidate(cuid_t cuid) const
++{
++  cuid_t slowCuid = 0;
++  std::shared_ptr<Segment> targetSegment;
++  size_t targetIndex = 0;
++  int referenceSpeed = 0;
++  return findSlowSegmentCandidate(cuid, slowCuid, targetSegment, targetIndex,
++                                  referenceSpeed);
++}
++
++std::shared_ptr<Segment> SegmentMan::stealSlowSegment(cuid_t cuid)
++{
++  cuid_t slowCuid = 0;
++  std::shared_ptr<Segment> targetSegment;
++  size_t targetIndex = 0;
++  int referenceSpeed = 0;
++  if (!findSlowSegmentCandidate(cuid, slowCuid, targetSegment, targetIndex,
++                                referenceSpeed)) {
 +    return nullptr;
 +  }
 +
++  const Timer& now = global::wallclock();
++  for (auto itr = recentEvictedCuids_.begin();
++       itr != recentEvictedCuids_.end();) {
++    if (itr->second.difference(now) >= std::chrono::seconds(10)) {
++      itr = recentEvictedCuids_.erase(itr);
++    }
++    else {
++      ++itr;
++    }
++  }
++
 +  A2_LOG_INFO(fmt("Stealing slow segment#%lu from CUID#%" PRId64
-+                  " for CUID#%" PRId64 " (fastest=%d B/s).",
++                  " for CUID#%" PRId64 " (reference=%d B/s).",
 +                  static_cast<unsigned long>(targetIndex), slowCuid, cuid,
-+                  fastestActiveSpeed));
++                  referenceSpeed));
 +  lastStealTime_[targetIndex] = now;
++  recentEvictedCuids_[slowCuid] = now;
 +  cancelSegment(slowCuid, targetSegment);
 +  return getSegmentWithIndex(cuid, targetIndex);
++}
++
++void SegmentMan::recordFastCompletion(
++    const std::shared_ptr<PeerStat>& peerStat)
++{
++  if (!peerStat) {
++    return;
++  }
++  const int completedSpeed = peerStat->calculateNewestDownloadSpeed(3);
++  if (completedSpeed < 32 * 1024) {
++    return;
++  }
++  const Timer& now = global::wallclock();
++  const bool previousFresh =
++      lastFastCompletionSpeed_ >= 32 * 1024 &&
++      lastFastCompletionTime_.difference(now) <= std::chrono::seconds(10);
++  if (!previousFresh || completedSpeed >= lastFastCompletionSpeed_) {
++    lastFastCompletionTime_ = now;
++    lastFastCompletionSpeed_ = completedSpeed;
++  }
++}
++
++void SegmentMan::recordOutlierShed(cuid_t cuid)
++{
++  const Timer& now = global::wallclock();
++  lastOutlierShedTime_ = now;
++  hasOutlierShed_ = true;
++  recentEvictedCuids_[cuid] = now;
++}
++
++bool SegmentMan::isSlowOutlier(cuid_t cuid,
++                               const std::shared_ptr<Segment>& segment) const
++{
++  if (!downloadContext_ || !segment || usedSegmentEntries_.size() < 2) {
++    return false;
++  }
++  const int64_t segLen = segment->getLength();
++  if (segLen <= 0) {
++    return false;
++  }
++  const int64_t remaining = segLen - segment->getWrittenLength();
++  if (remaining < minSegmentRemainingForRecovery(segLen)) {
++    return false;
++  }
++  const Timer& now = global::wallclock();
++  if (hasOutlierShed_ &&
++      lastOutlierShedTime_.difference(now) < std::chrono::seconds(5)) {
++    return false;
++  }
++  std::shared_ptr<PeerStat> ps = getPeerStat(cuid);
++  if (!ps || ps->getStatus() != NetStat::ACTIVE ||
++      ps->getDownloadStartTime().difference(now) < std::chrono::seconds(8)) {
++    return false;
++  }
++  int fastestOtherSpeed = 0;
++  for (const auto& entry : usedSegmentEntries_) {
++    if (entry->cuid == cuid) {
++      continue;
++    }
++    std::shared_ptr<PeerStat> otherPs = getPeerStat(entry->cuid);
++    if (otherPs && otherPs->getStatus() == NetStat::ACTIVE &&
++        otherPs->getDownloadStartTime().difference(now) >=
++            std::chrono::seconds(3)) {
++      const int speed = otherPs->calculateNewestDownloadSpeed(3);
++      if (speed > fastestOtherSpeed) {
++        fastestOtherSpeed = speed;
++      }
++    }
++  }
++  if (fastestOtherSpeed < 128 * 1024) {
++    return false;
++  }
++  const int ownerSpeed5 = ps->calculateNewestDownloadSpeed(5);
++  const int ownerSpeed10 = ps->calculateNewestDownloadSpeed(10);
++  return ownerSpeed5 < 32 * 1024 && ownerSpeed5 < fastestOtherSpeed / 5 &&
++         ownerSpeed10 < 64 * 1024 && ownerSpeed10 < fastestOtherSpeed / 4;
 +}
 +
  void SegmentMan::cancelSegmentInternal(cuid_t cuid,
                                         const std::shared_ptr<Segment>& segment)
  {
-@@ -404,6 +519,14 @@ int64_t SegmentMan::getDownloadLength() const
+@@ -404,6 +644,14 @@ int64_t SegmentMan::getDownloadLength() const
  
  void SegmentMan::registerPeerStat(const std::shared_ptr<PeerStat>& peerStat)
  {
@@ -3976,7 +4472,7 @@ index 1e7acf9..bf16ef8 100644
  }
  
 diff --git a/src/SegmentMan.h b/src/SegmentMan.h
-index dfb586e..49d27fc 100644
+index dfb586e..125864c 100644
 --- a/src/SegmentMan.h
 +++ b/src/SegmentMan.h
 @@ -59,6 +59,7 @@ class FileEntry;
@@ -3987,24 +4483,59 @@ index dfb586e..49d27fc 100644
  
    SegmentEntry(cuid_t cuid, const std::shared_ptr<Segment>& segment);
    ~SegmentEntry();
-@@ -85,6 +86,9 @@ private:
+@@ -85,6 +86,28 @@ private:
    // segment. The value is writtenLength for that segment.
    std::map<size_t, int64_t> segmentWrittenLengthMemo_;
  
 +  // Per-piece timestamp of last straggler steal to prevent ping-ponging.
 +  std::map<size_t, Timer> lastStealTime_;
 +
++  // CUIDs recently evicted via segment steal or outlier shed, prevented from
++  // immediately cascade-stealing another peer's segment.
++  std::map<cuid_t, Timer> recentEvictedCuids_;
++
++  // Timestamp of the most recent outlier shed to avoid shedding multiple
++  // connections simultaneously on a shared link wobble.
++  Timer lastOutlierShedTime_;
++  bool hasOutlierShed_{false};
++
++  // Most recent fast peer completion so straggler stealing remains effective
++  // right after fast peers finish the penultimate pieces.
++  Timer lastFastCompletionTime_;
++  int lastFastCompletionSpeed_{0};
++
++  bool findSlowSegmentCandidate(cuid_t cuid, cuid_t& slowCuid,
++                                std::shared_ptr<Segment>& targetSegment,
++                                size_t& targetIndex,
++                                int& referenceSpeed) const;
++
    // Used for calculating download speed.
    std::vector<std::shared_ptr<PeerStat>> peerStats_;
  
-@@ -154,6 +158,11 @@ public:
+@@ -154,6 +177,27 @@ public:
    std::shared_ptr<Segment> getCleanSegmentIfOwnerIsIdle(cuid_t cuid,
                                                          size_t index);
  
++  // Read-only check indicating whether stealSlowSegment(cuid) currently has
++  // a qualifying candidate without mutating segment ownership.
++  bool hasStealSlowSegmentCandidate(cuid_t cuid) const;
++
 +  // If all remaining pieces are in-flight and another connection is stalled
 +  // or significantly slower than active peers, cancel the slowest straggler
 +  // (preserving written blocks) and hand its piece to cuid.
 +  std::shared_ptr<Segment> stealSlowSegment(cuid_t cuid);
++
++  // Records a real segment completion speed for tail straggler stealing.
++  void recordFastCompletion(const std::shared_ptr<PeerStat>& peerStat);
++
++  // Records that cuid shed a slow outlier connection so it cools down from
++  // stealing and sibling connections do not all shed simultaneously.
++  void recordOutlierShed(cuid_t cuid);
++
++  // Returns true when cuid is a severe slow outlier compared to healthy active
++  // sibling connections on the same download so it can drop and reconnect.
++  bool isSlowOutlier(cuid_t cuid,
++                     const std::shared_ptr<Segment>& segment) const;
 +
    /**
     * Updates download status.
@@ -4478,10 +5009,10 @@ index 357cebc..61a721a 100644
    return successfull ? 0 : 1;
  }
 diff --git a/test/AsyncNameResolverTest.cc b/test/AsyncNameResolverTest.cc
-index 23518d3..7f1274b 100644
+index 23518d3..4289494 100644
 --- a/test/AsyncNameResolverTest.cc
 +++ b/test/AsyncNameResolverTest.cc
-@@ -1,24 +1,397 @@
+@@ -1,24 +1,403 @@
  #include "AsyncNameResolver.h"
  
 +#include <chrono>
@@ -4862,6 +5393,12 @@ index 23518d3..7f1274b 100644
 +  values.front().second = V_NONE;
 +  optionParser->parse(option, values);
 +  CPPUNIT_ASSERT_EQUAL(V_NONE, option.get(PREF_NETWORK_TARGET_POLICY));
++
++  const OptionHandler* disableIpv6Handler =
++      optionParser->find(PREF_DISABLE_IPV6);
++  CPPUNIT_ASSERT(disableIpv6Handler);
++  CPPUNIT_ASSERT(disableIpv6Handler->getInitialOption());
++  CPPUNIT_ASSERT(disableIpv6Handler->getChangeOptionForReserved());
 +}
 +
 +void AsyncNameResolverTest::testProcessTimeoutDoesNotDrainWakePair()
@@ -5065,6 +5602,92 @@ index 6a8ab8d..93ea148 100644
  void DownloadHelperTest::testCreateRequestGroupForUri_parameterized()
  {
    std::vector<std::string> uris{"http://{alpha, bravo}/file",
+diff --git a/test/FileEntryTest.cc b/test/FileEntryTest.cc
+index 86338f7..0798600 100644
+--- a/test/FileEntryTest.cc
++++ b/test/FileEntryTest.cc
+@@ -17,6 +17,7 @@ class FileEntryTest : public CppUnit::TestFixture {
+   CPPUNIT_TEST(testGetRequest_withUniqueProtocol);
+   CPPUNIT_TEST(testGetRequest_withReferer);
+   CPPUNIT_TEST(testReuseUri);
++  CPPUNIT_TEST(testReuseUri_preservesActiveSiblingOnTransientError);
+   CPPUNIT_TEST(testAddUri);
+   CPPUNIT_TEST(testAddUris);
+   CPPUNIT_TEST(testInsertUri);
+@@ -34,6 +35,7 @@ public:
+   void testGetRequest_withUniqueProtocol();
+   void testGetRequest_withReferer();
+   void testReuseUri();
++  void testReuseUri_preservesActiveSiblingOnTransientError();
+   void testAddUri();
+   void testAddUris();
+   void testInsertUri();
+@@ -215,6 +217,65 @@ void FileEntryTest::testReuseUri()
+   CPPUNIT_ASSERT_EQUAL(std::string("ftp://localhost/aria2.zip"), uris[0]);
+ }
+ 
++void FileEntryTest::testReuseUri_preservesActiveSiblingOnTransientError()
++{
++  InorderURISelector selector{};
++  auto fileEntry = std::make_shared<FileEntry>();
++  fileEntry->setUris(std::vector<std::string>{"http://cdn.example/big.iso"});
++  fileEntry->setMaxConnectionPerServer(4);
++  std::vector<std::pair<size_t, std::string>> usedHosts;
++
++  auto sibling1 = fileEntry->getRequest(&selector, true, usedHosts);
++  auto sibling2 = fileEntry->getRequest(&selector, true, usedHosts);
++  CPPUNIT_ASSERT(sibling1);
++  CPPUNIT_ASSERT(sibling2);
++  CPPUNIT_ASSERT_EQUAL((size_t)0, fileEntry->getRemainingUris().size());
++
++  // One slot hits a transient 503/timeout while sibling1 remains active.
++  fileEntry->removeRequest(sibling2);
++  fileEntry->addURIResult("http://cdn.example/big.iso",
++                          error_code::HTTP_SERVICE_UNAVAILABLE);
++
++  std::vector<std::string> ignore;
++  fileEntry->reuseUri(ignore);
++  CPPUNIT_ASSERT_EQUAL((size_t)1, fileEntry->getRemainingUris().size());
++
++  // Exceeding the tighter 5xx/503 abort limit (>2) stops replenishing against
++  // a busy server even when maxConnectionPerServer is larger.
++  auto sibling3 = fileEntry->getRequest(&selector, false, usedHosts);
++  fileEntry->removeRequest(sibling3);
++  fileEntry->addURIResult("http://cdn.example/big.iso",
++                          error_code::HTTP_SERVICE_UNAVAILABLE);
++  fileEntry->addURIResult("http://cdn.example/big.iso",
++                          error_code::HTTP_SERVICE_UNAVAILABLE);
++  fileEntry->reuseUri(ignore);
++  CPPUNIT_ASSERT_EQUAL((size_t)0, fileEntry->getRemainingUris().size());
++
++  // HTTP 429 (reported as HTTP_PROTOCOL_ERROR) must NEVER amplify concurrency
++  // via URI replenishment even when a sibling slot is active.
++  auto rateLimited = std::make_shared<FileEntry>();
++  rateLimited->setUris(std::vector<std::string>{"http://cdn.example/429.iso"});
++  rateLimited->setMaxConnectionPerServer(4);
++  auto rl1 = rateLimited->getRequest(&selector, true, usedHosts);
++  auto rl2 = rateLimited->getRequest(&selector, true, usedHosts);
++  CPPUNIT_ASSERT(rl1 && rl2);
++  rateLimited->removeRequest(rl2);
++  rateLimited->addURIResult("http://cdn.example/429.iso",
++                            error_code::HTTP_PROTOCOL_ERROR);
++  rateLimited->reuseUri(ignore);
++  CPPUNIT_ASSERT_EQUAL((size_t)0, rateLimited->getRemainingUris().size());
++
++  // When the last active sibling also dies, transient errors exclude the URI.
++  auto fileEntry2 = std::make_shared<FileEntry>();
++  fileEntry2->setUris(std::vector<std::string>{"http://cdn.example/dead.iso"});
++  fileEntry2->setMaxConnectionPerServer(4);
++  auto onlyReq = fileEntry2->getRequest(&selector, true, usedHosts);
++  fileEntry2->removeRequest(onlyReq);
++  fileEntry2->addURIResult("http://cdn.example/dead.iso", error_code::TIME_OUT);
++  fileEntry2->reuseUri(ignore);
++  CPPUNIT_ASSERT_EQUAL((size_t)0, fileEntry2->getRemainingUris().size());
++}
++
+ void FileEntryTest::testAddUri()
+ {
+   FileEntry file;
 diff --git a/test/Makefile.am b/test/Makefile.am
 index 49c6211..664caa1 100644
 --- a/test/Makefile.am
@@ -5356,7 +5979,7 @@ index 1422847..7303111 100644
 +
  } // namespace aria2
 diff --git a/test/RpcMethodTest.cc b/test/RpcMethodTest.cc
-index 3fbd726..a74231a 100644
+index 3fbd726..6e9fe31 100644
 --- a/test/RpcMethodTest.cc
 +++ b/test/RpcMethodTest.cc
 @@ -21,6 +21,9 @@
@@ -5437,7 +6060,7 @@ index 3fbd726..a74231a 100644
    GetVersionRpcMethod m;
    auto res =
        m.execute(createReq(GetVersionRpcMethod::getMethodName()), e_.get());
-@@ -910,6 +953,32 @@ void RpcMethodTest::testGetVersion()
+@@ -910,6 +953,38 @@ void RpcMethodTest::testGetVersion()
    const Dict* resParams = downcast<Dict>(res.param);
    CPPUNIT_ASSERT_EQUAL(std::string(PACKAGE_VERSION),
                         getString(resParams, "version"));
@@ -5450,6 +6073,12 @@ index 3fbd726..a74231a 100644
 +  CPPUNIT_ASSERT_EQUAL(std::string(firelink::NETWORK_TARGET_POLICY_DIGEST),
 +                       getString(resParams,
 +                                 "firelinkNetworkTargetPolicyDigest"));
++  CPPUNIT_ASSERT(downcast<Bool>(
++                     resParams->get("firelinkAllocationTelemetry"))
++                     ->val());
++  CPPUNIT_ASSERT(downcast<Bool>(
++                     resParams->get("firelinkDynamicSplit"))
++                     ->val());
 +  CPPUNIT_ASSERT(downcast<Bool>(
 +                     resParams->get("firelinkNetworkTargetPolicyEnforced"))
 +                     ->val());
@@ -5470,7 +6099,7 @@ index 3fbd726..a74231a 100644
    const List* featureList = downcast<List>(resParams->get("enabledFeatures"));
    std::string features;
    for (auto i = featureList->begin(); i != featureList->end(); ++i) {
-@@ -940,6 +1009,7 @@ void RpcMethodTest::testGatherStoppedDownload()
+@@ -940,6 +1015,7 @@ void RpcMethodTest::testGatherStoppedDownload()
    std::vector<std::string> keys;
    gatherStoppedDownload(entry.get(), d, keys);
  
@@ -5479,7 +6108,7 @@ index 3fbd726..a74231a 100644
    CPPUNIT_ASSERT_EQUAL(GroupId::toHex(3),
                         downcast<String>(followedByRes->get(0))->s());
 diff --git a/test/SegmentManTest.cc b/test/SegmentManTest.cc
-index 762e111..84cf882 100644
+index 762e111..691f023 100644
 --- a/test/SegmentManTest.cc
 +++ b/test/SegmentManTest.cc
 @@ -10,6 +10,7 @@
@@ -5490,23 +6119,25 @@ index 762e111..84cf882 100644
  
  namespace aria2 {
  
-@@ -23,6 +24,7 @@ class SegmentManTest : public CppUnit::TestFixture {
+@@ -23,6 +24,8 @@ class SegmentManTest : public CppUnit::TestFixture {
    CPPUNIT_TEST(testCancelAllSegments);
    CPPUNIT_TEST(testGetPeerStat);
    CPPUNIT_TEST(testGetCleanSegmentIfOwnerIsIdle);
 +  CPPUNIT_TEST(testStealSlowSegment);
++  CPPUNIT_TEST(testIsSlowOutlier);
    CPPUNIT_TEST_SUITE_END();
  
  private:
-@@ -49,6 +51,7 @@ public:
+@@ -49,6 +52,8 @@ public:
    void testCancelAllSegments();
    void testGetPeerStat();
    void testGetCleanSegmentIfOwnerIsIdle();
 +  void testStealSlowSegment();
++  void testIsSlowOutlier();
  };
  
  CPPUNIT_TEST_SUITE_REGISTRATION(SegmentManTest);
-@@ -195,4 +198,71 @@ void SegmentManTest::testGetCleanSegmentIfOwnerIsIdle()
+@@ -195,4 +200,190 @@ void SegmentManTest::testGetCleanSegmentIfOwnerIsIdle()
    CPPUNIT_ASSERT(!segmentMan_->getCleanSegmentIfOwnerIsIdle(5, 1));
  }
  
@@ -5575,6 +6206,125 @@ index 762e111..84cf882 100644
 +  CPPUNIT_ASSERT(stolenSlow);
 +  CPPUNIT_ASSERT_EQUAL((size_t)1, stolenSlow->getIndex());
 +  CPPUNIT_ASSERT_EQUAL((int64_t)(128 * 1024), stolenSlow->getWrittenLength());
++
++  // Case 3: Fresh fast completion (within 10s) steals the last slow active
++  // straggler even when no other fast peer remains active in usedSegmentEntries_.
++  global::wallclock().advance(15_s);
++  segmentMan_->cancelAllSegments();
++
++  std::shared_ptr<Segment> tailSeg = segmentMan_->getSegmentWithIndex(20, 3);
++  CPPUNIT_ASSERT(tailSeg);
++  tailSeg->updateWrittenLength(64 * 1024);
++  auto tailPs = std::make_shared<PeerStat>(20, "example.com", "http");
++  tailPs->downloadStart();
++  tailPs->updateDownload(8 * 1024);
++  segmentMan_->registerPeerStat(tailPs);
++
++  auto recentFast = std::make_shared<PeerStat>(21, "example.com", "http");
++  recentFast->downloadStart();
++  recentFast->updateDownload(1024 * 1024);
++  global::wallclock().advance(3_s);
++  recentFast->downloadStop();
++  segmentMan_->registerPeerStat(recentFast);
++  // Destructor-only updateFastestPeerStat must NOT fabricate a recent fast
++  // completion when no segment actually completed.
++  segmentMan_->updateFastestPeerStat(recentFast);
++  CPPUNIT_ASSERT(!segmentMan_->stealSlowSegment(22));
++
++  // Real segment completion records the fast reference speed; a subsequent
++  // slower completion within the 10s window must not overwrite the peak.
++  segmentMan_->recordFastCompletion(recentFast);
++  auto recentSlower = std::make_shared<PeerStat>(23, "example.com", "http");
++  recentSlower->downloadStart();
++  recentSlower->updateDownload(120 * 1024);
++  global::wallclock().advance(2_s);
++  segmentMan_->recordFastCompletion(recentSlower);
++
++  // Fresh reference speed allows tail steal, and the evicted CUID (20) must
++  // not immediately cascade-steal another segment during its cooldown.
++  CPPUNIT_ASSERT(segmentMan_->hasStealSlowSegmentCandidate(22));
++  std::shared_ptr<Segment> stolenTail = segmentMan_->stealSlowSegment(22);
++  CPPUNIT_ASSERT(stolenTail);
++  CPPUNIT_ASSERT_EQUAL((size_t)3, stolenTail->getIndex());
++  CPPUNIT_ASSERT_EQUAL((int64_t)(64 * 1024), stolenTail->getWrittenLength());
++  CPPUNIT_ASSERT(!segmentMan_->hasStealSlowSegmentCandidate(20));
++
++  // Case 4: Link-wide outage (fast peer stalled for >3s so newest(3)==0 while
++  // 10s average is still non-zero) must NOT trigger stealing.
++  global::wallclock().advance(15_s);
++  segmentMan_->cancelAllSegments();
++  std::shared_ptr<Segment> stalledFast = segmentMan_->getSegmentWithIndex(40, 4);
++  std::shared_ptr<Segment> stalledSlow = segmentMan_->getSegmentWithIndex(41, 5);
++  CPPUNIT_ASSERT(stalledFast && stalledSlow);
++  auto stalledFastPs = std::make_shared<PeerStat>(40, "example.com", "http");
++  auto stalledSlowPs = std::make_shared<PeerStat>(41, "example.com", "http");
++  stalledFastPs->downloadStart();
++  stalledSlowPs->downloadStart();
++  stalledFastPs->updateDownload(2 * 1024 * 1024);
++  stalledSlowPs->updateDownload(4 * 1024);
++  segmentMan_->registerPeerStat(stalledFastPs);
++  segmentMan_->registerPeerStat(stalledSlowPs);
++  global::wallclock().advance(4_s);
++  CPPUNIT_ASSERT(!segmentMan_->stealSlowSegment(42));
++}
++
++void SegmentManTest::testIsSlowOutlier()
++{
++  struct WallclockResetGuard {
++    ~WallclockResetGuard() { global::wallclock().reset(); }
++  } guard;
++  global::wallclock().reset();
++
++  std::shared_ptr<Segment> slowSeg = segmentMan_->getSegmentWithIndex(30, 0);
++  CPPUNIT_ASSERT(slowSeg);
++  auto slowPs = std::make_shared<PeerStat>(30, "example.com", "http");
++  slowPs->downloadStart();
++  slowPs->updateDownload(4 * 1024);
++  segmentMan_->registerPeerStat(slowPs);
++
++  // Single connection is never considered an outlier.
++  global::wallclock().advance(10_s);
++  CPPUNIT_ASSERT(!segmentMan_->isSlowOutlier(30, slowSeg));
++
++  // Add a healthy fast sibling running >= 3s.
++  std::shared_ptr<Segment> fastSeg = segmentMan_->getSegmentWithIndex(31, 1);
++  CPPUNIT_ASSERT(fastSeg);
++  auto fastPs = std::make_shared<PeerStat>(31, "example.com", "http");
++  fastPs->downloadStart();
++  global::wallclock().advance(4_s);
++  fastPs->updateDownload(2 * 1024 * 1024);
++  segmentMan_->registerPeerStat(fastPs);
++
++  CPPUNIT_ASSERT(segmentMan_->isSlowOutlier(30, slowSeg));
++  CPPUNIT_ASSERT(!segmentMan_->isSlowOutlier(31, fastSeg));
++
++  // After recording an outlier shed, global 5s shed cooldown prevents
++  // shedding multiple connections simultaneously.
++  segmentMan_->recordOutlierShed(30);
++  CPPUNIT_ASSERT(!segmentMan_->isSlowOutlier(30, slowSeg));
++  global::wallclock().advance(5_s);
++  // Once the healthy sibling also stalls for >3s (link-wide pause), no outlier
++  // shedding may occur from stale 10s average speeds.
++  CPPUNIT_ASSERT(!segmentMan_->isSlowOutlier(30, slowSeg));
++
++  // 64 KiB piece size scales the minimum remaining-bytes threshold to 32 KiB.
++  Option smallOpt;
++  auto smallDctx = std::make_shared<DownloadContext>(64_k, 512_k, "small.bin");
++  auto smallPs = std::make_shared<DefaultPieceStorage>(smallDctx, &smallOpt);
++  SegmentMan smallSm(smallDctx, smallPs);
++  auto smallSlowSeg = smallSm.getSegmentWithIndex(50, 0);
++  auto smallFastSeg = smallSm.getSegmentWithIndex(51, 1);
++  smallSlowSeg->updateWrittenLength(24 * 1024); // 40 KiB remaining (>= 32 KiB)
++  auto smallSlowPeer = std::make_shared<PeerStat>(50, "example.com", "http");
++  auto smallFastPeer = std::make_shared<PeerStat>(51, "example.com", "http");
++  smallSlowPeer->downloadStart();
++  smallFastPeer->downloadStart();
++  smallSlowPeer->updateDownload(4 * 1024);
++  smallSm.registerPeerStat(smallSlowPeer);
++  smallSm.registerPeerStat(smallFastPeer);
++  global::wallclock().advance(10_s);
++  smallFastPeer->updateDownload(1024 * 1024);
++  CPPUNIT_ASSERT(smallSm.isSlowOutlier(50, smallSlowSeg));
 +}
 +
  } // namespace aria2

@@ -146,6 +146,7 @@ pub fn sanitize_subtitle_lang(raw: &str) -> Option<String> {
     if trimmed.is_empty()
         || trimmed.len() > 24
         || trimmed.eq_ignore_ascii_case("live_chat")
+        || trimmed.eq_ignore_ascii_case("all")
         || !trimmed.as_bytes()[0].is_ascii_alphabetic()
         || !trimmed
             .bytes()
@@ -237,12 +238,22 @@ pub fn normalize_media_defaults(defaults: &MediaDefaults) -> MediaDefaults {
         preferred_audio_format,
         subtitle_mode: defaults.subtitle_mode,
         subtitle_langs,
-        include_auto_subtitles: defaults.include_auto_subtitles,
+        include_auto_subtitles: defaults.include_auto_subtitles
+            && defaults.subtitle_mode != MediaSubtitleMode::None,
         embed_metadata: defaults.embed_metadata,
         embed_thumbnail: defaults.embed_thumbnail,
         embed_chapters: defaults.embed_chapters,
         sponsor_block: defaults.sponsor_block,
     }
+}
+
+fn sanitize_remote_label(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn subtitle_track_label(lang: &str, entries: Option<&Vec<serde_json::Value>>) -> String {
@@ -251,10 +262,10 @@ fn subtitle_track_label(lang: &str, entries: Option<&Vec<serde_json::Value>>) ->
             if let Some(name) = entry
                 .get("name")
                 .and_then(|value| value.as_str())
-                .map(str::trim)
+                .map(|value| sanitize_remote_label(value, 64))
                 .filter(|name| !name.is_empty())
             {
-                return name.to_string();
+                return name;
             }
         }
     }
@@ -411,7 +422,7 @@ pub fn parse_media_audio_tracks(formats_arr: &[serde_json::Value]) -> Vec<MediaA
         let raw_language = format
             .get("language")
             .and_then(|v| v.as_str())
-            .map(str::trim)
+            .map(|value| sanitize_remote_label(value, 32))
             .filter(|lang| !lang.is_empty() && !lang.eq_ignore_ascii_case("und"));
         let Some(language) = raw_language else {
             continue;
@@ -419,8 +430,8 @@ pub fn parse_media_audio_tracks(formats_arr: &[serde_json::Value]) -> Vec<MediaA
         let format_note = format
             .get("format_note")
             .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
+            .map(|value| sanitize_remote_label(value, 48))
+            .unwrap_or_default();
         let lower_note = format_note.to_ascii_lowercase();
         let is_original = lower_note.contains("original")
             || format
@@ -431,10 +442,9 @@ pub fn parse_media_audio_tracks(formats_arr: &[serde_json::Value]) -> Vec<MediaA
         let ext = format
             .get("ext")
             .and_then(|v| v.as_str())
-            .map(str::trim)
+            .map(|value| sanitize_remote_label(value, 16))
             .filter(|value| !value.is_empty())
-            .unwrap_or("m4a")
-            .to_string();
+            .unwrap_or_else(|| "m4a".to_string());
         let abr = format
             .get("abr")
             .and_then(|v| v.as_f64())
@@ -451,19 +461,19 @@ pub fn parse_media_audio_tracks(formats_arr: &[serde_json::Value]) -> Vec<MediaA
             + if ext.eq_ignore_ascii_case("m4a") { 1.0 } else { 0.0 }
             + if is_original { 1000.0 } else { 0.0 };
 
-        let mut parts = vec![language.to_string()];
+        let mut parts = vec![language.clone()];
         if is_original {
             parts.push("original".to_string());
         } else if is_descriptive {
             parts.push("descriptive".to_string());
         } else if !format_note.is_empty()
-            && !format_note.eq_ignore_ascii_case(language)
+            && !format_note.eq_ignore_ascii_case(&language)
             && !format_note.eq_ignore_ascii_case("default")
             && !format_note.eq_ignore_ascii_case("medium")
             && !format_note.eq_ignore_ascii_case("low")
             && !format_note.eq_ignore_ascii_case("high")
         {
-            parts.push(format_note.to_string());
+            parts.push(format_note);
         }
         let mut tech = Vec::new();
         if let Some(codec) = codec_label {
@@ -533,16 +543,40 @@ fn filename_extension_lower(safe_filename: &str) -> Option<String> {
         .map(|ext| ext.to_ascii_lowercase())
 }
 
-fn supports_embedded_subtitles(safe_filename: &str) -> bool {
+pub fn known_media_container_ext(safe_filename: &str) -> Option<&'static str> {
     match filename_extension_lower(safe_filename).as_deref() {
-        // No extension defaults to MKV in media_format_and_container_args.
+        Some("mkv") => Some("mkv"),
+        Some("mp4") => Some("mp4"),
+        Some("m4v") => Some("m4v"),
+        Some("mov") => Some("mov"),
+        Some("webm") => Some("webm"),
+        Some("mp3") => Some("mp3"),
+        Some("m4a") => Some("m4a"),
+        Some("mka") => Some("mka"),
+        Some("opus") => Some("opus"),
+        Some("ogg") => Some("ogg"),
+        Some("flac") => Some("flac"),
+        Some("aac") => Some("aac"),
+        Some("wav") => Some("wav"),
+        Some("alac") => Some("alac"),
+        Some("avi") => Some("avi"),
+        Some("flv") => Some("flv"),
+        Some("ts") => Some("ts"),
+        _ => None,
+    }
+}
+
+fn supports_embedded_subtitles(safe_filename: &str) -> bool {
+    match known_media_container_ext(safe_filename) {
+        // Non-media or missing extensions remux to MKV when a format selector
+        // is active, matching `media_format_and_container_args`.
         None | Some("mkv" | "mp4" | "webm") => true,
         _ => false,
     }
 }
 
 fn supports_embedded_thumbnail(safe_filename: &str) -> bool {
-    match filename_extension_lower(safe_filename).as_deref() {
+    match known_media_container_ext(safe_filename) {
         // Matches yt-dlp EmbedThumbnailPP supported containers.
         None | Some("mp3" | "mkv" | "mka" | "ogg" | "opus" | "flac" | "m4a" | "mp4" | "m4v" | "mov") => true,
         _ => false,
@@ -569,10 +603,15 @@ pub fn apply_preferred_audio_format(
         return format!("bestvideo+{audio_id}/best");
     }
     let primary = trimmed.split('/').next().unwrap_or(trimmed).trim();
-    if primary.is_empty() || !primary.contains('+') {
+    let unwrapped = primary
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .map(str::trim)
+        .unwrap_or(primary);
+    if unwrapped.is_empty() || !unwrapped.contains('+') {
         return format_selector.to_string();
     }
-    let video_part = primary.split('+').next().unwrap_or(primary).trim();
+    let video_part = unwrapped.split('+').next().unwrap_or(unwrapped).trim();
     if video_part.is_empty() {
         return format_selector.to_string();
     }
@@ -584,7 +623,7 @@ pub fn build_media_post_process_args(
     safe_filename: &str,
 ) -> Vec<String> {
     let normalized = normalize_media_post_process_options(options);
-    let ext = filename_extension_lower(safe_filename);
+    let ext = known_media_container_ext(safe_filename);
     let mut args = Vec::new();
 
     if normalized.subtitle_mode != MediaSubtitleMode::None && !normalized.subtitle_langs.is_empty() {
@@ -597,9 +636,9 @@ pub fn build_media_post_process_args(
                 }
                 args.push("--sub-langs".to_string());
                 args.push(joined_langs);
-                if ext.as_deref() == Some("webm") {
+                if ext == Some("webm") {
                     args.push("--sub-format".to_string());
-                    args.push("vtt/best".to_string());
+                    args.push("vtt".to_string());
                 }
                 args.push("--embed-subs".to_string());
             }
@@ -619,7 +658,10 @@ pub fn build_media_post_process_args(
 
     if normalized.embed_metadata {
         args.push("--embed-metadata".to_string());
-        if !normalized.embed_chapters {
+        // Never emit --no-embed-chapters when SponsorBlock Mark is active,
+        // because yt-dlp's explicit --no-embed-chapters disables SponsorBlock
+        // chapter embedding as well.
+        if !normalized.embed_chapters && normalized.sponsor_block != SponsorBlockMode::Mark {
             args.push("--no-embed-chapters".to_string());
         }
     }
@@ -734,7 +776,8 @@ mod tests {
         let webm_args = build_media_post_process_args(&options, "video.webm");
         assert!(!webm_args.contains(&"--embed-thumbnail".to_string()));
         assert!(webm_args.contains(&"--sub-format".to_string()));
-        assert!(webm_args.contains(&"vtt/best".to_string()));
+        assert!(webm_args.contains(&"vtt".to_string()));
+        assert!(!webm_args.contains(&"vtt/best".to_string()));
 
         let aac_args = build_media_post_process_args(&options, "song.aac");
         assert!(!aac_args.contains(&"--embed-thumbnail".to_string()));
@@ -749,6 +792,33 @@ mod tests {
             vec!["--embed-metadata", "--no-embed-chapters"]
         );
 
+        let sponsor_mark_no_chapters = MediaPostProcessOptions {
+            embed_metadata: false,
+            embed_chapters: false,
+            sponsor_block: SponsorBlockMode::Mark,
+            ..Default::default()
+        };
+        let sponsor_mark_args = build_media_post_process_args(&sponsor_mark_no_chapters, "video.mkv");
+        assert!(sponsor_mark_args.contains(&"--sponsorblock-mark".to_string()));
+        assert!(!sponsor_mark_args.contains(&"--no-embed-chapters".to_string()));
+
+        // Reject wildcard "all" subtitle language, handle dot-in-title names,
+        // and normalize include_auto_subtitles when subtitles are disabled.
+        assert_eq!(sanitize_subtitle_lang("all"), None);
+        assert_eq!(sanitize_subtitle_lang("ALL"), None);
+        let dot_title_args = build_media_post_process_args(&options, "Episode 1.2");
+        assert!(dot_title_args.contains(&"--embed-thumbnail".to_string()));
+        assert!(dot_title_args.contains(&"--embed-subs".to_string()));
+
+        let normalized_defaults = normalize_media_defaults(&MediaDefaults {
+            subtitle_mode: MediaSubtitleMode::None,
+            subtitle_langs: vec!["en".into(), "all".into()],
+            include_auto_subtitles: true,
+            ..Default::default()
+        });
+        assert!(!normalized_defaults.include_auto_subtitles);
+        assert_eq!(normalized_defaults.subtitle_langs, vec!["en".to_string()]);
+
         let audio_args = build_media_post_process_args(&options, "song.mp3");
         assert!(!audio_args.contains(&"--embed-subs".to_string()));
         assert!(audio_args.contains(&"--embed-thumbnail".to_string()));
@@ -757,6 +827,10 @@ mod tests {
         assert_eq!(
             apply_preferred_audio_format("137+140", "video.mkv", Some("140-es")),
             "137+140-es/137+140"
+        );
+        assert_eq!(
+            apply_preferred_audio_format("(137+140)/best", "video.mkv", Some("140-es")),
+            "137+140-es/(137+140)/best"
         );
         assert_eq!(
             apply_preferred_audio_format("best", "video.mkv", Some("140-es")),

@@ -631,13 +631,25 @@ pub(crate) async fn validate_enqueue(
     if recover_published_output(&dir, &target)?.is_some() {
         return Ok(());
     }
-    if matches!(
-        crate::network::NetworkRoute::from_proxy(item.proxy.as_deref()),
-        crate::network::NetworkRoute::Proxy(_)
-    ) {
+    let settings = read_settings_locked(app).await?;
+    let proxy_bypass = crate::network::load_proxy_bypass(app).await;
+    let usenet_bypassed = !proxy_bypass.trim().is_empty()
+        && (crate::network::proxy_bypass_has_wildcard_all(&proxy_bypass)
+            || (!settings.host.trim().is_empty()
+                && crate::network::host_matches_proxy_bypass_with_port(
+                    settings.host.trim(),
+                    Some(settings.port),
+                    &proxy_bypass,
+                )));
+    if !usenet_bypassed
+        && matches!(
+            crate::network::NetworkRoute::from_proxy(item.proxy.as_deref()),
+            crate::network::NetworkRoute::Proxy(_)
+        )
+    {
         return Err("Usenet requires a direct TLS connection to its provider. Turn off the download proxy before starting this job.".into());
     }
-    if !read_settings_locked(app).await?.enabled {
+    if !settings.enabled {
         return Err("Enable Usenet in Settings before starting this download.".into());
     }
     tokio::task::spawn_blocking(move || read_descriptor(&dir.join("source.nzb")))

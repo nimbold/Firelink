@@ -147,19 +147,21 @@ fn active(app: &tauri::AppHandle<Wry>, target: &str) -> Result<Manifest, String>
     }
 }
 
-fn nzbget_http_client(
+fn nzbget_http_client_with_bypass(
     proxy: Option<&str>,
+    proxy_bypass: &str,
     timeout: std::time::Duration,
 ) -> Result<reqwest::Client, String> {
     crate::ensure_reqwest_crypto_provider();
     crate::network::NetworkRoute::from_proxy(proxy)
-        .configure_reqwest(
+        .configure_reqwest_with_bypass(
             reqwest::Client::builder()
                 .user_agent("Firelink")
                 .https_only(true)
                 .connect_timeout(std::time::Duration::from_secs(15))
                 .read_timeout(std::time::Duration::from_secs(30))
                 .timeout(timeout),
+            proxy_bypass,
         )?
         .build()
         .map_err(|error| crate::redact_sensitive_text(&error.to_string()))
@@ -169,10 +171,18 @@ async fn channel(
     app: &tauri::AppHandle<Wry>,
     proxy: Option<&str>,
 ) -> Result<(Manifest, Vec<u8>), String> {
+    let url = format!("{RELEASES}nzbget-v26.3/nzbget-channel.json");
+    let proxy_bypass = crate::network::load_proxy_bypass(app).await;
+    let effective_proxy =
+        crate::network::apply_proxy_bypass_for_url(proxy.map(str::to_string), &url, &proxy_bypass);
     // Stable discovery asset. A separate signature covers the version, target,
     // inventory and download size. Never trust an asset-provided executable URL.
-    let mut response = nzbget_http_client(proxy, std::time::Duration::from_secs(20))?
-        .get(format!("{RELEASES}nzbget-v26.3/nzbget-channel.json"))
+    let mut response = nzbget_http_client_with_bypass(
+        effective_proxy.as_deref(),
+        &proxy_bypass,
+        std::time::Duration::from_secs(20),
+    )?
+        .get(&url)
         .send()
         .await
         .map_err(|_| "Could not check for NZBGet updates.")?;
@@ -412,12 +422,14 @@ async fn install(
         }
         output.flush().await.map_err(|e| e.to_string())?;
     } else {
-        fetch_archive(
-            &format!("{RELEASES}nzbget-v{}/{asset}", manifest.version),
-            &archive,
-            proxy,
-        )
-        .await?;
+        let url = format!("{RELEASES}nzbget-v{}/{asset}", manifest.version);
+        let proxy_bypass = crate::network::load_proxy_bypass(app).await;
+        let effective_proxy = crate::network::apply_proxy_bypass_for_url(
+            proxy.map(str::to_string),
+            &url,
+            &proxy_bypass,
+        );
+        fetch_archive(&url, &archive, effective_proxy.as_deref(), &proxy_bypass).await?;
     }
     install_payload(work, dir, payload).await
 }
@@ -448,8 +460,10 @@ async fn fetch_archive(
     url: &str,
     destination: &Path,
     proxy: Option<&str>,
+    proxy_bypass: &str,
 ) -> Result<(), String> {
-    let client = nzbget_http_client(proxy, std::time::Duration::from_secs(90))?;
+    let client =
+        nzbget_http_client_with_bypass(proxy, proxy_bypass, std::time::Duration::from_secs(90))?;
     let mut response = client
         .get(url)
         .send()
@@ -694,11 +708,19 @@ mod tests {
     #[test]
     fn http_client_respects_direct_and_configured_proxies() {
         let timeout = std::time::Duration::from_secs(5);
-        assert!(nzbget_http_client(None, timeout).is_ok());
-        assert!(nzbget_http_client(Some("none"), timeout).is_ok());
-        assert!(nzbget_http_client(Some("http://127.0.0.1:8080"), timeout).is_ok());
-        assert!(nzbget_http_client(Some("socks5://127.0.0.1:1080"), timeout).is_ok());
-        assert!(nzbget_http_client(Some("not-a-valid-proxy://["), timeout).is_err());
+        assert!(nzbget_http_client_with_bypass(None, "", timeout).is_ok());
+        assert!(nzbget_http_client_with_bypass(Some("none"), "", timeout).is_ok());
+        assert!(nzbget_http_client_with_bypass(Some("http://127.0.0.1:8080"), "", timeout).is_ok());
+        assert!(
+            nzbget_http_client_with_bypass(
+                Some("http://127.0.0.1:8080"),
+                "github.com,*.githubusercontent.com",
+                timeout
+            )
+            .is_ok()
+        );
+        assert!(nzbget_http_client_with_bypass(Some("socks5://127.0.0.1:1080"), "", timeout).is_ok());
+        assert!(nzbget_http_client_with_bypass(Some("not-a-valid-proxy://["), "", timeout).is_err());
     }
 
     #[test]

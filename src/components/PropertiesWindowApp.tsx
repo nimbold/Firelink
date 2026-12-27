@@ -123,7 +123,10 @@ const PropertiesField = ({
   className?: string;
 }) => {
   const hintId = hint ? `${controlId}-hint` : undefined;
-  const describedChildren = hintId && isValidElement(children)
+  const shouldAttachDescribedBy = hintId
+    && isValidElement(children)
+    && children.type !== 'div';
+  const describedChildren = shouldAttachDescribedBy
     ? cloneElement(children, {
       'aria-describedby': [
         (children.props as { 'aria-describedby'?: string })['aria-describedby'],
@@ -1761,7 +1764,15 @@ export const PropertiesWindowApp = () => {
                     />
                     <span>{t($ => $.properties.torrentSequentialPreview)}</span>
                   </label>
-                  <input id="properties-options-prioritize-piece" className="app-control w-full" value={prioritizePiece} onChange={event => { setPrioritizePiece(event.target.value); setDraftTab('options'); }} placeholder={t($ => $.properties.inputExamplePiecePriority)} disabled={!editingEnabled} />
+                  <input
+                    id="properties-options-prioritize-piece"
+                    aria-describedby="properties-options-prioritize-piece-hint"
+                    className="app-control w-full"
+                    value={prioritizePiece}
+                    onChange={event => { setPrioritizePiece(event.target.value); setDraftTab('options'); }}
+                    placeholder={t($ => $.properties.inputExamplePiecePriority)}
+                    disabled={!editingEnabled}
+                  />
                 </div>
               </PropertiesField>
             </div>

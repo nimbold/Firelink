@@ -223,7 +223,11 @@ export const sanitizeMediaDefaults = (value: unknown): MediaDefaults => {
     ? value.subtitleLangs
         .filter((item): item is string => typeof item === 'string')
         .map(item => item.trim())
-        .filter(item => /^[A-Za-z][A-Za-z0-9_-]{0,23}$/.test(item) && item.toLowerCase() !== 'live_chat')
+        .filter(item => (
+          /^[A-Za-z][A-Za-z0-9_-]{0,23}$/.test(item)
+          && item.toLowerCase() !== 'live_chat'
+          && item.toLowerCase() !== 'all'
+        ))
     : [];
   const subtitleLangs = Array.from(new Set(rawLangs)).slice(0, 10);
   return {
@@ -767,10 +771,14 @@ export const useSettingsStore = create<SettingsState>()(
           await latestSettingsPersistenceWrite;
         });
       },
-      toggleQuickSpeedLimit: async () => {
+      toggleQuickSpeedLimit: () => enqueueGlobalSpeedLimitOperation(async () => {
+        await waitForSettingsHydration();
         const current = get();
         if (normalizeSpeedLimitForBackend(current.globalSpeedLimit)) {
-          await current.setGlobalSpeedLimit('');
+          await invoke('set_global_speed_limit', { limit: null });
+          info('Settings updated: globalSpeedLimit');
+          set({ globalSpeedLimit: '' });
+          await latestSettingsPersistenceWrite;
           return false;
         }
         const kib = clampSettingInteger(current.lastCustomSpeedLimitKiB, 1, 10_485_760, 1024);
@@ -778,9 +786,16 @@ export const useSettingsStore = create<SettingsState>()(
         const formatted = unit === 'MB/s' && kib % 1024 === 0
           ? `${kib / 1024}M`
           : `${kib}K`;
-        await current.setGlobalSpeedLimit(formatted);
+        const normalized = normalizeSpeedLimitForBackend(formatted);
+        if (!normalized) {
+          throw new Error('Global speed limit is invalid');
+        }
+        await invoke('set_global_speed_limit', { limit: normalized });
+        info('Settings updated: globalSpeedLimit');
+        set({ globalSpeedLimit: normalized });
+        await latestSettingsPersistenceWrite;
         return true;
-      },
+      }),
       saveGlobalSpeedLimitSettings: (limit, lastCustomSpeedLimitKiB, lastCustomSpeedLimitUnit) => {
         const normalized = normalizeSpeedLimitForBackend(limit);
         if (limit.trim() && !normalized) {

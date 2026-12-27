@@ -903,7 +903,7 @@ pub(crate) async fn fetch_release_json<T: serde::de::DeserializeOwned>(
     url: &str,
     proxy: Option<&str>,
 ) -> Result<T, String> {
-    let client = update_http_client(proxy, Duration::from_secs(15))?;
+    let client = update_http_client(proxy, "", Duration::from_secs(15))?;
     let mut bytes = Vec::new();
     download_release_bytes(&client, url, MAX_RELEASE_JSON_BYTES, |chunk, _, _| {
         bytes.extend_from_slice(chunk);
@@ -913,16 +913,21 @@ pub(crate) async fn fetch_release_json<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|error| format!("Invalid release metadata: {error}"))
 }
 
-fn update_http_client(proxy: Option<&str>, timeout: Duration) -> Result<reqwest::Client, String> {
+fn update_http_client(
+    proxy: Option<&str>,
+    proxy_bypass: &str,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
     crate::ensure_reqwest_crypto_provider();
     crate::network::NetworkRoute::from_proxy(proxy)
-        .configure_reqwest(
+        .configure_reqwest_with_bypass(
             reqwest::Client::builder()
                 .user_agent("Firelink")
                 .https_only(true)
                 .connect_timeout(Duration::from_secs(15))
                 .read_timeout(Duration::from_secs(30))
                 .timeout(timeout),
+            proxy_bypass,
         )?
         .build()
         .map_err(|error| crate::redact_sensitive_text(&error.to_string()))
@@ -979,7 +984,8 @@ async fn fetch_verified_sha256sums(
 ) -> Result<HashMap<String, String>, String> {
     let pubkey = read_updater_pubkey(app)
         .ok_or_else(|| "Updater public key is not configured.".to_string())?;
-    let metadata = update_http_client(proxy, Duration::from_secs(15))?;
+    let proxy_bypass = crate::network::load_proxy_bypass(app).await;
+    let metadata = update_http_client(proxy, &proxy_bypass, Duration::from_secs(15))?;
     let mut sums = Vec::new();
     let mut signature = Vec::new();
     for (name, buffer) in [
@@ -1043,7 +1049,8 @@ async fn download_verified_release_asset(
         tempfile.map_err(|error| format!("Failed to create temporary update file: {error}"))?;
     let mut hash = Sha256::new();
     let mut progress = update_progress(channel);
-    let client = update_http_client(proxy, Duration::from_secs(30 * 60))?;
+    let proxy_bypass = crate::network::load_proxy_bypass(app).await;
+    let client = update_http_client(proxy, &proxy_bypass, Duration::from_secs(30 * 60))?;
     download_release_bytes(
         &client,
         &release_asset_url(version, name),
@@ -2211,7 +2218,9 @@ pub async fn install_app_update(
 
             let mut bytes = Vec::new();
             let mut progress = update_progress(&on_progress);
-            let client = update_http_client(proxy.as_deref(), Duration::from_secs(30 * 60))?;
+            let proxy_bypass = crate::network::load_proxy_bypass(&app_handle).await;
+            let client =
+                update_http_client(proxy.as_deref(), &proxy_bypass, Duration::from_secs(30 * 60))?;
             download_release_bytes(
                 &client,
                 update.download_url.as_str(),
@@ -2342,6 +2351,12 @@ pub async fn download_package_update(
     proxy: Option<String>,
 ) -> Result<DownloadedUpdatePackage, String> {
     crate::properties_window::ensure_main_window(&caller)?;
+    let proxy = crate::network::effective_proxy_for_url(
+        &app_handle,
+        proxy,
+        "https://github.com/nimbold/Firelink/releases/latest",
+    )
+    .await;
 
     let UpdateInstallCapability::PackageDownload { package_kind } =
         detect_install_capability(&app_handle)

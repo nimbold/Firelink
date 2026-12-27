@@ -334,26 +334,41 @@ pub fn owned_paths_for_id<R: tauri::Runtime>(
         .unwrap_or_default())
 }
 
-/// Return only the paths owned by `id` (its primary path, any tracked secondary
-/// owned paths, and any legacy queue record matching `id`). Never leaks paths
-/// belonging to other downloads.
+/// Return only the paths owned by `id` (its primary path and any tracked
+/// secondary owned paths). Only consults legacy queue path fabrication when
+/// `id` has no authoritative ownership row yet, and excludes any path owned by
+/// another download ID so unrelated user files or other downloads are never
+/// exposed.
 pub fn allowed_paths_for_id<R: tauri::Runtime>(
     app_handle: &tauri::AppHandle<R>,
     id: &str,
 ) -> Result<Vec<PathBuf>, String> {
+    let records = load_records(app_handle)?;
     let mut paths = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    if let Some(record) = load_records(app_handle)?.into_iter().find(|r| r.id == id) {
-        for raw in std::iter::once(record.primary_path).chain(record.owned_paths.into_iter()) {
-            let path = PathBuf::from(raw);
-            if seen.insert(crate::platform::path_identity(&path)) {
-                paths.push(path);
+    let mut other_owned = std::collections::HashSet::new();
+    let mut has_authoritative_record = false;
+    for record in records {
+        if record.id == id {
+            has_authoritative_record = true;
+            for raw in std::iter::once(record.primary_path).chain(record.owned_paths.into_iter()) {
+                let path = PathBuf::from(raw);
+                if seen.insert(crate::platform::path_identity(&path)) {
+                    paths.push(path);
+                }
+            }
+        } else {
+            for raw in std::iter::once(record.primary_path).chain(record.owned_paths.into_iter()) {
+                other_owned.insert(crate::platform::path_identity(&PathBuf::from(raw)));
             }
         }
     }
-    for (legacy_id, path) in legacy_download_queue_path_records(app_handle)? {
-        if legacy_id == id && seen.insert(crate::platform::path_identity(&path)) {
-            paths.push(path);
+    if !has_authoritative_record {
+        for (legacy_id, path) in legacy_download_queue_path_records(app_handle)? {
+            let identity = crate::platform::path_identity(&path);
+            if legacy_id == id && !other_owned.contains(&identity) && seen.insert(identity) {
+                paths.push(path);
+            }
         }
     }
     Ok(paths)
@@ -704,5 +719,42 @@ mod tests {
         // Unknown download ID must NEVER fall back to another download's files.
         let allowed_unknown = super::allowed_paths_for_id(app.handle(), "dl-unknown").unwrap();
         assert!(allowed_unknown.is_empty());
+
+        // When an authoritative ownership record exists for a completed download,
+        // allowed_paths_for_id must NOT also expose fabricated legacy ~/Downloads paths.
+        {
+            let db = app.state::<crate::db::DbState>();
+            let mut conn = db.lock().unwrap();
+            let downloads_json = serde_json::json!([
+                {
+                    "id": "dl-a",
+                    "url": "https://example.com/a.bin",
+                    "fileName": "a.bin",
+                    "status": "completed",
+                    "category": "Other",
+                    "destination": storage_root.path().to_string_lossy(),
+                    "dateAdded": ""
+                },
+                {
+                    "id": "dl-legacy-collision",
+                    "url": "https://example.com/b.bin",
+                    "fileName": "b.bin",
+                    "status": "downloading",
+                    "category": "Other",
+                    "destination": storage_root.path().to_string_lossy(),
+                    "dateAdded": ""
+                }
+            ])
+            .to_string();
+            crate::db::replace_downloads(&mut conn, &downloads_json, true).unwrap();
+        }
+        let allowed_a_after = super::allowed_paths_for_id(app.handle(), "dl-a").unwrap();
+        assert_eq!(allowed_a_after.len(), 2);
+        assert!(allowed_a_after.contains(&file_a));
+        assert!(allowed_a_after.contains(&extra_a));
+
+        let allowed_collision =
+            super::allowed_paths_for_id(app.handle(), "dl-legacy-collision").unwrap();
+        assert!(!allowed_collision.contains(&file_b));
     }
 }

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   assertAria2AllocationCapabilities,
+  assertAria2DynamicSplitCapabilities,
   ARIA2_DNS_RESOLVER,
   ARIA2_FIRELINK_REVISION,
   ARIA2_NETWORK_TARGET_POLICY,
@@ -87,4 +88,10 @@ test('allocation telemetry is mandatory and must be a JSON boolean capability', 
   assert.throws(() => assertAria2AllocationCapabilities({ version: '1.37.0' }));
   assert.throws(() => assertAria2AllocationCapabilities({ firelinkAllocationTelemetry: 'true' }));
   assert.doesNotThrow(() => assertAria2AllocationCapabilities({ firelinkAllocationTelemetry: true }));
+});
+
+test('dynamic segment split capability is mandatory and must be a JSON boolean', () => {
+  assert.throws(() => assertAria2DynamicSplitCapabilities({ version: '1.37.0' }));
+  assert.throws(() => assertAria2DynamicSplitCapabilities({ firelinkDynamicSplit: 'true' }));
+  assert.doesNotThrow(() => assertAria2DynamicSplitCapabilities({ firelinkDynamicSplit: true }));
 });

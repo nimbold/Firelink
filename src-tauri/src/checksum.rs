@@ -76,6 +76,18 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+const MAX_EXPECTED_DIGEST_INPUT_BYTES: usize = 4096;
+
+fn parse_algorithm_label(raw: &str) -> Option<ChecksumAlgorithm> {
+    let trimmed = raw.trim();
+    let head = trimmed
+        .split(['(', ' ', '\t'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    ChecksumAlgorithm::parse(head).ok()
+}
+
 fn normalize_expected_digest(
     algorithm: ChecksumAlgorithm,
     expected: Option<&str>,
@@ -83,37 +95,73 @@ fn normalize_expected_digest(
     let Some(raw) = expected.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    let extracted = if let Some((lhs, rhs)) = raw.split_once('=') {
-        let lhs_trimmed = lhs.trim();
-        let rhs_trimmed = rhs.trim();
-        // Match `SHA-256=<hex>` and BSD `SHA256 (file.iso) = <hex>`, without
-        // misparsing `<hex>  file=name.iso` where `=` belongs to the filename.
-        let lhs_first = lhs_trimmed.split_whitespace().next().unwrap_or("");
-        if ChecksumAlgorithm::parse(lhs_first).is_ok() {
-            rhs_trimmed.split_whitespace().next().unwrap_or(rhs_trimmed)
-        } else {
-            raw.split_whitespace().next().unwrap_or(raw)
-        }
-    } else if let Some((lhs, rhs)) = raw.split_once(':') {
-        if ChecksumAlgorithm::parse(lhs.trim()).is_ok() {
+    if raw.len() > MAX_EXPECTED_DIGEST_INPUT_BYTES {
+        return Err(format!(
+            "Expected {} digest must be exactly {} hexadecimal characters.",
+            algorithm.display_name(),
+            algorithm.expected_hex_len()
+        ));
+    }
+    // Strip GNU coreutils leading `\` escape prefix (`\<hex>  file\\name`).
+    let unescaped = raw.strip_prefix('\\').unwrap_or(raw).trim();
+    let mut declared_algorithm: Option<ChecksumAlgorithm> = None;
+    let extracted = if let Some((lhs, rhs)) = unescaped.split_once(':') {
+        if let Some(parsed_algo) = ChecksumAlgorithm::parse(lhs.trim()).ok() {
+            declared_algorithm = Some(parsed_algo);
             rhs.trim().split_whitespace().next().unwrap_or(rhs.trim())
+        } else if let Some((eq_lhs, eq_rhs)) = unescaped.rsplit_once('=') {
+            if let Some(parsed_algo) = parse_algorithm_label(eq_lhs) {
+                declared_algorithm = Some(parsed_algo);
+                eq_rhs
+                    .trim()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(eq_rhs.trim())
+            } else {
+                unescaped.split_whitespace().next().unwrap_or(unescaped)
+            }
         } else {
-            raw.split_whitespace().next().unwrap_or(raw)
+            unescaped.split_whitespace().next().unwrap_or(unescaped)
+        }
+    } else if let Some((eq_lhs, eq_rhs)) = unescaped.rsplit_once('=') {
+        // Match `SHA-256=<hex>`, BSD `SHA256 (file=1.iso) = <hex>`, and
+        // OpenSSL `SHA256(file=1.iso)= <hex>`, without misparsing
+        // `<hex>  file=name.iso` where `=` belongs to the filename.
+        if let Some(parsed_algo) = parse_algorithm_label(eq_lhs) {
+            declared_algorithm = Some(parsed_algo);
+            eq_rhs
+                .trim()
+                .split_whitespace()
+                .next()
+                .unwrap_or(eq_rhs.trim())
+        } else {
+            unescaped.split_whitespace().next().unwrap_or(unescaped)
         }
     } else {
         // Standard `sha256sum` / `shasum` output: `<hex>  filename` or `<hex> *filename`.
-        raw.split_whitespace().next().unwrap_or(raw)
+        unescaped.split_whitespace().next().unwrap_or(unescaped)
     };
-    let candidate = extracted.trim().to_ascii_lowercase();
+    if let Some(declared) = declared_algorithm {
+        if declared != algorithm {
+            return Err(format!(
+                "Expected digest uses {}, which does not match selected algorithm {}.",
+                declared.display_name(),
+                algorithm.display_name()
+            ));
+        }
+    }
     let expected_len = algorithm.expected_hex_len();
-    if candidate.len() != expected_len || !candidate.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    let candidate_raw = extracted.trim();
+    if candidate_raw.len() != expected_len
+        || !candidate_raw.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return Err(format!(
             "Expected {} digest must be exactly {} hexadecimal characters.",
             algorithm.display_name(),
             expected_len
         ));
     }
-    Ok(Some(candidate))
+    Ok(Some(candidate_raw.to_ascii_lowercase()))
 }
 
 /// Minimal RFC 1321 MD5 digest for post-download checksum inspection without
@@ -243,9 +291,138 @@ impl Md5Hasher {
     }
 }
 
-fn open_regular_file_nofollow(path: &Path) -> Result<File, String> {
-    if crate::path_has_symlink_component(path) {
+#[cfg(target_os = "macos")]
+fn verify_opened_file_path(file: &File, expected_canonical: &Path) -> Result<(), String> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    if rc == -1 {
+        return Err("Could not verify opened file path for checksum verification.".to_string());
+    }
+    let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let cstr = CStr::from_bytes_with_nul(&buf[..=nul_pos.min(buf.len() - 1)])
+        .map_err(|_| "Could not verify opened file path for checksum verification.".to_string())?;
+    let opened_path = Path::new(std::ffi::OsStr::from_bytes(cstr.to_bytes()));
+    if !crate::platform::paths_equal(opened_path, expected_canonical) {
         return Err("Refusing to compute checksum across a symbolic link.".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_opened_file_path(file: &File, expected_canonical: &Path) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+    let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let opened_path = std::fs::read_link(&fd_link)
+        .map_err(|_| "Could not verify opened file path for checksum verification.".to_string())?;
+    if !crate::platform::paths_equal(&opened_path, expected_canonical) {
+        return Err("Refusing to compute checksum across a symbolic link.".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_is_symlink_or_mount_point(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return false;
+    }
+    #[repr(C)]
+    struct Win32FindDataW {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        file_size_high: u32,
+        file_size_low: u32,
+        reserved0: u32,
+        reserved1: u32,
+        file_name: [u16; 260],
+        alternate_file_name: [u16; 14],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FindFirstFileW(lp_file_name: *const u16, lp_find_file_data: *mut Win32FindDataW) -> isize;
+        fn FindClose(h_find_file: isize) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut data: Win32FindDataW = unsafe { std::mem::zeroed() };
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == -1 {
+        // Fail closed when reparse tag cannot be inspected.
+        return true;
+    }
+    unsafe {
+        FindClose(handle);
+    }
+    matches!(
+        data.reserved0,
+        IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+    )
+}
+
+#[cfg(windows)]
+fn verify_opened_file_path(file: &File, expected_canonical: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut std::ffi::c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+    let mut buf = vec![0u16; 4096];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle() as *mut std::ffi::c_void,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            0,
+        )
+    };
+    if len == 0 || (len as usize) >= buf.len() {
+        return Err("Could not verify opened file path for checksum verification.".to_string());
+    }
+    let opened_path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]));
+    if !crate::platform::paths_equal(&opened_path, expected_canonical) {
+        return Err("Refusing to compute checksum across a symbolic link.".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn verify_opened_file_path(_file: &File, _expected_canonical: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn open_regular_file_nofollow(path: &Path) -> Result<File, String> {
+    #[cfg(windows)]
+    {
+        if crate::path_has_symbolic_link_component(path) || windows_is_symlink_or_mount_point(path) {
+            return Err("Refusing to compute checksum across a symbolic link.".to_string());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if crate::path_has_symlink_component(path) {
+            return Err("Refusing to compute checksum across a symbolic link.".to_string());
+        }
     }
     let meta = std::fs::symlink_metadata(path)
         .map_err(|error| format!("Could not access file for checksum verification: {error}"))?;
@@ -255,19 +432,17 @@ fn open_regular_file_nofollow(path: &Path) -> Result<File, String> {
     if !meta.is_file() {
         return Err("Checksum verification is available only for regular files.".to_string());
     }
+    let expected_canonical = std::fs::canonicalize(path)
+        .map_err(|error| format!("Could not access file for checksum verification: {error}"))?;
 
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        // O_NONBLOCK prevents blocking indefinitely if the path is swapped for
+        // a named pipe (FIFO) between metadata check and open().
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options
         .open(path)
@@ -275,12 +450,17 @@ fn open_regular_file_nofollow(path: &Path) -> Result<File, String> {
     let opened_meta = file
         .metadata()
         .map_err(|error| format!("Could not inspect opened file for checksum verification: {error}"))?;
+    #[cfg(not(windows))]
     if crate::metadata_is_link_or_reparse(&opened_meta) {
         return Err("Refusing to compute checksum for a symbolic link.".to_string());
     }
     if !opened_meta.is_file() {
         return Err("Checksum verification is available only for regular files.".to_string());
     }
+    // Verify the opened kernel handle resolves to the exact authorized path,
+    // closing intermediate-directory symlink/junction TOCTOU races without
+    // breaking Windows OneDrive Files On-Demand cloud placeholders.
+    verify_opened_file_path(&file, &expected_canonical)?;
     Ok(file)
 }
 
@@ -288,20 +468,47 @@ fn authorize_checksum_target(
     requested: &Path,
     allowed_paths: &[PathBuf],
 ) -> Result<PathBuf, String> {
-    if crate::path_has_symlink_component(requested) {
+    #[cfg(windows)]
+    let has_forbidden_link = |candidate: &Path| {
+        crate::path_has_symbolic_link_component(candidate)
+            || windows_is_symlink_or_mount_point(candidate)
+    };
+    #[cfg(not(windows))]
+    let has_forbidden_link = |candidate: &Path| crate::path_has_symlink_component(candidate);
+
+    if has_forbidden_link(requested) {
         return Err("Refusing to compute checksum across a symbolic link.".to_string());
     }
     let canonical_requested = std::fs::canonicalize(requested)
         .map_err(|error| format!("Could not access file for checksum verification: {error}"))?;
     let authorized = allowed_paths.iter().any(|allowed| {
-        !crate::path_has_symlink_component(allowed)
+        !has_forbidden_link(allowed)
             && std::fs::canonicalize(allowed)
-                .is_ok_and(|canonical_allowed| canonical_allowed == canonical_requested)
+                .is_ok_and(|canonical_allowed| {
+                    crate::platform::paths_equal(&canonical_allowed, &canonical_requested)
+                })
     });
     if !authorized {
         return Err("File path is not owned by this download.".to_string());
     }
     Ok(canonical_requested)
+}
+
+fn read_all_into(file: &mut File, mut on_chunk: impl FnMut(&[u8])) -> Result<u64, String> {
+    let mut buffer = vec![0u8; READ_BUFFER_BYTES];
+    let mut total_bytes = 0u64;
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                total_bytes += read as u64;
+                on_chunk(&buffer[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("Failed while reading file: {error}")),
+        }
+    }
+    Ok(total_bytes)
 }
 
 pub fn compute_file_checksum(
@@ -311,79 +518,32 @@ pub fn compute_file_checksum(
 ) -> Result<ChecksumVerificationResult, String> {
     let expected_digest = normalize_expected_digest(algorithm, expected)?;
     let mut file = open_regular_file_nofollow(path)?;
-    let mut buffer = vec![0u8; READ_BUFFER_BYTES];
-    let mut total_bytes = 0u64;
 
-    let actual_digest = match algorithm {
+    let (actual_digest, total_bytes) = match algorithm {
         ChecksumAlgorithm::Sha256 => {
             let mut hasher = Sha256::new();
-            loop {
-                let read = file
-                    .read(&mut buffer)
-                    .map_err(|error| format!("Failed while reading file: {error}"))?;
-                if read == 0 {
-                    break;
-                }
-                total_bytes += read as u64;
-                hasher.update(&buffer[..read]);
-            }
-            encode_hex(&hasher.finalize())
+            let bytes = read_all_into(&mut file, |chunk| hasher.update(chunk))?;
+            (encode_hex(&hasher.finalize()), bytes)
         }
         ChecksumAlgorithm::Sha512 => {
             let mut hasher = Sha512::new();
-            loop {
-                let read = file
-                    .read(&mut buffer)
-                    .map_err(|error| format!("Failed while reading file: {error}"))?;
-                if read == 0 {
-                    break;
-                }
-                total_bytes += read as u64;
-                hasher.update(&buffer[..read]);
-            }
-            encode_hex(&hasher.finalize())
+            let bytes = read_all_into(&mut file, |chunk| hasher.update(chunk))?;
+            (encode_hex(&hasher.finalize()), bytes)
         }
         ChecksumAlgorithm::Sha384 => {
             let mut hasher = Sha384::new();
-            loop {
-                let read = file
-                    .read(&mut buffer)
-                    .map_err(|error| format!("Failed while reading file: {error}"))?;
-                if read == 0 {
-                    break;
-                }
-                total_bytes += read as u64;
-                hasher.update(&buffer[..read]);
-            }
-            encode_hex(&hasher.finalize())
+            let bytes = read_all_into(&mut file, |chunk| hasher.update(chunk))?;
+            (encode_hex(&hasher.finalize()), bytes)
         }
         ChecksumAlgorithm::Sha1 => {
             let mut hasher = Sha1::new();
-            loop {
-                let read = file
-                    .read(&mut buffer)
-                    .map_err(|error| format!("Failed while reading file: {error}"))?;
-                if read == 0 {
-                    break;
-                }
-                total_bytes += read as u64;
-                hasher.update(&buffer[..read]);
-            }
-            encode_hex(&hasher.finalize())
+            let bytes = read_all_into(&mut file, |chunk| hasher.update(chunk))?;
+            (encode_hex(&hasher.finalize()), bytes)
         }
         ChecksumAlgorithm::Md5 => {
             let mut hasher = Md5Hasher::new();
-            loop {
-                let read = file
-                    .read(&mut buffer)
-                    .map_err(|error| format!("Failed while reading file: {error}"))?;
-                if read == 0 {
-                    break;
-                }
-                total_bytes += read as u64;
-                hasher.update(&buffer[..read]);
-            }
-            encode_hex(&hasher.finalize())
+            let bytes = read_all_into(&mut file, |chunk| hasher.update(chunk))?;
+            (encode_hex(&hasher.finalize()), bytes)
         }
     };
 
@@ -414,10 +574,17 @@ pub async fn compute_download_checksum(
     crate::properties_window::ensure_properties_or_main(&caller, &registry, &download_id)?;
 
     let parsed_algorithm = ChecksumAlgorithm::parse(&algorithm)?;
-    let safe_filename = crate::download_ownership::canonical_download_filename(&filename);
-    if safe_filename.is_empty() {
+    let raw_trimmed = filename.trim();
+    if raw_trimmed.is_empty()
+        || raw_trimmed == "."
+        || raw_trimmed == ".."
+        || raw_trimmed.contains('\0')
+        || raw_trimmed.contains('/')
+        || raw_trimmed.contains('\\')
+    {
         return Err("Invalid filename for checksum verification.".to_string());
     }
+    let safe_filename = crate::download_ownership::canonical_download_filename(raw_trimmed);
     let resolved_dir = crate::resolve_path(destination.trim(), &app_handle);
     let target_path = resolved_dir.join(&safe_filename);
     if !crate::is_safe_path(&target_path, &app_handle) {
@@ -527,6 +694,49 @@ mod tests {
         let err = compute_file_checksum(temp.path(), ChecksumAlgorithm::Sha256, Some("deadbeef"))
             .unwrap_err();
         assert!(err.contains("64 hexadecimal"));
+    }
+
+    #[test]
+    fn normalizes_diverse_checksum_formats_and_rejects_mismatched_algorithms() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        let file_path = root.join("sample.bin");
+        std::fs::write(&file_path, b"hello firelink").expect("write temp");
+        let digest = compute_file_checksum(&file_path, ChecksumAlgorithm::Sha256, None)
+            .expect("sha256")
+            .actual_digest;
+
+        for formatted in [
+            format!("SHA256 (file=1.iso) = {digest}"),
+            format!("SHA256(sample.bin)= {digest}"),
+            format!("sha256:{digest}  file=name.iso"),
+            format!("\\{digest}  sample.bin"),
+        ] {
+            let res = compute_file_checksum(&file_path, ChecksumAlgorithm::Sha256, Some(&formatted))
+                .unwrap_or_else(|e| panic!("failed to parse {formatted:?}: {e}"));
+            assert_eq!(res.matches, Some(true), "mismatch for {formatted:?}");
+        }
+
+        // Algorithm label mismatch must be rejected even if hex length matches.
+        let mismatch = format!("MD5={digest}");
+        let err = compute_file_checksum(&file_path, ChecksumAlgorithm::Sha256, Some(&mismatch))
+            .unwrap_err();
+        assert!(err.contains("MD5") && err.contains("SHA-256"), "unexpected error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_unix_fifo_without_blocking() {
+        use std::ffi::CString;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        let fifo_path = root.join("pipe.fifo");
+        let c_path = CString::new(fifo_path.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+
+        let err = compute_file_checksum(&fifo_path, ChecksumAlgorithm::Sha256, None).unwrap_err();
+        assert!(err.contains("regular file"), "unexpected fifo error: {err}");
     }
 
     #[cfg(unix)]

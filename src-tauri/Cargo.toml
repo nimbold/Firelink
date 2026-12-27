@@ -4,6 +4,7 @@ version = "1.6.4"
 description = "A fast cross-platform desktop download manager powered by Rust and Tauri"
 authors = ["NimBold"]
 edition = "2024"
+rust-version = "1.97"
 license = "MIT"
 repository = "https://github.com/nimbold/Firelink"
 keywords = ["download-manager", "tauri", "aria2", "yt-dlp", "ffmpeg"]

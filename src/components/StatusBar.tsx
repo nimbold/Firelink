@@ -66,11 +66,13 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
   const [speedBusy, setSpeedBusy] = useState(false);
   const [freeSpace, setFreeSpace] = useState<string>('');
   const popoverRef = useRef<HTMLDivElement>(null);
+  const speedTriggerRef = useRef<HTMLButtonElement>(null);
 
-  const activeDownloadCount = useMemo(
-    () => downloads.filter(download => isTransferActiveStatus(download.status)).length,
+  const activeDownloads = useMemo(
+    () => downloads.filter(download => isTransferActiveStatus(download.status)),
     [downloads]
   );
+  const activeDownloadCount = activeDownloads.length;
   const queuedCount = useMemo(
     () => downloads.filter(download => download.status === 'queued' || download.status === 'staged').length,
     [downloads]
@@ -83,24 +85,31 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
   const { totalDownBps, totalUpBps } = useMemo(() => {
     let down = 0;
     let up = 0;
-    for (const download of downloads) {
-      if (!isTransferActiveStatus(download.status)) continue;
+    for (const download of activeDownloads) {
       const live = progressMap[download.id];
       down += parseSpeedToBytesPerSec(live?.speed ?? download.speed);
       up += parseSpeedToBytesPerSec(live?.upload_speed);
     }
     return { totalDownBps: down, totalUpBps: up };
-  }, [downloads, progressMap]);
+  }, [activeDownloads, progressMap]);
 
   const hasActiveDownloads = activeDownloadCount > 0;
   useEffect(() => {
-    if (!baseDownloadFolder) return;
+    if (!baseDownloadFolder) {
+      setFreeSpace('');
+      return;
+    }
     let disposed = false;
     const refreshFreeSpace = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void invoke('get_free_space', { path: baseDownloadFolder })
         .then(value => {
-          if (!disposed && typeof value === 'string') setFreeSpace(value);
+          if (disposed) return;
+          if (typeof value === 'string' && value.trim() && value.trim().toLowerCase() !== 'unknown') {
+            setFreeSpace(value.trim());
+          } else {
+            setFreeSpace('');
+          }
         })
         .catch(() => undefined);
     };
@@ -121,14 +130,20 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (document.querySelector('.app-modal-backdrop, .app-modal, [role="dialog"][aria-modal="true"]')) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
         setSpeedPopoverOpen(false);
+        speedTriggerRef.current?.focus();
       }
     };
     window.addEventListener('mousedown', handlePointerDown);
-    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
     return () => {
       window.removeEventListener('mousedown', handlePointerDown);
-      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [speedPopoverOpen]);
 
@@ -140,12 +155,25 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
       : formatted;
   };
 
+  const MAX_LIMIT_KIB = 10_485_760;
   const formattedLimit = formatSpeedLimitBadge(globalSpeedLimit);
   const currentLimitKiB = parseSpeedLimitToKiB(globalSpeedLimit);
   const presets = useMemo(
-    () => Array.from(new Set(speedLimitPresetValues.filter(v => Number.isFinite(v) && v > 0))).sort((a, b) => a - b),
+    () => Array.from(new Set(
+      speedLimitPresetValues
+        .filter(v => Number.isFinite(v) && v > 0)
+        .map(v => Math.min(MAX_LIMIT_KIB / 1024, v))
+    )).sort((a, b) => a - b),
     [speedLimitPresetValues]
   );
+
+  const formatPresetLabel = (valueMb: number): string => {
+    const kib = Math.max(1, Math.min(MAX_LIMIT_KIB, Math.round(valueMb * 1024)));
+    if (kib < 1024) return `${kib} KB/s`;
+    const mib = kib / 1024;
+    const label = Number.isInteger(mib) ? String(mib) : Number(mib.toFixed(2)).toString();
+    return `${label} MB/s`;
+  };
 
   const handleToggleLimit = async () => {
     if (speedBusy) return;
@@ -163,9 +191,10 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
     if (speedBusy) return;
     setSpeedBusy(true);
     try {
-      const kib = Math.max(1, Math.round(valueMb * 1024));
+      const kib = Math.max(1, Math.min(MAX_LIMIT_KIB, Math.round(valueMb * 1024)));
       const storageLimit = kib % 1024 === 0 ? `${kib / 1024}M` : `${kib}K`;
-      await saveGlobalSpeedLimitSettings(storageLimit, kib, 'MB/s');
+      const unit = kib < 1024 ? 'KB/s' : 'MB/s';
+      await saveGlobalSpeedLimitSettings(storageLimit, kib, unit);
       setSpeedPopoverOpen(false);
     } catch {
       // Settings persistence listener reports failures
@@ -192,7 +221,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
       className="app-statusbar px-[14px] text-text-muted shrink-0 relative"
       data-summary-visible={activeView === 'downloads' && downloadTableSummary ? 'true' : 'false'}
     >
-      <div className="flex items-center gap-2.5 min-w-0">
+      <div className="app-statusbar-left flex items-center gap-2.5 min-w-0">
         {totalDownBps > 0 || totalUpBps > 0 ? (
           <div className="flex items-center gap-2 tabular-nums text-[11px] font-medium text-text-secondary" dir="ltr">
             <span className="inline-flex items-center gap-0.5 text-accent">
@@ -213,6 +242,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
         {/* Quick Speed Limiter / Turtle Mode Popover */}
         <div className="relative" ref={popoverRef}>
           <button
+            ref={speedTriggerRef}
             type="button"
             onClick={() => setSpeedPopoverOpen(open => !open)}
             className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition-colors ${
@@ -277,7 +307,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
                   {t($ => $.statusBar.speedLimitUnlimited)}
                 </button>
                 {presets.map(preset => {
-                  const presetKiB = Math.max(1, Math.round(preset * 1024));
+                  const presetKiB = Math.max(1, Math.min(MAX_LIMIT_KIB, Math.round(preset * 1024)));
                   const isCurrent = currentLimitKiB !== null && currentLimitKiB === presetKiB;
                   return (
                     <button
@@ -291,7 +321,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
                           : 'border-border-modal bg-bg-input text-text-secondary hover:bg-item-hover'
                       }`}
                     >
-                      {preset} MB/s
+                      {formatPresetLabel(preset)}
                     </button>
                   );
                 })}

@@ -45,11 +45,18 @@ pub(crate) fn has_active_jobs(app: &tauri::AppHandle) -> bool {
     let Ok(connection) = db.lock() else {
         return true;
     };
-    match jobs(&connection) {
-        Ok(list) => list
-            .into_iter()
-            .any(|job| matches!(job.phase, Phase::Pending | Phase::Running)),
-        Err(_) => true,
+    match connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM download_removal_jobs WHERE json_extract(data, '$.phase') IN ('pending', 'running'))",
+        [],
+        |row| row.get::<_, bool>(0),
+    ) {
+        Ok(active) => active,
+        Err(_) => match jobs(&connection) {
+            Ok(list) => list
+                .into_iter()
+                .any(|job| matches!(job.phase, Phase::Pending | Phase::Running)),
+            Err(_) => true,
+        },
     }
 }
 
@@ -212,27 +219,37 @@ fn kick(app: &tauri::AppHandle) {
         .await;
         if let Err(join_error) = result {
             log::error!("download removal worker terminated unexpectedly: {join_error}");
-            fail_interrupted_running_jobs(&app);
+            let has_more_pending = fail_interrupted_running_jobs(&app);
+            if has_more_pending {
+                drop(_worker);
+                kick(&app);
+            }
         } else if let Ok(Err(error)) = result {
             log::error!(
                 "download removal worker stopped ({}); durable jobs retained for recovery",
                 crate::redact_sensitive_text(&error)
             );
+            let _ = fail_interrupted_running_jobs(&app);
         }
     });
 }
 
-fn fail_interrupted_running_jobs(app: &tauri::AppHandle) {
+fn fail_interrupted_running_jobs(app: &tauri::AppHandle) -> bool {
     let Some(db) = app.try_state::<crate::db::DbState>() else {
-        return;
+        return false;
     };
     let Ok(connection) = db.lock() else {
-        return;
+        return false;
     };
     let Ok(existing) = jobs(&connection) else {
-        return;
+        return false;
     };
+    let mut has_pending = false;
     for mut job in existing {
+        if job.phase == Phase::Pending {
+            has_pending = true;
+            continue;
+        }
         if job.phase != Phase::Running {
             continue;
         }
@@ -246,6 +263,7 @@ fn fail_interrupted_running_jobs(app: &tauri::AppHandle) {
             let _ = app.emit("download-removal", &job);
         }
     }
+    has_pending
 }
 
 async fn run(app: tauri::AppHandle) -> Result<(), String> {

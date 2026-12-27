@@ -136,3 +136,9 @@ export function assertAria2AllocationCapabilities(version) {
     throw new Error('Bundled Aria2 does not expose file allocation telemetry');
   }
 }
+
+export function assertAria2DynamicSplitCapabilities(version) {
+  if (version?.firelinkDynamicSplit !== true) {
+    throw new Error('Bundled Aria2 does not expose dynamic segment splitting');
+  }
+}

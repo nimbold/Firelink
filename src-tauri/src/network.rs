@@ -204,7 +204,7 @@ pub(crate) fn sanitize_proxy_bypass(raw: &str) -> String {
         }
     }
     normalized
-        .split([',', ';'])
+        .split([',', ';', ' '])
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
         .collect::<Vec<_>>()
@@ -219,22 +219,25 @@ pub(crate) fn parse_proxy_bypass_entries(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn split_bypass_host_and_port(rule: &str) -> (&str, Option<u16>) {
+fn split_bypass_host_and_port(rule: &str) -> Option<(&str, Option<u16>)> {
     if let Some(rest) = rule.strip_prefix('[') {
-        if let Some((ip, tail)) = rest.split_once(']') {
-            let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
-            return (ip, port);
+        let (ip, tail) = rest.split_once(']')?;
+        if tail.is_empty() {
+            return Some((ip, None));
         }
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p > 0)?;
+        return Some((ip, Some(port)));
     }
     // Only split host:port when there is a single colon (otherwise it is a bare IPv6 literal).
     if rule.matches(':').count() == 1 {
-        if let Some((host, port_str)) = rule.split_once(':') {
-            if let Ok(port) = port_str.parse::<u16>() {
-                return (host, Some(port));
-            }
-        }
+        let (host, port_str) = rule.split_once(':')?;
+        let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+        return Some((host, Some(port)));
     }
-    (rule, None)
+    Some((rule, None))
 }
 
 fn ip_matches_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
@@ -306,7 +309,9 @@ pub(crate) fn host_matches_proxy_bypass_with_port(
             }
             continue;
         }
-        let (rule_host, rule_port) = split_bypass_host_and_port(&rule);
+        let Some((rule_host, rule_port)) = split_bypass_host_and_port(&rule) else {
+            continue;
+        };
         if let Some(required_port) = rule_port {
             if port != Some(required_port) {
                 continue;
@@ -325,6 +330,9 @@ pub(crate) fn host_matches_proxy_bypass_with_port(
             if host_ip == rule_ip {
                 return true;
             }
+            continue;
+        }
+        if parsed_ip.is_some() {
             continue;
         }
         if normalized_host == pattern || normalized_host.ends_with(&format!(".{pattern}")) {
@@ -394,14 +402,24 @@ pub(crate) fn aria2_no_proxy_value(bypass_raw: &str) -> Option<String> {
                 None => continue,
             };
             let clean_net = net.trim().trim_start_matches('[').trim_end_matches(']');
-            if clean_net.parse::<std::net::IpAddr>().is_ok()
-                && prefix.trim().parse::<u32>().is_ok()
-            {
-                push_unique(format!("{clean_net}/{}", prefix.trim()));
+            let Ok(parsed_ip) = clean_net.parse::<std::net::IpAddr>() else {
+                continue;
+            };
+            let Ok(prefix_len) = prefix.trim().parse::<u32>() else {
+                continue;
+            };
+            let max_prefix = match parsed_ip {
+                std::net::IpAddr::V4(_) => 32,
+                std::net::IpAddr::V6(_) => 128,
+            };
+            if prefix_len <= max_prefix {
+                push_unique(format!("{parsed_ip}/{prefix_len}"));
             }
             continue;
         }
-        let (rule_host, rule_port) = split_bypass_host_and_port(&rule);
+        let Some((rule_host, rule_port)) = split_bypass_host_and_port(&rule) else {
+            continue;
+        };
         // Aria2's no-proxy does not scope by port; skip port-scoped rules here
         // so we don't over-bypass other ports on the same host.
         if rule_port.is_some() {
@@ -416,8 +434,8 @@ pub(crate) fn aria2_no_proxy_value(bypass_raw: &str) -> Option<String> {
         if pattern.is_empty() {
             continue;
         }
-        if pattern.parse::<std::net::IpAddr>().is_ok() {
-            push_unique(pattern.to_string());
+        if let Ok(parsed_ip) = pattern.parse::<std::net::IpAddr>() {
+            push_unique(parsed_ip.to_string());
         } else {
             push_unique(pattern.to_string());
             push_unique(format!(".{pattern}"));
@@ -430,17 +448,48 @@ pub(crate) fn aria2_no_proxy_value(bypass_raw: &str) -> Option<String> {
     }
 }
 
+pub(crate) fn proxy_bypass_has_wildcard_all(bypass_raw: &str) -> bool {
+    parse_proxy_bypass_entries(bypass_raw)
+        .iter()
+        .any(|entry| entry == "*")
+}
+
 /// Format Firelink's bypass list for `NO_PROXY` / `no_proxy` environment variables
 /// consumed by subprocesses like `yt-dlp`.
 pub(crate) fn env_no_proxy_value(bypass_raw: &str) -> Option<String> {
-    let entries = parse_proxy_bypass_entries(bypass_raw);
-    if entries.iter().any(|entry| entry == "*") {
+    if proxy_bypass_has_wildcard_all(bypass_raw) {
         return Some("*".to_string());
     }
     aria2_no_proxy_value(bypass_raw)
 }
 
-pub(crate) async fn load_proxy_bypass(app_handle: &tauri::AppHandle) -> String {
+/// Merge Firelink's bypass list with any inherited process `NO_PROXY` when the
+/// caller uses `NetworkRoute::Inherited` so existing system exclusions are not
+/// clobbered.
+pub(crate) fn merged_env_no_proxy_value(bypass_raw: &str, inherit_env: bool) -> Option<String> {
+    let firelink = env_no_proxy_value(bypass_raw);
+    if !inherit_env {
+        return firelink;
+    }
+    let inherited = std::env::var("NO_PROXY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("no_proxy").ok().filter(|v| !v.trim().is_empty()));
+    match (inherited, firelink) {
+        (_, Some(fl)) if fl == "*" => Some("*".to_string()),
+        (Some(inh), Some(fl)) => Some(format!("{inh},{fl}")),
+        (None, Some(fl)) => Some(fl),
+        (Some(_), None) => None, // Leave process env untouched.
+        (None, None) => None,
+    }
+}
+
+pub(crate) fn reqwest_no_proxy_from_bypass(bypass_raw: &str) -> Option<reqwest::NoProxy> {
+    let formatted = env_no_proxy_value(bypass_raw)?;
+    reqwest::NoProxy::from_string(&formatted)
+}
+
+pub(crate) async fn load_proxy_bypass<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) -> String {
     let app = app_handle.clone();
     tokio::task::spawn_blocking(move || {
         crate::settings::load_settings(&app)
@@ -467,11 +516,29 @@ pub(crate) async fn effective_proxy_for_url(
     apply_proxy_bypass_for_url(proxy, raw_url, &bypass_raw)
 }
 
+fn extract_explicit_proxy_port(raw_url: &str) -> Option<u16> {
+    let after_scheme = raw_url.split_once("://")?.1;
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let (_, tail) = rest.split_once(']')?;
+        tail.strip_prefix(':')?.parse::<u16>().ok()
+    } else if host_port.matches(':').count() == 1 {
+        host_port.split_once(':')?.1.parse::<u16>().ok()
+    } else {
+        None
+    }
+}
+
 #[tauri::command]
 pub async fn test_proxy_connection(
     caller: tauri::WebviewWindow,
     proxy: String,
 ) -> Result<ProxyTestResult, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     crate::properties_window::ensure_main_window(&caller)?;
     let trimmed = proxy.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
@@ -498,38 +565,147 @@ pub async fn test_proxy_connection(
         "socks4" | "socks4a" | "socks5" | "socks5h" => 1080,
         _ => 8080,
     };
-    let port = parsed.port().unwrap_or(default_port);
+    // WHATWG Url::parse normalizes default scheme ports (e.g. :80 on http://)
+    // to port() == None; inspect the raw authority so explicit :80 is preserved.
+    let port = parsed
+        .port()
+        .or_else(|| extract_explicit_proxy_port(trimmed))
+        .unwrap_or(default_port);
     if port == 0 {
         return Err("Proxy port must be between 1 and 65535.".to_string());
     }
+    let has_credentials = !parsed.username().is_empty() || parsed.password().is_some();
     let connect_target = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     };
     let started = std::time::Instant::now();
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tokio::net::TcpStream::connect(&connect_target),
-    )
-    .await
-    {
-        Ok(Ok(_stream)) => Ok(ProxyTestResult {
-            ok: true,
-            latency_ms: Some(started.elapsed().as_millis() as u64),
-            detail: format!("Connected to {scheme} proxy on port {port}."),
-        }),
-        Ok(Err(error)) => Ok(ProxyTestResult {
-            ok: false,
-            latency_ms: None,
-            detail: crate::redact_sensitive_text(&format!("Could not reach proxy: {error}")),
-        }),
-        Err(_) => Ok(ProxyTestResult {
-            ok: false,
-            latency_ms: None,
-            detail: "Proxy connection timed out after 5 seconds.".to_string(),
-        }),
+    let deadline = std::time::Duration::from_secs(5);
+    let mut stream = match tokio::time::timeout(deadline, tokio::net::TcpStream::connect(&connect_target)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => {
+            return Ok(ProxyTestResult {
+                ok: false,
+                latency_ms: None,
+                detail: crate::redact_sensitive_text(&format!("Could not reach proxy: {error}")),
+            });
+        }
+        Err(_) => {
+            return Ok(ProxyTestResult {
+                ok: false,
+                latency_ms: None,
+                detail: "Proxy connection timed out after 5 seconds.".to_string(),
+            });
+        }
+    };
+
+    let remaining = deadline.saturating_sub(started.elapsed());
+    if matches!(scheme.as_str(), "socks5" | "socks5h") {
+        let greeting: &[u8] = if has_credentials {
+            &[0x05, 0x02, 0x00, 0x02]
+        } else {
+            &[0x05, 0x01, 0x00]
+        };
+        let handshake = tokio::time::timeout(remaining, async {
+            stream.write_all(greeting).await?;
+            let mut reply = [0u8; 2];
+            stream.read_exact(&mut reply).await?;
+            Ok::<[u8; 2], std::io::Error>(reply)
+        })
+        .await;
+        match handshake {
+            Ok(Ok([0x05, 0xFF])) => {
+                return Ok(ProxyTestResult {
+                    ok: false,
+                    latency_ms: Some(started.elapsed().as_millis() as u64),
+                    detail: format!("SOCKS5 proxy on port {port} rejected the authentication method."),
+                });
+            }
+            Ok(Ok([0x05, _])) => {}
+            Ok(Ok(_)) => {
+                return Ok(ProxyTestResult {
+                    ok: false,
+                    latency_ms: Some(started.elapsed().as_millis() as u64),
+                    detail: format!("Port {port} did not respond as a SOCKS5 proxy."),
+                });
+            }
+            Ok(Err(error)) => {
+                return Ok(ProxyTestResult {
+                    ok: false,
+                    latency_ms: None,
+                    detail: crate::redact_sensitive_text(&format!(
+                        "SOCKS5 handshake failed: {error}"
+                    )),
+                });
+            }
+            Err(_) => {
+                return Ok(ProxyTestResult {
+                    ok: false,
+                    latency_ms: None,
+                    detail: "SOCKS5 proxy handshake timed out.".to_string(),
+                });
+            }
+        }
+    } else if scheme == "http" {
+        let probe = b"HEAD http://proxy-check.invalid/ HTTP/1.1\r\nHost: proxy-check.invalid\r\nConnection: close\r\n\r\n";
+        let handshake = tokio::time::timeout(remaining, async {
+            stream.write_all(probe).await?;
+            let mut reply = [0u8; 64];
+            let read = stream.read(&mut reply).await?;
+            Ok::<Vec<u8>, std::io::Error>(reply[..read].to_vec())
+        })
+        .await;
+        match handshake {
+            Ok(Ok(bytes)) if !bytes.is_empty() => {
+                let head = String::from_utf8_lossy(&bytes);
+                let first_line = head.lines().next().unwrap_or("");
+                if !first_line.starts_with("HTTP/1.") && !first_line.starts_with("HTTP/2") {
+                    return Ok(ProxyTestResult {
+                        ok: false,
+                        latency_ms: Some(started.elapsed().as_millis() as u64),
+                        detail: format!("Port {port} did not respond as an HTTP proxy."),
+                    });
+                }
+                if first_line.contains(" 407 ") && !has_credentials {
+                    return Ok(ProxyTestResult {
+                        ok: false,
+                        latency_ms: Some(started.elapsed().as_millis() as u64),
+                        detail: format!("HTTP proxy on port {port} requires authentication."),
+                    });
+                }
+            }
+            Ok(Ok(_)) => {
+                return Ok(ProxyTestResult {
+                    ok: false,
+                    latency_ms: Some(started.elapsed().as_millis() as u64),
+                    detail: format!("Port {port} closed the connection before sending an HTTP proxy response."),
+                });
+            }
+            Ok(Err(error)) => {
+                return Ok(ProxyTestResult {
+                    ok: false,
+                    latency_ms: None,
+                    detail: crate::redact_sensitive_text(&format!(
+                        "HTTP proxy probe failed: {error}"
+                    )),
+                });
+            }
+            Err(_) => {
+                return Ok(ProxyTestResult {
+                    ok: false,
+                    latency_ms: None,
+                    detail: "HTTP proxy probe timed out.".to_string(),
+                });
+            }
+        }
     }
+
+    Ok(ProxyTestResult {
+        ok: true,
+        latency_ms: Some(started.elapsed().as_millis() as u64),
+        detail: format!("Connected to {scheme} proxy on port {port}."),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -578,12 +754,26 @@ impl NetworkRoute {
         &self,
         builder: ClientBuilder,
     ) -> Result<ClientBuilder, String> {
+        self.configure_reqwest_with_bypass(builder, "")
+    }
+
+    pub(crate) fn configure_reqwest_with_bypass(
+        &self,
+        builder: ClientBuilder,
+        proxy_bypass: &str,
+    ) -> Result<ClientBuilder, String> {
         match self {
             Self::Inherited => Ok(builder),
             Self::Direct => Ok(builder.no_proxy()),
             Self::Proxy(value) => {
-                let proxy = Proxy::all(value)
+                if proxy_bypass_has_wildcard_all(proxy_bypass) {
+                    return Ok(builder.no_proxy());
+                }
+                let mut proxy = Proxy::all(value)
                     .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
+                if let Some(no_proxy) = reqwest_no_proxy_from_bypass(proxy_bypass) {
+                    proxy = proxy.no_proxy(Some(no_proxy));
+                }
                 Ok(builder.proxy(proxy))
             }
         }
@@ -1180,6 +1370,26 @@ mod tests {
         assert_eq!(
             aria2_no_proxy_value("localhost, *.corp.internal, [::1], 192.168.0.0/16, <local>, host:8080"),
             Some("localhost,.localhost,corp.internal,.corp.internal,::1,192.168.0.0/16".to_string())
+        );
+
+        // Explicit port 80 must be preserved (never rewritten to 8080).
+        assert_eq!(extract_explicit_proxy_port("http://proxy.example:80"), Some(80));
+        assert_eq!(extract_explicit_proxy_port("http://[::1]:80/path"), Some(80));
+        assert_eq!(extract_explicit_proxy_port("http://proxy.example"), None);
+
+        // Malformed IPv6 port syntax must NOT silently match all ports.
+        assert!(!url_matches_proxy_bypass("http://[::1]:8080/a", "[::1]:99999"));
+        assert!(!url_matches_proxy_bypass("http://[::1]:8080/a", "[::1]garbage"));
+
+        // IPv4 addresses must NOT match dotted suffix bypass rules.
+        assert!(!host_matches_proxy_bypass("10.192.168.1", "192.168.1"));
+        assert!(!host_matches_proxy_bypass("10.192.168.1", ".192.168.1"));
+        assert!(!host_matches_proxy_bypass("10.192.168.1", "*.192.168.1"));
+
+        // Invalid CIDR prefixes are dropped and non-canonical IPv6 is canonicalized.
+        assert_eq!(
+            aria2_no_proxy_value("10.0.0.1/64, [0:0:0:0:0:0:0:1], 2001:db8::/129"),
+            Some("::1".to_string())
         );
     }
 }

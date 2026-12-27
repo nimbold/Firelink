@@ -78,5 +78,20 @@ if (packagedAppPath) {
       && torrentDocument.LSItemContentTypes.includes('org.bittorrent.torrent'),
       'packaged app must claim the standard BitTorrent UTI'
     );
+
+    const nzbDocument = documentTypes.find(entry =>
+      entry
+      && typeof entry === 'object'
+      && Array.isArray(entry.CFBundleTypeExtensions)
+      && entry.CFBundleTypeExtensions.some(extension =>
+        typeof extension === 'string' && extension.toLowerCase() === 'nzb'
+      )
+    );
+    assert.ok(nzbDocument, 'packaged app must claim the .nzb extension');
+    assert.ok(
+      Array.isArray(nzbDocument.LSItemContentTypes)
+      && nzbDocument.LSItemContentTypes.includes('org.usenet.nzb'),
+      'packaged app must claim the standard Usenet NZB UTI'
+    );
   });
 }

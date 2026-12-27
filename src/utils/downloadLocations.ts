@@ -123,7 +123,7 @@ export const deriveBatchFolderName = (
   fileNames: string[] = []
 ): string => {
   const title = pageTitle?.trim() || '';
-  if (title && !WEAK_BATCH_PAGE_TITLES.has(title.toLocaleLowerCase())) {
+  if (title && !WEAK_BATCH_PAGE_TITLES.has(title.toLowerCase())) {
     const safeTitle = sanitizeBatchFolderName(title);
     if (safeTitle) return safeTitle;
   }
@@ -297,8 +297,8 @@ export const subfolderFromDerivedCategoryPath = (
   const normalizedValue = normalizedForComparison(value.trim());
   const normalizedBase = normalizedForComparison((base.trim() || '~/Downloads'));
   const isWindows = isWindowsLikePath(base);
-  const comparableValue = isWindows ? normalizedValue.toLocaleLowerCase() : normalizedValue;
-  const comparableBase = isWindows ? normalizedBase.toLocaleLowerCase() : normalizedBase;
+  const comparableValue = isWindows ? normalizedValue.toLowerCase() : normalizedValue;
+  const comparableBase = isWindows ? normalizedBase.toLowerCase() : normalizedBase;
 
   if (comparableValue === comparableBase) return '';
   if (!comparableValue.startsWith(`${comparableBase}/`)) return null;
@@ -418,10 +418,10 @@ export const downloadLocationEquals = (
     const prefix = os === 'windows' && leadingCount >= 2 ? '//' : leadingCount > 0 ? '/' : '';
     const normalized = `${prefix}${slashPath.slice(leadingCount).replace(/\/{2,}/g, '/')}`.replace(/\/+$/, '');
     if (os === 'windows') {
-      return normalized.toLocaleLowerCase();
+      return normalized.toLowerCase();
     }
     if (os === 'macos' || os === 'darwin') {
-      return normalized.normalize('NFC').toLocaleLowerCase();
+      return normalized.normalize('NFC').toLowerCase();
     }
     return normalized;
   };

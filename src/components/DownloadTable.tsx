@@ -526,13 +526,15 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
     pointerX: number,
     order: DownloadTableColumnKey[] = columnDragOrderRef.current ?? columnOrderRef.current
   ) => {
+    const isRtl = typeof document !== 'undefined' && document.documentElement.dir === 'rtl';
     const remainingColumns = order.filter(columnKey => columnKey !== key);
     const visibleRemaining = remainingColumns.filter(columnKey => headerElementsRef.current.has(columnKey));
     const visibleTargetIdx = visibleRemaining.findIndex(columnKey => {
       const element = headerElementsRef.current.get(columnKey);
       if (!element) return false;
       const bounds = columnDragLayoutRef.current?.get(columnKey) ?? getColumnLayoutBounds(element);
-      return pointerX < bounds.left + (bounds.right - bounds.left) / 2;
+      const midpoint = bounds.left + (bounds.right - bounds.left) / 2;
+      return isRtl ? pointerX > midpoint : pointerX < midpoint;
     });
     const dropIndex = visibleTargetIdx === -1
       ? remainingColumns.length
@@ -543,7 +545,9 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
     const markerElement = markerKey ? headerElementsRef.current.get(markerKey) : undefined;
     const markerBounds = markerElement ? getColumnLayoutBounds(markerElement) : null;
     const markerX = markerBounds
-      ? visibleTargetIdx !== -1 ? markerBounds.left : markerBounds.right
+      ? isRtl
+        ? (visibleTargetIdx !== -1 ? markerBounds.right : markerBounds.left)
+        : (visibleTargetIdx !== -1 ? markerBounds.left : markerBounds.right)
       : pointerX;
     return { dropIndex, markerX };
   };
@@ -1820,20 +1824,25 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
     () => summarizeDownloads(summaryDownloads, progressMap),
     [summaryDownloads, progressMap]
   );
-  const selectedQueueItems = useMemo(
-    () => queueReorderableDownloads.filter(download => selectedIds.has(download.id)),
-    [queueReorderableDownloads, selectedIds]
-  );
-  const selectedQueueIndices = selectedQueueItems
-    .map(item => queueReorderableDownloads.findIndex(candidate => candidate.id === item.id));
+  const { selectedQueueItems, firstSelectedQueueIndex } = useMemo(() => {
+    const items: DownloadItem[] = [];
+    let firstIndex = -1;
+    for (let index = 0; index < queueReorderableDownloads.length; index += 1) {
+      const download = queueReorderableDownloads[index];
+      if (selectedIds.has(download.id)) {
+        if (firstIndex === -1) firstIndex = index;
+        items.push(download);
+      }
+    }
+    return { selectedQueueItems: items, firstSelectedQueueIndex: firstIndex };
+  }, [queueReorderableDownloads, selectedIds]);
   const canMoveSelectedInDirection = (direction: 'up' | 'down'): boolean => {
-    if (selectedQueueItems.length === 0) return false;
+    if (selectedQueueItems.length === 0 || firstSelectedQueueIndex < 0) return false;
     const selectedIdSet = new Set(selectedQueueItems.map(item => item.id));
     const unselected = queueReorderableDownloads.filter(item => !selectedIdSet.has(item.id));
-    const firstSelectedIndex = Math.min(...selectedQueueIndices);
     const insertIndex = direction === 'up'
-      ? Math.max(0, firstSelectedIndex - 1)
-      : Math.min(unselected.length, firstSelectedIndex + 1);
+      ? Math.max(0, firstSelectedQueueIndex - 1)
+      : Math.min(unselected.length, firstSelectedQueueIndex + 1);
     const rawReordered = [
       ...unselected.slice(0, insertIndex),
       ...selectedQueueItems,
@@ -2510,9 +2519,9 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
                     type="button"
                     className="main-control-button"
                     onClick={() => {
-                      void Promise.allSettled(
-                        failedSelectedIds.map(id => useDownloadStore.getState().resumeDownload(id))
-                      );
+                      void startSelected(failedSelectedIds).catch(error => {
+                        showInteractionError(t($ => $.downloadTable.resumeSelectedFailed), error);
+                      });
                     }}
                     aria-label={t($ => $.downloadTable.bulkRetryFailed)}
                     title={t($ => $.downloadTable.bulkRetryFailed)}
@@ -2825,9 +2834,11 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
                                 aria-label={t($ => $.downloadTable.groupResumeAll)}
                                 title={t($ => $.downloadTable.groupResumeAll)}
                                 onClick={() => {
-                                  void Promise.allSettled(
-                                    groupStartable.map(item => useDownloadStore.getState().resumeDownload(item.id))
-                                  );
+                                  const ids = groupStartable.map(item => item.id);
+                                  if (ids.length === 0) return;
+                                  void runGroupAction(async () => {
+                                    await startSelected(ids);
+                                  });
                                 }}>
                                 <Play size={12} fill="currentColor" aria-hidden="true" />
                               </button>
@@ -2836,9 +2847,24 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
                                 aria-label={t($ => $.downloadTable.groupPauseAll)}
                                 title={t($ => $.downloadTable.groupPauseAll)}
                                 onClick={() => {
-                                  void Promise.allSettled(
-                                    groupPausable.map(item => useDownloadStore.getState().pauseDownload(item.id))
-                                  );
+                                  if (groupPausable.length === 0) return;
+                                  void runGroupAction(async () => {
+                                    const nonResumableCount = groupPausable.filter(item => item.resumable === false).length;
+                                    if (nonResumableCount > 0) {
+                                      const confirmPause = window.confirm(
+                                        nonResumableCount === 1
+                                          ? t($ => $.downloadTable.nonResumableOne)
+                                          : t($ => $.downloadTable.nonResumableMany, { count: nonResumableCount })
+                                      );
+                                      if (!confirmPause) return;
+                                    }
+                                    await Promise.all(groupPausable.map(item => {
+                                      const current = useDownloadStore.getState().downloads.find(download => download.id === item.id);
+                                      return current && canPauseDownload(current.status)
+                                        ? handlePause(current.id, true)
+                                        : Promise.resolve();
+                                    }));
+                                  });
                                 }}>
                                 <Pause size={12} fill="currentColor" aria-hidden="true" />
                               </button>

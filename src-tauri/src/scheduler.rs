@@ -386,6 +386,7 @@ pub fn spawn_scheduler(
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_emit: HashMap<&'static str, std::time::Instant> = HashMap::new();
+        let mut last_stop_emitted_key: Option<String> = None;
         // Renderer acknowledgement remains the durable completion record, but
         // a native dispatch marker also survives a closed/unmounted webview so
         // an overnight stop does not become permanently ineligible. The
@@ -442,7 +443,11 @@ pub fn spawn_scheduler(
                     suppressed_start_key = None;
                     active_start_sequence = None;
                     triggered_start_key.clear();
+                    last_stop_emitted_key = None;
                     continue;
+                }
+                if last_stop_emitted_key.as_deref() == Some(scheduler_last_stop_key.as_str()) {
+                    last_stop_emitted_key = None;
                 }
 
                 if suppressed_start_key.is_none() {
@@ -675,7 +680,8 @@ pub fn spawn_scheduler(
 
                 match next_scheduler_action(due_stop, due_start_key) {
                     Some(SchedulerAction::Stop { key, run_key }) => {
-                        let retrying_unacked = last_emit.contains_key("stop");
+                        let retrying_unacked = last_stop_emitted_key.as_deref() == Some(key.as_str())
+                            && last_emit.contains_key("stop");
                         if retrying_unacked {
                             let hidden = app_handle
                                 .get_webview_window("main")
@@ -696,6 +702,7 @@ pub fn spawn_scheduler(
                             )
                             .is_ok()
                         {
+                            last_stop_emitted_key = Some(key);
                             last_emit.insert("stop", std::time::Instant::now());
                         }
                     }

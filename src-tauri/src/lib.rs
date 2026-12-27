@@ -2555,13 +2555,9 @@ async fn fetch_remote_torrent_bytes(
     headers: Option<&str>,
     cookies: Option<&str>,
     cookie_scopes: Option<&[extension_server::ExtensionCookieScope]>,
+    proxy_bypass: &str,
 ) -> Result<Vec<u8>, String> {
     ensure_reqwest_crypto_provider();
-    // This fetch is reqwest-backed, so preserve the route exactly as supplied.
-    // In particular, SOCKS is a valid reqwest route even though Aria2 cannot
-    // use it for normal transfers. Sharing Aria2's proxy validator here would
-    // reject a supported remote-torrent metadata path before reqwest sees it.
-    let route = crate::network::NetworkRoute::from_proxy(proxy);
     let mut current = reqwest::Url::parse(source)
         .map_err(|_| "SSRF blocked: Invalid URL".to_string())?;
     let original_origin = Some(current.clone());
@@ -2596,6 +2592,12 @@ async fn fetch_remote_torrent_bytes(
                 "Torrent metadata URLs must not contain credentials",
             ),
         )?;
+        let hop_proxy = crate::network::apply_proxy_bypass_for_url(
+            proxy.map(str::to_string),
+            current.as_str(),
+            proxy_bypass,
+        );
+        let route = crate::network::NetworkRoute::from_proxy(hop_proxy.as_deref());
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(FILE_METADATA_TIMEOUT)
@@ -2696,6 +2698,8 @@ async fn fetch_remote_torrent_bytes(
         {
             send_cookies = false;
             cookie_strip_attempted = true;
+            // Prevent cookie-retry from re-attaching the cookies we just stripped.
+            cookie_retry_attempted = true;
             current = reqwest::Url::parse(source)
                 .map_err(|_| "SSRF blocked: Invalid URL".to_string())?;
             redirect_count = 0;
@@ -3148,6 +3152,18 @@ async fn fetch_metadata(
                         (response, true)
                     }
                     Err(get_error) => {
+                        let err_lower = get_error.to_string().to_ascii_lowercase();
+                        if !force_ipv4_fallback
+                            && route.allows_direct_fallback()
+                            && (err_lower.contains("network is unreachable")
+                                || err_lower.contains("no route to host")
+                                || err_lower.contains("timed out")
+                                || err_lower.contains("connection reset"))
+                        {
+                            force_ipv4_fallback = true;
+                            network_retry_strike = 0;
+                            continue;
+                        }
                         log::warn!(
                             "metadata [stage=metadata operation=head_get_fallback host={} result=failed error_code=head_{}+get_{} head_elapsed_ms={} get_elapsed_ms={} total_elapsed_ms={}]",
                             metadata_host,
@@ -3264,10 +3280,28 @@ async fn fetch_metadata(
             {
                 send_cookies = false;
                 cookie_strip_attempted = true;
+                cookie_retry_attempted = true;
                 current_url = url.clone();
                 redirects = 0;
                 continue;
             }
+        } else if used_get
+            && matches!(
+                current_res.status(),
+                reqwest::StatusCode::BAD_REQUEST
+                    | reqwest::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+                    | reqwest::StatusCode::FORBIDDEN
+            )
+            && send_cookies
+            && cookies_available
+            && !cookie_strip_attempted
+        {
+            send_cookies = false;
+            cookie_strip_attempted = true;
+            cookie_retry_attempted = true;
+            current_url = url.clone();
+            redirects = 0;
+            continue;
         }
 
         if current_res.status().is_redirection() {
@@ -4757,7 +4791,7 @@ async fn fetch_media_metadata(
                         result_cache_key = file_key;
                         Ok(ok)
                     }
-                    Err(_) => {
+                    Err(file_err) if is_media_cookie_rejection_error(&file_err) => {
                         let stripped_headers = strip_cookie_headers(headers.as_deref());
                         log::warn!("yt-dlp metadata failed with cookie file too; retrying cookie-free");
                         result_cache_key = media_metadata_cache_key(
@@ -4787,6 +4821,7 @@ async fn fetch_media_metadata(
                         )
                         .await
                     }
+                    Err(file_err) => Err(file_err),
                 }
             } else {
                 let stripped_headers = strip_cookie_headers(headers.as_deref());
@@ -5111,6 +5146,7 @@ async fn fetch_media_playlist_metadata_uncached(
         .map_err(|e| e.to_string())?;
     let config_path = config_file.into_temp_path();
 
+    let proxy_bypass = crate::network::load_proxy_bypass(&app_handle).await;
     let route = crate::network::NetworkRoute::from_proxy(proxy.as_deref());
     let deadline = tokio::time::Instant::now() + MEDIA_METADATA_TIMEOUT;
     let mut youtube_profile_idx: u8 = 0;
@@ -5156,6 +5192,14 @@ async fn fetch_media_playlist_metadata_uncached(
 
         if let Some(proxy) = route.ytdlp_proxy_value() {
             cmd = cmd.arg("--proxy").arg(proxy);
+        }
+        if !matches!(route, crate::network::NetworkRoute::Direct) {
+            if let Some(no_proxy) = crate::network::merged_env_no_proxy_value(
+                &proxy_bypass,
+                matches!(route, crate::network::NetworkRoute::Inherited),
+            ) {
+                cmd = cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+            }
         }
         if force_ipv4_fallback && route.allows_direct_fallback() {
             cmd = cmd.arg("--force-ipv4");
@@ -5275,6 +5319,7 @@ async fn fetch_media_metadata_uncached(
         .map_err(|e| e.to_string())?;
     let config_path = config_file.into_temp_path();
 
+    let proxy_bypass = crate::network::load_proxy_bypass(&app_handle).await;
     let route = crate::network::NetworkRoute::from_proxy(proxy.as_deref());
     let deadline = tokio::time::Instant::now() + MEDIA_METADATA_TIMEOUT;
     let mut youtube_profile_idx: u8 = 0;
@@ -5319,6 +5364,14 @@ async fn fetch_media_metadata_uncached(
 
         if let Some(proxy) = route.ytdlp_proxy_value() {
             cmd = cmd.arg("--proxy").arg(proxy);
+        }
+        if !matches!(route, crate::network::NetworkRoute::Direct) {
+            if let Some(no_proxy) = crate::network::merged_env_no_proxy_value(
+                &proxy_bypass,
+                matches!(route, crate::network::NetworkRoute::Inherited),
+            ) {
+                cmd = cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+            }
         }
         if force_ipv4_fallback && route.allows_direct_fallback() {
             cmd = cmd.arg("--force-ipv4");
@@ -6128,6 +6181,7 @@ impl Aria2DaemonGuard {
         let generation = self.shutdown_generation.load(Ordering::SeqCst).checked_add(1)?;
         self.shutdown_generation.store(generation, Ordering::SeqCst);
         self.shutdown_state.store(1, Ordering::SeqCst);
+        self.shutdown_changed.notify_waiters();
         Some(generation)
     }
 
@@ -6688,6 +6742,9 @@ async fn reject_app_exit_request(
         return;
     }
     app.state::<AppState>()
+        .download_coordinator
+        .resume_frontend_delivery_after_shutdown_rejection();
+    app.state::<AppState>()
         .queue_manager
         .wake_after_exit_rejected();
     let _ = app.emit_to(
@@ -6720,6 +6777,9 @@ async fn reject_app_exit_request_preserving_media_ownership(
         .shutdown_terminal_barrier
         .reopen_after_rejection();
     app.state::<AppState>().auxiliary_sidecars.reopen();
+    app.state::<AppState>()
+        .download_coordinator
+        .resume_frontend_delivery_after_shutdown_rejection();
     let tray_action_pending = app
         .state::<PendingTrayActionQueue>()
         .reopen_after_exit_rejected();
@@ -8892,7 +8952,10 @@ pub(crate) async fn start_media_download_internal(
             cmd = cmd.arg("--proxy").arg(proxy);
         }
         if !matches!(route, crate::network::NetworkRoute::Direct) {
-            if let Some(no_proxy) = crate::network::env_no_proxy_value(&proxy_bypass) {
+            if let Some(no_proxy) = crate::network::merged_env_no_proxy_value(
+                &proxy_bypass,
+                matches!(route, crate::network::NetworkRoute::Inherited),
+            ) {
                 cmd = cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
             }
         }
@@ -8956,6 +9019,12 @@ pub(crate) async fn start_media_download_internal(
             for arg in media_format_and_container_args(resolved_format, &safe_filename) {
                 cmd = cmd.arg(arg);
             }
+        } else if normalized_media_options.as_ref().is_some_and(|opts| {
+            media_options::known_media_container_ext(&safe_filename).is_none()
+                && (opts.embed_thumbnail
+                    || opts.subtitle_mode == media_options::MediaSubtitleMode::Embed)
+        }) {
+            cmd = cmd.arg("--merge-output-format").arg("mkv");
         }
 
         if let Some(opts) = normalized_media_options.as_ref() {
@@ -8963,6 +9032,7 @@ pub(crate) async fn start_media_download_internal(
                 let mut reduced = opts.clone();
                 reduced.subtitle_mode = media_options::MediaSubtitleMode::None;
                 reduced.sponsor_block = media_options::SponsorBlockMode::Off;
+                reduced.embed_thumbnail = false;
                 reduced
             } else {
                 opts.clone()
@@ -9371,7 +9441,14 @@ pub(crate) async fn start_media_download_internal(
             || lower_failure.contains("too many requests");
         if !format_fallback_used
             && (lower_failure.contains("requested format is not available")
-                || lower_failure.contains("format is not available"))
+                || lower_failure.contains("format is not available")
+                || (normalized_media_options
+                    .as_ref()
+                    .and_then(|opts| opts.audio_format_id.as_deref())
+                    .is_some()
+                    && (lower_failure.contains("only vp8 or vp9")
+                        || lower_failure.contains("could not write header")
+                        || lower_failure.contains("postprocessing:"))))
         {
             format_fallback_used = true;
             let lower_name = safe_filename.to_ascii_lowercase();
@@ -9441,13 +9518,18 @@ pub(crate) async fn start_media_download_internal(
             continue;
         }
         if !strip_optional_postprocess
-            && media_options_require_live_fetch
+            && (media_options_require_live_fetch
+                || normalized_media_options
+                    .as_ref()
+                    .is_some_and(|opts| opts.embed_thumbnail))
             && (lower_failure.contains("subtitle")
                 || lower_failure.contains("caption")
-                || lower_failure.contains("sponsorblock"))
+                || lower_failure.contains("sponsorblock")
+                || lower_failure.contains("thumbnail")
+                || lower_failure.contains("embedthumbnail"))
         {
             log::warn!(
-                "yt-dlp optional subtitle/SponsorBlock step failed for {}; retrying without optional post-processing",
+                "yt-dlp optional subtitle/thumbnail/SponsorBlock step failed for {}; retrying without optional post-processing",
                 id
             );
             strip_optional_postprocess = true;
@@ -9605,12 +9687,12 @@ async fn pause_download(
     let Some(_terminal_work) = state.shutdown_terminal_barrier.enter().await else {
         return Err("Firelink is preparing to exit".to_string());
     };
-    let Some(_aria2_handoff_guard) = state.queue_manager.try_begin_aria2_handoff() else {
+    let Some(_aria2_handoff_guard) = state.queue_manager.try_begin_aria2_teardown_handoff() else {
         return Err("Firelink is preparing to exit".to_string());
     };
     let mut control_guard = state.queue_manager.acquire_aria2_control(&id).await;
     removal_jobs::ensure_not_removing(&app_handle, &id)?;
-    let active_kind = state.queue_manager.active_kind(&id).await;
+    let mut active_kind = state.queue_manager.active_kind(&id).await;
     let registered_lifecycle_generation = state
         .queue_manager
         .registered_lifecycle_generation(&id)
@@ -9618,7 +9700,30 @@ async fn pause_download(
     let media_lifecycle_generation = registered_lifecycle_generation.unwrap_or_default();
     let removed_pending = state.queue_manager.remove_from_pending(&id).await;
 
-    let gid = state.queue_manager.aria2_gid_for_download(&id);
+    let mut gid = state.queue_manager.aria2_gid_for_download(&id);
+    if gid.is_none()
+        && !matches!(active_kind, Some(crate::queue::TaskKind::Media))
+        && state.queue_manager.is_aria2_dispatch_inflight(&id).await
+    {
+        // Only release the per-download lock when an initial Aria2 addUri
+        // dispatch is actually in flight. After reacquiring, verify that a
+        // newer lifecycle or removal did not take over while unlocked, then
+        // let any same-generation late GID flow through the full GID-aware
+        // pause state machine below.
+        control_guard.release();
+        state.queue_manager.wait_for_aria2_dispatch(&id).await;
+        control_guard.reacquire().await;
+        removal_jobs::ensure_not_removing(&app_handle, &id)?;
+        let current_generation = state
+            .queue_manager
+            .registered_lifecycle_generation(&id)
+            .await;
+        if current_generation != registered_lifecycle_generation {
+            return Ok(false);
+        }
+        active_kind = state.queue_manager.active_kind(&id).await;
+        gid = state.queue_manager.aria2_gid_for_download(&id);
+    }
     if gid.is_none() {
         // A queued or not-yet-registered transfer cannot be verified through
         // Aria2. Removing it from pending is the terminal pause boundary for
@@ -9920,24 +10025,6 @@ async fn pause_download(
         {
             return Ok(false);
         }
-    } else if gid.is_none() {
-        // Wait for any in-flight initial addUri dispatch so an immediate
-        // resume or queue reassignment cannot race a late GID on the same file.
-        control_guard.release();
-        state.queue_manager.wait_for_aria2_dispatch(&id).await;
-        control_guard.reacquire().await;
-        if let Some(late_gid) = state.queue_manager.aria2_gid_for_download(&id) {
-            let _ = rpc_call(
-                state.aria2_port.load(std::sync::atomic::Ordering::Relaxed),
-                &state.aria2_secret,
-                "aria2.forcePause",
-                serde_json::json!([late_gid]),
-            )
-            .await;
-            state.queue_manager.clear_aria2_allocation(&id).await;
-            state.queue_manager.next_aria2_control_epoch(&id).await;
-            state.queue_manager.cancel_aria2_retries(&id).await;
-        }
     }
 
     let seed_remaining = if state.queue_manager.is_seed_owner(&id) {
@@ -9946,7 +10033,14 @@ async fn pause_download(
         None
     };
     state.queue_manager.release_seed_tracking(&id);
-    state.queue_manager.release_permit(&id).await;
+    if let Some(generation) = registered_lifecycle_generation {
+        state
+            .queue_manager
+            .release_permit_for_generation(&id, generation)
+            .await;
+    } else {
+        state.queue_manager.release_permit(&id).await;
+    }
     if registered_lifecycle_generation.is_some()
         || removed_pending
         || matches!(active_kind, Some(crate::queue::TaskKind::Aria2))
@@ -10123,6 +10217,15 @@ async fn resume_download(
                     .await
             };
             if initial_permit_handle.is_none() && !initial_had_permit {
+                if queue_manager.aria2_shutdown_requested() {
+                    return Err("Firelink is preparing to exit".to_string());
+                }
+                if queue_manager.aria2_gid_for_download(&id_clone).is_some() {
+                    // Superseded while the paused GID is still mapped; do not
+                    // return Ok(false) (which instructs the frontend to
+                    // unregister and enqueue a duplicate transfer).
+                    return Ok(true);
+                }
                 return Ok(false);
             }
             tauri::async_runtime::spawn(async move {
@@ -10741,7 +10844,7 @@ async fn remove_download(
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
     removal_jobs::ensure_not_removing(&app_handle, &id)?;
-    let Some(_handoff_guard) = state.queue_manager.try_begin_aria2_handoff() else {
+    let Some(_handoff_guard) = state.queue_manager.try_begin_aria2_teardown_handoff() else {
         return Err("Firelink is preparing to exit".to_string());
     };
     remove_download_inner(app_handle, state, id, delete_assets, preserve_resumable,
@@ -12764,14 +12867,32 @@ async fn detach_download_for_reconfigure_locked(
     id: &str,
     control_guard: &mut queue::Aria2ControlGuard,
 ) -> Result<(), String> {
-    let active_kind = state.queue_manager.active_kind(id).await;
-    let media_lifecycle_generation = state
+    let mut active_kind = state.queue_manager.active_kind(id).await;
+    let registered_lifecycle_generation = state
         .queue_manager
         .registered_lifecycle_generation(id)
-        .await
-        .unwrap_or_default();
+        .await;
+    let media_lifecycle_generation = registered_lifecycle_generation.unwrap_or_default();
     state.queue_manager.remove_from_pending(id).await;
-    let gid = state.queue_manager.aria2_gid_for_download(id);
+    let mut gid = state.queue_manager.aria2_gid_for_download(id);
+    if gid.is_none()
+        && !matches!(active_kind, Some(crate::queue::TaskKind::Media))
+        && state.queue_manager.is_aria2_dispatch_inflight(id).await
+    {
+        control_guard.release();
+        state.queue_manager.wait_for_aria2_dispatch(id).await;
+        control_guard.reacquire().await;
+        removal_jobs::ensure_not_removing(app_handle, id)?;
+        let current_generation = state
+            .queue_manager
+            .registered_lifecycle_generation(id)
+            .await;
+        if current_generation != registered_lifecycle_generation {
+            return Err("download lifecycle changed while waiting for Aria2 dispatch".to_string());
+        }
+        active_kind = state.queue_manager.active_kind(id).await;
+        gid = state.queue_manager.aria2_gid_for_download(id);
+    }
     let mut aria2_paused_owner = None;
 
     if let Some(gid) = gid.as_deref() {
@@ -12843,19 +12964,6 @@ async fn detach_download_for_reconfigure_locked(
                 || current_generation.is_none() && current_active_kind.is_some()
             {
                 return Err("download lifecycle changed while waiting for media shutdown".to_string());
-            }
-        } else {
-            control_guard.release();
-            state.queue_manager.wait_for_aria2_dispatch(id).await;
-            control_guard.reacquire().await;
-            if let Some(late_gid) = state.queue_manager.aria2_gid_for_download(id) {
-                let _ = force_remove_aria2_gid(
-                    state.aria2_port.load(std::sync::atomic::Ordering::Relaxed),
-                    &state.aria2_secret,
-                    &late_gid,
-                )
-                .await;
-                state.queue_manager.next_aria2_control_epoch(id).await;
             }
         }
 
@@ -13493,7 +13601,7 @@ fn dispatch_platform_system_action(operation: SystemActionOperation) -> Result<(
     if run_system_power_command("systemctl", &["--no-ask-password", systemctl_arg]).is_ok() {
         return Ok(());
     }
-    if run_system_power_command("loginctl", &[systemctl_arg]).is_ok() {
+    if run_system_power_command("loginctl", &["--no-ask-password", systemctl_arg]).is_ok() {
         return Ok(());
     }
     run_system_power_command(
@@ -13659,7 +13767,18 @@ async fn perform_system_action(
         .await
         .map_err(|error| format!("system action worker failed: {error}"))
         .and_then(|result| result);
-    if is_sleep || (shutdown_for_power && result.is_err()) {
+    if is_sleep && result.is_ok() && cfg!(target_os = "windows") {
+        // SetSuspendState broadcasts PBT_APMSUSPEND asynchronously across
+        // drivers/services; keep the queue/power fence held briefly so queued
+        // transfers cannot re-acquire ES_SYSTEM_REQUIRED mid-suspend.
+        let sleep_mgr = Arc::clone(&state.queue_manager);
+        tauri::async_runtime::spawn(async move {
+            let _held_guard = system_action_guard;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            drop(_held_guard);
+            sleep_mgr.sync_power_activity().await;
+        });
+    } else if is_sleep || (shutdown_for_power && result.is_err()) {
         // Release the system-action fence before restoring power assertions so
         // `sync_power_activity` does not observe `system_action_pending == true`.
         drop(system_action_guard);
@@ -15242,6 +15361,34 @@ fn magnet_probe_schedule(total_timeout: Duration) -> crate::torrent_probe::Metad
     }
 }
 
+fn magnet_has_only_public_trackers(magnet_uri: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(magnet_uri.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "magnet" {
+        return false;
+    }
+    let trackers: Vec<String> = parsed
+        .query_pairs()
+        .filter(|(key, _)| key == "tr")
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    if trackers.is_empty() {
+        return true;
+    }
+    trackers.iter().all(|tr| {
+        let Ok(url) = reqwest::Url::parse(tr) else {
+            return false;
+        };
+        if !url.username().is_empty() || url.password().is_some() || url.query().is_some() {
+            return false;
+        }
+        let path = url.path().trim_matches('/').to_ascii_lowercase();
+        path.is_empty() || path == "announce" || path == "announce.php"
+    })
+}
+
 async fn resolve_magnet_metadata(
     app_handle: &tauri::AppHandle,
     state: &AppState,
@@ -15349,11 +15496,13 @@ async fn resolve_magnet_metadata(
     const PUBLIC_FALLBACK_TRACKERS: &str = "udp://tracker.opentrackr.org:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce,udp://exodus.desync.com:6969/announce";
     let trackerless_magnet =
         matches!(crate::torrent::magnet_tracker_count(&sanitized_source), Ok(0));
-    // Allow public fallback trackers on retry for any non-private public magnet
-    // (including magnets whose embedded trackers are dead/unreachable), not only
-    // trackerless magnets.
-    let allow_public_tracker_fallback =
-        direct_route && cookies.is_none() && headers.is_none();
+    // Never inject public trackers into private-tracker magnets (whose `tr=`
+    // URLs carry passkeys/tokens in query or path segments); only allow public
+    // tracker fallback for trackerless or clearly unauthenticated public magnets.
+    let allow_public_tracker_fallback = direct_route
+        && cookies.is_none()
+        && headers.is_none()
+        && (trackerless_magnet || magnet_has_only_public_trackers(&sanitized_source));
     let primary_attempt_timeout = if trackerless_magnet && allow_public_tracker_fallback {
         MAGNET_TRACKERLESS_PRIMARY_ATTEMPT
     } else {
@@ -15533,7 +15682,8 @@ async fn inspect_torrent(
     torrent: Option<bool>,
 ) -> Result<crate::ipc::TorrentMetadata, AppError> {
     properties_window::ensure_main_window(&caller).map_err(AppError::Internal)?;
-    let proxy = crate::network::effective_proxy_for_url(&app_handle, proxy, &source).await;
+    let proxy_bypass = crate::network::load_proxy_bypass(&app_handle).await;
+    let proxy = crate::network::apply_proxy_bypass_for_url(proxy, &source, &proxy_bypass);
     if source.trim_start().to_ascii_lowercase().starts_with("magnet:") {
         return resolve_magnet_metadata(
             &app_handle,
@@ -15556,6 +15706,7 @@ async fn inspect_torrent(
             headers.as_deref(),
             cookies.as_deref(),
             cookie_scopes.as_deref(),
+            &proxy_bypass,
         )
             .await
             .map_err(AppError::Internal)?;
@@ -16305,6 +16456,14 @@ fn torrent_file_selection_snapshot(
     metadata: &crate::torrent::ParsedTorrent,
     selected: Option<&[u32]>,
 ) -> crate::ipc::TorrentFileSelectionSnapshot {
+    torrent_file_selection_snapshot_with_progress(metadata, selected, &HashMap::new())
+}
+
+fn torrent_file_selection_snapshot_with_progress(
+    metadata: &crate::torrent::ParsedTorrent,
+    selected: Option<&[u32]>,
+    completed_by_index: &HashMap<u32, u64>,
+) -> crate::ipc::TorrentFileSelectionSnapshot {
     crate::ipc::TorrentFileSelectionSnapshot {
         files: metadata
             .files
@@ -16314,10 +16473,54 @@ fn torrent_file_selection_snapshot(
                 relative_path: file.path.clone(),
                 length: file.length,
                 selected: selected.is_none_or(|indices| indices.binary_search(&file.index).is_ok()),
-                completed_length: None,
+                completed_length: completed_by_index
+                    .get(&file.index)
+                    .map(|bytes| (*bytes).min(file.length)),
             })
             .collect(),
     }
+}
+
+async fn fetch_aria2_torrent_file_completed_lengths(
+    state: &AppState,
+    id: &str,
+) -> HashMap<u32, u64> {
+    let mut completed = HashMap::new();
+    let Some(gid) = state.queue_manager.aria2_gid_for_download(id) else {
+        return completed;
+    };
+    let port = state.aria2_port.load(Ordering::Acquire);
+    if port == 0 {
+        return completed;
+    }
+    let Ok(result) = rpc_call(
+        port,
+        &state.aria2_secret,
+        "aria2.getFiles",
+        serde_json::json!([gid]),
+    )
+    .await
+    else {
+        return completed;
+    };
+    if let Some(files) = result.as_array() {
+        for entry in files {
+            let index = entry.get("index").and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .or_else(|| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+            });
+            let bytes = entry.get("completedLength").and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| v.as_u64())
+            });
+            if let (Some(index), Some(bytes)) = (index, bytes) {
+                completed.insert(index, bytes);
+            }
+        }
+    }
+    completed
 }
 
 fn load_persisted_download_item(
@@ -16511,7 +16714,16 @@ async fn get_torrent_file_selection(
         item.torrent_file_indices.as_deref(),
         &metadata.files,
     )?;
-    Ok(torrent_file_selection_snapshot(&metadata, selected.as_deref()))
+    let completed_by_index = if let Some(app_state) = app_handle.try_state::<AppState>() {
+        fetch_aria2_torrent_file_completed_lengths(app_state.inner(), &id).await
+    } else {
+        HashMap::new()
+    };
+    Ok(torrent_file_selection_snapshot_with_progress(
+        &metadata,
+        selected.as_deref(),
+        &completed_by_index,
+    ))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -16598,6 +16810,9 @@ async fn set_torrent_file_selection(
         None
     };
 
+    let completed_by_index =
+        fetch_aria2_torrent_file_completed_lengths(state.inner(), &id).await;
+
     if matches!(item.status, crate::ipc::DownloadStatus::Paused) {
         if let Err(error) = detach_download_for_reconfigure_locked(
             &app_handle,
@@ -16675,7 +16890,11 @@ async fn set_torrent_file_selection(
         state.queue_manager.restore_pending_task(index, task).await;
     }
     selection_result?;
-    Ok(torrent_file_selection_snapshot(&metadata, selected.as_deref()))
+    Ok(torrent_file_selection_snapshot_with_progress(
+        &metadata,
+        selected.as_deref(),
+        &completed_by_index,
+    ))
 }
 
 #[tauri::command]
@@ -17899,6 +18118,7 @@ async fn verify_torrent_data(
     let restore_status_value = item.status;
     let restore_has_been_dispatched = item.has_been_dispatched;
     let destination = verification_destination(&app_handle, &item)?;
+
     if matches!(item.status, crate::ipc::DownloadStatus::Paused) {
         detach_download_for_reconfigure_locked(
             &app_handle,
@@ -18364,10 +18584,13 @@ pub(crate) fn aria2_speed_limit_wire_value(limit: &str) -> Option<String> {
         'T' => amount * 1024.0 * 1024.0 * 1024.0 * 1024.0,
         _ => return None,
     };
-    if !bytes_per_sec.is_finite() || bytes_per_sec < 1.0 || bytes_per_sec > (i64::MAX as f64) {
+    if !bytes_per_sec.is_finite() || bytes_per_sec < 1.0 || bytes_per_sec >= (i64::MAX as f64) {
         return None;
     }
     let bytes = bytes_per_sec.round().max(1.0) as u64;
+    if bytes > i64::MAX as u64 {
+        return None;
+    }
     if bytes >= 1024 * 1024 && bytes % (1024 * 1024) == 0 {
         Some(format!("{}M", bytes / (1024 * 1024)))
     } else if bytes >= 1024 && bytes % 1024 == 0 {
@@ -18641,34 +18864,56 @@ fn check_automation_permission_passive() -> Result<(), String> {
     }
 
     const TYPE_WILD_CARD: u32 = u32::from_be_bytes(*b"****");
+    const PROC_NOT_FOUND: i32 = -600;
 
-    autoreleasepool(|_| {
-        let bundle_id = NSString::from_str("com.apple.systemevents");
-        let descriptor: Option<Retained<NSAppleEventDescriptor>> = unsafe {
-            msg_send![
-                objc2::class!(NSAppleEventDescriptor),
-                descriptorWithBundleIdentifier: &*bundle_id
-            ]
-        };
-        let Some(descriptor) = descriptor else {
-            return Err("Automation permission was not granted".to_string());
-        };
-        let ae_desc: *const c_void = unsafe { msg_send![&*descriptor, aeDesc] };
-        if ae_desc.is_null() {
-            return Err("Automation permission was not granted".to_string());
+    let probe = || -> Option<i32> {
+        autoreleasepool(|_| {
+            let bundle_id = NSString::from_str("com.apple.systemevents");
+            let descriptor: Option<Retained<NSAppleEventDescriptor>> = unsafe {
+                msg_send![
+                    objc2::class!(NSAppleEventDescriptor),
+                    descriptorWithBundleIdentifier: &*bundle_id
+                ]
+            };
+            let descriptor = descriptor?;
+            let ae_desc: *const c_void = unsafe { msg_send![&*descriptor, aeDesc] };
+            if ae_desc.is_null() {
+                return None;
+            }
+            // Passive TCC probe (ask_user_if_needed = false): never shows an
+            // unsolicited consent dialog or blocks the AppKit main thread.
+            Some(unsafe {
+                AEDeterminePermissionToAutomateTarget(ae_desc, TYPE_WILD_CARD, TYPE_WILD_CARD, false)
+            })
+        })
+    };
+
+    let mut status = probe().ok_or_else(|| "Automation permission was not granted".to_string())?;
+    if status == PROC_NOT_FOUND {
+        // System Events auto-exits after idle, causing AppleEvents to return
+        // procNotFound (-600) even when Automation permission is granted.
+        // Launch it silently in the background (-g -j, no focus steal and no
+        // consent prompt) and re-probe passively.
+        let _ = std::process::Command::new("/usr/bin/open")
+            .args(["-g", "-j", "-b", "com.apple.systemevents"])
+            .status();
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(50));
+            match probe() {
+                Some(PROC_NOT_FOUND) => continue,
+                Some(next) => {
+                    status = next;
+                    break;
+                }
+                None => break,
+            }
         }
-        // Passive TCC probe (ask_user_if_needed = false): never launches
-        // System Events, never shows an unsolicited dialog, and never blocks
-        // the AppKit main thread.
-        let status = unsafe {
-            AEDeterminePermissionToAutomateTarget(ae_desc, TYPE_WILD_CARD, TYPE_WILD_CARD, false)
-        };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err("Automation permission was not granted".to_string())
-        }
-    })
+    }
+    if status == 0 {
+        Ok(())
+    } else {
+        Err("Automation permission was not granted".to_string())
+    }
 }
 
 #[tauri::command]
@@ -21029,6 +21274,36 @@ mod tests {
             ),
             vec!["media-a", "media-b", "media-c"]
         );
+    }
+
+    #[test]
+    fn magnet_public_tracker_gate_rejects_private_passkey_trackers() {
+        assert!(super::magnet_has_only_public_trackers(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+        ));
+        assert!(super::magnet_has_only_public_trackers(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"
+        ));
+        assert!(!super::magnet_has_only_public_trackers(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=https%3A%2F%2Fprivate.tracker.example%2F0123456789abcdef0123456789abcdef%2Fannounce"
+        ));
+        assert!(!super::magnet_has_only_public_trackers(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=https%3A%2F%2Ftracker.example%2Fannounce%3Fpasskey%3Dsecret123"
+        ));
+    }
+
+    #[test]
+    fn aria2_speed_limit_wire_value_rejects_i64_overflow() {
+        assert_eq!(
+            super::aria2_speed_limit_wire_value("5M"),
+            Some("5M".to_string())
+        );
+        assert_eq!(
+            super::aria2_speed_limit_wire_value("1.5M"),
+            Some("1536K".to_string())
+        );
+        assert_eq!(super::aria2_speed_limit_wire_value("8388608T"), None);
+        assert_eq!(super::aria2_speed_limit_wire_value("9999999999T"), None);
     }
 
     #[test]
@@ -23592,6 +23867,7 @@ mod tests {
                 None,
                 None,
                 None,
+                "",
             )
             .await,
             Err("Remote torrent metadata must use HTTP or HTTPS".to_string())
@@ -23603,6 +23879,7 @@ mod tests {
                 None,
                 None,
                 None,
+                "",
             )
             .await,
             Err("Torrent metadata URLs must not contain credentials".to_string())
@@ -28509,6 +28786,10 @@ fn request_app_shutdown_with_recovery(
         if guard.begin_shutdown_recovery(shutdown_generation) {
             guard.finish_shutdown_recovery(shutdown_generation);
         }
+        app_handle
+            .state::<AppState>()
+            .queue_manager
+            .wake_after_exit_rejected();
         if let Some(update) = update_at_exit {
             update.complete(Err(
                 "Wait for active Torrent file moves to finish before installing the update.".to_string(),
@@ -28522,13 +28803,13 @@ fn request_app_shutdown_with_recovery(
         update.preparing_restart();
     }
     let shutdown_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    // Stop external extension/deep-link delivery immediately while keeping
-    // Aria2 handoffs open through Phase 1 so pending tray Pause All and rapid
-    // user Pause/Remove commands can finish cleanly before sidecar teardown.
-    let _ = app_handle
+    // Pause external extension/deep-link delivery without clobbering the
+    // renderer's readiness flag (so a rejected shutdown restores delivery
+    // immediately), while keeping Aria2 teardown handoffs open through Phase 1.
+    app_handle
         .state::<AppState>()
         .download_coordinator
-        .set_frontend_ready(false);
+        .pause_frontend_delivery_for_shutdown();
     let app = app_handle.clone();
     tauri::async_runtime::spawn(async move {
         let is_update = update_at_exit.is_some();
@@ -30018,7 +30299,7 @@ pub fn run() {
                                                 biased;
                                                 _ = guard.shutdown_changed.notified() => break,
                                                 res = tokio::time::timeout(
-                                                    Duration::from_millis(300),
+                                                    Duration::from_millis(1000),
                                                     rpc_call(attempt_port, &aria2_secret_clone, "aria2.getVersion", serde_json::json!([])),
                                                 ) => match res {
                                                     Ok(inner) => inner,
@@ -30436,8 +30717,8 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(1000));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let refreshing_ids: Arc<tokio::sync::Mutex<HashSet<String>>> =
-                    Arc::new(tokio::sync::Mutex::new(HashSet::new()));
+                let refreshing_ids: Arc<std::sync::Mutex<HashSet<String>>> =
+                    Arc::new(std::sync::Mutex::new(HashSet::new()));
                 let mut observations: HashMap<String, Aria2ConnectionObservation> = HashMap::new();
                 let mut missing_gid_recovery_at: HashMap<String, Instant> = HashMap::new();
                 let mut telemetry_hydrated = HashSet::new();
@@ -31061,9 +31342,23 @@ pub fn run() {
                                     }
 
                                     if let Some(reason) = recovery_reason {
-                                        let mut inflight = refreshing_ids.lock().await;
-                                        if inflight.insert(id.clone()) {
-                                            drop(inflight);
+                                        let inserted = refreshing_ids
+                                            .lock()
+                                            .unwrap_or_else(|error| error.into_inner())
+                                            .insert(id.clone());
+                                        if inserted {
+                                            struct RefreshSlotGuard {
+                                                set: Arc<std::sync::Mutex<HashSet<String>>>,
+                                                id: String,
+                                            }
+                                            impl Drop for RefreshSlotGuard {
+                                                fn drop(&mut self) {
+                                                    self.set
+                                                        .lock()
+                                                        .unwrap_or_else(|error| error.into_inner())
+                                                        .remove(&self.id);
+                                                }
+                                            }
                                             log::warn!(
                                                 "aria2 connection recovery [{}]: gid {} reason={} speed={}B/s active_connections={} requested_connections={} effective_connections={}",
                                                 id,
@@ -31077,8 +31372,12 @@ pub fn run() {
                                             let refresh_mgr = Arc::clone(&poll_mgr);
                                             let refresh_id = id.clone();
                                             let refresh_gid = gid.to_string();
-                                            let refresh_guard_set = Arc::clone(&refreshing_ids);
+                                            let _slot_guard = RefreshSlotGuard {
+                                                set: Arc::clone(&refreshing_ids),
+                                                id: id.clone(),
+                                            };
                                             tauri::async_runtime::spawn(async move {
+                                                let _guard = _slot_guard;
                                                 if let Err(error) = refresh_mgr
                                                     .refresh_aria2_connections(
                                                         &refresh_id,
@@ -31096,7 +31395,6 @@ pub fn run() {
                                                             .unwrap_or_else(|| "none".to_string())
                                                     );
                                                 }
-                                                refresh_guard_set.lock().await.remove(&refresh_id);
                                             });
                                         }
                                     }

@@ -558,6 +558,9 @@ const engineRunId = useRef(0);
     proxyTestRequestIdRef.current += 1;
     setProxyTestState({ status: 'idle' });
   }, [settings.proxyMode, settings.proxyHost, settings.proxyPort]);
+  useEffect(() => () => {
+    proxyTestRequestIdRef.current += 1;
+  }, []);
 
   const handleTestProxy = async () => {
     const requestId = ++proxyTestRequestIdRef.current;
@@ -1015,7 +1018,6 @@ runEngineChecks(false);
         {/* Content Area */}
         <div className="settings-scroll flex-1 overflow-y-auto">
           <div className="settings-content-shell w-full">
-            <div key={activeTab} className="settings-page-transition">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <h1 className="settings-title text-text-primary">{activeTabLabel}</h1>
               <SettingsSearchBar
@@ -1023,6 +1025,7 @@ runEngineChecks(false);
                 onSelectTab={(tab) => settings.setActiveSettingsTab(tab)}
               />
             </div>
+            <div key={activeTab} className="settings-page-transition">
             <div className={`settings-content ${activeTab === 'network' ? 'settings-content--network' : 'max-w-[720px]'}`}>
 
           {/* Downloads Pane */}
@@ -1605,9 +1608,11 @@ runEngineChecks(false);
                         </div>
                         <input
                           type="text"
+                          dir="ltr"
                           value={settings.proxyBypass}
                           onChange={(e) => settings.setProxyBypass(e.target.value)}
                           placeholder={t($ => $.settings.network.proxyBypassPlaceholder)}
+                          aria-label={t($ => $.settings.network.proxyBypass)}
                           className="app-control settings-network-input font-mono"
                         />
                       </div>

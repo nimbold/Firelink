@@ -428,17 +428,24 @@ pub fn preserve_scheduler_runtime_keys(
                     .and_then(|value| value.get("stopKey"))
                     .and_then(Value::as_str)
                     .is_some_and(|value| !value.is_empty());
+                let existing_snapshot_has_live_queues = existing_snapshot
+                    .and_then(|value| value.get("queueIds"))
+                    .is_some_and(Value::is_array);
                 let existing_snapshot_start = existing_snapshot
                     .and_then(|value| value.get("startKey"))
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
                     .map(str::to_owned);
                 // Only rebuild `schedulerActiveRunSnapshot` when an actual
-                // scheduled run is currently active (either owning a live
-                // unretired stop snapshot, or matching an unacknowledged
-                // scheduled trigger). Never resurrect a retired prior run's
-                // stop snapshot during a manual "Run Now" session.
-                let active_start_key = if existing_snapshot_has_live_stop {
+                // scheduled run is currently active (owning an unretired
+                // snapshot with either a live stopKey or live queueIds array,
+                // or matching an unacknowledged scheduled trigger). Retired
+                // snapshots explicitly clear both stopKey and queueIds to null,
+                // so a manual "Run Now" session never resurrects a prior run's
+                // stop snapshot.
+                let active_start_key = if existing_snapshot_has_live_stop
+                    || existing_snapshot_has_live_queues
+                {
                     existing_snapshot_start
                 } else if !triggered_start.is_empty()
                     && existing_snapshot_start.as_deref() != Some(triggered_start.as_str())
@@ -690,6 +697,10 @@ fn sanitize_persisted_setting_values(state: &mut Value) {
         "schedulerLastStopKey",
     ] {
         sanitize_string_setting(state, key);
+    }
+    if let Some(Value::String(raw_bypass)) = state.get("proxyBypass") {
+        let sanitized = crate::network::sanitize_proxy_bypass(raw_bypass);
+        state.insert("proxyBypass".to_string(), Value::String(sanitized));
     }
     if let Some(raw_media_defaults) = state.get("mediaDefaults") {
         if let Ok(parsed) = serde_json::from_value::<crate::media_options::MediaDefaults>(raw_media_defaults.clone()) {
@@ -2265,9 +2276,9 @@ mod tests {
                     "selectedQueueIds": ["main"]
                 },
                 "schedulerRunning": true,
-                "schedulerLastStartKey": "2026-12-27@01:00",
+                "schedulerLastStartKey": "2026-12-27@01:00-start",
                 "schedulerActiveRunSnapshot": {
-                    "startKey": "2026-12-27@01:00",
+                    "startKey": "2026-12-27@01:00-start",
                     "stopKey": null,
                     "stopMinute": null,
                     "queueIds": null
@@ -2303,5 +2314,64 @@ mod tests {
             snapshot["stopKey"].is_null(),
             "retired stop snapshot must stay retired during manual Run Now: {snapshot}"
         );
+    }
+
+    #[test]
+    fn enabling_stop_time_mid_scheduled_run_computes_stop_key_and_sanitizes_proxy_bypass() {
+        let existing = json!({
+            "state": {
+                "scheduler": {
+                    "enabled": true,
+                    "startTime": "01:00",
+                    "stopTime": "02:00",
+                    "stopTimeEnabled": false,
+                    "everyday": true,
+                    "selectedDays": [0, 1, 2, 3, 4, 5, 6],
+                    "selectedQueueIds": ["main"]
+                },
+                "schedulerRunning": true,
+                "schedulerLastStartKey": "2026-12-27@01:00-start",
+                "schedulerActiveRunSnapshot": {
+                    "startKey": "2026-12-27@01:00-start",
+                    "stopKey": null,
+                    "stopMinute": null,
+                    "queueIds": ["main"]
+                }
+            },
+            "version": 6
+        })
+        .to_string();
+        let incoming = json!({
+            "state": {
+                "scheduler": {
+                    "enabled": true,
+                    "startTime": "01:00",
+                    "stopTime": "02:30",
+                    "stopTimeEnabled": true,
+                    "everyday": true,
+                    "selectedDays": [0, 1, 2, 3, 4, 5, 6],
+                    "selectedQueueIds": ["main"]
+                },
+                "schedulerRunning": true,
+                "proxyBypass": "localhost\n*.corp.internal\t127.0.0.1"
+            },
+            "version": 6
+        })
+        .to_string();
+
+        let merged = preserve_scheduler_runtime_keys(Some(&existing), &incoming).unwrap();
+        let document: Value = serde_json::from_str(&merged).unwrap();
+        let snapshot = &document["state"]["schedulerActiveRunSnapshot"];
+        assert_eq!(snapshot["stopKey"], "2026-12-27@02:30-stop");
+        assert_eq!(snapshot["stopMinute"], 150);
+
+        let sanitized = canonicalize_torrent_network_settings(&merged).unwrap();
+        let sanitized_doc: Value = serde_json::from_str(&sanitized).unwrap();
+        assert_eq!(
+            sanitized_doc["state"]["proxyBypass"],
+            "localhost, *.corp.internal, 127.0.0.1"
+        );
+        let decoded = decode_stored_settings(&Value::String(merged)).unwrap();
+        assert_eq!(decoded.proxy_bypass, "localhost, *.corp.internal, 127.0.0.1");
     }
 }

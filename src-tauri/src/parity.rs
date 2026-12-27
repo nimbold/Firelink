@@ -943,9 +943,16 @@ pub async fn check_for_updates(
     proxy: Option<String>,
 ) -> Result<ReleaseCheckOutcome, String> {
     crate::properties_window::ensure_main_window(&caller)?;
+    let raw_proxy = proxy;
+    let github_proxy = crate::network::effective_proxy_for_url(
+        &app_handle,
+        raw_proxy.clone(),
+        "https://github.com/nimbold/Firelink/releases/latest",
+    )
+    .await;
     let proxy = crate::network::effective_proxy_for_url(
         &app_handle,
-        proxy,
+        raw_proxy,
         "https://api.github.com/repos/nimbold/Firelink/releases/latest",
     )
     .await;
@@ -958,7 +965,7 @@ pub async fn check_for_updates(
     );
 
     if supports_self_update {
-        match crate::updater::check_updater_endpoint(&app_handle, proxy.as_deref()).await {
+        match crate::updater::check_updater_endpoint(&app_handle, github_proxy.as_deref()).await {
             Ok(crate::updater::UpdaterEndpointCheck::UpdateAvailable(update)) => {
                 let latest_version = update.version.trim_start_matches(['v', 'V']).to_string();
                 let tag_name = format!("v{latest_version}");
@@ -999,7 +1006,7 @@ pub async fn check_for_updates(
         // Query latest.json (served from github.com release downloads rather
         // than the rate-limited api.github.com REST endpoint) for Portable,
         // PackageDownload, and ManualOnly installs as well.
-        match crate::updater::check_latest_manifest_metadata(&app_handle, proxy.as_deref()).await {
+        match crate::updater::check_latest_manifest_metadata(&app_handle, github_proxy.as_deref()).await {
             Ok(crate::updater::UpdaterEndpointCheck::UpToDate { latest_version }) => {
                 return Ok(ReleaseCheckOutcome::UpToDate {
                     local_version: current_version,
@@ -1014,7 +1021,7 @@ pub async fn check_for_updates(
                             &app_handle,
                             &latest_version,
                             crate::updater::UpdatePackageKind::WindowsPortableZip,
-                            proxy.as_deref(),
+                            github_proxy.as_deref(),
                         )
                         .await
                         .map(|has_pkg| (has_pkg, false))
@@ -1024,7 +1031,7 @@ pub async fn check_for_updates(
                             &app_handle,
                             &latest_version,
                             package_kind,
-                            proxy.as_deref(),
+                            github_proxy.as_deref(),
                         )
                         .await
                         .map(|has_pkg| (false, has_pkg))

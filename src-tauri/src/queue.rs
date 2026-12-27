@@ -1907,7 +1907,7 @@ impl<R: tauri::Runtime> QueueManager<R> {
             .unwrap_or(true)
     }
 
-    fn aria2_shutdown_requested(&self) -> bool {
+    pub(crate) fn aria2_shutdown_requested(&self) -> bool {
         self.aria2_handoff_admission_closed()
             || self
                 .app_handle
@@ -1923,6 +1923,17 @@ impl<R: tauri::Runtime> QueueManager<R> {
         {
             return None;
         }
+        Aria2HandoffGuard::try_new(
+            Arc::clone(&self.aria2_handoff_accepting),
+            Arc::clone(&self.aria2_handoff_count),
+            Arc::clone(&self.aria2_handoff_notify),
+        )
+    }
+
+    /// Teardown commands (`pause_download`, `remove_download`) remain permitted
+    /// during Phase 1 shutdown flush until `close_aria2_handoffs_for_shutdown`
+    /// closes `aria2_handoff_accepting` before sidecar teardown.
+    pub(crate) fn try_begin_aria2_teardown_handoff(&self) -> Option<Aria2HandoffGuard> {
         Aria2HandoffGuard::try_new(
             Arc::clone(&self.aria2_handoff_accepting),
             Arc::clone(&self.aria2_handoff_count),
@@ -7704,6 +7715,10 @@ impl<R: tauri::Runtime> QueueManager<R> {
         }
     }
 
+    pub async fn is_aria2_dispatch_inflight(&self, id: &str) -> bool {
+        self.aria2_dispatch_inflight.lock().await.contains_key(id)
+    }
+
     pub async fn wait_for_aria2_dispatch(&self, id: &str) {
         loop {
             let notified = self.aria2_dispatch_notify.notified();
@@ -8319,8 +8334,24 @@ impl<R: tauri::Runtime> QueueManager<R> {
             .cloned()
             .unwrap_or_default();
         let previous_fallback_flags = fallback_flags.clone();
+        let proxy_bypass = crate::network::load_proxy_bypass(&self.app_handle).await;
+        let effective_retry_proxy = if payload.is_torrent {
+            if crate::network::proxy_bypass_has_wildcard_all(&proxy_bypass) {
+                Some("none".to_string())
+            } else {
+                payload.proxy.clone()
+            }
+        } else {
+            crate::network::apply_proxy_bypass_for_url(
+                payload.proxy.clone(),
+                &payload.url,
+                &proxy_bypass,
+            )
+        };
+        let mut effective_payload = payload.clone();
+        effective_payload.proxy = effective_retry_proxy;
         let retry_action = aria2_retry_action_with_fallbacks(
-            &payload,
+            &effective_payload,
             &error,
             strike,
             route_contract_available,
@@ -8390,11 +8421,12 @@ impl<R: tauri::Runtime> QueueManager<R> {
         }
         let retry_gid = gid.to_string();
 
-        let force_single_connection = !payload.is_torrent
-            && (is_aria2_range_mode_error(&error)
-                || is_aria2_416_error(&error)
-                || (is_aria2_http_403_error(&error)
-                    && fallback_flags.http_403_single_conn_fallback_used));
+        let reset_incompatible_range_state =
+            !payload.is_torrent && (is_aria2_range_mode_error(&error) || is_aria2_416_error(&error));
+        let force_single_connection = reset_incompatible_range_state
+            || (!payload.is_torrent
+                && is_aria2_http_403_error(&error)
+                && fallback_flags.http_403_single_conn_fallback_used);
         let halve_connections = !payload.is_torrent
             && !force_single_connection
             && (is_aria2_rate_or_overload_error(&error)
@@ -8418,7 +8450,10 @@ impl<R: tauri::Runtime> QueueManager<R> {
                 diagnostic_error_code(&error)
             );
             payload.connections = Some(next_connections);
-            if force_single_connection {
+            // Only discard partial files and .aria2 state when the server
+            // explicitly rejected range resumption (range-mode / HTTP 416).
+            // Never wipe partial downloads on HTTP 403 connection step-down.
+            if reset_incompatible_range_state {
                 if let Err(cleanup_error) = remove_incompatible_aria2_range_state(self, &id).await {
                     log::warn!(
                         "aria2 range mode [{}]: failed to remove incompatible partial state: {}",
@@ -10012,12 +10047,6 @@ async fn probe_bounded_range_support_with_local_override(
                 crate::network::CredentialPolicy::Allow,
             )?;
         }
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(10));
-        if fallback_flags.disable_ipv6_fallback {
-            builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-        }
         let hop_proxy = crate::network::apply_proxy_bypass_for_url(
             payload.proxy.clone(),
             current.as_str(),
@@ -10028,6 +10057,12 @@ async fn probe_bounded_range_support_with_local_override(
         } else {
             crate::network::NetworkRoute::from_proxy(hop_proxy.as_deref())
         };
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(10));
+        if fallback_flags.disable_ipv6_fallback && route.allows_direct_fallback() {
+            builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        }
         builder = route.configure_reqwest(builder)?;
 
         let client = builder.build().map_err(|error| error.to_string())?;
@@ -11705,36 +11740,38 @@ impl SidecarSpawner for ProductionSpawner {
         } else {
             crate::collect_download_uris(&payload.url, payload.mirrors.as_deref())
         };
-        let all_uris_bypassed = !requested_non_torrent_uris.is_empty()
-            && !proxy_bypass.trim().is_empty()
-            && requested_non_torrent_uris
-                .iter()
-                .all(|uri| crate::network::url_matches_proxy_bypass(uri, &proxy_bypass));
-        let effective_proxy = if all_uris_bypassed {
+        let wildcard_bypass_all = crate::network::proxy_bypass_has_wildcard_all(&proxy_bypass);
+        let all_uris_bypassed = wildcard_bypass_all
+            || (!requested_non_torrent_uris.is_empty()
+                && !proxy_bypass.trim().is_empty()
+                && requested_non_torrent_uris
+                    .iter()
+                    .all(|uri| crate::network::url_matches_proxy_bypass(uri, &proxy_bypass)));
+        let mut effective_proxy = if all_uris_bypassed {
             Some("none".to_string())
         } else {
             payload.proxy.clone()
         };
-        let socks = match (payload.is_torrent, effective_proxy.as_deref()) {
+        let mut socks = match (payload.is_torrent, effective_proxy.as_deref()) {
             (false, proxy) => crate::socks_proxy::SocksRoute::parse(proxy)?,
             (true, _) => None,
         };
-        if socks.is_none() {
-            let proxy = effective_proxy
+        if payload.is_torrent {
+            if let Some(proxy) = effective_proxy
                 .as_deref()
                 .map(aria2_all_proxy_value)
                 .transpose()?
-                .flatten();
-            if let Some(proxy) = proxy {
+                .flatten()
+            {
                 options.insert("all-proxy".to_string(), serde_json::json!(proxy));
             }
-        }
-        if !matches!(
-            crate::network::NetworkRoute::from_proxy(effective_proxy.as_deref()),
-            crate::network::NetworkRoute::Direct
-        ) {
-            if let Some(no_proxy) = crate::network::aria2_no_proxy_value(&proxy_bypass) {
-                options.insert("no-proxy".to_string(), serde_json::json!(no_proxy));
+            if !matches!(
+                crate::network::NetworkRoute::from_proxy(effective_proxy.as_deref()),
+                crate::network::NetworkRoute::Direct
+            ) {
+                if let Some(no_proxy) = crate::network::aria2_no_proxy_value(&proxy_bypass) {
+                    options.insert("no-proxy".to_string(), serde_json::json!(no_proxy));
+                }
             }
         }
         options.insert(
@@ -11759,21 +11796,6 @@ impl SidecarSpawner for ProductionSpawner {
                 (Vec::new(), DOWNLOAD_CONNECTIONS_MIN, DOWNLOAD_CONNECTIONS_MIN, false, None)
             } else {
                 let requested_uris = requested_non_torrent_uris;
-                if let Some(route) = socks {
-                    if requested_uris.iter().any(|uri| {
-                        !reqwest::Url::parse(uri)
-                            .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
-                    }) {
-                        return Err("SOCKS5 supports direct HTTP and HTTPS file downloads only.".into());
-                    }
-                    state
-                        .queue_manager
-                        .aria2_socks_bridge
-                        .get_or_try_init(crate::socks_proxy::Aria2SocksBridge::start)
-                        .await?
-                        .apply(&mut options, route)
-                        .await?;
-                }
                 let requested_connections =
                     clamp_download_connections(payload.connections.unwrap_or(DOWNLOAD_CONNECTIONS_MIN));
                 if let Err(error) = validate_aria2_transfer_network_policy(&requested_uris).await {
@@ -11819,6 +11841,50 @@ impl SidecarSpawner for ProductionSpawner {
                         return Err(error);
                     }
                 };
+                // Re-evaluate bypass after redirect resolution so redirects to
+                // `<local>` or `host:port` bypass targets never route through
+                // `all-proxy` or the SOCKS5 bridge.
+                let final_uris_bypassed = wildcard_bypass_all
+                    || (!prepared.uris.is_empty()
+                        && !proxy_bypass.trim().is_empty()
+                        && prepared
+                            .uris
+                            .iter()
+                            .all(|uri| crate::network::url_matches_proxy_bypass(uri, &proxy_bypass)));
+                if final_uris_bypassed {
+                    effective_proxy = Some("none".to_string());
+                    socks = None;
+                }
+                if !matches!(
+                    crate::network::NetworkRoute::from_proxy(effective_proxy.as_deref()),
+                    crate::network::NetworkRoute::Direct
+                ) {
+                    if let Some(no_proxy) = crate::network::aria2_no_proxy_value(&proxy_bypass) {
+                        options.insert("no-proxy".to_string(), serde_json::json!(no_proxy));
+                    }
+                }
+                if let Some(route) = socks.take() {
+                    if prepared.uris.iter().any(|uri| {
+                        !reqwest::Url::parse(uri)
+                            .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+                    }) {
+                        return Err("SOCKS5 supports direct HTTP and HTTPS file downloads only.".into());
+                    }
+                    state
+                        .queue_manager
+                        .aria2_socks_bridge
+                        .get_or_try_init(crate::socks_proxy::Aria2SocksBridge::start)
+                        .await?
+                        .apply(&mut options, route)
+                        .await?;
+                } else if let Some(proxy) = effective_proxy
+                    .as_deref()
+                    .map(aria2_all_proxy_value)
+                    .transpose()?
+                    .flatten()
+                {
+                    options.insert("all-proxy".to_string(), serde_json::json!(proxy));
+                }
                 connection_options = Some(prepared.effective_connections);
                 (
                     prepared.uris,
@@ -12486,7 +12552,43 @@ impl SidecarSpawner for ProductionSpawner {
                         log::error!("could not persist media completion before removal acknowledgement [id={}]", id);
                     }
                     if !crate::usenet::is_nzb_reference(&payload.url) {
-                        if let Err(error) = crate::download_ownership::set_primary_path(&self.app_handle, id, path) {
+                        let mut owned_paths = vec![path.clone()];
+                        if payload.media_options.as_ref().is_some_and(|opts| {
+                            opts.subtitle_mode == crate::media_options::MediaSubtitleMode::Sidecar
+                        }) {
+                            if let (Some(parent), Some(stem)) = (
+                                path.parent(),
+                                path.file_stem().and_then(|s| s.to_str()),
+                            ) {
+                                let prefix = format!("{stem}.");
+                                if let Ok(entries) = std::fs::read_dir(parent) {
+                                    for entry in entries.flatten() {
+                                        let candidate = entry.path();
+                                        let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
+                                            continue;
+                                        };
+                                        let lower = name.to_ascii_lowercase();
+                                        if name.starts_with(&prefix)
+                                            && lower.ends_with(".srt")
+                                            && candidate.is_file()
+                                        {
+                                            owned_paths.push(candidate);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let persist_result = if owned_paths.len() > 1 {
+                            crate::download_ownership::set_owned_paths_with_primary(
+                                &self.app_handle,
+                                id,
+                                path,
+                                &owned_paths,
+                            )
+                        } else {
+                            crate::download_ownership::set_primary_path(&self.app_handle, id, path)
+                        };
+                        if let Err(error) = persist_result {
                             log::error!("could not persist completed media path [id={}]: {}", id, error);
                         }
                     }

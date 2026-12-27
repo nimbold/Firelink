@@ -2640,9 +2640,13 @@ html[data-list-density="relaxed"] {
     padding-block: 4px;
   }
 
-  .app-statusbar-ready {
+  .app-statusbar-left {
     grid-column: 1;
     grid-row: 1;
+    min-width: 0;
+  }
+
+  .app-statusbar-ready {
     min-width: 0;
     overflow-wrap: anywhere;
   }
@@ -2724,7 +2728,7 @@ html[data-list-density="relaxed"] {
       max-width: 100%;
     }
 
-    .app-statusbar[data-summary-visible="true"] .app-statusbar-ready {
+    .app-statusbar[data-summary-visible="true"] .app-statusbar-left {
       grid-column: 1;
       grid-row: 2;
     }

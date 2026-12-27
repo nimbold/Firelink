@@ -1060,11 +1060,11 @@ function App() {
             }
             if (failedCount === 0 && !operationFailed) return;
             addToast({
-              message: failedCount > 0
-                ? action === 'pause-all'
-                  ? t($ => $.app.trayPausePartial, { count: failedCount })
-                  : t($ => $.app.trayResumePartial, { count: failedCount })
-                : t($ => $.app.trayActionFailed),
+              message: action === 'pause-all' && failedCount > 0
+                ? t($ => $.app.trayPausePartial, { count: failedCount })
+                : action === 'resume-all' && failedCount > 0
+                  ? t($ => $.app.trayResumePartial, { count: failedCount })
+                  : t($ => $.app.trayActionFailed),
               variant: 'warning',
               isActionable: true
             });

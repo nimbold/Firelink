@@ -181,7 +181,9 @@ impl Aria2SocksBridge {
         };
         let endpoint = format!("http://{}", self.address);
         options.insert("proxy-method".into(), json!("tunnel"));
-        options.insert("no-proxy".into(), json!(""));
+        // Preserve any Firelink proxy-bypass `no-proxy` list already applied
+        // to this transfer; only clear inherited env defaults when none is set.
+        options.entry("no-proxy".to_string()).or_insert_with(|| json!(""));
         // Override protocol-specific defaults from aria2's environment.
         for protocol in ["http", "https", "ftp"] {
             options.insert(format!("{protocol}-proxy"), json!(endpoint));

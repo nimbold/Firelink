@@ -15,6 +15,7 @@ import { canPauseDownload, canStartDownload } from '../utils/downloadActions';
 import { readClipboardDownloadUrls } from '../utils/clipboard';
 import { formatBytesPerSec, formatSpeedLimitBadge, parseSpeedToBytesPerSec } from '../utils/speed';
 import { useSettingsStore } from './useSettingsStore';
+import { useUpdateStore } from './useUpdateStore';
 import { useDownloadProgressStore } from './downloadProgressStore';
 import i18n from '../i18n';
 
@@ -76,6 +77,19 @@ export const resetTrayActionDrainStateForTests = (): void => {
 
 let liveSyncTimer: ReturnType<typeof setInterval> | null = null;
 let lastExtensionStatusJson = '';
+let lastTrayMenuLabelsJson = '';
+
+const sanitizeStatusRate = (value: number): number => (
+  Number.isFinite(value) && value > 0
+    ? Math.min(Number.MAX_SAFE_INTEGER, Math.round(value))
+    : 0
+);
+
+const sanitizeStatusFraction = (value: unknown): number => (
+  typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(0, Math.min(1, value))
+    : 0
+);
 
 const buildExtensionDesktopStatus = () => {
   const { downloads } = useDownloadStore.getState();
@@ -91,16 +105,16 @@ const buildExtensionDesktopStatus = () => {
     if (isTransferActiveStatus(download.status)) {
       activeCount += 1;
       const live = progressMap[download.id];
-      const downBps = parseSpeedToBytesPerSec(live?.speed ?? download.speed);
-      const upBps = parseSpeedToBytesPerSec(live?.upload_speed);
-      totalDownloadSpeedBps += downBps;
-      totalUploadSpeedBps += upBps;
+      const downBps = sanitizeStatusRate(parseSpeedToBytesPerSec(live?.speed ?? download.speed));
+      const upBps = sanitizeStatusRate(parseSpeedToBytesPerSec(live?.upload_speed));
+      totalDownloadSpeedBps = sanitizeStatusRate(totalDownloadSpeedBps + downBps);
+      totalUploadSpeedBps = sanitizeStatusRate(totalUploadSpeedBps + upBps);
       if (activeTransfers.length < 5) {
         activeTransfers.push({
           id: download.id,
           fileName: download.fileName,
           status: download.status,
-          fraction: live?.fraction ?? download.fraction ?? 0,
+          fraction: sanitizeStatusFraction(live?.fraction ?? download.fraction ?? 0),
           speed: live?.speed ?? download.speed ?? '',
           eta: live?.eta ?? download.eta ?? '',
         });
@@ -122,7 +136,7 @@ const buildExtensionDesktopStatus = () => {
   };
 };
 
-const syncTrayMenuLabels = (snapshot?: ReturnType<typeof buildExtensionDesktopStatus>) => {
+const syncTrayMenuLabels = (snapshot?: ReturnType<typeof buildExtensionDesktopStatus>, force = false) => {
   const current = snapshot ?? buildExtensionDesktopStatus();
   // On Linux, libappindicator ignores set_tooltip, so include live aggregate
   // speed in the disabled status menu item (which is mutated in place). On
@@ -147,7 +161,7 @@ const syncTrayMenuLabels = (snapshot?: ReturnType<typeof buildExtensionDesktopSt
   const toggleSpeedLimit = current.speedLimit
     ? i18n.t($ => $.trayMenu.disableSpeedLimit, { limit: current.speedLimit })
     : i18n.t($ => $.trayMenu.enableSpeedLimit);
-  void invokeCommand('set_tray_menu_labels', {
+  const payload = {
     show: i18n.t($ => $.trayMenu.show),
     pauseAll: i18n.t($ => $.trayMenu.pauseAll),
     resumeAll: i18n.t($ => $.trayMenu.resumeAll),
@@ -156,7 +170,14 @@ const syncTrayMenuLabels = (snapshot?: ReturnType<typeof buildExtensionDesktopSt
     tooltip,
     addFromClipboard: i18n.t($ => $.trayMenu.addFromClipboard),
     toggleSpeedLimit,
-  }).catch((error) => {
+  };
+  const serialized = JSON.stringify(payload);
+  if (!force && serialized === lastTrayMenuLabelsJson) {
+    return;
+  }
+  lastTrayMenuLabelsJson = serialized;
+  void invokeCommand('set_tray_menu_labels', payload).catch((error) => {
+    lastTrayMenuLabelsJson = '';
     console.error('Failed to update tray menu language:', error);
   });
 };
@@ -167,24 +188,44 @@ const syncLiveExtensionAndTrayStatus = () => {
   if (serialized !== lastExtensionStatusJson) {
     lastExtensionStatusJson = serialized;
     void invokeCommand('update_extension_status_snapshot', { status: snapshot }).catch(() => undefined);
-    syncTrayMenuLabels(snapshot);
   }
+  syncTrayMenuLabels(snapshot);
 };
 
 const handleLocaleChangedForTray = () => {
-  syncTrayMenuLabels();
+  syncTrayMenuLabels(undefined, true);
 };
+
+const hasActiveBlockingModal = (): boolean => (
+  useDownloadStore.getState().deleteModalState.isOpen
+  || useUpdateStore.getState().isModalOpen
+);
 
 const performPendingTrayAction = async (pending: PendingTrayAction): Promise<TrayActionExecution> => {
   if (pending.action === 'add-from-clipboard') {
+    const initialStore = useDownloadStore.getState();
+    const initialRequestVersion = initialStore.pendingAddRequestVersion;
     if (
-      useDownloadStore.getState().pendingAddModalBusy
+      initialStore.isAddModalOpen
+      || initialStore.pendingAddModalBusy
       || useSettingsStore.getState().showKeychainModal
+      || hasActiveBlockingModal()
     ) {
       return { failedCount: 0, operationFailed: false, persistenceFailed: false };
     }
+    const canStillOpenAddModal = () => {
+      const latestStore = useDownloadStore.getState();
+      return !latestStore.isAddModalOpen
+        && !latestStore.pendingAddModalBusy
+        && latestStore.pendingAddRequestVersion === initialRequestVersion
+        && !useSettingsStore.getState().showKeychainModal
+        && !hasActiveBlockingModal();
+    };
     try {
       const urls = await readClipboardDownloadUrls();
+      if (!canStillOpenAddModal()) {
+        return { failedCount: 0, operationFailed: false, persistenceFailed: false };
+      }
       if (urls.length > 0) {
         useDownloadStore.getState().openAddModalWithUrls(urls.join('\n'));
       } else {
@@ -192,7 +233,9 @@ const performPendingTrayAction = async (pending: PendingTrayAction): Promise<Tra
       }
       return { failedCount: 0, operationFailed: false, persistenceFailed: false };
     } catch {
-      useDownloadStore.getState().toggleAddModal(true);
+      if (canStillOpenAddModal()) {
+        useDownloadStore.getState().toggleAddModal(true);
+      }
       return { failedCount: 0, operationFailed: false, persistenceFailed: false };
     }
   }
@@ -269,15 +312,17 @@ const drainPendingTrayActions = (): Promise<TrayActionDrainResult> => {
           if (!execution && claim.shouldExecute) {
             execution = await performPendingTrayAction(pending);
             attemptedTrayActions.set(pending.id, execution);
-            try {
-              await flushDownloadPersistence();
-            } catch {
-              // The bulk action has already run. Record and consume it with a
-              // persistence failure so a renderer reload cannot replay stale
-              // intent and reverse a later manual control.
-              execution = { ...execution, persistenceFailed: true };
-              attemptedTrayActions.set(pending.id, execution);
-              error ??= new Error('Tray action state could not be persisted');
+            if (pending.action === 'pause-all' || pending.action === 'resume-all') {
+              try {
+                await flushDownloadPersistence();
+              } catch {
+                // The bulk action has already run. Record and consume it with a
+                // persistence failure so a renderer reload cannot replay stale
+                // intent and reverse a later manual control.
+                execution = { ...execution, persistenceFailed: true };
+                attemptedTrayActions.set(pending.id, execution);
+                error ??= new Error('Tray action state could not be persisted');
+              }
             }
           } else if (!execution) {
             // A prior renderer claimed the action but disappeared before

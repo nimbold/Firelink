@@ -156,6 +156,15 @@ impl PowerManager {
         if !self.state.runtime_enabled.load(Ordering::Acquire) {
             return Ok(());
         }
+        if self.state.active_transfers.load(Ordering::Acquire) == 0
+            && self
+                .worker
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_none()
+        {
+            return Ok(());
+        }
 
         self.ensure_worker()?;
         let (response_sender, response_receiver) = mpsc::channel();
@@ -173,6 +182,15 @@ impl PowerManager {
     }
 
     fn enqueue_reconcile(&self) -> Result<(), String> {
+        if self.state.active_transfers.load(Ordering::Acquire) == 0
+            && self
+                .worker
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_none()
+        {
+            return Ok(());
+        }
         self.ensure_worker()?;
         if let Err(error) = self.send_command(PowerCommand::Reconcile(None)) {
             self.restart_worker();

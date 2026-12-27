@@ -1345,5 +1345,15 @@ describe('settings load recovery', () => {
     const disabled = await useSettingsStore.getState().toggleQuickSpeedLimit();
     expect(disabled).toBe(false);
     expect(useSettingsStore.getState().globalSpeedLimit).toBe('');
+
+    // Concurrent toggleQuickSpeedLimit calls serialize through the speed-limit queue
+    // instead of both reading the same stale limit.
+    const [firstToggle, secondToggle] = await Promise.all([
+      useSettingsStore.getState().toggleQuickSpeedLimit(),
+      useSettingsStore.getState().toggleQuickSpeedLimit(),
+    ]);
+    expect(firstToggle).toBe(true);
+    expect(secondToggle).toBe(false);
+    expect(useSettingsStore.getState().globalSpeedLimit).toBe('');
   });
 });

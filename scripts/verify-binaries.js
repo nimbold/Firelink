@@ -13,6 +13,7 @@ import {
   ARIA2_SYSTEM_RESOLVER_DAEMON_ARGS,
   assertAria2Baseline,
   assertAria2AllocationCapabilities,
+  assertAria2DynamicSplitCapabilities,
   assertAria2RouteSource,
 } from './aria2-route-contract.js';
 import { readAndValidatePayloadManifest } from './engine-payload-manifest.js';
@@ -809,6 +810,7 @@ if (canExecuteTarget) {
         if (resp?.result?.version) {
           assertAria2Baseline(resp.result);
           assertAria2AllocationCapabilities(resp.result);
+          assertAria2DynamicSplitCapabilities(resp.result);
           ok(`aria2 RPC version: ${resp.result.version}`);
         } else {
           fail(`aria2 RPC unexpected response: ${result.data}`);

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Search, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { SettingsTab } from '../../store/useSettingsStore';
@@ -23,6 +23,7 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
   const [activeIndex, setActiveIndex] = useState(0);
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const listboxId = useId();
 
   const entries = useMemo<SettingsSearchEntry[]>(() => [
     { tab: 'downloads', label: t($ => $.settings.downloads.defaultConnections), keywords: 'connections segments split aria2' },
@@ -81,12 +82,26 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
     setOpen(false);
   };
 
+  const isExpanded = open && Boolean(trimmed);
+  const activeOptionId = isExpanded && matches[activeIndex]
+    ? `${listboxId}-option-${activeIndex}`
+    : undefined;
+
   return (
-    <div ref={containerRef} className="relative mb-4 max-w-[360px]">
+    <div
+      ref={containerRef}
+      className="relative mb-4 max-w-[360px]"
+      onBlur={event => {
+        if (!containerRef.current?.contains(event.relatedTarget as Node | null)) {
+          setOpen(false);
+        }
+      }}
+    >
       <div className="relative flex items-center">
         <Search size={13} className="pointer-events-none absolute start-2.5 text-text-muted" aria-hidden="true" />
         <input
-          type="search"
+          type="text"
+          role="combobox"
           value={query}
           onFocus={() => setOpen(true)}
           onChange={event => {
@@ -97,9 +112,11 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
             if (event.key === 'Escape') {
               if (open && trimmed) {
                 event.preventDefault();
+                event.stopPropagation();
                 setOpen(false);
               } else if (query) {
                 event.preventDefault();
+                event.stopPropagation();
                 setQuery('');
               }
             } else if (event.key === 'ArrowDown' && matches.length > 0) {
@@ -111,6 +128,7 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
               setOpen(true);
               setActiveIndex(current => (current - 1 + matches.length) % matches.length);
             } else if (event.key === 'Enter' && open && matches.length > 0) {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
               event.preventDefault();
               const chosen = matches[activeIndex] ?? matches[0];
               if (chosen) selectEntry(chosen.tab);
@@ -118,7 +136,10 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
           }}
           placeholder={t($ => $.settings.search.placeholder)}
           aria-label={t($ => $.settings.search.placeholder)}
-          aria-expanded={open && Boolean(trimmed)}
+          aria-autocomplete="list"
+          aria-expanded={isExpanded}
+          aria-controls={isExpanded ? listboxId : undefined}
+          aria-activedescendant={activeOptionId}
           className="app-control w-full ps-8 pe-7 py-1.5 text-[12px]"
         />
         {query && (
@@ -136,8 +157,9 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
         )}
       </div>
 
-      {open && trimmed && (
+      {isExpanded && (
         <div
+          id={listboxId}
           role="listbox"
           className="absolute start-0 end-0 top-full z-40 mt-1 max-h-64 overflow-y-auto rounded-lg border border-border-modal bg-modal-bg p-1 shadow-xl"
         >
@@ -149,6 +171,7 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
             matches.map((match, idx) => (
               <button
                 key={`${match.tab}-${idx}`}
+                id={`${listboxId}-option-${idx}`}
                 type="button"
                 role="option"
                 aria-selected={idx === activeIndex}

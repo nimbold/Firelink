@@ -13,7 +13,11 @@ const parseSubtitleLangTokens = (raw: string): string[] => {
   const parsed = raw
     .split(/[\s,;]+/)
     .map(token => token.trim())
-    .filter(token => /^[A-Za-z][A-Za-z0-9_-]{0,23}$/.test(token) && token.toLowerCase() !== 'live_chat');
+    .filter(token => (
+      /^[A-Za-z][A-Za-z0-9_-]{0,23}$/.test(token)
+      && token.toLowerCase() !== 'live_chat'
+      && token.toLowerCase() !== 'all'
+    ));
   return Array.from(new Set(parsed)).slice(0, 10);
 };
 
@@ -26,6 +30,8 @@ export const MediaDefaultsSettingsCard: React.FC<MediaDefaultsSettingsCardProps>
   const debounceTimerRef = useRef<number | null>(null);
   const latestLangsTextRef = useRef(langsText);
   latestLangsTextRef.current = langsText;
+  const latestOnUpdateRef = useRef(onUpdate);
+  latestOnUpdateRef.current = onUpdate;
 
   useEffect(() => {
     const joined = defaults.subtitleLangs.join(', ');
@@ -38,6 +44,7 @@ export const MediaDefaultsSettingsCard: React.FC<MediaDefaultsSettingsCardProps>
     if (debounceTimerRef.current !== null) {
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
+      latestOnUpdateRef.current({ subtitleLangs: parseSubtitleLangTokens(latestLangsTextRef.current) });
     }
   }, []);
 
@@ -137,6 +144,7 @@ export const MediaDefaultsSettingsCard: React.FC<MediaDefaultsSettingsCardProps>
               </div>
               <input
                 type="text"
+                dir="ltr"
                 value={langsText}
                 onChange={event => {
                   const next = event.target.value;
@@ -151,11 +159,13 @@ export const MediaDefaultsSettingsCard: React.FC<MediaDefaultsSettingsCardProps>
                 }}
                 onKeyDown={event => {
                   if (event.key === 'Enter') {
+                    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                     commitSubtitleLangs(event.currentTarget.value, true);
                   }
                 }}
                 onBlur={event => commitSubtitleLangs(event.target.value, true)}
                 placeholder={t($ => $.settings.downloads.defaultSubtitleLangsPlaceholder)}
+                aria-label={t($ => $.settings.downloads.defaultSubtitleLangs)}
                 className="app-control w-48 font-mono text-xs"
               />
             </div>

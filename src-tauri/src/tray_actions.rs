@@ -162,6 +162,8 @@ impl Default for PendingTrayActionQueue {
     }
 }
 
+const MAX_PENDING_TRAY_ACTIONS: usize = 32;
+
 impl PendingTrayActionQueue {
     pub(crate) fn enqueue(&self, action: &'static str) -> Option<PendingTrayAction> {
         if !self.accepting.load(Ordering::Acquire) {
@@ -183,6 +185,19 @@ impl PendingTrayActionQueue {
             .filter(|entry| !entry.attempted && entry.delivery.action == action)
         {
             return Some(existing.delivery.clone());
+        }
+        if pending.len() >= MAX_PENDING_TRAY_ACTIONS {
+            // Drop the oldest unattempted non-pause action to keep the queue
+            // bounded when a hidden webview is throttled.
+            if let Some(pos) = pending
+                .iter()
+                .position(|entry| !entry.attempted && entry.delivery.action != "pause-all")
+                .or_else(|| pending.iter().position(|entry| !entry.attempted))
+            {
+                pending.remove(pos);
+            } else {
+                return None;
+            }
         }
         pending.push_back(PendingTrayActionEntry {
             delivery: delivery.clone(),
@@ -634,5 +649,28 @@ mod pending_tray_action_tests {
         assert!(validate_tray_menu_label("  ").is_err());
         assert!(validate_tray_menu_label("line\nbreak").is_err());
         assert!(validate_tray_menu_label(&"x".repeat(97)).is_err());
+    }
+
+    #[test]
+    fn pending_tray_action_queue_remains_bounded_and_preserves_pause_all() {
+        let queue = PendingTrayActionQueue::default();
+        let pause = queue.enqueue("pause-all").unwrap();
+        for i in 0..80 {
+            let action = if i % 2 == 0 {
+                "toggle-speed-limit"
+            } else {
+                "add-from-clipboard"
+            };
+            assert!(queue.enqueue(action).is_some());
+        }
+        // Pause-all should still be retained at the front, and total count <= MAX_PENDING_TRAY_ACTIONS.
+        assert_eq!(queue.peek(), Some(pause));
+        let mut drained = 0usize;
+        while let Some(next) = queue.peek() {
+            assert!(queue.claim(&next.id).unwrap().should_execute);
+            assert!(queue.acknowledge(&next.id).is_some());
+            drained += 1;
+        }
+        assert_eq!(drained, super::MAX_PENDING_TRAY_ACTIONS);
     }
 }

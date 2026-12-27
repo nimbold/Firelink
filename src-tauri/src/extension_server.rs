@@ -44,6 +44,7 @@ const CLIENT_NONCE_HEADER: &str = "x-firelink-client-nonce";
 const NONCE_SIGNED_HEADER: &str = "x-firelink-nonce-signed";
 const SERVER_SESSION_HEADER: &str = "x-firelink-server-session";
 const SESSION_BINDING_HEADER: &str = "x-firelink-session-binding";
+const ROUTE_SIGNED_HEADER: &str = "x-firelink-route-signed";
 const SERVER_PROOF_HEADER: &str = "x-firelink-server-proof";
 const SERVER_PORT_HEADER: &str = "x-firelink-server-port";
 const SMOKE_PROCESS_ID_HEADER: &str = "x-firelink-smoke-process-id";
@@ -100,13 +101,15 @@ pub struct ExtensionDesktopStatus {
     pub active_transfers: Vec<ExtensionTransferSummary>,
 }
 
-fn sanitize_status_text(raw: &str, max_chars: usize) -> String {
-    raw.chars()
-        .filter(|ch| !ch.is_control())
-        .take(max_chars)
-        .collect::<String>()
-        .trim()
-        .to_string()
+fn sanitize_status_text(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars().filter(|ch| !ch.is_control()) {
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
 }
 
 pub fn new_extension_status() -> SharedExtensionStatus {
@@ -131,9 +134,8 @@ pub fn update_extension_status(
         transfer.speed = sanitize_status_text(&transfer.speed, 32);
         transfer.eta = sanitize_status_text(&transfer.eta, 32);
     }
-    if let Ok(mut guard) = shared.write() {
-        *guard = status;
-    }
+    let mut guard = shared.write().unwrap_or_else(|e| e.into_inner());
+    *guard = status;
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize, TS)]
@@ -611,6 +613,9 @@ async fn status_handler(
     if !has_allowed_request_origin(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
+    if !body.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     require_frontend_ready(&state.frontend_ready)?;
 
     let nonce = required_client_nonce(&headers).ok_or(StatusCode::FORBIDDEN)?;
@@ -622,31 +627,43 @@ async fn status_handler(
         .get("x-firelink-timestamp")
         .and_then(|v| v.to_str().ok())
         .ok_or(StatusCode::FORBIDDEN)?;
-    let session_binding = session_binding_requested(&headers).map_err(|_| StatusCode::FORBIDDEN)?;
-    let server_session =
-        server_session_for_request(&headers, &state.server_session).map_err(|_| StatusCode::FORBIDDEN)?;
-    if session_binding && server_session.is_none() {
+    // Protocol v8 routes unconditionally require live session binding, signed
+    // client nonce, and route binding so a sprayed GET /ping signature captured
+    // on another port can never be replayed to /status and concurrent polls
+    // across extension realms never collide in the replay cache.
+    if !session_binding_requested(&headers).map_err(|_| StatusCode::FORBIDDEN)? {
         return Err(StatusCode::FORBIDDEN);
     }
-    let signed_nonce = nonce_signed_for_request(&headers, Some(nonce)).map_err(|_| StatusCode::FORBIDDEN)?;
-    let timestamp = verify_signature_with_nonce(
+    let server_session = server_session_for_request(&headers, &state.server_session)
+        .map_err(|_| StatusCode::FORBIDDEN)?
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let signed_nonce = nonce_signed_for_request(&headers, Some(nonce))
+        .map_err(|_| StatusCode::FORBIDDEN)?
+        .ok_or(StatusCode::FORBIDDEN)?;
+    if !route_signed_requested(&headers).map_err(|_| StatusCode::FORBIDDEN)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let timestamp = verify_signature_with_nonce_and_route(
         signature,
         timestamp_str,
         &body,
         &state.pairing_token,
-        server_session,
-        signed_nonce,
+        Some(server_session),
+        Some(signed_nonce),
+        Some("GET /status"),
     )
     .map_err(|_| StatusCode::FORBIDDEN)?;
-    if !claim_request(signature, timestamp, &state.replay_cache) {
-        return Err(StatusCode::FORBIDDEN);
+    match claim_request_status(signature, timestamp, &state.replay_cache) {
+        ReplayClaim::Claimed => {}
+        ReplayClaim::Replay => return Err(StatusCode::FORBIDDEN),
+        ReplayClaim::CapacityFull => return Err(StatusCode::TOO_MANY_REQUESTS),
     }
 
     let snapshot = state
         .extension_status
         .read()
-        .map(|guard| guard.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let payload = serde_json::to_vec(&snapshot).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let proof = sign_server_proof(timestamp_str, nonce, state.bound_port, &state.pairing_token)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -654,6 +671,10 @@ async fn status_handler(
     response.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
     );
     response.headers_mut().insert(
         SERVER_PROOF_HEADER,
@@ -680,7 +701,6 @@ async fn control_handler(
     if !has_allowed_request_origin(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
-    require_frontend_ready_or_wake(&state, &headers, Duration::ZERO)?;
 
     let nonce = required_client_nonce(&headers).ok_or(StatusCode::FORBIDDEN)?;
     let signature = headers
@@ -691,30 +711,50 @@ async fn control_handler(
         .get("x-firelink-timestamp")
         .and_then(|v| v.to_str().ok())
         .ok_or(StatusCode::FORBIDDEN)?;
-    let session_binding = session_binding_requested(&headers).map_err(|_| StatusCode::FORBIDDEN)?;
-    let server_session =
-        server_session_for_request(&headers, &state.server_session).map_err(|_| StatusCode::FORBIDDEN)?;
-    if session_binding && server_session.is_none() {
+    if !session_binding_requested(&headers).map_err(|_| StatusCode::FORBIDDEN)? {
         return Err(StatusCode::FORBIDDEN);
     }
-    let signed_nonce = nonce_signed_for_request(&headers, Some(nonce)).map_err(|_| StatusCode::FORBIDDEN)?;
-    let timestamp = verify_signature_with_nonce(
+    let server_session = server_session_for_request(&headers, &state.server_session)
+        .map_err(|_| StatusCode::FORBIDDEN)?
+        .ok_or(StatusCode::FORBIDDEN)?;
+    let signed_nonce = nonce_signed_for_request(&headers, Some(nonce))
+        .map_err(|_| StatusCode::FORBIDDEN)?
+        .ok_or(StatusCode::FORBIDDEN)?;
+    if !route_signed_requested(&headers).map_err(|_| StatusCode::FORBIDDEN)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // Verify HMAC before waking a hidden/unready window so unauthenticated
+    // local callers cannot unhide Firelink or steal OS focus.
+    let timestamp = verify_signature_with_nonce_and_route(
         signature,
         timestamp_str,
         &body,
         &state.pairing_token,
-        server_session,
-        signed_nonce,
+        Some(server_session),
+        Some(signed_nonce),
+        Some("POST /control"),
     )
     .map_err(|_| StatusCode::FORBIDDEN)?;
-    if !claim_request(signature, timestamp, &state.replay_cache) {
-        return Err(StatusCode::FORBIDDEN);
+    require_frontend_ready_or_wake(&state, &headers, Duration::ZERO)?;
+    match claim_request_status(signature, timestamp, &state.replay_cache) {
+        ReplayClaim::Claimed => {}
+        ReplayClaim::Replay => return Err(StatusCode::FORBIDDEN),
+        ReplayClaim::CapacityFull => return Err(StatusCode::TOO_MANY_REQUESTS),
     }
 
     let request: ExtensionControlRequest =
         serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     match request.action.as_str() {
-        "open-app" => crate::restore_main_window(&state.app_handle),
+        "open-app" => {
+            if state
+                .app_handle
+                .try_state::<crate::Aria2DaemonGuard>()
+                .is_some_and(|guard| guard.is_shutting_down())
+            {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            crate::restore_main_window(&state.app_handle);
+        }
         "pause-all" => {
             if !crate::enqueue_tray_action(&state.app_handle, "pause-all") {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -1641,6 +1681,9 @@ fn normalize_download(mut payload: ExtensionRequest) -> Option<ExtensionDownload
     {
         return None;
     }
+    if payload.torrent && payload.nzb {
+        return None;
+    }
     let torrent = !payload.media
         && urls.len() == 1
         && Url::parse(&urls[0]).ok().is_some_and(|url| {
@@ -1663,7 +1706,7 @@ fn normalize_download(mut payload: ExtensionRequest) -> Option<ExtensionDownload
             matches!(url.scheme(), "http" | "https")
                 && (payload.nzb
                     || filename_is_nzb(payload.filename.as_deref())
-                    || url.path().to_ascii_lowercase().ends_with(".nzb"))
+                    || filename_is_nzb(Some(url.path())))
         });
     if payload.nzb && !nzb {
         return None;
@@ -1948,10 +1991,10 @@ fn filename_is_torrent(filename: Option<&str>) -> bool {
 }
 
 fn filename_is_nzb(filename: Option<&str>) -> bool {
-    filename
-        .and_then(|value| Path::new(value.trim()).file_name())
-        .and_then(|value| value.to_str())
-        .is_some_and(|value| value.to_ascii_lowercase().ends_with(".nzb"))
+    filename.and_then(sanitize_filename).is_some_and(|basename| {
+        let lower = basename.to_ascii_lowercase();
+        lower.ends_with(".nzb") && lower.len() > 4
+    })
 }
 
 pub(crate) fn sanitize_filename(filename: &str) -> Option<String> {
@@ -1994,6 +2037,26 @@ fn verify_signature_with_nonce(
     server_session: Option<&str>,
     client_nonce: Option<&str>,
 ) -> Result<u64, ()> {
+    verify_signature_with_nonce_and_route(
+        signature_hex,
+        timestamp_text,
+        body,
+        pairing_token,
+        server_session,
+        client_nonce,
+        None,
+    )
+}
+
+fn verify_signature_with_nonce_and_route(
+    signature_hex: &str,
+    timestamp_text: &str,
+    body: &[u8],
+    pairing_token: &SharedExtensionToken,
+    server_session: Option<&str>,
+    client_nonce: Option<&str>,
+    route: Option<&str>,
+) -> Result<u64, ()> {
     let signature = decode_hex(signature_hex)?;
     let timestamp = timestamp_text.parse::<u64>().map_err(|_| ())?;
     let now = current_time_millis().ok_or(())?;
@@ -2008,20 +2071,36 @@ fn verify_signature_with_nonce(
 
     let mut mac = HmacSha256::new_from_slice(token.as_bytes()).map_err(|_| ())?;
     mac.update(timestamp_text.as_bytes());
+    let mut has_binding = false;
     if let Some(client_nonce) = client_nonce {
         mac.update(b"\n");
         mac.update(client_nonce.as_bytes());
+        has_binding = true;
     }
     if let Some(server_session) = server_session {
         mac.update(b"\n");
         mac.update(server_session.as_bytes());
+        has_binding = true;
+    }
+    if let Some(route) = route {
         mac.update(b"\n");
-    } else if client_nonce.is_some() {
+        mac.update(route.as_bytes());
+        has_binding = true;
+    }
+    if has_binding {
         mac.update(b"\n");
     }
     mac.update(body);
     mac.verify_slice(&signature).map_err(|_| ())?;
     Ok(timestamp)
+}
+
+fn route_signed_requested(headers: &HeaderMap) -> Result<bool, ()> {
+    match headers.get(ROUTE_SIGNED_HEADER) {
+        None => Ok(false),
+        Some(value) if value.to_str().ok() == Some("1") => Ok(true),
+        Some(_) => Err(()),
+    }
 }
 
 fn nonce_signed_for_request<'a>(
@@ -2110,27 +2189,50 @@ fn encode_hex(bytes: &[u8]) -> String {
         .collect::<String>()
 }
 
-fn claim_request(signature: &str, timestamp: u64, replay_cache: &ReplayCache) -> bool {
-    let now = match current_time_millis() {
-        Some(now) => now,
-        None => return false,
-    };
-    claim_request_at(signature, timestamp, replay_cache, now)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayClaim {
+    Claimed,
+    Replay,
+    CapacityFull,
 }
 
+fn claim_request_status(signature: &str, timestamp: u64, replay_cache: &ReplayCache) -> ReplayClaim {
+    let now = match current_time_millis() {
+        Some(now) => now,
+        None => return ReplayClaim::Replay,
+    };
+    claim_request_status_at(signature, timestamp, replay_cache, now)
+}
+
+fn claim_request(signature: &str, timestamp: u64, replay_cache: &ReplayCache) -> bool {
+    claim_request_status(signature, timestamp, replay_cache) == ReplayClaim::Claimed
+}
+
+#[cfg(test)]
 fn claim_request_at(signature: &str, timestamp: u64, replay_cache: &ReplayCache, now: u64) -> bool {
+    claim_request_status_at(signature, timestamp, replay_cache, now) == ReplayClaim::Claimed
+}
+
+fn claim_request_status_at(
+    signature: &str,
+    timestamp: u64,
+    replay_cache: &ReplayCache,
+    now: u64,
+) -> ReplayClaim {
     let mut cache = match replay_cache.lock() {
         Ok(cache) => cache,
-        Err(_) => return false,
+        Err(_) => return ReplayClaim::Replay,
     };
     cache.retain(|_, expires_at| now < *expires_at);
     let key = format!("{timestamp}:{}", signature.to_ascii_lowercase());
-    if cache.len() >= 10_000 && !cache.contains_key(&key) {
-        return false;
+    if cache.contains_key(&key) {
+        return ReplayClaim::Replay;
     }
-    cache
-        .insert(key, timestamp.saturating_add(SIGNATURE_MAX_AGE_MS))
-        .is_none()
+    if cache.len() >= 10_000 {
+        return ReplayClaim::CapacityFull;
+    }
+    cache.insert(key, timestamp.saturating_add(SIGNATURE_MAX_AGE_MS));
+    ReplayClaim::Claimed
 }
 
 fn current_time_millis() -> Option<u64> {
@@ -3960,5 +4062,139 @@ mod tests {
         assert_eq!(wire["speedLimit"], "5M");
         assert_eq!(wire["activeTransfers"][0]["fileName"], "file-0.bin");
         assert_eq!(wire["activeTransfers"][0]["fraction"], 1.0);
+    }
+
+    #[test]
+    fn rejects_conflicting_torrent_and_nzb_flags_and_empty_stem_nzb() {
+        let both = normalize_download(ExtensionRequest {
+            urls: vec!["https://example.com/file.nzb".to_string()],
+            referer: None,
+            silent: false,
+            filename: Some("file.nzb".to_string()),
+            headers: None,
+            cookies: None,
+            cookie_scopes: None,
+            media: false,
+            torrent: true,
+            nzb: true,
+            batch: false,
+            batch_name: None,
+            torrent_bytes_base64: None,
+            handoff_id: None,
+            phase: None,
+            media_protocol_version: None,
+        });
+        assert!(both.is_none());
+
+        let empty_stem = normalize_download(ExtensionRequest {
+            urls: vec!["https://example.com/.nzb".to_string()],
+            referer: None,
+            silent: false,
+            filename: Some(".nzb".to_string()),
+            headers: None,
+            cookies: None,
+            cookie_scopes: None,
+            media: false,
+            torrent: false,
+            nzb: false,
+            batch: false,
+            batch_name: None,
+            torrent_bytes_base64: None,
+            handoff_id: None,
+            phase: None,
+            media_protocol_version: None,
+        })
+        .expect("ordinary download stays valid");
+        assert_eq!(empty_stem.nzb, None);
+    }
+
+    #[test]
+    fn route_signed_verification_blocks_ping_to_status_replay_and_allows_concurrent_nonces() {
+        let token = Arc::new(RwLock::new("pairing-token".to_string()));
+        let session = "0123456789abcdef0123456789abcdef";
+        let now_ms = super::current_time_millis().unwrap();
+        let ts = now_ms.to_string();
+        let nonce_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let nonce_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let sign = |sess: Option<&str>, nonce: Option<&str>, route: Option<&str>, body: &[u8]| {
+            let mut mac = Hmac::<Sha256>::new_from_slice(b"pairing-token").unwrap();
+            mac.update(ts.as_bytes());
+            let mut has_binding = false;
+            if let Some(n) = nonce {
+                mac.update(b"\n");
+                mac.update(n.as_bytes());
+                has_binding = true;
+            }
+            if let Some(s) = sess {
+                mac.update(b"\n");
+                mac.update(s.as_bytes());
+                has_binding = true;
+            }
+            if let Some(r) = route {
+                mac.update(b"\n");
+                mac.update(r.as_bytes());
+                has_binding = true;
+            }
+            if has_binding {
+                mac.update(b"\n");
+            }
+            mac.update(body);
+            super::encode_hex(&mac.finalize().into_bytes())
+        };
+
+        // A /ping signature (no session, no route) must fail /status route verification.
+        let ping_sig = sign(None, Some(nonce_a), None, b"");
+        assert!(super::verify_signature_with_nonce_and_route(
+            &ping_sig,
+            &ts,
+            b"",
+            &token,
+            Some(session),
+            Some(nonce_a),
+            Some("GET /status"),
+        )
+        .is_err());
+
+        // A valid GET /status signature cannot be replayed on POST /control.
+        let status_sig_a = sign(Some(session), Some(nonce_a), Some("GET /status"), b"");
+        assert!(super::verify_signature_with_nonce_and_route(
+            &status_sig_a,
+            &ts,
+            b"",
+            &token,
+            Some(session),
+            Some(nonce_a),
+            Some("GET /status"),
+        )
+        .is_ok());
+        assert!(super::verify_signature_with_nonce_and_route(
+            &status_sig_a,
+            &ts,
+            b"",
+            &token,
+            Some(session),
+            Some(nonce_a),
+            Some("POST /control"),
+        )
+        .is_err());
+
+        // Two concurrent /status polls in the same millisecond with distinct nonces
+        // produce distinct signatures and both claim cleanly in the replay cache.
+        let status_sig_b = sign(Some(session), Some(nonce_b), Some("GET /status"), b"");
+        assert_ne!(status_sig_a, status_sig_b);
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        assert_eq!(
+            super::claim_request_status_at(&status_sig_a, now_ms, &cache, now_ms),
+            super::ReplayClaim::Claimed
+        );
+        assert_eq!(
+            super::claim_request_status_at(&status_sig_b, now_ms, &cache, now_ms),
+            super::ReplayClaim::Claimed
+        );
+        assert_eq!(
+            super::claim_request_status_at(&status_sig_a, now_ms, &cache, now_ms),
+            super::ReplayClaim::Replay
+        );
     }
 }

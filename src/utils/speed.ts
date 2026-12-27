@@ -49,12 +49,19 @@ export function formatSpeedLimitBadge(limit: string | undefined | null): string 
   if (!limit) return '';
   const trimmed = limit.trim();
   if (!trimmed) return '';
-  const match = trimmed.match(/^(\d+(?:\.\d+)?)\s*([kmg])i?b?(?:\/s)?$/i);
+  if (/^0+(?:\.0+)?\s*(?:[kmgt]i?)?b?(?:\/s)?$/i.test(trimmed)) return '';
+  const match = trimmed.match(/^(\d+(?:\.\d+)?)\s*([kmgt]?)i?b?(?:\/s)?$/i);
   if (!match) return trimmed;
   const value = Number(match[1]);
   if (!Number.isFinite(value) || value <= 0) return '';
-  const suffix = match[2].toUpperCase();
-  const unit = suffix === 'G' ? 'GB/s' : suffix === 'M' ? 'MB/s' : 'KB/s';
+  const suffix = (match[2] || 'K').toUpperCase();
+  const unit = suffix === 'T'
+    ? 'TB/s'
+    : suffix === 'G'
+      ? 'GB/s'
+      : suffix === 'M'
+        ? 'MB/s'
+        : 'KB/s';
   return `${value} ${unit}`;
 }
 
@@ -62,11 +69,16 @@ export function parseSpeedLimitToKiB(limit: string | undefined | null): number |
   if (!limit) return null;
   const trimmed = limit.trim();
   if (!trimmed) return null;
-  const match = trimmed.match(/^(\d+(?:\.\d+)?)\s*([kmg]?)i?b?(?:\/s)?$/i);
+  const match = trimmed.match(/^(\d+(?:\.\d+)?)\s*(?:([kmgt])i?b?|b)?(?:\/s)?$/i);
   if (!match) return null;
   const value = Number(match[1]);
   if (!Number.isFinite(value) || value <= 0) return null;
-  const suffix = (match[2] || 'K').toUpperCase();
+  const rawSuffix = match[2]?.toUpperCase() || '';
+  if (!rawSuffix && /b(?:\/s)?$/i.test(trimmed)) {
+    return Math.max(1, Math.round(value / 1024));
+  }
+  const suffix = rawSuffix || 'K';
+  if (suffix === 'T') return Math.round(value * 1024 * 1024 * 1024);
   if (suffix === 'G') return Math.round(value * 1024 * 1024);
   if (suffix === 'M') return Math.round(value * 1024);
   return Math.round(value);
@@ -133,27 +145,35 @@ const ipMatchesCidr = (host: string, cidr: string): boolean => {
   return false;
 };
 
-const splitBypassRuleHostAndPort = (rule: string): { host: string; port: number | null } => {
+const splitBypassRuleHostAndPort = (rule: string): { host: string; port: number | null } | null => {
   if (rule.startsWith('[')) {
     const closeIdx = rule.indexOf(']');
-    if (closeIdx > 1) {
-      const ip = rule.slice(1, closeIdx);
-      const tail = rule.slice(closeIdx + 1);
-      if (tail.startsWith(':')) {
-        const port = Number(tail.slice(1));
+    if (closeIdx <= 1) return null;
+    const ip = rule.slice(1, closeIdx);
+    const tail = rule.slice(closeIdx + 1);
+    if (!tail) {
+      return { host: ip, port: null };
+    }
+    if (tail.startsWith(':')) {
+      const portStr = tail.slice(1);
+      if (/^\d+$/.test(portStr)) {
+        const port = Number(portStr);
         if (Number.isInteger(port) && port > 0 && port <= 65535) {
           return { host: ip, port };
         }
       }
-      return { host: ip, port: null };
     }
+    return null;
   }
   const firstColon = rule.indexOf(':');
   if (firstColon > 0 && rule.indexOf(':', firstColon + 1) === -1) {
-    const port = Number(rule.slice(firstColon + 1));
+    const portStr = rule.slice(firstColon + 1);
+    if (!/^\d+$/.test(portStr)) return null;
+    const port = Number(portStr);
     if (Number.isInteger(port) && port > 0 && port <= 65535) {
       return { host: rule.slice(0, firstColon), port };
     }
+    return null;
   }
   return { host: rule, port: null };
 };
@@ -197,8 +217,11 @@ export function hostMatchesProxyBypass(
       if (isIpHost && ipMatchesCidr(host, rule)) return true;
       continue;
     }
-    const { host: ruleHost, port: rulePort } = splitBypassRuleHostAndPort(rule);
+    const split = splitBypassRuleHostAndPort(rule);
+    if (!split) continue;
+    const { host: ruleHost, port: rulePort } = split;
     if (rulePort !== null && urlPort !== rulePort) continue;
+    const isWildcardOrLeadingDot = ruleHost.startsWith('*.') || ruleHost.startsWith('.');
     const pattern = ruleHost
       .replace(/^\[|\]$/g, '')
       .replace(/^\*\./, '')
@@ -208,6 +231,10 @@ export function hostMatchesProxyBypass(
     if (hostV6 !== null) {
       const patternV6 = parseIpv6ToBigInt(pattern);
       if (patternV6 !== null && hostV6 === patternV6) return true;
+      continue;
+    }
+    if (isIpHost) {
+      if (!isWildcardOrLeadingDot && host === pattern) return true;
       continue;
     }
     if (host === pattern || host.endsWith(`.${pattern}`)) {

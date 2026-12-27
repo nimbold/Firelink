@@ -17,6 +17,10 @@ pub enum DownloadEvent {
 pub struct DownloadCoordinator {
     tx: mpsc::Sender<Vec<String>>,
     frontend_ready: watch::Sender<bool>,
+    // Track renderer readiness and shutdown suspension independently so a
+    // rejected shutdown unconditionally restores delivery without requiring
+    // the renderer to re-emit `set_frontend_ready(true)`.
+    frontend_readiness_state: std::sync::Arc<std::sync::Mutex<(bool, bool)>>,
     media_tx: mpsc::Sender<MediaCmd>,
     media_registration: std::sync::Arc<tokio::sync::Mutex<MediaRegistrationState>>,
 }
@@ -50,6 +54,7 @@ impl DownloadCoordinator {
         Self {
             tx,
             frontend_ready,
+            frontend_readiness_state: std::sync::Arc::new(std::sync::Mutex::new((false, false))),
             media_tx,
             media_registration: std::sync::Arc::new(tokio::sync::Mutex::new(
                 MediaRegistrationState::default(),
@@ -75,9 +80,38 @@ impl DownloadCoordinator {
     // Navigating away must revoke delivery synchronously, even with a full
     // command queue. A queued wakeup always observes the latest document.
     pub(crate) fn set_frontend_ready(&self, ready: bool) -> Result<(), String> {
+        let effective = {
+            let mut state = self
+                .frontend_readiness_state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.0 = ready;
+            state.0 && !state.1
+        };
         self.frontend_ready
-            .send(ready)
+            .send(effective)
             .map_err(|_| "download coordinator is unavailable".to_string())
+    }
+
+    pub(crate) fn pause_frontend_delivery_for_shutdown(&self) {
+        let mut state = self
+            .frontend_readiness_state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.1 = true;
+        let _ = self.frontend_ready.send(false);
+    }
+
+    pub(crate) fn resume_frontend_delivery_after_shutdown_rejection(&self) {
+        let effective = {
+            let mut state = self
+                .frontend_readiness_state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.1 = false;
+            state.0
+        };
+        let _ = self.frontend_ready.send(effective);
     }
 
     pub async fn register_media(
@@ -789,6 +823,37 @@ mod tests {
         assert_eq!(
             coordinator.reopen_media_registration().await,
             vec![("interrupted-media".to_string(), 32)]
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_frontend_delivery_for_shutdown_preserves_readiness() {
+        let (coordinator, mut events) = DownloadCoordinator::spawn_headless();
+        let ready = coordinator.readiness();
+        coordinator.set_frontend_ready(true).unwrap();
+        assert!(*ready.borrow());
+
+        coordinator.pause_frontend_delivery_for_shutdown();
+        assert!(!*ready.borrow());
+        coordinator
+            .send(DownloadCmd::CaptureUrls(vec![
+                "https://example.com/queued-during-shutdown.zip".to_string(),
+            ]))
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(30), events.recv())
+            .await
+            .is_err());
+
+        coordinator.resume_frontend_delivery_after_shutdown_rejection();
+        assert!(*ready.borrow());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .unwrap(),
+            Some(DownloadEvent::CapturedUrls(
+                "https://example.com/queued-during-shutdown.zip".to_string()
+            ))
         );
     }
 }

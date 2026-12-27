@@ -1815,6 +1815,22 @@ export const useDownloadStore = create<DownloadState>()(
     }
   };
 
+  const pauseStaleDispatchedDownload = async (id: string) => {
+    setDownloadControlIntent(id, 'pause');
+    try {
+      const pauseApplied = await invoke('pause_download', { id }).catch(() => false);
+      if (pauseApplied !== true) return;
+      const latest = get().downloads.find(download => download.id === id);
+      if (latest && latest.status !== 'completed' && latest.status !== 'failed') {
+        get().updateDownload(id, { status: 'paused', speed: '-', eta: '-' });
+        useDownloadProgressStore.getState().clearDownloadProgress(id);
+        await commitDownloadState().catch(() => undefined);
+      }
+    } finally {
+      clearDownloadControlIntent(id, 'pause');
+    }
+  };
+
   const resumeDownloadInternal = async (
     id: string,
     options: ResumeDownloadOptions = {}
@@ -1954,13 +1970,7 @@ export const useDownloadStore = create<DownloadState>()(
         )) {
           if (!isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)) {
             if (downloadLifecycleOperations.get(id)?.kind !== 'pause') {
-              await invoke('pause_download', { id }).catch(() => undefined);
-              const afterDispatch = get().downloads.find(download => download.id === id);
-              if (afterDispatch && afterDispatch.status !== 'completed' && afterDispatch.status !== 'failed') {
-                get().updateDownload(id, { status: 'paused', speed: '-', eta: '-' });
-                useDownloadProgressStore.getState().clearDownloadProgress(id);
-                await commitDownloadState().catch(() => undefined);
-              }
+              await pauseStaleDispatchedDownload(id);
             }
             clearDownloadControlIntent(id, 'resume');
             return false;
@@ -2037,13 +2047,7 @@ export const useDownloadStore = create<DownloadState>()(
       }
       if (resumedExisting && !isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)) {
         if (downloadLifecycleOperations.get(id)?.kind !== 'pause') {
-          await invoke('pause_download', { id }).catch(() => undefined);
-          const afterResume = get().downloads.find(download => download.id === id);
-          if (afterResume && afterResume.status !== 'completed' && afterResume.status !== 'failed') {
-            get().updateDownload(id, { status: 'paused', speed: '-', eta: '-' });
-            useDownloadProgressStore.getState().clearDownloadProgress(id);
-            await commitDownloadState().catch(() => undefined);
-          }
+          await pauseStaleDispatchedDownload(id);
         }
         clearDownloadControlIntent(id, 'resume');
         return false;
@@ -2087,13 +2091,7 @@ export const useDownloadStore = create<DownloadState>()(
         );
         if (dispatchSucceeded && !isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)) {
           if (downloadLifecycleOperations.get(id)?.kind !== 'pause') {
-            await invoke('pause_download', { id }).catch(() => undefined);
-            const afterDispatch = get().downloads.find(download => download.id === id);
-            if (afterDispatch && afterDispatch.status !== 'completed' && afterDispatch.status !== 'failed') {
-              get().updateDownload(id, { status: 'paused', speed: '-', eta: '-' });
-              useDownloadProgressStore.getState().clearDownloadProgress(id);
-              await commitDownloadState().catch(() => undefined);
-            }
+            await pauseStaleDispatchedDownload(id);
           }
           clearDownloadControlIntent(id, 'resume');
           return false;
@@ -2970,17 +2968,30 @@ export const useDownloadStore = create<DownloadState>()(
           if (isDownloadWorkAdmissionClosed()) {
             const targetUrl = urls[0];
             if (targetUrl && !get().downloads.some(download => download.url === targetUrl)) {
+              const isTorrent = normalizedRequest.torrent === true
+                || Boolean(normalizedRequest.torrent_path)
+                || targetUrl.toLowerCase().startsWith('magnet:')
+                || targetUrl.toLowerCase().split(/[?#]/)[0].endsWith('.torrent');
               const fallbackName = canonicalizeDownloadFileName(
                 normalizedRequest.filename?.trim() || fileNameFromUrl(targetUrl)
               );
+              const refererHeader = normalizedRequest.referer?.trim()
+                ? `Referer: ${normalizedRequest.referer.trim().replace(/[\r\n]/g, '')}`
+                : '';
+              const combinedHeaders = [refererHeader, normalizedRequest.headers?.trim() || '']
+                .filter(Boolean)
+                .join('\n');
               await get().addDownload({
                 id: crypto.randomUUID(),
                 url: targetUrl,
                 fileName: fallbackName,
-                category: categoryForFileName(fallbackName, normalizedRequest.torrent === true),
+                category: categoryForFileName(fallbackName, isTorrent),
                 dateAdded: new Date().toISOString(),
+                connections: isTorrent ? undefined : useSettingsStore.getState().perServerConnections,
+                headers: isTorrent ? undefined : combinedHeaders || undefined,
+                cookies: isTorrent ? undefined : normalizedRequest.cookies?.trim() || undefined,
                 isMedia: false,
-                isTorrent: normalizedRequest.torrent === true,
+                isTorrent,
                 torrentPath: normalizedRequest.torrent_path || undefined
               }, { type: 'add-to-queue', queueId: MAIN_QUEUE_ID }).catch(() => undefined);
             }
@@ -3265,6 +3276,13 @@ export const useDownloadStore = create<DownloadState>()(
       const selectedFiles = selection.files.filter(file => file.selected);
       const selected = selectedFiles.map(file => file.index);
       const allSelected = selection.files.length > 0 && selected.length === selection.files.length;
+      const nextTorrentFileIndices = allSelected ? undefined : selected;
+      const prevIndices = current.torrentFileIndices;
+      const selectionChanged = (prevIndices === undefined) !== (nextTorrentFileIndices === undefined)
+        || (prevIndices !== undefined
+          && nextTorrentFileIndices !== undefined
+          && (prevIndices.length !== nextTorrentFileIndices.length
+            || prevIndices.some((index, pos) => index !== nextTorrentFileIndices[pos])));
       const selectedTotalBytes = selectedFiles.reduce(
         (sum, file) => sum + (Number.isFinite(file.length) && file.length > 0 ? file.length : 0),
         0
@@ -3285,24 +3303,31 @@ export const useDownloadStore = create<DownloadState>()(
       const nextTotalBytes = selectedTotalBytes > 0 ? selectedTotalBytes : undefined;
       const nextDownloadedBytes = selectedCompletedBytes !== undefined
         ? Math.min(selectedCompletedBytes, nextTotalBytes ?? selectedCompletedBytes)
-        : undefined;
+        : current.downloadedBytes !== undefined
+          ? (nextTotalBytes !== undefined
+              ? Math.min(current.downloadedBytes, nextTotalBytes)
+              : current.downloadedBytes)
+          : undefined;
       const nextFraction = nextTotalBytes && nextDownloadedBytes !== undefined
         ? Math.max(0, Math.min(1, nextDownloadedBytes / nextTotalBytes))
-        : undefined;
-      // Clear cached live progress while keeping the monotonic fence so newly
-      // selected undownloaded files do not remain clamped to 100%.
-      useDownloadProgressStore
-        .getState()
-        .resetDownloadProgress(id, { preserveMonotonicFence: true });
+        : (selectionChanged ? undefined : current.fraction);
+      if (selectionChanged || hasCompletedBytes) {
+        // Clear cached live progress while keeping the monotonic fence so newly
+        // selected undownloaded files do not remain clamped to 100%.
+        useDownloadProgressStore
+          .getState()
+          .resetDownloadProgress(id, { preserveMonotonicFence: true });
+      }
       // Native selection has committed. Closing Properties cannot cancel
       // the update to the main store or its durable snapshot.
       get().updateDownload(id, {
-        torrentFileIndices: allSelected ? undefined : selected,
+        torrentFileIndices: nextTorrentFileIndices,
         ...(nextTotalBytes !== undefined
           ? { totalBytes: nextTotalBytes, size: formatByteSize(nextTotalBytes) }
           : {}),
-        downloadedBytes: nextDownloadedBytes,
-        fraction: nextFraction,
+        ...(selectionChanged || hasCompletedBytes
+          ? { downloadedBytes: nextDownloadedBytes, fraction: nextFraction }
+          : {}),
       });
       await commitDownloadState();
     },
@@ -3712,13 +3737,7 @@ export const useDownloadStore = create<DownloadState>()(
       clearDownloadControlIntent(id, 'resume');
     } else if (!isCurrentQueueControlGeneration(targetQueueId, queueControlGeneration)) {
       if (downloadLifecycleOperations.get(id)?.kind !== 'pause') {
-        await invoke('pause_download', { id }).catch(() => undefined);
-        const afterDispatch = get().downloads.find(download => download.id === id);
-        if (afterDispatch && afterDispatch.status !== 'completed' && afterDispatch.status !== 'failed') {
-          get().updateDownload(id, { status: 'paused', speed: '-', eta: '-' });
-          useDownloadProgressStore.getState().clearDownloadProgress(id);
-          await commitDownloadState().catch(() => undefined);
-        }
+        await pauseStaleDispatchedDownload(id);
       }
       clearDownloadControlIntent(id, 'resume');
     } else {
@@ -3914,17 +3933,24 @@ export const useDownloadStore = create<DownloadState>()(
         dispatchCandidates.map(item => [item.id, currentDownloadLifecycleGeneration(item.id)])
       );
       let queueProxy: string | null | undefined;
+      let queueProxyError: string | null = null;
+      const queueProxySettings = useSettingsStore.getState();
       if (dispatchCandidates.length > 0) {
         try {
-          queueProxy = await getProxyArgs(useSettingsStore.getState());
+          queueProxy = await getProxyArgs(queueProxySettings);
         } catch (error) {
           const message = errorMessage(error);
+          queueProxyError = message;
           console.error(`Could not safely resolve the proxy for queue ${queueId}:`, error);
           if (!isCurrentQueueControlGeneration(queueId, requestedGeneration)) return [];
+          const hasBypassedCandidate = dispatchCandidates.some(item =>
+            hostMatchesProxyBypass(item.url, queueProxySettings.proxyBypass)
+          );
           set(state => ({
             downloads: state.downloads.map(item => {
               const lifecycleGeneration = dispatchLifecycleGenerations.get(item.id);
               const stillEligible = dispatchCandidateIds.has(item.id)
+                && !hostMatchesProxyBypass(item.url, queueProxySettings.proxyBypass)
                 && lifecycleGeneration === currentDownloadLifecycleGeneration(item.id)
                 && !state.removalJobs[item.id]
                 && (item.queueId || MAIN_QUEUE_ID) === queueId
@@ -3933,7 +3959,7 @@ export const useDownloadStore = create<DownloadState>()(
               return stillEligible ? { ...item, lastError: message } : item;
             })
           }));
-          return [];
+          if (!hasBypassedCandidate) return [];
         }
       }
 
@@ -4001,8 +4027,12 @@ export const useDownloadStore = create<DownloadState>()(
             !currentItem.hasBeenDispatched ||
             !backendRegistered
           ) {
+            const itemBypassed = hostMatchesProxyBypass(currentItem.url, queueProxySettings.proxyBypass);
+            if (queueProxyError && !itemBypassed) {
+              continue;
+            }
             const preDispatchGeneration = currentDownloadLifecycle(item.id);
-            const started = await dispatchItem(item.id, queueProxy);
+            const started = await dispatchItem(item.id, itemBypassed ? 'none' : queueProxy);
             if (started) {
               if (!isCurrentQueueControlGeneration(queueId, requestedGeneration)) {
                 const afterDispatch = get().downloads.find(download => download.id === item.id);
@@ -4770,22 +4800,29 @@ export const useDownloadStore = create<DownloadState>()(
         await commitDownloadState();
         if (preparedCandidates.length === 0) return;
 
-        let proxy: string | null;
+        let proxy: string | null = null;
+        let startupProxyError: string | null = null;
         try {
           proxy = await getProxyArgs(settings);
         } catch (error) {
           const message = errorMessage(error);
+          startupProxyError = message;
           console.error('Could not safely resolve the proxy during startup resume:', error);
           const activeIds = new Set(active.map(item => item.id));
+          const hasBypassedActive = active.some(item =>
+            hostMatchesProxyBypass(item.url, settings.proxyBypass)
+          );
           set(state => ({
             downloads: state.downloads.map(item =>
-              activeIds.has(item.id) && item.status === 'queued'
+              activeIds.has(item.id)
+              && item.status === 'queued'
+              && !hostMatchesProxyBypass(item.url, settings.proxyBypass)
                 ? { ...item, lastError: message }
                 : item
             )
           }));
           await commitDownloadState();
-          return;
+          if (!hasBypassedActive) return;
         }
         const preparedById = new Map(preparedCandidates.map(candidate => [candidate.id, candidate]));
         const itemsToEnqueue = [];
@@ -4798,6 +4835,7 @@ export const useDownloadStore = create<DownloadState>()(
             || item.status !== 'queued'
             || get().backendRegisteredIds.has(item.id)
             || currentDownloadLifecycle(item.id) !== prepared.lifecycleGeneration
+            || (startupProxyError && !hostMatchesProxyBypass(item.url, settings.proxyBypass))
           ) continue;
           let withoutSavedCredentials = prepared.withoutSavedCredentials;
           const hasNewCredentialMaterial = hasCredentialMaterial(item.username)

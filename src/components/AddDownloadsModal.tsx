@@ -511,12 +511,22 @@ export const AddDownloadsModal = () => {
           ? tokenizeAddInputUrls(urlsRef.current).filter(token => token !== explicitPath).join('\n')
           : urlsRef.current;
         if (explicitPath) {
+          const explicitKey = normalizeComparableUrl(explicitPath);
           setUrls(remainingAfterRemove);
-          useDownloadStore.setState(state => ({
-            pendingAddUrls: tokenizeAddInputUrls(state.pendingAddUrls)
-              .filter(token => token !== explicitPath)
-              .join('\n')
-          }));
+          useDownloadStore.setState(state => {
+            const nextContexts = { ...state.pendingAddRequestContexts };
+            for (const key of Object.keys(nextContexts)) {
+              if (normalizeComparableUrl(key) === explicitKey) {
+                delete nextContexts[key];
+              }
+            }
+            return {
+              pendingAddUrls: tokenizeAddInputUrls(state.pendingAddUrls)
+                .filter(token => token !== explicitPath)
+                .join('\n'),
+              pendingAddRequestContexts: nextContexts
+            };
+          });
         }
         addToast({ message: t($ => $.settings.usenet.sent, { id: remoteId }), variant: 'success' });
         const latestStore = useDownloadStore.getState();
@@ -569,12 +579,22 @@ export const AddDownloadsModal = () => {
         ? tokenizeAddInputUrls(urlsRef.current).filter(token => token !== explicitPath).join('\n')
         : urlsRef.current;
       if (explicitPath) {
+        const explicitKey = normalizeComparableUrl(explicitPath);
         setUrls(remainingAfterRemove);
-        useDownloadStore.setState(state => ({
-          pendingAddUrls: tokenizeAddInputUrls(state.pendingAddUrls)
-            .filter(token => token !== explicitPath)
-            .join('\n')
-        }));
+        useDownloadStore.setState(state => {
+          const nextContexts = { ...state.pendingAddRequestContexts };
+          for (const key of Object.keys(nextContexts)) {
+            if (normalizeComparableUrl(key) === explicitKey) {
+              delete nextContexts[key];
+            }
+          }
+          return {
+            pendingAddUrls: tokenizeAddInputUrls(state.pendingAddUrls)
+              .filter(token => token !== explicitPath)
+              .join('\n'),
+            pendingAddRequestContexts: nextContexts
+          };
+        });
       }
       addToast({ message: t($ => $.addDownloads.addedOne), variant: 'success' });
       const latestStore = useDownloadStore.getState();
@@ -2510,8 +2530,26 @@ export const AddDownloadsModal = () => {
     }
 
       let addedCount = 0;
+      let remoteNzbCount = 0;
+      let lastRemoteNzbId: string | null = null;
       const failures: string[] = [];
       const failedSourceUrls = new Set<string>();
+
+      let resolvedUsenetEnabled = usenetEnabled;
+      let resolvedRemoteUsenetServer = remoteUsenetServer;
+      if (itemsToAdd.some(item => item?.isNzb === true)) {
+        try {
+          const freshUsenet = await invoke('get_usenet_settings');
+          resolvedUsenetEnabled = freshUsenet.enabled;
+          resolvedRemoteUsenetServer = freshUsenet.remoteServer
+            ? { server: freshUsenet.remoteServer, username: freshUsenet.remoteUsername ?? '' }
+            : null;
+          setUsenetEnabled(resolvedUsenetEnabled);
+          setRemoteUsenetServer(resolvedRemoteUsenetServer);
+        } catch {
+          // Fall back to the previously hydrated Usenet state if lookup fails.
+        }
+      }
 
       for (const [itemIndex, item] of itemsToAdd.entries()) {
         if (!item) continue;
@@ -2519,24 +2557,35 @@ export const AddDownloadsModal = () => {
           let importedId: string | null = null;
           try {
             const nzbPath = normalizeLocalNzbPath(item.sourceUrl);
-            if (!usenetEnabled && remoteUsenetServer) {
-              await invoke('external_nzbget', {
-                server: remoteUsenetServer.server,
-                username: remoteUsenetServer.username,
-                path: nzbPath,
-              });
+            if (!resolvedUsenetEnabled && resolvedRemoteUsenetServer) {
+              // Remote NZBGet RPC can span seconds; release pendingAddModalBusy
+              // around the network call so concurrent browser captures do not time out.
+              setPendingAddModalBusy(false);
+              let remoteId: string;
+              try {
+                remoteId = await invoke('external_nzbget', {
+                  server: resolvedRemoteUsenetServer.server,
+                  username: resolvedRemoteUsenetServer.username,
+                  path: nzbPath,
+                });
+              } finally {
+                setPendingAddModalBusy(true);
+              }
+              remoteNzbCount += 1;
+              lastRemoteNzbId = remoteId;
               addedCount += 1;
               continue;
             }
-            if (!usenetEnabled) {
+            if (!resolvedUsenetEnabled) {
               throw new Error(t($ => $.settings.usenet.description));
             }
             const imported = await invoke('import_nzb', { path: nzbPath });
             importedId = imported.id;
+            const nzbFileName = canonicalizeDownloadFileName(item.file.trim()) || imported.fileName;
             const itemOverride = destinationOverrides[item.id] ?? destinationOverrides[itemIndex];
             const nzbDestination = submissionGroup?.destination ?? (useSharedDestination || effectiveSubmissionOptions.useDedicatedFolder || itemOverride
               ? await destinationForFile(
-                  imported.fileName,
+                  nzbFileName,
                   finalLocation,
                   useSharedDestination,
                   itemOverride,
@@ -2546,8 +2595,9 @@ export const AddDownloadsModal = () => {
               : undefined);
             const accepted = await addDownload({
               ...imported,
+              fileName: nzbFileName,
               groupId: await ensureGroupId(),
-              category: categoryForFileName(imported.fileName),
+              category: categoryForFileName(nzbFileName),
               destination: nzbDestination,
               dateAdded: new Date().toISOString(),
               resumable: true,
@@ -2784,9 +2834,11 @@ export const AddDownloadsModal = () => {
         });
       } else if (addedCount > 0) {
         addToast({
-          message: addedCount === 1
-            ? t($ => $.addDownloads.addedOne)
-            : t($ => $.addDownloads.addedMany, { count: addedCount }),
+          message: remoteNzbCount > 0 && addedCount === 1 && lastRemoteNzbId !== null
+            ? t($ => $.settings.usenet.sent, { id: lastRemoteNzbId })
+            : addedCount === 1
+              ? t($ => $.addDownloads.addedOne)
+              : t($ => $.addDownloads.addedMany, { count: addedCount }),
           variant: 'success'
         });
       } else if (updatedCount > 0) {
@@ -4060,7 +4112,7 @@ export const AddDownloadsModal = () => {
                       </div>
                     </div>
                     <MediaOptionsPanel
-                      key={parsedItems[selectedItemIndex].id}
+                      key={`${parsedItems[selectedItemIndex].id}:${parsedItems[selectedItemIndex].generation}`}
                       options={parsedItems[selectedItemIndex].mediaOptions ?? createEmptyMediaOptions()}
                       subtitles={parsedItems[selectedItemIndex].mediaSubtitles}
                       audioTracks={parsedItems[selectedItemIndex].mediaAudioTracks}
