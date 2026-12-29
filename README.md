@@ -34,7 +34,7 @@ The app bundles its core download and media engines, so you can start downloadin
 
 - ⚡ **Segmented downloads** — HTTP/HTTPS acceleration with dynamic segment stealing, outlier recovery, retries, speed limits, and live connection controls.
 - 🌐 **Multi-mirror downloads** — Split segments across active sources, probe mirrors before starting, and edit mirrors in Properties.
-- 🎬 **Media, playlists & post-processing** — Bundled yt-dlp, FFmpeg, and QuickJS-ng with subtitles, multi-audio track selection, metadata/thumbnail/chapter embedding, SponsorBlock, persistent Media Defaults, browser-discovered streams, and custom cookie profiles.
+- 🎬 **Media, playlists & post-processing** — Bundled yt-dlp, FFmpeg, and QuickJS-ng with subtitles, multi-audio track selection, metadata/thumbnail/chapter embedding, SponsorBlock, persistent Media Defaults, browser-discovered streams, and custom cookie profiles with built-in access checks.
 - 🧲 **BitTorrent** — `.torrent` files, magnet links, and browser handoffs with file selection, one-click sequential preview, web seeds, and seeding controls.
 - 📰 **Optional Usenet** — Install NZBGet on demand or connect a saved server, with direct `.nzb` file associations, drag-and-drop, and browser handoff.
 
@@ -67,9 +67,9 @@ Usenet is off by default. Open **Settings → Engine → Usenet downloads** to c
 
 ## Status
 
-Firelink `1.6.5` adds media subtitles, multi-audio track selection, post-processing, and Media Defaults, an interactive live status bar, a built-in checksum verifier, Settings search, proxy bypass and testing, first-class `.nzb` support, and live browser popup controls.
+Firelink `1.6.6` adds browser cookie access diagnostics with macOS permission recovery, Linux desktop menu categories (`Network;FileTransfer`), Safari cookie fixes, and stronger proxy, network, and queue reliability.
 
-Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.6.5 pairs with [Companion 2.2.11](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.11).
+Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.6.6 pairs with [Companion 2.2.11](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.11).
 
 Current stack and engine baseline:
 
@@ -99,33 +99,16 @@ In-app updates work on writable macOS `.app` installs, Windows NSIS and portable
 <details>
 <summary><strong>Linux graphics and blank windows</strong></summary>
 
-Run Firelink as your normal desktop user. Firelink leaves the display backend
-to GTK and defaults to WebKitGTK's shared-memory buffer transport
-(`WEBKIT_DMABUF_RENDERER_FORCE_SHM=1`) to avoid blank windows on affected GPU
-drivers while keeping a valid accelerated backing store on WebKitGTK 2.44+.
-This can slightly increase CPU use. If you explicitly set
-`WEBKIT_DMABUF_RENDERER_FORCE_SHM`, `WEBKIT_DISABLE_DMABUF_RENDERER`, or
-`WEBKIT_DISABLE_COMPOSITING_MODE`, Firelink respects your setting. To compare
-with WebKit's hardware DMA-BUF auto-selection, quit Firelink completely and run
-`WEBKIT_DMABUF_RENDERER_FORCE_SHM=0 firelink` from a terminal (or try
-`WEBKIT_DISABLE_DMABUF_RENDERER=1` / `WEBKIT_DISABLE_COMPOSITING_MODE=1` on
-older or affected GPU drivers). For an AppImage, substitute its executable path
-for `firelink`.
-
-If Firelink still opens to a solid blank window under your normal user account
-(even with those environment variables), check for a conflicting user Fontconfig
-cache in `~/.cache/fontconfig` (for example, mixed `cache-*` versions or
-symlinks left behind by other apps or browsers). Quit Firelink, then clear and
-rebuild the Fontconfig cache:
+- **Default renderer:** Run Firelink as your normal desktop user. Firelink leaves the display backend to GTK and defaults to WebKitGTK shared-memory transport (`WEBKIT_DMABUF_RENDERER_FORCE_SHM=1`) to avoid blank windows on affected GPU drivers while keeping accelerated rendering on WebKitGTK 2.44+.
+- **Overrides:** Explicit `WEBKIT_DMABUF_RENDERER_FORCE_SHM`, `WEBKIT_DISABLE_DMABUF_RENDERER`, or `WEBKIT_DISABLE_COMPOSITING_MODE` settings are respected. To test hardware DMA-BUF auto-selection, quit Firelink completely and run `WEBKIT_DMABUF_RENDERER_FORCE_SHM=0 firelink` (or try `WEBKIT_DISABLE_DMABUF_RENDERER=1` / `WEBKIT_DISABLE_COMPOSITING_MODE=1` on older GPU drivers). For an AppImage, substitute its executable path for `firelink`.
+- **Fontconfig cache:** If the window is still blank, clear and rebuild `~/.cache/fontconfig` after quitting Firelink:
 
 ```bash
 rm -rf ~/.cache/fontconfig
 fc-cache -f
 ```
 
-If the window still appears blank, include the Firelink package and version,
-desktop session (Wayland or X11), WebKitGTK version, GPU and driver in your
-report. Remove private paths and download URLs from terminal output.
+If issues persist, include your Firelink package/version, session (Wayland or X11), WebKitGTK version, and GPU driver (removing private paths and URLs).
 
 </details>
 

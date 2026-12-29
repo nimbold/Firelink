@@ -5,6 +5,35 @@ All notable changes to Firelink will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.6] - 2026-12-29
+
+Update directly in-app from Firelink 1.6.5. This release adds browser cookie access diagnostics with macOS permission recovery, Linux desktop menu categories, Safari cookie fixes, and stronger proxy, network, and queue reliability.
+
+### New features
+
+- **Browser cookie access diagnostics & macOS permission recovery**
+  - Test whether Firelink can read cookies from your selected browser right in **Settings → Engine → Media Extractors** with **Check browser access**, clearly reporting granted, blocked, locked-by-browser, and missing-profile states across macOS, Windows, and Linux (including Firefox 147+, Flatpak, Windows Store Firefox, and symlinked profiles).
+  - Surface OS cookie-permission blocks directly during media metadata checks and downloads instead of misleading YouTube bot errors, while keeping Netscape cookie-file and cookie-free fallbacks working.
+  - Open **System Settings → Privacy & Security → Full Disk Access** directly from **Open Privacy & Security** in Settings or the Add window on macOS.
+- **Linux desktop menu categories** (addressing [#55](https://github.com/nimbold/Firelink/issues/55))
+  - Include a standards-compliant `.desktop` entry with `Categories=Network;FileTransfer;` across `.deb`, `.rpm`, and AppImage packages so Linux desktop menus and launchers categorize Firelink automatically.
+  - Set cross-platform application category metadata (`Utility`) and validate desktop entry structure and MIME associations during packaging.
+
+### Improvements
+
+- **Faster, clearer network & SOCKS5 connections:** Added Happy Eyeballs v2 dual-stack racing and connect timeouts on the local SOCKS5 bridge, and improved error classification so proxy problems and TLS certificate errors report clearly and fail fast instead of stalling on retries.
+- **Updated security & platform dependencies:** Refreshed bundled Fontsource variable fonts (`6.0.1`), `tokio`, `reqwest`, `hyper-util`, `plist`, and Linux Secret Service keyring support (improving session recovery and resolving an upstream `zbus` security advisory).
+
+### Fixes
+
+- **Safari browser cookie reading for media downloads:** Fixed a formatting bug when reading default Safari cookies with bundled `yt-dlp 2026.12.12`, so Safari cookie authentication works without configuring a custom profile path.
+- **Proxy bypass, IPv4 fallback & error redaction:** Enforced proxy bypass rules consistently across system-proxy mode, update checks, and `<local>` / `host:port` entries; prevented proxy failures from falling back to direct IPv4 connections; preserved timeouts cleanly on IPv6-only networks; and ensured passwords containing `@` are always redacted in connection errors.
+- **Download queue capacity & removal consistency:** Fixed queue slot-release races when a download is re-queued or removed mid-dispatch so concurrency limits and pending queues stay in sync.
+
+### Compatibility
+
+- Use the [latest Firelink Companion (`2.2.11`)](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension) with Firelink `1.6.6` (no extension update is required if you already have `2.2.11`).
+
 ## [1.6.5] - 2026-12-27
 
 Update directly in-app from Firelink 1.6.4. This release brings media subtitles, multi-audio track selection, post-processing, and Media Defaults, an interactive live status bar, a built-in file checksum verifier, Settings search, proxy bypass and reachability testing, first-class `.nzb` handling, live browser popup controls, and major transfer and UI polish.
