@@ -763,7 +763,13 @@ impl NetworkRoute {
         proxy_bypass: &str,
     ) -> Result<ClientBuilder, String> {
         match self {
-            Self::Inherited => Ok(builder),
+            Self::Inherited => {
+                if proxy_bypass_has_wildcard_all(proxy_bypass) {
+                    Ok(builder.no_proxy())
+                } else {
+                    Ok(builder)
+                }
+            }
             Self::Direct => Ok(builder.no_proxy()),
             Self::Proxy(value) => {
                 if proxy_bypass_has_wildcard_all(proxy_bypass) {
@@ -1391,5 +1397,108 @@ mod tests {
             aria2_no_proxy_value("10.0.0.1/64, [0:0:0:0:0:0:0:1], 2001:db8::/129"),
             Some("::1".to_string())
         );
+    }
+
+    #[test]
+    fn reqwest_rejects_unsupported_explicit_proxy_instead_of_silently_bypassing() {
+        crate::ensure_reqwest_crypto_provider();
+        let error = NetworkRoute::from_proxy(Some("ftp://alice:supersecret@proxy.example:21"))
+            .configure_reqwest(reqwest::Client::builder())
+            .expect("Proxy::all accepts syntactically valid URI before build_strict")
+            .build()
+            .expect_err("reqwest >= 0.13.6 must fail closed on unsupported explicit proxies");
+        assert!(error.is_builder());
+        let formatted = crate::format_reqwest_builder_error(&error);
+        assert!(formatted.contains("invalid proxy setting"));
+        assert!(!formatted.contains("supersecret"));
+        // Inherited route with wildcard "*" bypass must also disable proxies cleanly.
+        assert!(NetworkRoute::Inherited
+            .configure_reqwest_with_bypass(reqwest::Client::builder(), "*")
+            .and_then(|builder| builder.build().map_err(|e| e.to_string()))
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn reqwest_no_proxy_and_read_timeout_handle_trailing_dots_and_reader_pauses() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+
+        crate::ensure_reqwest_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first_chunk_read = Arc::new(Notify::new());
+        let second_chunk_sent = Arc::new(Notify::new());
+        let server_first_read = Arc::clone(&first_chunk_read);
+        let server_second_sent = Arc::clone(&second_chunk_sent);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = socket.read(&mut req_buf).await;
+            let body = b"hello world";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(&body[..5]).await.unwrap();
+            socket.flush().await.unwrap();
+            server_first_read.notified().await;
+            socket.write_all(&body[5..]).await.unwrap();
+            socket.flush().await.unwrap();
+            server_second_sent.notify_one();
+            socket.shutdown().await.unwrap();
+        });
+
+        // Unreachable proxy must be bypassed for IP literals when bypass is "*".
+        let closed_proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_url = format!("http://127.0.0.1:{}", closed_proxy.local_addr().unwrap().port());
+        drop(closed_proxy);
+
+        let bypassed_ip_client = NetworkRoute::from_proxy(Some(&proxy_url))
+            .configure_reqwest_with_bypass(
+                reqwest::Client::builder().read_timeout(std::time::Duration::from_millis(80)),
+                "*",
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut resp = bypassed_ip_client
+            .get(format!("http://{addr}/chunked"))
+            .send()
+            .await
+            .expect("wildcard bypass must route IP directly past dead proxy");
+        let first = resp.chunk().await.unwrap().unwrap();
+        assert_eq!(&first[..], b"hello");
+        first_chunk_read.notify_one();
+        second_chunk_sent.notified().await;
+        // reqwest 0.13.6 excludes caller pauses between reads from read_timeout.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let mut collected = first.to_vec();
+        while let Some(chunk) = resp.chunk().await.unwrap() {
+            collected.extend_from_slice(&chunk);
+        }
+        assert_eq!(collected, b"hello world");
+
+        // Also exercise hyper-util >= 0.1.23 NoProxy directly for trailing-dot
+        // hostnames and IP wildcard matching.
+        let matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+            .all(&proxy_url)
+            .no("example.internal")
+            .build_strict()
+            .unwrap();
+        assert!(matcher
+            .intercept(&"https://example.internal./file".parse().unwrap())
+            .is_none());
+        let wildcard_matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+            .all(&proxy_url)
+            .no("*")
+            .build_strict()
+            .unwrap();
+        assert!(wildcard_matcher
+            .intercept(&"http://127.0.0.1:8080/file".parse().unwrap())
+            .is_none());
+
+        let _ = server.await;
     }
 }

@@ -34,12 +34,12 @@ tauri-plugin-dialog = "2.9.0"
 tauri-plugin-shell = "2.6.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1.55.0", features = ["fs", "process", "net", "io-util", "rt", "rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1.55.1", features = ["fs", "process", "net", "io-util", "rt", "rt-multi-thread", "macros", "sync", "time"] }
 regex = "1.13.2"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream", "socks"] }
+reqwest = { version = "0.13.6", default-features = false, features = ["rustls", "json", "stream", "socks"] }
 http = "1"
 httparse = "1"
-hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "tokio"] }
+hyper-util = { version = "0.1.23", features = ["client-legacy", "client-proxy", "tokio"] }
 percent-encoding = "2"
 tower-service = "0.3"
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
@@ -55,7 +55,7 @@ base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 tauri-plugin-deep-link = "2.6.3"
 tauri-plugin-single-instance = { version = "2.5.5", features = ["deep-link"] }
 tempfile = "3"
-thiserror = "2.0.24"
+thiserror = "2.0.27"
 axum = "0.8.9"
 tower-http = { version = "0.7.1", features = ["cors", "limit"] }
 semver = "1.0.28"
@@ -78,7 +78,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
-plist = "1.11.0"
+plist = "1.11.1"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSDockTile"] }
 objc2-core-services = "0.3"
@@ -93,7 +93,7 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Secu
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
-zbus-secret-service-keyring-store = { version = "2.0.0", features = ["crypto-rust"] }
+zbus-secret-service-keyring-store = { version = "2.1.0", features = ["crypto-rust"] }
 
 [dev-dependencies]
 tauri = { version = "2.13.1", features = ["test"] }

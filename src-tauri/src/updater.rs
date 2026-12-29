@@ -684,7 +684,8 @@ async fn load_update(
     proxy: Option<&str>,
 ) -> Result<(Option<Update>, semver::Version), String> {
     let endpoint = configured_updater_endpoint(app)?;
-    let metadata: serde_json::Value = fetch_release_json(endpoint, proxy).await?;
+    let proxy_bypass = crate::network::load_proxy_bypass(app).await;
+    let metadata: serde_json::Value = fetch_release_json(endpoint, proxy, &proxy_bypass).await?;
     let version = metadata.get("version").and_then(serde_json::Value::as_str)
         .and_then(|value| semver::Version::parse(value.trim_start_matches('v')).ok())
         .filter(|version| version.pre.is_empty() && version.build.is_empty())
@@ -751,7 +752,8 @@ pub(crate) async fn check_latest_manifest_metadata(
     proxy: Option<&str>,
 ) -> Result<UpdaterEndpointCheck, String> {
     let endpoint = configured_updater_endpoint(app_handle)?;
-    let metadata: serde_json::Value = fetch_release_json(endpoint, proxy).await?;
+    let proxy_bypass = crate::network::load_proxy_bypass(app_handle).await;
+    let metadata: serde_json::Value = fetch_release_json(endpoint, proxy, &proxy_bypass).await?;
     parse_latest_manifest_metadata(&metadata, &app_handle.package_info().version)
 }
 
@@ -902,8 +904,9 @@ const MAX_RELEASE_JSON_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) async fn fetch_release_json<T: serde::de::DeserializeOwned>(
     url: &str,
     proxy: Option<&str>,
+    proxy_bypass: &str,
 ) -> Result<T, String> {
-    let client = update_http_client(proxy, "", Duration::from_secs(15))?;
+    let client = update_http_client(proxy, proxy_bypass, Duration::from_secs(15))?;
     let mut bytes = Vec::new();
     download_release_bytes(&client, url, MAX_RELEASE_JSON_BYTES, |chunk, _, _| {
         bytes.extend_from_slice(chunk);
@@ -930,7 +933,7 @@ fn update_http_client(
             proxy_bypass,
         )?
         .build()
-        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))
+        .map_err(|error| crate::format_reqwest_builder_error(&error))
 }
 
 async fn download_release_bytes(

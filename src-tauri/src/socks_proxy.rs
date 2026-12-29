@@ -24,6 +24,8 @@ use uuid::Uuid;
 use crate::network::{is_blocked_network_address, validate_host};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+// RFC 8305 Section 5 recommended Connection Attempt Delay for Happy Eyeballs v2.
+const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 const MAX_HEADERS: usize = 8192;
 const MAX_CONNECTIONS: usize = 512;
 // Keep tokens valid for the lifetime of paused daemon jobs. Reusing the same
@@ -95,7 +97,10 @@ impl SocksRoute {
         let port = destination.port_u16().filter(|port| *port != 0).ok_or(())?;
         let host = destination.host();
         validate_host(host).map_err(|_| ())?;
-        let mut connector = SocksV5::new(self.endpoint.clone(), HttpConnector::new());
+        let mut http_connector = HttpConnector::new();
+        http_connector.set_connection_attempt_delay(Some(CONNECTION_ATTEMPT_DELAY));
+        http_connector.set_connect_timeout(Some(HANDSHAKE_TIMEOUT));
+        let mut connector = SocksV5::new(self.endpoint.clone(), http_connector);
         if let Some((user, password)) = &self.authentication {
             connector = connector.with_auth(user.clone(), password.clone());
         }
@@ -325,6 +330,13 @@ mod tests {
         ] {
             assert!(SocksRoute::parse(Some(url)).is_err(), "{url}");
         }
+        // RFC 1929 (and hyper-util >= 0.1.23) restricts SOCKS5 username and
+        // password fields to 255 bytes each.
+        let max_len = "a".repeat(255);
+        let over_len = "a".repeat(256);
+        assert!(SocksRoute::parse(Some(&format!("socks5://{max_len}:{max_len}@127.0.0.1:1080"))).unwrap().is_some());
+        assert!(SocksRoute::parse(Some(&format!("socks5://{over_len}:ok@127.0.0.1:1080"))).is_err());
+        assert!(SocksRoute::parse(Some(&format!("socks5://ok:{over_len}@127.0.0.1:1080"))).is_err());
     }
 
     async fn connect_response(bridge: &Aria2SocksBridge, destination: &str, token: &str) -> String {

@@ -9948,7 +9948,9 @@ fn is_fatal_range_probe_error(error: &str) -> bool {
 
 fn range_probe_error_code(error: &str) -> &'static str {
     let lower = error.to_ascii_lowercase();
-    if is_aria2_ipv6_unreachable_error(error) {
+    if lower.contains("proxy connection failed") {
+        "proxy"
+    } else if is_aria2_ipv6_unreachable_error(error) {
         "network is unreachable"
     } else if lower.contains("timed out") || lower.contains("timeout") {
         "timeout"
@@ -10065,7 +10067,9 @@ async fn probe_bounded_range_support_with_local_override(
         }
         builder = route.configure_reqwest(builder)?;
 
-        let client = builder.build().map_err(|error| error.to_string())?;
+        let client = builder
+            .build()
+            .map_err(|error| crate::format_reqwest_builder_error(&error))?;
         let mut request = client
             .get(current.clone())
             .header(reqwest::header::RANGE, "bytes=0-0")
@@ -10086,7 +10090,19 @@ async fn probe_bounded_range_support_with_local_override(
         let response = apply_payload_headers(request, payload, credentials_allowed)
             .send()
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                if error.is_timeout() {
+                    "range probe timed out".to_string()
+                } else if error.proxy_url().is_some() {
+                    "proxy connection failed".to_string()
+                } else if error.is_dns() {
+                    "DNS resolution failed".to_string()
+                } else if crate::is_reqwest_ipv6_unreachable_error(&error) {
+                    "network is unreachable".to_string()
+                } else {
+                    crate::redact_sensitive_text(&error.to_string())
+                }
+            })?;
 
         if response.status().is_redirection() {
             if redirect_count == MAX_PROBE_REDIRECTS {
@@ -16399,6 +16415,25 @@ mod tests {
             range_probe_error_code("SSRF blocked: DNS resolution timed out"),
             "timeout"
         );
+        assert_eq!(range_probe_error_code("proxy connection failed"), "proxy");
+        assert_eq!(
+            range_probe_error_code("proxy connection failed: no route to host"),
+            "proxy"
+        );
+        crate::ensure_reqwest_crypto_provider();
+        let builder_error = crate::network::NetworkRoute::from_proxy(Some(
+            "ftp://alice:supersecret@proxy.example:21",
+        ))
+        .configure_reqwest(reqwest::Client::builder())
+        .unwrap()
+        .build()
+        .unwrap_err();
+        let formatted_builder_error = crate::format_reqwest_builder_error(&builder_error);
+        assert!(
+            !formatted_builder_error.contains("supersecret"),
+            "builder error must never leak credentials"
+        );
+        assert_eq!(range_probe_error_code(&formatted_builder_error), "invalid_route");
     }
 
     #[test]

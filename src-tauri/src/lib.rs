@@ -462,8 +462,10 @@ async fn fetch_file_metadata_with_get(
 fn metadata_transport_error_message(operation: &str, error: &reqwest::Error) -> String {
     let reason = match reqwest_error_code(error) {
         "timeout" => "request timed out",
+        "proxy" => "proxy connection could not be established",
         "dns" => "DNS lookup failed",
         "connect" => "connection could not be established",
+        "builder" => "request configuration was invalid",
         "body" => "response could not be read",
         "request" => "request was invalid",
         _ => "network error",
@@ -3022,6 +3024,7 @@ async fn fetch_remote_torrent_bytes(
     let mut cookie_strip_attempted = false;
     let mut browser_ua_fallback = false;
     let mut force_ipv4_fallback = false;
+    let mut ipv4_fallback_prior_error: Option<String> = None;
     let mut network_retry_strike = 0;
 
     let mut redirect_count = 0;
@@ -3087,9 +3090,12 @@ async fn fetch_remote_torrent_bytes(
             header_map.remove(reqwest::header::USER_AGENT);
         }
         builder = builder.default_headers(header_map);
-        let client = builder
-            .build()
-            .map_err(|error| format!("could not create torrent metadata client: {error}"))?;
+        let client = builder.build().map_err(|error| {
+            format!(
+                "could not create torrent metadata client: {}",
+                crate::format_reqwest_builder_error(&error)
+            )
+        })?;
         let response = match send_metadata_request_with_retry(&mut network_retry_strike, || {
             client
                 .get(current.clone())
@@ -3101,19 +3107,29 @@ async fn fetch_remote_torrent_bytes(
         })
         .await
         {
-            Ok(response) => response,
+            Ok(response) => {
+                ipv4_fallback_prior_error = None;
+                response
+            }
             Err(error) => {
-                let err_lower = error.to_string().to_ascii_lowercase();
                 if !force_ipv4_fallback
                     && route.allows_direct_fallback()
-                    && (err_lower.contains("network is unreachable")
-                        || err_lower.contains("no route to host")
-                        || err_lower.contains("timed out")
-                        || err_lower.contains("connection reset"))
+                    && should_retry_reqwest_with_ipv4(&error)
                 {
+                    ipv4_fallback_prior_error = Some(format!(
+                        "remote torrent metadata request failed: {}",
+                        crate::redact_sensitive_text(&error.to_string())
+                    ));
                     force_ipv4_fallback = true;
-                    network_retry_strike = 0;
+                    // Run a single direct IPv4 probe rather than resetting the
+                    // full multi-strike retry budget on stalled servers.
+                    network_retry_strike = crate::retry::MAX_RETRIES;
                     continue;
+                }
+                if force_ipv4_fallback && is_reqwest_ipv6_unreachable_error(&error) {
+                    if let Some(prior_error) = ipv4_fallback_prior_error.take() {
+                        return Err(prior_error);
+                    }
                 }
                 return Err(format!(
                     "remote torrent metadata request failed: {}",
@@ -3374,6 +3390,7 @@ async fn fetch_metadata(
     let mut cookie_retry_attempted = false;
     let mut cookie_strip_attempted = false;
     let mut force_ipv4_fallback = false;
+    let mut ipv4_fallback_prior_error: Option<String> = None;
     log::info!(
         "metadata [stage=metadata operation=start host={} credentials_available={} deferred_cookies={} proxy_route={}]",
         original_origin
@@ -3546,7 +3563,7 @@ async fn fetch_metadata(
                     reqwest_error_code(&error),
                     metadata_started.elapsed().as_millis()
                 );
-                return Err(crate::redact_sensitive_text(&error.to_string()));
+                return Err(crate::format_reqwest_builder_error(&error));
             }
         };
         let request_url = current_url.clone();
@@ -3577,6 +3594,7 @@ async fn fetch_metadata(
         let head_started = Instant::now();
         let (mut current_res, used_get) = match head_req.send().await {
             Ok(response) => {
+                ipv4_fallback_prior_error = None;
                 log::info!(
                     "metadata [stage=metadata operation=head host={} result=ok status={} elapsed_ms={} total_elapsed_ms={}]",
                     metadata_host,
@@ -3591,6 +3609,7 @@ async fn fetch_metadata(
                 let get_started = Instant::now();
                 match fetch_file_metadata_with_get(&mut network_retry_strike, &build_get).await {
                     Ok(response) => {
+                        ipv4_fallback_prior_error = None;
                         log::warn!(
                             "metadata [stage=metadata operation=head result=fallback host={} error_code={} head_elapsed_ms={} get_status={} get_elapsed_ms={} total_elapsed_ms={}]",
                             metadata_host,
@@ -3603,17 +3622,23 @@ async fn fetch_metadata(
                         (response, true)
                     }
                     Err(get_error) => {
-                        let err_lower = get_error.to_string().to_ascii_lowercase();
                         if !force_ipv4_fallback
                             && route.allows_direct_fallback()
-                            && (err_lower.contains("network is unreachable")
-                                || err_lower.contains("no route to host")
-                                || err_lower.contains("timed out")
-                                || err_lower.contains("connection reset"))
+                            && should_retry_reqwest_with_ipv4(&get_error)
                         {
+                            ipv4_fallback_prior_error = Some(format!(
+                                "HEAD metadata request failed ({}); GET fallback failed ({})",
+                                reqwest_error_code(&head_error),
+                                reqwest_error_code(&get_error)
+                            ));
                             force_ipv4_fallback = true;
-                            network_retry_strike = 0;
+                            network_retry_strike = crate::retry::MAX_RETRIES;
                             continue;
+                        }
+                        if force_ipv4_fallback && is_reqwest_ipv6_unreachable_error(&get_error) {
+                            if let Some(prior_error) = ipv4_fallback_prior_error.take() {
+                                return Err(prior_error);
+                            }
                         }
                         log::warn!(
                             "metadata [stage=metadata operation=head_get_fallback host={} result=failed error_code=head_{}+get_{} head_elapsed_ms={} get_elapsed_ms={} total_elapsed_ms={}]",
@@ -3668,6 +3693,7 @@ async fn fetch_metadata(
             let get_started = Instant::now();
             current_res = match fetch_file_metadata_with_get(&mut network_retry_strike, &build_get).await {
                 Ok(response) => {
+                    ipv4_fallback_prior_error = None;
                     log::info!(
                         "metadata [stage=metadata operation=get host={} result=ok status={} elapsed_ms={} total_elapsed_ms={}]",
                         metadata_host,
@@ -3678,17 +3704,19 @@ async fn fetch_metadata(
                     response
                 }
                 Err(error) => {
-                    let err_lower = error.to_string().to_ascii_lowercase();
                     if !force_ipv4_fallback
                         && route.allows_direct_fallback()
-                        && (err_lower.contains("network is unreachable")
-                            || err_lower.contains("no route to host")
-                            || err_lower.contains("timed out")
-                            || err_lower.contains("connection reset"))
+                        && should_retry_reqwest_with_ipv4(&error)
                     {
+                        ipv4_fallback_prior_error = Some(metadata_transport_error_message("GET", &error));
                         force_ipv4_fallback = true;
-                        network_retry_strike = 0;
+                        network_retry_strike = crate::retry::MAX_RETRIES;
                         continue;
+                    }
+                    if force_ipv4_fallback && is_reqwest_ipv6_unreachable_error(&error) {
+                        if let Some(prior_error) = ipv4_fallback_prior_error.take() {
+                            return Err(prior_error);
+                        }
                     }
                     log::warn!(
                         "metadata [stage=metadata operation=get host={} result=failed error_code={} elapsed_ms={} total_elapsed_ms={}]",
@@ -3898,13 +3926,79 @@ async fn fetch_metadata(
     })
 }
 
+pub(crate) fn format_reqwest_builder_error(error: &reqwest::Error) -> String {
+    let mut message = error.to_string();
+    if let Some(source) = std::error::Error::source(error) {
+        let detail = source.to_string();
+        if !detail.trim().is_empty() {
+            message.push_str(": ");
+            message.push_str(&detail);
+        }
+    }
+    redact_sensitive_text(&message)
+}
+
+pub(crate) fn is_reqwest_ipv6_unreachable_error(error: &reqwest::Error) -> bool {
+    if error.proxy_url().is_some() {
+        return false;
+    }
+    std::iter::successors(std::error::Error::source(error), |err| err.source()).any(|cause| {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::AddrNotAvailable
+            ) {
+                return true;
+            }
+        }
+        let lower = cause.to_string().to_ascii_lowercase();
+        lower.contains("network is unreachable")
+            || lower.contains("network unreachable")
+            || lower.contains("no route to host")
+            || lower.contains("host unreachable")
+            || lower.contains("host is unreachable")
+            || lower.contains("cannot assign requested address")
+            || lower.contains("wsaenetunreach")
+            || lower.contains("wsaehostunreach")
+            || lower.contains("error 10051")
+            || lower.contains("error 10065")
+    })
+}
+
+fn should_retry_reqwest_with_ipv4(error: &reqwest::Error) -> bool {
+    if error.proxy_url().is_some() {
+        return false;
+    }
+    if error.is_timeout() || is_reqwest_ipv6_unreachable_error(error) {
+        return true;
+    }
+    std::iter::successors(std::error::Error::source(error), |err| err.source()).any(|cause| {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionReset
+            ) {
+                return true;
+            }
+        }
+        let lower = cause.to_string().to_ascii_lowercase();
+        lower.contains("timed out") || lower.contains("connection reset")
+    })
+}
+
 fn reqwest_error_code(error: &reqwest::Error) -> &'static str {
     if error.is_timeout() {
         "timeout"
+    } else if error.proxy_url().is_some() {
+        "proxy"
     } else if error.is_dns() {
         "dns"
     } else if error.is_connect() {
         "connect"
+    } else if error.is_builder() {
+        "builder"
     } else if error.is_request() {
         "request"
     } else if error.is_body() {
@@ -22260,6 +22354,88 @@ mod tests {
         assert_eq!(
             metadata_transport_error_message("Ranged GET", &error),
             "Ranged GET metadata request failed: DNS lookup failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn reqwest_proxy_failures_classify_as_proxy_redact_credentials_and_skip_ipv4_fallback() {
+        super::ensure_reqwest_crypto_provider();
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        for scheme in ["http", "socks5h"] {
+            let proxy_url = format!("{scheme}://alice:supersecret@127.0.0.1:{closed_port}");
+            let client = crate::network::NetworkRoute::from_proxy(Some(&proxy_url))
+                .configure_reqwest(
+                    reqwest::Client::builder().timeout(std::time::Duration::from_secs(3)),
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+            let error = client
+                .get("http://example.invalid/file.bin")
+                .send()
+                .await
+                .expect_err("unreachable proxy must fail");
+
+            let reported_proxy = error
+                .proxy_url()
+                .expect("reqwest 0.13.6 must identify failed HTTP and SOCKS proxies");
+            assert_eq!(reported_proxy.username(), "");
+            assert_eq!(reported_proxy.password(), None);
+            assert!(!reported_proxy.as_str().contains("supersecret"));
+            assert_eq!(reqwest_error_code(&error), "proxy");
+            assert_eq!(
+                metadata_transport_error_message("GET", &error),
+                "GET metadata request failed: proxy connection could not be established"
+            );
+            assert!(
+                !super::should_retry_reqwest_with_ipv4(&error),
+                "proxy connection failures must never trigger direct IPv4 fallback"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reqwest_direct_timeout_triggers_ipv4_fallback_despite_opaque_display() {
+        super::ensure_reqwest_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(80))
+            .build()
+            .unwrap();
+        let error = client
+            .get(format!("http://{addr}/slow"))
+            .send()
+            .await
+            .expect_err("stalled endpoint must time out");
+
+        assert!(error.is_timeout());
+        assert!(
+            !error.to_string().to_ascii_lowercase().contains("timed out"),
+            "reqwest Display omits source causes, so fallback must inspect typed causes"
+        );
+        assert!(super::should_retry_reqwest_with_ipv4(&error));
+
+        let builder_error = crate::network::NetworkRoute::from_proxy(Some(
+            "ftp://alice:supersecret@proxy.example:21",
+        ))
+        .configure_reqwest(reqwest::Client::builder())
+        .unwrap()
+        .build()
+        .unwrap_err();
+        assert_eq!(reqwest_error_code(&builder_error), "builder");
+        assert_eq!(
+            metadata_transport_error_message("GET", &builder_error),
+            "GET metadata request failed: request configuration was invalid"
         );
     }
 

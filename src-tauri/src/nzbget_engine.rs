@@ -164,7 +164,7 @@ fn nzbget_http_client_with_bypass(
             proxy_bypass,
         )?
         .build()
-        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))
+        .map_err(|error| crate::format_reqwest_builder_error(&error))
 }
 
 async fn channel(

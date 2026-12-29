@@ -45,11 +45,11 @@
     "test:race": "vitest run --repeats 5 src/utils/dockBadge.test.ts src/store/downloadStore.test.ts src/store/useDownloadStore.test.ts"
   },
   "dependencies": {
-    "@fontsource-variable/inter": "^6.0.0",
-    "@fontsource-variable/noto-sans-hebrew": "^6.0.0",
+    "@fontsource-variable/inter": "^6.0.1",
+    "@fontsource-variable/noto-sans-hebrew": "^6.0.1",
     "@fontsource-variable/outfit": "^6.0.0",
-    "@fontsource-variable/roboto": "^6.0.0",
-    "@fontsource-variable/vazirmatn": "^6.0.0",
+    "@fontsource-variable/roboto": "^6.0.1",
+    "@fontsource-variable/vazirmatn": "^6.0.1",
     "@tailwindcss/vite": "^4.3.5",
     "@tauri-apps/api": "~2.13.0",
     "@tauri-apps/plugin-clipboard-manager": "^2.5.0",

@@ -1077,9 +1077,11 @@ pub async fn check_for_updates(
         }
     }
 
+    let proxy_bypass = crate::network::load_proxy_bypass(&app_handle).await;
     let releases: Vec<GitHubRelease> = crate::updater::fetch_release_json(
         "https://api.github.com/repos/nimbold/Firelink/releases?per_page=30",
         proxy.as_deref(),
+        &proxy_bypass,
     )
     .await?;
 
