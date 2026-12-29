@@ -261,10 +261,9 @@ function main() {
     mustBeDirectory(extractedPayload, 'Extracted AppImage engine payload');
     validatePayloadManifest(extractedPayload, target, 'Extracted AppImage engine');
     verifyAppDirDesktopMetadata(squashfsRoot, version, { arch, homepage, updateUrl: homepage });
-    verifyDesktopEntryFile(
-      findPackageDesktopEntry(squashfsRoot, 'Extracted AppImage'),
-      'Extracted AppImage',
-    );
+    const extractedDesktop = findPackageDesktopEntry(squashfsRoot, 'Extracted AppImage');
+    verifyDesktopEntryFile(extractedDesktop, 'Extracted AppImage');
+    run('desktop-file-validate', [extractedDesktop]);
     verifyAppDirAppRunSanitizer(squashfsRoot);
   } finally {
     fs.rmSync(extractRoot, { recursive: true, force: true });

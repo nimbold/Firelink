@@ -353,7 +353,7 @@ export default function SettingsView({ onOpenDonate }: SettingsViewProps = {}) {
   const [browserCookieAccessStatus, setBrowserCookieAccessStatus] = useState<
     | { state: 'idle' }
     | { state: 'checking' }
-    | { state: 'accessible' | 'permissionDenied' | 'notFound'; browser: string }
+    | { state: 'accessible' | 'permissionDenied' | 'locked' | 'notFound'; browser: string }
     | { state: 'error'; message: string }
   >({ state: 'idle' });
   const setActiveSettingsTab = settings.setActiveSettingsTab;
@@ -2520,6 +2520,11 @@ className="app-button px-3 py-1.5 text-[12px] whitespace-nowrap shrink-0 disable
                               {platform.os === 'macos'
                                 ? t($ => $.settings.engine.browserCookieAccessDeniedMacos)
                                 : t($ => $.settings.engine.browserCookieAccessDenied)}
+                            </p>
+                          )}
+                          {browserCookieAccessStatus.state === 'locked' && (
+                            <p className="text-xs text-amber-400">
+                              {t($ => $.settings.engine.browserCookieAccessLocked)}
                             </p>
                           )}
                           {browserCookieAccessStatus.state === 'notFound' && (

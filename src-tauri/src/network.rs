@@ -454,6 +454,40 @@ pub(crate) fn proxy_bypass_has_wildcard_all(bypass_raw: &str) -> bool {
         .any(|entry| entry == "*")
 }
 
+fn proxy_bypass_requires_custom_matcher(bypass_raw: &str) -> bool {
+    parse_proxy_bypass_entries(bypass_raw).iter().any(|entry| {
+        entry == "<local>"
+            || (!entry.contains('/')
+                && split_bypass_host_and_port(entry).is_some_and(|(_, port)| port.is_some()))
+    })
+}
+
+fn url_from_proxy_intercept(
+    intercept: &hyper_util::client::proxy::matcher::Intercept,
+) -> Option<Url> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let mut proxy_url = Url::parse(&intercept.uri().to_string()).ok()?;
+    if let Some((user, pass)) = intercept.raw_auth() {
+        let _ = proxy_url.set_username(user);
+        let _ = proxy_url.set_password(Some(pass));
+    } else if let Some(basic) = intercept
+        .basic_auth()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Basic "))
+    {
+        if let Ok(decoded) = STANDARD.decode(basic.trim()) {
+            if let Ok(text) = std::str::from_utf8(&decoded) {
+                if let Some((user, pass)) = text.split_once(':') {
+                    let _ = proxy_url.set_username(user);
+                    let _ = proxy_url.set_password(Some(pass));
+                }
+            }
+        }
+    }
+    Some(proxy_url)
+}
+
 /// Format Firelink's bypass list for `NO_PROXY` / `no_proxy` environment variables
 /// consumed by subprocesses like `yt-dlp`.
 pub(crate) fn env_no_proxy_value(bypass_raw: &str) -> Option<String> {
@@ -766,6 +800,19 @@ impl NetworkRoute {
             Self::Inherited => {
                 if proxy_bypass_has_wildcard_all(proxy_bypass) {
                     Ok(builder.no_proxy())
+                } else if !parse_proxy_bypass_entries(proxy_bypass).is_empty() {
+                    let matcher = std::sync::Arc::new(
+                        hyper_util::client::proxy::matcher::Matcher::from_system(),
+                    );
+                    let bypass = proxy_bypass.to_string();
+                    Ok(builder.proxy(Proxy::custom(move |url| {
+                        if url_matches_proxy_bypass(url.as_str(), &bypass) {
+                            return None;
+                        }
+                        let uri: http::Uri = url.as_str().parse().ok()?;
+                        let intercepted = matcher.intercept(&uri)?;
+                        url_from_proxy_intercept(&intercepted)
+                    })))
                 } else {
                     Ok(builder)
                 }
@@ -774,6 +821,24 @@ impl NetworkRoute {
             Self::Proxy(value) => {
                 if proxy_bypass_has_wildcard_all(proxy_bypass) {
                     return Ok(builder.no_proxy());
+                }
+                if proxy_bypass_requires_custom_matcher(proxy_bypass) {
+                    hyper_util::client::proxy::matcher::Matcher::builder()
+                        .all(value.as_str())
+                        .build_strict()
+                        .map_err(|error| {
+                            crate::redact_sensitive_text(&format!("invalid proxy setting: {error}"))
+                        })?;
+                    let proxy_url = Url::parse(value)
+                        .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
+                    let bypass = proxy_bypass.to_string();
+                    return Ok(builder.proxy(Proxy::custom(move |url| {
+                        if url_matches_proxy_bypass(url.as_str(), &bypass) {
+                            None
+                        } else {
+                            Some(proxy_url.clone())
+                        }
+                    })));
                 }
                 let mut proxy = Proxy::all(value)
                     .map_err(|error| crate::redact_sensitive_text(&error.to_string()))?;
@@ -1498,6 +1563,117 @@ mod tests {
         assert!(wildcard_matcher
             .intercept(&"http://127.0.0.1:8080/file".parse().unwrap())
             .is_none());
+
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn reqwest_proxy_bypass_honors_port_scoped_and_local_rules_and_fails_closed_on_invalid_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        crate::ensure_reqwest_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = socket.read(&mut req_buf).await;
+                let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+
+        let closed_proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_url = format!("http://127.0.0.1:{}", closed_proxy.local_addr().unwrap().port());
+        drop(closed_proxy);
+
+        // Port-scoped bypass rule must bypass the dead proxy for the matching port
+        // while keeping other ports routed through the proxy.
+        let bypass_rule = format!("127.0.0.1:{}", addr.port());
+        let client = NetworkRoute::from_proxy(Some(&proxy_url))
+            .configure_reqwest_with_bypass(
+                reqwest::Client::builder().timeout(std::time::Duration::from_secs(2)),
+                &bypass_rule,
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let body = client
+            .get(format!("http://{addr}/ok"))
+            .send()
+            .await
+            .expect("matching host:port bypass rule must bypass dead proxy")
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "ok");
+
+        let non_matching_port = if addr.port() == u16::MAX { addr.port() - 1 } else { addr.port() + 1 };
+        let non_matching_err = client
+            .get(format!("http://127.0.0.1:{non_matching_port}/blocked"))
+            .send()
+            .await
+            .expect_err("non-matching port must still route through proxy");
+        assert!(
+            non_matching_err.proxy_url().is_some(),
+            "non-bypassed port must fail at the configured proxy"
+        );
+
+        // Invalid explicit proxy scheme must still fail closed with redacted credentials
+        // even when custom bypass matching is active (<local> / host:port).
+        let invalid_err = NetworkRoute::from_proxy(Some(
+            "ftp://alice:supersecret@proxy.example:21",
+        ))
+        .configure_reqwest_with_bypass(reqwest::Client::builder(), "<local>, 127.0.0.1:8080")
+        .expect_err("unsupported explicit proxy must fail closed under custom bypass");
+        assert!(invalid_err.contains("invalid proxy setting"));
+        assert!(!invalid_err.contains("supersecret"));
+
+        // Verify url_from_proxy_intercept preserves HTTP Basic and SOCKS credentials.
+        let http_matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+            .all("http://alice:p%40ss@proxy.example:8080")
+            .build_strict()
+            .unwrap();
+        let http_intercept = http_matcher
+            .intercept(&"https://target.example/file".parse().unwrap())
+            .unwrap();
+        let reconstructed_http = url_from_proxy_intercept(&http_intercept).unwrap();
+        assert_eq!(reconstructed_http.username(), "alice");
+        assert_eq!(reconstructed_http.password(), Some("p%40ss"));
+
+        let socks_matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+            .all("socks5h://bob:secret@proxy.example:1080")
+            .build_strict()
+            .unwrap();
+        let socks_intercept = socks_matcher
+            .intercept(&"https://target.example/file".parse().unwrap())
+            .unwrap();
+        let reconstructed_socks = url_from_proxy_intercept(&socks_intercept).unwrap();
+        assert_eq!(reconstructed_socks.scheme(), "socks5h");
+        assert_eq!(reconstructed_socks.username(), "bob");
+        assert_eq!(reconstructed_socks.password(), Some("secret"));
+
+        // Inherited route with non-wildcard bypass rule also constructs cleanly
+        // and connects directly when bypassing a matching target.
+        let inherited_client = NetworkRoute::Inherited
+            .configure_reqwest_with_bypass(
+                reqwest::Client::builder().timeout(std::time::Duration::from_secs(2)),
+                &bypass_rule,
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let inherited_body = inherited_client
+            .get(format!("http://{addr}/ok"))
+            .send()
+            .await
+            .expect("inherited route with matching bypass rule must reach target")
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(inherited_body, "ok");
 
         let _ = server.await;
     }

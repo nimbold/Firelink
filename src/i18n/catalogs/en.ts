@@ -116,6 +116,8 @@ const common = {
     errors: {
       nameResolutionRetrying: 'Retrying with system network resolver',
       nameResolutionFailed: 'Could not resolve the server name. Check your VPN or network DNS settings.',
+      cookieBrowserPermissionDenied: 'Firelink does not have permission to read cookies from the selected browser. Check browser profile permissions or choose a Netscape cookie file in Settings → Media Extractors, then retry the download.',
+      cookieBrowserPermissionDeniedMacos: 'macOS blocked Firelink from reading cookies from the selected browser. Allow Firelink in System Settings → Privacy & Security → Full Disk Access (if you updated Firelink, remove and re-add it) or choose a Netscape cookie file, then retry the download.',
     },
     values: {
       processing: 'Processing...',
@@ -1184,6 +1186,7 @@ const common = {
       browserCookieAccessGranted: 'Firelink can read cookies from this browser.',
       browserCookieAccessDenied: 'Firelink does not have permission to read cookies from this browser. Check folder permissions or choose a Netscape cookie file below.',
       browserCookieAccessDeniedMacos: 'macOS blocked Firelink from reading this browser’s cookies. Enable Firelink in System Settings → Privacy & Security → Full Disk Access (if you updated Firelink, remove and re-add it), then restart Firelink if prompted.',
+      browserCookieAccessLocked: 'This browser’s cookie database is currently locked while the browser is running. Close the browser or choose a Netscape cookie file below.',
       browserCookieAccessNotFound: 'No cookie database was found for this browser. Open the browser at least once or choose its profile folder below.',
       browserProfileFolder: 'Browser profile folder (optional):',
       browserProfileFolderDescription: 'Leave this empty to use yt-dlp’s default location. Choose the folder containing the selected browser’s profile data. Firelink remembers one path per browser.',

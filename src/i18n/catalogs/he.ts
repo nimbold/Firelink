@@ -116,6 +116,8 @@ const he = {
     errors: {
       nameResolutionRetrying: 'מנסה שוב באמצעות פותר השמות של המערכת',
       nameResolutionFailed: 'לא ניתן לפתור את שם השרת. בדקו את ה‑VPN או את ה‑DNS של הרשת.',
+      cookieBrowserPermissionDenied: 'ל-Firelink אין הרשאה לקרוא עוגיות מהדפדפן שנבחר. בדקו את הרשאות תיקיית הפרופיל או בחרו קובץ עוגיות Netscape בהגדרות → מחלצי מדיה ונסו שוב את ההורדה.',
+      cookieBrowserPermissionDeniedMacos: 'מערכת macOS חסמה את Firelink מקריאת עוגיות מהדפדפן שנבחר. אשרו את Firelink בהגדרות המערכת → פרטיות ואבטחה → גישה מלאה לדיסק (לאחר עדכון של Firelink יש להסיר ולהוסיף אותו מחדש) או בחרו קובץ עוגיות Netscape ונסו שוב את ההורדה.',
     },
     values: {
       processing: 'מעבד…',
@@ -1184,6 +1186,7 @@ const he = {
       browserCookieAccessGranted: 'Firelink יכול לקרוא עוגיות מהדפדפן הזה.',
       browserCookieAccessDenied: 'ל-Firelink אין הרשאה לקרוא עוגיות מהדפדפן הזה. בדקו את הרשאות התיקייה או בחרו קובץ עוגיות Netscape למטה.',
       browserCookieAccessDeniedMacos: 'מערכת macOS חסמה את Firelink מקריאת העוגיות של הדפדפן הזה. הפעילו את Firelink בהגדרות המערכת → פרטיות ואבטחה → גישה מלאה לדיסק (לאחר עדכון של Firelink יש להסיר ולהוסיף אותו מחדש), ואז הפעילו מחדש את Firelink אם תתבקשו.',
+      browserCookieAccessLocked: 'מסד נתוני העוגיות של דפדפן זה נעול כרגע בזמן שהדפדפן פועל. סגרו את הדפדפן או בחרו קובץ עוגיות Netscape למטה.',
       browserCookieAccessNotFound: 'לא נמצא מסד נתונים של עוגיות עבור הדפדפן הזה. פתחו את הדפדפן לפחות פעם אחת או בחרו את תיקיית הפרופיל שלו למטה.',
       browserProfileFolder: 'תיקיית פרופיל דפדפן (אופציונלי):',
       browserProfileFolderDescription: 'השאירו ריק כדי להשתמש במיקום ברירת המחדל של yt-dlp. בחרו את התיקייה שמכילה את נתוני הפרופיל של הדפדפן שנבחר. Firelink זוכר נתיב נפרד לכל דפדפן.',

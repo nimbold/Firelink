@@ -2199,7 +2199,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
           ? isInvalidMediaCookieBrowserProfileError(reason)
             ? t($ => $.addDownloads.cookieBrowserProfileInvalid)
             : isMediaCookiePermissionDeniedError(reason)
-              ? t($ => isMac ? $.addDownloads.cookieBrowserPermissionDeniedMacos : $.addDownloads.cookieBrowserPermissionDenied)
+              ? t($ => isMac ? $.downloads.errors.cookieBrowserPermissionDeniedMacos : $.downloads.errors.cookieBrowserPermissionDenied)
               : reason
           : t($ => $.downloadTable.backendRejectedStart));
       }

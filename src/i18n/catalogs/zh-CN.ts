@@ -116,6 +116,8 @@ const zhCN = {
     errors: {
       nameResolutionRetrying: '正在使用系统 DNS 重试',
       nameResolutionFailed: '无法解析服务器名称。请检查 VPN 或网络 DNS。',
+      cookieBrowserPermissionDenied: 'Firelink 没有权限读取所选浏览器的 Cookie。请检查浏览器配置文件夹权限，或在设置 → 媒体提取器中选择 Netscape Cookie 文件，然后重试下载。',
+      cookieBrowserPermissionDeniedMacos: 'macOS 阻止了 Firelink 读取所选浏览器的 Cookie。请在系统设置 → 隐私与安全性 → 完全磁盘访问权限中允许 Firelink（更新 Firelink 后请先移除再重新添加），或选择 Netscape Cookie 文件，然后重试下载。',
     },
     values: {
       processing: '处理中…',
@@ -1184,6 +1186,7 @@ const zhCN = {
       browserCookieAccessGranted: 'Firelink 可以读取此浏览器的 Cookie。',
       browserCookieAccessDenied: 'Firelink 没有权限读取此浏览器的 Cookie。请检查文件夹权限或在下方选择 Netscape Cookie 文件。',
       browserCookieAccessDeniedMacos: 'macOS 阻止了 Firelink 读取此浏览器的 Cookie。请在系统设置 → 隐私与安全性 → 完全磁盘访问权限中启用 Firelink（更新 Firelink 后请先移除再重新添加），并在提示时重启 Firelink。',
+      browserCookieAccessLocked: '此浏览器的 Cookie 数据库在浏览器运行时被锁定。请先关闭浏览器，或在下方选择 Netscape Cookie 文件。',
       browserCookieAccessNotFound: '未找到此浏览器的 Cookie 数据库。请至少打开一次该浏览器，或在下方选择其配置文件夹。',
       browserProfileFolder: '浏览器配置文件夹（可选）：',
       browserProfileFolderDescription: '留空即可使用 yt-dlp 的默认位置。选择包含所选浏览器配置数据的文件夹。Firelink 会为每个浏览器分别记住路径。',

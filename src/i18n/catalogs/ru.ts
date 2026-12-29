@@ -116,6 +116,8 @@ const ru = {
     errors: {
       nameResolutionRetrying: 'Повторная попытка через системный DNS',
       nameResolutionFailed: 'Не удалось разрешить имя сервера. Проверьте VPN или DNS сети.',
+      cookieBrowserPermissionDenied: 'У Firelink нет разрешения на чтение cookie из выбранного браузера. Проверьте права доступа к папке профиля или выберите файл cookie Netscape в настройках → Экстракторы медиа и повторите загрузку.',
+      cookieBrowserPermissionDeniedMacos: 'macOS заблокировала Firelink доступ к cookie выбранного браузера. Разрешите Firelink в Системных настройках → Конфиденциальность и безопасность → Доступ к диску (после обновления Firelink удалите и снова добавьте его) или выберите файл cookie Netscape и повторите загрузку.',
     },
     values: {
       processing: 'Обработка…',
@@ -1184,6 +1186,7 @@ const ru = {
       browserCookieAccessGranted: 'Firelink может читать cookie из этого браузера.',
       browserCookieAccessDenied: 'У Firelink нет разрешения на чтение cookie из этого браузера. Проверьте права доступа к папке или выберите файл cookie Netscape ниже.',
       browserCookieAccessDeniedMacos: 'macOS заблокировала Firelink доступ к cookie этого браузера. Включите Firelink в Системных настройках → Конфиденциальность и безопасность → Доступ к диску (после обновления Firelink удалите и снова добавьте его), затем перезапустите Firelink при запросе.',
+      browserCookieAccessLocked: 'База cookie этого браузера сейчас заблокирована, пока браузер запущен. Закройте браузер или выберите файл cookie Netscape ниже.',
       browserCookieAccessNotFound: 'База cookie для этого браузера не найдена. Откройте браузер хотя бы один раз или выберите папку профиля ниже.',
       browserProfileFolder: 'Папка профиля браузера (необязательно):',
       browserProfileFolderDescription: 'Оставьте поле пустым, чтобы использовать расположение yt-dlp по умолчанию. Выберите папку с данными профиля выбранного браузера. Firelink запоминает отдельный путь для каждого браузера.',

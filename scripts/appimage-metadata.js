@@ -282,10 +282,12 @@ export function upsertDesktopEntryKeys(content, entries) {
     const trimmed = lines[i].trim();
     if (/^\[.+\]$/.test(trimmed)) {
       if (trimmed === '[Desktop Entry]') {
+        if (sectionStart >= 0) {
+          throw new Error('Desktop entry contains duplicate [Desktop Entry] groups.');
+        }
         sectionStart = i;
-      } else if (sectionStart >= 0) {
+      } else if (sectionStart >= 0 && sectionEnd === lines.length) {
         sectionEnd = i;
-        break;
       }
     }
   }

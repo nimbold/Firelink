@@ -290,10 +290,12 @@ export function verifyDesktopEntryFile(desktopPath, label = 'Linux package') {
     );
   }
   const rawMimeType = keys.get('MimeType') ?? '';
-  const mimeTypes = rawMimeType.split(';');
-  if (mimeTypes.length > 0 && mimeTypes[mimeTypes.length - 1] === '') {
-    mimeTypes.pop();
+  if (!rawMimeType.endsWith(';')) {
+    throw new Error(
+      `${label} desktop entry MimeType=${JSON.stringify(rawMimeType)} must end with a trailing semicolon`
+    );
   }
+  const mimeTypes = rawMimeType.slice(0, -1).split(';');
   if (mimeTypes.some(value => value === '' || value.trim() !== value)) {
     throw new Error(
       `${label} desktop entry MimeType=${JSON.stringify(rawMimeType)} contains an empty or malformed entry`

@@ -1130,6 +1130,7 @@ pub enum DownloadRemovalPhase { Pending, Running, Failed, Completed }
 pub enum MediaCookieBrowserAccessState {
     Accessible,
     PermissionDenied,
+    Locked,
     NotFound,
 }
 

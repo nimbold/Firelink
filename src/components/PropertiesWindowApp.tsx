@@ -65,6 +65,7 @@ import {
   isInvalidMediaCookieBrowserProfileError,
   isMediaCookiePermissionDeniedError,
 } from '../utils/downloadErrors';
+import { inferDesktopPlatform } from '../utils/platform';
 import { copyTorrentFilePath } from '../utils/torrentFilePath';
 import { useWindowFocusState } from '../utils/windowFocus';
 import { useWindowMaximizedState } from '../utils/windowMaximized';
@@ -1529,9 +1530,9 @@ export const PropertiesWindowApp = () => {
                 <span>{isInvalidMediaCookieBrowserProfileError(snapshot.lastError)
                   ? t($ => $.addDownloads.cookieBrowserProfileInvalid)
                   : isMediaCookiePermissionDeniedError(snapshot.lastError)
-                    ? t($ => (typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac'))
-                      ? $.addDownloads.cookieBrowserPermissionDeniedMacos
-                      : $.addDownloads.cookieBrowserPermissionDenied)
+                    ? t($ => inferDesktopPlatform(typeof navigator !== 'undefined' ? navigator.userAgent : '') === 'macos'
+                      ? $.downloads.errors.cookieBrowserPermissionDeniedMacos
+                      : $.downloads.errors.cookieBrowserPermissionDenied)
                     : snapshot.lastError}</span>
               </div>
             </>}

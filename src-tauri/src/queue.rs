@@ -4747,8 +4747,8 @@ impl<R: tauri::Runtime> QueueManager<R> {
     ) -> bool {
         let id = task.id.clone();
         let generation = task.lifecycle_generation;
-        let removal_requested = self.removal_requested(&id);
         let _admission_gate = self.admission_gate.lock().await;
+        let removal_requested = self.removal_requested(&id);
 
         let owned = {
             let ownership = self.queue_permit_ownership.lock().await;
@@ -4817,12 +4817,16 @@ impl<R: tauri::Runtime> QueueManager<R> {
         }
         drop(pending_ordinals);
 
-        // Return any unparked permit and clear queue ownership before removing
-        // and synchronously dropping the parked permit under `active_permits`.
-        // That guarantees any observer seeing `!has_active_permit(id)` also
-        // sees the restored pending task, empty ownership, and returned slot.
-        drop(unparked_permit);
-        self.queue_permit_ownership.lock().await.remove(&id);
+        // Clear queue ownership and synchronously drop any unparked permit
+        // under `queue_permit_ownership` before removing and synchronously
+        // dropping any parked permit under `active_permits`. That guarantees
+        // observers seeing cleared ownership or `!has_active_permit(id)` also
+        // see the restored pending task and returned semaphore slot.
+        {
+            let mut ownership = self.queue_permit_ownership.lock().await;
+            ownership.remove(&id);
+            drop(unparked_permit);
+        }
 
         let active_generation = self
             .active_permit_generations
@@ -9948,7 +9952,7 @@ fn is_fatal_range_probe_error(error: &str) -> bool {
 
 fn range_probe_error_code(error: &str) -> &'static str {
     let lower = error.to_ascii_lowercase();
-    if lower.contains("proxy connection failed") {
+    if lower.contains("proxy connection") {
         "proxy"
     } else if is_aria2_ipv6_unreachable_error(error) {
         "network is unreachable"
@@ -10062,7 +10066,10 @@ async fn probe_bounded_range_support_with_local_override(
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(10));
-        if fallback_flags.disable_ipv6_fallback && route.allows_direct_fallback() {
+        if fallback_flags.disable_ipv6_fallback
+            && route.allows_direct_fallback()
+            && !matches!(current.host(), Some(url::Host::Ipv6(_)))
+        {
             builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         }
         builder = route.configure_reqwest(builder)?;
@@ -10091,10 +10098,14 @@ async fn probe_bounded_range_support_with_local_override(
             .send()
             .await
             .map_err(|error| {
-                if error.is_timeout() {
+                if error.proxy_url().is_some() {
+                    if error.is_timeout() {
+                        "proxy connection timed out".to_string()
+                    } else {
+                        "proxy connection failed".to_string()
+                    }
+                } else if error.is_timeout() {
                     "range probe timed out".to_string()
-                } else if error.proxy_url().is_some() {
-                    "proxy connection failed".to_string()
                 } else if error.is_dns() {
                     "DNS resolution failed".to_string()
                 } else if crate::is_reqwest_ipv6_unreachable_error(&error) {
@@ -13937,6 +13948,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restore_dispatch_task_with_unparked_permit_respects_pending_removal_and_ownership_order() {
+        let root = tempfile::TempDir::new().expect("temporary database directory");
+        let database = crate::db::init_at_path(root.path()).expect("initialized database");
+        let app = tauri::test::mock_builder()
+            .manage(database)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let spawner = Arc::new(UnavailableAria2Spawner::new(false));
+        let manager = Arc::new(QueueManager::test_new(
+            app.handle().clone(),
+            1,
+            spawner,
+        ));
+        enqueue_test_task(&manager, "restore-unparked", "main", TaskKind::Aria2, 7).await;
+
+        let (permit, task, pending_index, previous_cursor, pending_ordinal, handoff_guard) =
+            manager
+                .try_admit_next_task()
+                .await
+                .expect("queued task should be admitted");
+        assert_eq!(manager.available_permits(), 0);
+        assert!(manager
+            .queue_permit_ownership
+            .lock()
+            .await
+            .contains_key("restore-unparked"));
+
+        // Hold admission_gate, record a removal job while restore is waiting on it,
+        // and verify restore observes removal_requested after acquiring admission_gate.
+        let gate = manager.admission_gate.lock().await;
+        let restore_manager = Arc::clone(&manager);
+        let restore = tokio::spawn(async move {
+            let restored = restore_manager
+                .restore_dispatch_task_to_pending(
+                    pending_index,
+                    pending_ordinal,
+                    task,
+                    previous_cursor,
+                    Some(permit),
+                )
+                .await;
+            drop(handoff_guard);
+            restored
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        {
+            let db = app.handle().state::<crate::db::DbState>();
+            let connection = db.lock().expect("database lock");
+            connection
+                .execute(
+                    "INSERT INTO download_removal_jobs (id, data) VALUES (?1, '{}')",
+                    rusqlite::params!["restore-unparked"],
+                )
+                .expect("removal job row");
+        }
+        drop(gate);
+
+        assert!(
+            !restore.await.expect("restore task should complete"),
+            "task marked for removal while waiting on admission_gate must not be reinserted"
+        );
+        assert_eq!(manager.available_permits(), 1);
+        assert!(manager.queue_permit_ownership.lock().await.is_empty());
+        assert!(manager.pending_order(None).await.is_empty());
+
+        // Also verify unparked restore holds ownership and permit until pending is updated.
+        enqueue_test_task(&manager, "restore-unparked-ok", "main", TaskKind::Aria2, 8).await;
+        let (permit, task, pending_index, previous_cursor, pending_ordinal, handoff_guard) =
+            manager
+                .try_admit_next_task()
+                .await
+                .expect("second queued task should be admitted");
+        let pending_guard = manager.pending.lock().await;
+        let restore_manager = Arc::clone(&manager);
+        let restore = tokio::spawn(async move {
+            let restored = restore_manager
+                .restore_dispatch_task_to_pending(
+                    pending_index,
+                    pending_ordinal,
+                    task,
+                    previous_cursor,
+                    Some(permit),
+                )
+                .await;
+            drop(handoff_guard);
+            restored
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(manager.available_permits(), 0);
+        assert!(manager
+            .queue_permit_ownership
+            .lock()
+            .await
+            .contains_key("restore-unparked-ok"));
+        drop(pending_guard);
+        assert!(restore.await.expect("unparked restore should complete"));
+        assert_eq!(manager.available_permits(), 1);
+        assert!(manager.queue_permit_ownership.lock().await.is_empty());
+        assert_eq!(manager.pending_order(None).await, ["restore-unparked-ok"]);
+    }
+
+    #[tokio::test]
     async fn allocation_stays_pending_while_async_add_uri_is_in_flight() {
         let app = tauri::test::mock_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -16416,6 +16533,7 @@ mod tests {
             "timeout"
         );
         assert_eq!(range_probe_error_code("proxy connection failed"), "proxy");
+        assert_eq!(range_probe_error_code("proxy connection timed out"), "proxy");
         assert_eq!(
             range_probe_error_code("proxy connection failed: no route to host"),
             "proxy"

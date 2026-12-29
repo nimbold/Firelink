@@ -373,10 +373,11 @@ where
 /// selected, sharing one bounded retry budget across ranged GETs, redirects,
 /// and auth retry. HEAD failures still switch promptly to the GET fallback.
 /// Transient HTTP statuses are retried as well as connection failures.
-async fn retry_metadata_request_with<T, E, F, Fut, C, S, SleepFut>(
+async fn retry_metadata_request_with_error_filter<T, E, F, Fut, C, R, S, SleepFut>(
     retry_strike: &mut usize,
     mut send: F,
     classify_response: C,
+    is_error_retryable: R,
     mut sleep: S,
 ) -> Result<T, E>
 where
@@ -384,6 +385,7 @@ where
     Fut: std::future::Future<Output = Result<T, E>>,
     E: std::fmt::Display,
     C: Fn(&T) -> String,
+    R: Fn(&E) -> bool,
     S: FnMut(Duration) -> SleepFut,
     SleepFut: std::future::Future<Output = ()>,
 {
@@ -409,7 +411,7 @@ where
                 if !wait_for_metadata_retry_with(
                     retry_strike,
                     &reason,
-                    crate::retry::is_transient_network_error(&reason),
+                    is_error_retryable(&error),
                     &mut sleep,
                 )
                 .await
@@ -421,6 +423,67 @@ where
     }
 }
 
+#[cfg(test)]
+async fn retry_metadata_request_with<T, E, F, Fut, C, S, SleepFut>(
+    retry_strike: &mut usize,
+    send: F,
+    classify_response: C,
+    sleep: S,
+) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+    C: Fn(&T) -> String,
+    S: FnMut(Duration) -> SleepFut,
+    SleepFut: std::future::Future<Output = ()>,
+{
+    retry_metadata_request_with_error_filter(
+        retry_strike,
+        send,
+        classify_response,
+        |error| crate::retry::is_transient_network_error(&error.to_string()),
+        sleep,
+    )
+    .await
+}
+
+fn is_transient_reqwest_error(error: &reqwest::Error) -> bool {
+    // Note: in reqwest, `is_request()` (`Kind::Request`) is true for all
+    // `send()` transport errors including timeouts, DNS, and connect failures.
+    if error.is_builder() || error.is_redirect() || error.is_status() {
+        return false;
+    }
+    let has_permanent_cause =
+        std::iter::successors(std::error::Error::source(error), |err| err.source())
+            .any(|cause| crate::retry::is_permanent_network_error(&cause.to_string()));
+    if has_permanent_cause {
+        return false;
+    }
+    if error.proxy_url().is_some() {
+        // Fail fast on refused/rejected/misconfigured proxies instead of burning
+        // the full multi-strike retry backoff; only retry transient proxy timeouts
+        // or connection resets.
+        return error.is_timeout()
+            || std::iter::successors(std::error::Error::source(error), |err| err.source()).any(
+                |cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::ConnectionReset)
+                        || cause
+                            .to_string()
+                            .to_ascii_lowercase()
+                            .contains("connection reset")
+                },
+            );
+    }
+    if error.is_timeout() || error.is_connect() || error.is_dns() || error.is_body() {
+        return true;
+    }
+    std::iter::successors(std::error::Error::source(error), |err| err.source())
+        .any(|cause| crate::retry::is_transient_network_error(&cause.to_string()))
+}
+
 async fn send_metadata_request_with_retry<F, Fut>(
     retry_strike: &mut usize,
     send: F,
@@ -429,10 +492,11 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
 {
-    retry_metadata_request_with(
+    retry_metadata_request_with_error_filter(
         retry_strike,
         send,
         |response: &reqwest::Response| format!("HTTP {}", response.status().as_u16()),
+        is_transient_reqwest_error,
         tokio::time::sleep,
     )
     .await
@@ -2434,24 +2498,46 @@ fn is_browser_cookie_path_permission_error(lower: &str) -> bool {
     if !is_permission_err {
         return false;
     }
-    lower.contains("cookies.sqlite")
-        || lower.contains("cookies.binarycookies")
-        || lower.contains("/cookies'")
-        || lower.contains("/cookies\"")
-        || lower.contains("\\cookies'")
-        || lower.contains("\\cookies\"")
-        || lower.contains("firefox/profiles")
-        || lower.contains("firefox\\profiles")
-        || lower.contains("cookie database")
-        || lower.contains("cookies database")
-        || lower.contains("extracting cookies from")
-        || lower.contains("com.apple.safari")
-        || lower.contains("google/chrome")
-        || lower.contains("brave-browser")
-        || lower.contains("microsoft edge")
-        || lower.contains("com.operasoftware.opera")
-        || lower.contains("vivaldi")
-        || lower.contains("naver/whale")
+    if lower.contains("unable to open for writing")
+        || lower.contains("cannot open for writing")
+        || lower.contains("failed to write")
+        || lower.contains("unable to write")
+    {
+        return false;
+    }
+    let normalized = lower.replace('\\', "/");
+    normalized.contains("cookies.sqlite")
+        || normalized.contains("cookies.binarycookies")
+        || normalized.contains("/network/cookies")
+        || normalized.contains("/cookies'")
+        || normalized.contains("/cookies\"")
+        || normalized.contains("/local state'")
+        || normalized.contains("/local state\"")
+        || normalized.contains("firefox/profiles")
+        || normalized.contains(".mozilla/firefox")
+        || normalized.contains("mozilla/firefox")
+        || normalized.contains("cookie database")
+        || normalized.contains("cookies database")
+        || normalized.contains("extracting cookies from")
+        || normalized.contains("com.apple.safari")
+        || normalized.contains("google/chrome")
+        || normalized.contains("google-chrome")
+        || normalized.contains("application support/chromium")
+        || normalized.contains(".config/chromium")
+        || normalized.contains("chromium/user data")
+        || normalized.contains("brave-browser")
+        || normalized.contains("microsoft edge")
+        || normalized.contains("microsoft/edge")
+        || normalized.contains("microsoft-edge")
+        || normalized.contains("com.operasoftware.opera")
+        || normalized.contains("opera software/opera")
+        || normalized.contains(".config/opera")
+        || normalized.contains("application support/vivaldi")
+        || normalized.contains(".config/vivaldi")
+        || normalized.contains("vivaldi/user data")
+        || normalized.contains("naver/whale")
+        || normalized.contains("naver/naver whale")
+        || normalized.contains("naver-whale")
 }
 
 fn is_browser_cookie_extraction_error(message: &str) -> bool {
@@ -2518,11 +2604,20 @@ fn is_media_auth_or_cookie_required_error(error: &str) -> bool {
         || lower.contains("bot detection")
         || lower.contains("sign in")
         || lower.contains("login required")
+        || lower.contains("requires login")
+        || lower.contains("log in")
+        || lower.contains("logged in")
+        || lower.contains("http error 401")
+        || lower.contains("unauthorized")
         || lower.contains("authentication")
         || lower.contains("age-restricted")
+        || lower.contains("confirm your age")
         || lower.contains("private video")
         || lower.contains("members-only")
+        || lower.contains("subscribers-only")
+        || lower.contains("registered users")
         || lower.contains("only works when logged-in")
+        || lower.contains("cookies are needed")
         || lower.contains("proof of origin token")
         || lower.contains("po_token")
         || lower.contains("use --cookies-from-browser")
@@ -2547,6 +2642,7 @@ fn default_media_cookie_browser_paths_for_platform(
     browser: &str,
     platform: &str,
     home: Option<&Path>,
+    xdg_config_home: Option<&Path>,
     app_data: Option<&Path>,
     local_app_data: Option<&Path>,
 ) -> Vec<PathBuf> {
@@ -2586,16 +2682,23 @@ fn default_media_cookie_browser_paths_for_platform(
             }
         }
         "linux" => {
-            if let Some(home) = home {
-                let config = home.join(".config");
-                match browser.as_str() {
-                    "firefox" => {
+            let config = xdg_config_home
+                .map(Path::to_path_buf)
+                .or_else(|| home.map(|h| h.join(".config")));
+            match browser.as_str() {
+                "firefox" => {
+                    if let Some(config) = config.as_deref() {
+                        // Firefox 147+ XDG Base Directory location (matching yt-dlp).
+                        paths.push(config.join("mozilla").join("firefox"));
+                    }
+                    if let Some(home) = home {
                         paths.push(home.join(".mozilla").join("firefox"));
                         paths.push(
-                            home.join("snap")
-                                .join("firefox")
-                                .join("common")
-                                .join(".mozilla")
+                            home.join(".var")
+                                .join("app")
+                                .join("org.mozilla.firefox")
+                                .join("config")
+                                .join("mozilla")
                                 .join("firefox"),
                         );
                         paths.push(
@@ -2605,22 +2708,70 @@ fn default_media_cookie_browser_paths_for_platform(
                                 .join(".mozilla")
                                 .join("firefox"),
                         );
+                        paths.push(
+                            home.join("snap")
+                                .join("firefox")
+                                .join("common")
+                                .join(".mozilla")
+                                .join("firefox"),
+                        );
                     }
-                    "chrome" => paths.push(config.join("google-chrome")),
-                    "chromium" => paths.push(config.join("chromium")),
-                    "edge" => paths.push(config.join("microsoft-edge")),
-                    "brave" => paths.push(config.join("BraveSoftware").join("Brave-Browser")),
-                    "opera" => paths.push(config.join("opera")),
-                    "vivaldi" => paths.push(config.join("vivaldi")),
-                    "whale" => paths.push(config.join("naver-whale")),
-                    _ => {}
                 }
+                "chrome" => {
+                    if let Some(config) = config.as_deref() {
+                        paths.push(config.join("google-chrome"));
+                    }
+                }
+                "chromium" => {
+                    if let Some(config) = config.as_deref() {
+                        paths.push(config.join("chromium"));
+                    }
+                }
+                "edge" => {
+                    if let Some(config) = config.as_deref() {
+                        paths.push(config.join("microsoft-edge"));
+                    }
+                }
+                "brave" => {
+                    if let Some(config) = config.as_deref() {
+                        paths.push(config.join("BraveSoftware").join("Brave-Browser"));
+                    }
+                }
+                "opera" => {
+                    if let Some(config) = config.as_deref() {
+                        paths.push(config.join("opera"));
+                    }
+                }
+                "vivaldi" => {
+                    if let Some(config) = config.as_deref() {
+                        paths.push(config.join("vivaldi"));
+                    }
+                }
+                "whale" => {
+                    if let Some(config) = config.as_deref() {
+                        paths.push(config.join("naver-whale"));
+                    }
+                }
+                _ => {}
             }
         }
         "windows" => match browser.as_str() {
             "firefox" => {
                 if let Some(app_data) = app_data {
                     paths.push(app_data.join("Mozilla").join("Firefox").join("Profiles"));
+                }
+                if let Some(local) = local_app_data {
+                    // Microsoft Store Firefox MSIX package path (matching yt-dlp).
+                    paths.push(
+                        local
+                            .join("Packages")
+                            .join("Mozilla.Firefox_n80bbvh6b1yt2")
+                            .join("LocalCache")
+                            .join("Roaming")
+                            .join("Mozilla")
+                            .join("Firefox")
+                            .join("Profiles"),
+                    );
                 }
             }
             "opera" => {
@@ -2670,6 +2821,23 @@ fn default_media_cookie_browser_paths_for_platform(
     paths
 }
 
+fn classify_cookie_open_io_error(
+    error: &std::io::Error,
+    platform: &str,
+) -> crate::ipc::MediaCookieBrowserAccessState {
+    use crate::ipc::MediaCookieBrowserAccessState;
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return MediaCookieBrowserAccessState::PermissionDenied;
+    }
+    // Windows ERROR_SHARING_VIOLATION (32) and ERROR_LOCK_VIOLATION (33) occur
+    // when a running Chromium-based browser holds an exclusive lock on its
+    // `Network\Cookies` file.
+    if platform == "windows" && matches!(error.raw_os_error(), Some(32 | 33)) {
+        return MediaCookieBrowserAccessState::Locked;
+    }
+    MediaCookieBrowserAccessState::NotFound
+}
+
 fn probe_readable_file(path: &Path) -> crate::ipc::MediaCookieBrowserAccessState {
     // Check metadata before opening so a FIFO, socket, or special device file
     // can never block the probe thread on open(2).
@@ -2683,10 +2851,7 @@ fn probe_readable_file(path: &Path) -> crate::ipc::MediaCookieBrowserAccessState
     }
     match std::fs::File::open(path) {
         Ok(_) => crate::ipc::MediaCookieBrowserAccessState::Accessible,
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            crate::ipc::MediaCookieBrowserAccessState::PermissionDenied
-        }
-        Err(_) => crate::ipc::MediaCookieBrowserAccessState::NotFound,
+        Err(error) => classify_cookie_open_io_error(&error, std::env::consts::OS),
     }
 }
 
@@ -2694,6 +2859,7 @@ fn probe_cookie_files_in_dir(
     dir: &Path,
     rel_paths: &[&[&str]],
     saw_permission_denied: &mut bool,
+    saw_locked: &mut bool,
 ) -> bool {
     for rel in rel_paths {
         let mut file_path = dir.to_path_buf();
@@ -2705,10 +2871,33 @@ fn probe_cookie_files_in_dir(
             crate::ipc::MediaCookieBrowserAccessState::PermissionDenied => {
                 *saw_permission_denied = true;
             }
+            crate::ipc::MediaCookieBrowserAccessState::Locked => {
+                *saw_locked = true;
+            }
             crate::ipc::MediaCookieBrowserAccessState::NotFound => {}
         }
     }
     false
+}
+
+fn entry_is_dir(entry: &std::fs::DirEntry, saw_permission_denied: &mut bool) -> bool {
+    match entry.file_type() {
+        Ok(ft) if ft.is_dir() => true,
+        Ok(ft) if ft.is_symlink() => match std::fs::metadata(entry.path()) {
+            Ok(metadata) => metadata.is_dir(),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                *saw_permission_denied = true;
+                false
+            }
+            Err(_) => false,
+        },
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            *saw_permission_denied = true;
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 fn probe_media_cookie_browser_access_in_paths(
@@ -2720,6 +2909,7 @@ fn probe_media_cookie_browser_access_in_paths(
 
     let browser = browser.trim().to_ascii_lowercase();
     let mut saw_permission_denied = false;
+    let mut saw_locked = false;
 
     for candidate in paths {
         if browser == "safari" {
@@ -2728,13 +2918,18 @@ fn probe_media_cookie_browser_access_in_paths(
                     return MediaCookieBrowserAccessState::Accessible;
                 }
                 MediaCookieBrowserAccessState::PermissionDenied => {
-                    saw_permission_denied = true;
+                    // Do not let a legacy/non-Safari ~/Library/Cookies fallback
+                    // mask an explicit macOS TCC denial on Safari's container.
+                    return MediaCookieBrowserAccessState::PermissionDenied;
+                }
+                MediaCookieBrowserAccessState::Locked => {
+                    saw_locked = true;
                 }
                 MediaCookieBrowserAccessState::NotFound => {
                     if let Some(parent) = candidate.parent() {
                         if let Err(error) = std::fs::read_dir(parent) {
                             if error.kind() == std::io::ErrorKind::PermissionDenied {
-                                saw_permission_denied = true;
+                                return MediaCookieBrowserAccessState::PermissionDenied;
                             }
                         }
                     }
@@ -2758,7 +2953,12 @@ fn probe_media_cookie_browser_access_in_paths(
             &[&["Cookies"], &["Network", "Cookies"]]
         };
 
-        if probe_cookie_files_in_dir(candidate, direct_cookie_files, &mut saw_permission_denied) {
+        if probe_cookie_files_in_dir(
+            candidate,
+            direct_cookie_files,
+            &mut saw_permission_denied,
+            &mut saw_locked,
+        ) {
             return MediaCookieBrowserAccessState::Accessible;
         }
 
@@ -2771,6 +2971,7 @@ fn probe_media_cookie_browser_access_in_paths(
                 &default_profile,
                 direct_cookie_files,
                 &mut saw_permission_denied,
+                &mut saw_locked,
             ) {
                 return MediaCookieBrowserAccessState::Accessible;
             }
@@ -2785,20 +2986,16 @@ fn probe_media_cookie_browser_access_in_paths(
                 }
                 Err(_) => continue,
             };
-            let child_path = entry.path();
-            let is_dir = match entry.file_type() {
-                Ok(ft) => ft.is_dir(),
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    saw_permission_denied = true;
-                    continue;
-                }
-                Err(_) => false,
-            };
-            if !is_dir {
+            if !entry_is_dir(&entry, &mut saw_permission_denied) {
                 continue;
             }
-            if probe_cookie_files_in_dir(&child_path, direct_cookie_files, &mut saw_permission_denied)
-            {
+            let child_path = entry.path();
+            if probe_cookie_files_in_dir(
+                &child_path,
+                direct_cookie_files,
+                &mut saw_permission_denied,
+                &mut saw_locked,
+            ) {
                 return MediaCookieBrowserAccessState::Accessible;
             }
             // If the user selected Firefox's top-level folder (containing `Profiles/`),
@@ -2822,11 +3019,12 @@ fn probe_media_cookie_browser_access_in_paths(
                                 }
                                 Err(_) => continue,
                             };
-                            if nested.file_type().is_ok_and(|ft| ft.is_dir())
+                            if entry_is_dir(&nested, &mut saw_permission_denied)
                                 && probe_cookie_files_in_dir(
                                     &nested.path(),
                                     direct_cookie_files,
                                     &mut saw_permission_denied,
+                                    &mut saw_locked,
                                 )
                             {
                                 return MediaCookieBrowserAccessState::Accessible;
@@ -2844,6 +3042,8 @@ fn probe_media_cookie_browser_access_in_paths(
 
     if saw_permission_denied {
         MediaCookieBrowserAccessState::PermissionDenied
+    } else if saw_locked {
+        MediaCookieBrowserAccessState::Locked
     } else {
         MediaCookieBrowserAccessState::NotFound
     }
@@ -2859,6 +3059,9 @@ fn probe_media_cookie_browser_access(
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from);
+        let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
         let app_data = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|h| h.join("AppData").join("Roaming")));
@@ -2869,6 +3072,7 @@ fn probe_media_cookie_browser_access(
             browser,
             std::env::consts::OS,
             home.as_deref(),
+            xdg_config_home.as_deref(),
             app_data.as_deref(),
             local_app_data.as_deref(),
         )
@@ -3025,6 +3229,7 @@ async fn fetch_remote_torrent_bytes(
     let mut browser_ua_fallback = false;
     let mut force_ipv4_fallback = false;
     let mut ipv4_fallback_prior_error: Option<String> = None;
+    let mut ipv4_fallback_saved_strike: Option<usize> = None;
     let mut network_retry_strike = 0;
 
     let mut redirect_count = 0;
@@ -3060,7 +3265,8 @@ async fn fetch_remote_torrent_bytes(
             } else {
                 "Firelink torrent metadata"
             });
-        if force_ipv4_fallback && route.allows_direct_fallback() {
+        let is_ipv6_literal = matches!(current.host(), Some(url::Host::Ipv6(_)));
+        if force_ipv4_fallback && route.allows_direct_fallback() && !is_ipv6_literal {
             builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         }
         builder = route.configure_reqwest(builder)?;
@@ -3109,20 +3315,25 @@ async fn fetch_remote_torrent_bytes(
         {
             Ok(response) => {
                 ipv4_fallback_prior_error = None;
+                if let Some(saved_strike) = ipv4_fallback_saved_strike.take() {
+                    network_retry_strike = saved_strike;
+                }
                 response
             }
             Err(error) => {
                 if !force_ipv4_fallback
+                    && !is_ipv6_literal
                     && route.allows_direct_fallback()
                     && should_retry_reqwest_with_ipv4(&error)
                 {
-                    ipv4_fallback_prior_error = Some(format!(
-                        "remote torrent metadata request failed: {}",
-                        crate::redact_sensitive_text(&error.to_string())
+                    ipv4_fallback_prior_error = Some(metadata_transport_error_message(
+                        "remote torrent",
+                        &error,
                     ));
                     force_ipv4_fallback = true;
-                    // Run a single direct IPv4 probe rather than resetting the
-                    // full multi-strike retry budget on stalled servers.
+                    // Run a single direct IPv4 probe without permanently exhausting
+                    // retry budget for subsequent redirect hops if it succeeds.
+                    ipv4_fallback_saved_strike = Some(network_retry_strike);
                     network_retry_strike = crate::retry::MAX_RETRIES;
                     continue;
                 }
@@ -3131,10 +3342,7 @@ async fn fetch_remote_torrent_bytes(
                         return Err(prior_error);
                     }
                 }
-                return Err(format!(
-                    "remote torrent metadata request failed: {}",
-                    crate::redact_sensitive_text(&error.to_string())
-                ));
+                return Err(metadata_transport_error_message("remote torrent", &error));
             }
         };
 
@@ -3391,6 +3599,7 @@ async fn fetch_metadata(
     let mut cookie_strip_attempted = false;
     let mut force_ipv4_fallback = false;
     let mut ipv4_fallback_prior_error: Option<String> = None;
+    let mut ipv4_fallback_saved_strike: Option<usize> = None;
     log::info!(
         "metadata [stage=metadata operation=start host={} credentials_available={} deferred_cookies={} proxy_route={}]",
         original_origin
@@ -3430,10 +3639,13 @@ async fn fetch_metadata(
             &proxy_bypass,
         );
         let route = crate::network::NetworkRoute::from_proxy(hop_proxy.as_deref());
+        let current_is_ipv6_literal = reqwest::Url::parse(&current_url)
+            .ok()
+            .is_some_and(|parsed| matches!(parsed.host(), Some(url::Host::Ipv6(_))));
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(FILE_METADATA_TIMEOUT);
-        if force_ipv4_fallback && route.allows_direct_fallback() {
+        if force_ipv4_fallback && route.allows_direct_fallback() && !current_is_ipv6_literal {
             builder = builder.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         }
         builder = match route.configure_reqwest(builder) {
@@ -3595,6 +3807,9 @@ async fn fetch_metadata(
         let (mut current_res, used_get) = match head_req.send().await {
             Ok(response) => {
                 ipv4_fallback_prior_error = None;
+                if let Some(saved_strike) = ipv4_fallback_saved_strike.take() {
+                    network_retry_strike = saved_strike;
+                }
                 log::info!(
                     "metadata [stage=metadata operation=head host={} result=ok status={} elapsed_ms={} total_elapsed_ms={}]",
                     metadata_host,
@@ -3610,6 +3825,9 @@ async fn fetch_metadata(
                 match fetch_file_metadata_with_get(&mut network_retry_strike, &build_get).await {
                     Ok(response) => {
                         ipv4_fallback_prior_error = None;
+                        if let Some(saved_strike) = ipv4_fallback_saved_strike.take() {
+                            network_retry_strike = saved_strike;
+                        }
                         log::warn!(
                             "metadata [stage=metadata operation=head result=fallback host={} error_code={} head_elapsed_ms={} get_status={} get_elapsed_ms={} total_elapsed_ms={}]",
                             metadata_host,
@@ -3623,6 +3841,7 @@ async fn fetch_metadata(
                     }
                     Err(get_error) => {
                         if !force_ipv4_fallback
+                            && !current_is_ipv6_literal
                             && route.allows_direct_fallback()
                             && should_retry_reqwest_with_ipv4(&get_error)
                         {
@@ -3632,6 +3851,7 @@ async fn fetch_metadata(
                                 reqwest_error_code(&get_error)
                             ));
                             force_ipv4_fallback = true;
+                            ipv4_fallback_saved_strike = Some(network_retry_strike);
                             network_retry_strike = crate::retry::MAX_RETRIES;
                             continue;
                         }
@@ -3694,6 +3914,9 @@ async fn fetch_metadata(
             current_res = match fetch_file_metadata_with_get(&mut network_retry_strike, &build_get).await {
                 Ok(response) => {
                     ipv4_fallback_prior_error = None;
+                    if let Some(saved_strike) = ipv4_fallback_saved_strike.take() {
+                        network_retry_strike = saved_strike;
+                    }
                     log::info!(
                         "metadata [stage=metadata operation=get host={} result=ok status={} elapsed_ms={} total_elapsed_ms={}]",
                         metadata_host,
@@ -3705,11 +3928,13 @@ async fn fetch_metadata(
                 }
                 Err(error) => {
                     if !force_ipv4_fallback
+                        && !current_is_ipv6_literal
                         && route.allows_direct_fallback()
                         && should_retry_reqwest_with_ipv4(&error)
                     {
                         ipv4_fallback_prior_error = Some(metadata_transport_error_message("GET", &error));
                         force_ipv4_fallback = true;
+                        ipv4_fallback_saved_strike = Some(network_retry_strike);
                         network_retry_strike = crate::retry::MAX_RETRIES;
                         continue;
                     }
@@ -3928,11 +4153,14 @@ async fn fetch_metadata(
 
 pub(crate) fn format_reqwest_builder_error(error: &reqwest::Error) -> String {
     let mut message = error.to_string();
-    if let Some(source) = std::error::Error::source(error) {
-        let detail = source.to_string();
-        if !detail.trim().is_empty() {
+    let mut last_segment = message.clone();
+    for cause in std::iter::successors(std::error::Error::source(error), |err| err.source()) {
+        let detail = cause.to_string();
+        let trimmed = detail.trim();
+        if !trimmed.is_empty() && trimmed != last_segment.trim() {
             message.push_str(": ");
-            message.push_str(&detail);
+            message.push_str(trimmed);
+            last_segment = trimmed.to_string();
         }
     }
     redact_sensitive_text(&message)
@@ -3989,10 +4217,10 @@ fn should_retry_reqwest_with_ipv4(error: &reqwest::Error) -> bool {
 }
 
 fn reqwest_error_code(error: &reqwest::Error) -> &'static str {
-    if error.is_timeout() {
-        "timeout"
-    } else if error.proxy_url().is_some() {
+    if error.proxy_url().is_some() {
         "proxy"
+    } else if error.is_timeout() {
+        "timeout"
     } else if error.is_dns() {
         "dns"
     } else if error.is_connect() {
@@ -5215,8 +5443,10 @@ async fn fetch_media_metadata(
                         Ok(metadata)
                     }
                     Err(file_error)
-                        if should_fallback_from_netscape_cookie_file(true, &file_error) =>
+                        if should_fallback_from_netscape_cookie_file(true, &file_error)
+                            || is_media_cookie_rejection_error(&file_error) =>
                     {
+                        let stripped_headers = strip_cookie_headers(headers.as_deref());
                         log::warn!("yt-dlp could not use the configured Netscape cookie file; retrying media metadata without cookies");
                         result_cache_key = media_metadata_cache_key(
                             &url,
@@ -5226,8 +5456,8 @@ async fn fetch_media_metadata(
                             &user_agent,
                             &username,
                             &password,
-                            &headers,
-                            &cookies,
+                            &stripped_headers,
+                            &None,
                             &proxy,
                         );
                         fetch_media_metadata_uncached(
@@ -5239,8 +5469,8 @@ async fn fetch_media_metadata(
                             user_agent,
                             username,
                             password,
-                            headers,
-                            cookies,
+                            stripped_headers,
+                            None,
                             proxy,
                         )
                         .await
@@ -5571,8 +5801,10 @@ async fn fetch_media_playlist_metadata(
                 .await
                 {
                     Err(file_error)
-                        if should_fallback_from_netscape_cookie_file(true, &file_error) =>
+                        if should_fallback_from_netscape_cookie_file(true, &file_error)
+                            || is_media_cookie_rejection_error(&file_error) =>
                     {
+                        let stripped_headers = strip_cookie_headers(headers.as_deref());
                         log::warn!("yt-dlp could not use the configured Netscape cookie file; retrying playlist metadata without cookies");
                         fetch_media_playlist_metadata_uncached(
                             app_handle,
@@ -5583,8 +5815,8 @@ async fn fetch_media_playlist_metadata(
                             user_agent,
                             username,
                             password,
-                            headers,
-                            cookies,
+                            stripped_headers,
+                            None,
                             proxy,
                         )
                         .await
@@ -21083,7 +21315,7 @@ pub(crate) fn redact_sensitive_text(line: &str) -> String {
                 .expect("valid URL fragment redaction regex")
         });
         let userinfo = USERINFO.get_or_init(|| {
-            regex::Regex::new(r"(?i)([A-Za-z][A-Za-z0-9+.-]*://)[^@\s/?#]+@")
+            regex::Regex::new(r#"(?i)([A-Za-z][A-Za-z0-9+.-]*://)[^\s/?#,"'<>)\]]+@"#)
                 .expect("valid URL userinfo redaction regex")
         });
         if let Cow::Owned(next) = query.replace_all(&redacted, "$1?[redacted]") {
@@ -22230,6 +22462,7 @@ mod tests {
         normalize_media_cookie_browser_profile,
         normalize_media_cookie_source_for_platform,
         default_media_cookie_browser_paths_for_platform,
+        classify_cookie_open_io_error,
         probe_media_cookie_browser_access_in_paths,
         resolve_error_after_browser_cookie_fallback,
         media_output_template, media_progress_args, media_progress_event_totals,
@@ -22394,6 +22627,10 @@ mod tests {
                 !super::should_retry_reqwest_with_ipv4(&error),
                 "proxy connection failures must never trigger direct IPv4 fallback"
             );
+            assert!(
+                !super::is_transient_reqwest_error(&error),
+                "refused proxy connection failures must fail fast instead of burning retry strikes"
+            );
         }
     }
 
@@ -22424,6 +22661,7 @@ mod tests {
             "reqwest Display omits source causes, so fallback must inspect typed causes"
         );
         assert!(super::should_retry_reqwest_with_ipv4(&error));
+        assert!(super::is_transient_reqwest_error(&error));
 
         let builder_error = crate::network::NetworkRoute::from_proxy(Some(
             "ftp://alice:supersecret@proxy.example:21",
@@ -22433,10 +22671,20 @@ mod tests {
         .build()
         .unwrap_err();
         assert_eq!(reqwest_error_code(&builder_error), "builder");
+        assert!(!super::is_transient_reqwest_error(&builder_error));
         assert_eq!(
             metadata_transport_error_message("GET", &builder_error),
             "GET metadata request failed: request configuration was invalid"
         );
+
+        let redacted_at_pass = super::redact_sensitive_text(
+            "proxy failed: http://alice:p@ssword@proxy.example:8080/path",
+        );
+        assert!(
+            !redacted_at_pass.contains("ssword"),
+            "passwords containing '@' must be redacted completely: {redacted_at_pass}"
+        );
+        assert!(redacted_at_pass.contains("http://[redacted]@proxy.example:8080/path"));
     }
 
     #[tokio::test]
@@ -27644,8 +27892,20 @@ mod tests {
         assert!(is_browser_cookie_extraction_error(
             "ERROR: [Errno 13] Permission denied: '<HOME>/Library/Application Support/Google/Chrome/Default/Cookies'"
         ));
+        assert!(is_browser_cookie_extraction_error(
+            "ERROR: [Errno 13] Permission denied: '<HOME>/.config/google-chrome/Default/Network/Cookies'"
+        ));
+        assert!(is_browser_cookie_extraction_error(
+            "ERROR: [Errno 13] Permission denied: '<HOME>/.mozilla/firefox'"
+        ));
+        assert!(is_browser_cookie_extraction_error(
+            "ERROR: [Errno 13] Permission denied: 'C:\\Users\\test\\AppData\\Local\\Google\\Chrome\\User Data\\Local State'"
+        ));
         assert!(!is_browser_cookie_extraction_error(
             "ERROR: [Errno 13] Permission denied: '<HOME>/Downloads/Movies/video.mp4.part'"
+        ));
+        assert!(!is_browser_cookie_extraction_error(
+            "ERROR: unable to open for writing: [Errno 13] Permission denied: '<HOME>/Downloads/Vivaldi - Four Seasons.mp4.part'"
         ));
         assert!(!is_browser_cookie_extraction_error(
             "WARNING: find-generic-password failed\nERROR: Sign in to confirm you are not a bot"
@@ -27864,16 +28124,27 @@ mod tests {
         assert!(is_media_auth_or_cookie_required_error(
             "ERROR: [vimeo] The web client only works when logged-in."
         ));
+        assert!(is_media_auth_or_cookie_required_error(
+            "ERROR: [instagram] Requested content is not available, HTTP Error 401: Unauthorized"
+        ));
+        assert!(is_media_auth_or_cookie_required_error(
+            "ERROR: [twitter] This tweet is only available for registered users; log in to view."
+        ));
         assert!(!is_media_auth_or_cookie_required_error(unavailable));
     }
 
     #[test]
     fn default_browser_cookie_paths_match_platform_locations() {
         let home = std::path::PathBuf::from("/Users/test");
+        let xdg = std::path::PathBuf::from("/custom/xdg");
+        let app_data = std::path::PathBuf::from("C:/Users/test/AppData/Roaming");
+        let local_app_data = std::path::PathBuf::from("C:/Users/test/AppData/Local");
+
         let firefox_macos = default_media_cookie_browser_paths_for_platform(
             "firefox",
             "macos",
             Some(&home),
+            None,
             None,
             None,
         );
@@ -27888,6 +28159,7 @@ mod tests {
             Some(&home),
             None,
             None,
+            None,
         );
         assert_eq!(
             safari_macos[0],
@@ -27900,10 +28172,69 @@ mod tests {
             Some(&home),
             None,
             None,
+            None,
         );
         assert_eq!(
             chrome_macos,
             vec![home.join("Library/Application Support/Google/Chrome")]
+        );
+
+        // Linux respects XDG_CONFIG_HOME and includes Firefox 147+ XDG + Flatpak XDG paths.
+        let chrome_linux = default_media_cookie_browser_paths_for_platform(
+            "chrome",
+            "linux",
+            Some(&home),
+            Some(&xdg),
+            None,
+            None,
+        );
+        assert_eq!(chrome_linux, vec![xdg.join("google-chrome")]);
+
+        let firefox_linux = default_media_cookie_browser_paths_for_platform(
+            "firefox",
+            "linux",
+            Some(&home),
+            Some(&xdg),
+            None,
+            None,
+        );
+        assert!(firefox_linux.contains(&xdg.join("mozilla/firefox")));
+        assert!(firefox_linux.contains(&home.join(".mozilla/firefox")));
+        assert!(firefox_linux.contains(&home.join(".var/app/org.mozilla.firefox/config/mozilla/firefox")));
+        assert!(firefox_linux.contains(&home.join(".var/app/org.mozilla.firefox/.mozilla/firefox")));
+        assert!(firefox_linux.contains(&home.join("snap/firefox/common/.mozilla/firefox")));
+
+        // Windows Firefox includes both standard Roaming and Microsoft Store MSIX locations.
+        let firefox_windows = default_media_cookie_browser_paths_for_platform(
+            "firefox",
+            "windows",
+            Some(&home),
+            None,
+            Some(&app_data),
+            Some(&local_app_data),
+        );
+        assert_eq!(firefox_windows.len(), 2);
+        assert_eq!(firefox_windows[0], app_data.join("Mozilla/Firefox/Profiles"));
+        assert_eq!(
+            firefox_windows[1],
+            local_app_data.join("Packages/Mozilla.Firefox_n80bbvh6b1yt2/LocalCache/Roaming/Mozilla/Firefox/Profiles")
+        );
+
+        // Windows ERROR_SHARING_VIOLATION (32) and ERROR_LOCK_VIOLATION (33) classify as Locked.
+        assert_eq!(
+            classify_cookie_open_io_error(&std::io::Error::from_raw_os_error(32), "windows"),
+            crate::ipc::MediaCookieBrowserAccessState::Locked
+        );
+        assert_eq!(
+            classify_cookie_open_io_error(&std::io::Error::from_raw_os_error(33), "windows"),
+            crate::ipc::MediaCookieBrowserAccessState::Locked
+        );
+        assert_eq!(
+            classify_cookie_open_io_error(
+                &std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                "windows"
+            ),
+            crate::ipc::MediaCookieBrowserAccessState::PermissionDenied
         );
     }
 
@@ -28001,6 +28332,40 @@ mod tests {
                 probe_media_cookie_browser_access_in_paths("safari", &[fifo_path]),
                 MediaCookieBrowserAccessState::NotFound
             );
+
+            // A symlinked browser profile directory must still be followed and recognized.
+            let external_profile = temp_dir.path().join("ExternalProfileTarget");
+            std::fs::create_dir_all(&external_profile).unwrap();
+            std::fs::write(external_profile.join("cookies.sqlite"), b"fixture").unwrap();
+            let symlink_profiles_root = temp_dir.path().join("SymlinkProfiles");
+            std::fs::create_dir_all(&symlink_profiles_root).unwrap();
+            std::os::unix::fs::symlink(
+                &external_profile,
+                symlink_profiles_root.join("linked.default"),
+            )
+            .unwrap();
+            assert_eq!(
+                probe_media_cookie_browser_access_in_paths("firefox", &[symlink_profiles_root]),
+                MediaCookieBrowserAccessState::Accessible
+            );
+
+            // For Safari, an explicit PermissionDenied on the primary container path
+            // must not be masked as Accessible by a readable legacy fallback file.
+            let safari_blocked = temp_dir.path().join("SafariBlocked.binarycookies");
+            let safari_legacy = temp_dir.path().join("SafariLegacy.binarycookies");
+            std::fs::write(&safari_blocked, b"primary").unwrap();
+            std::fs::write(&safari_legacy, b"legacy").unwrap();
+            std::fs::set_permissions(&safari_blocked, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let safari_result = probe_media_cookie_browser_access_in_paths(
+                "safari",
+                &[safari_blocked.clone(), safari_legacy],
+            );
+            let _ =
+                std::fs::set_permissions(&safari_blocked, std::fs::Permissions::from_mode(0o600));
+            if unsafe { libc::geteuid() } != 0 {
+                assert_eq!(safari_result, MediaCookieBrowserAccessState::PermissionDenied);
+            }
         }
     }
 

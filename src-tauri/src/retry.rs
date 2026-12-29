@@ -217,13 +217,16 @@ pub fn is_permanent_network_error(message: &str) -> bool {
     {
         return true;
     }
-    const PERMANENT: [&str; 9] = [
+    const PERMANENT: [&str; 12] = [
         "404 not found",
         "permission denied",
         "no space left on device",
         "self-signed certificate",
         "self signed certificate",
         "invalid certificate",
+        "invalid peer certificate",
+        "unknown issuer",
+        "certificate not valid",
         "hostname does not match",
         "certificate has expired",
         "unable to get local issuer certificate",

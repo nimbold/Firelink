@@ -71,7 +71,7 @@ test('configures Linux desktop template with freedesktop categories for deb, rpm
   assert.match(template, /^Terminal=false$/m);
   assert.match(template, /^Type=Application$/m);
   assert.match(template, /\{\{#if comment\}\}\nComment=\{\{comment\}\}\n\{\{\/if\}\}/);
-  assert.match(template, /\{\{#if mime_type\}\}\nMimeType=\{\{mime_type\}\}\n\{\{\/if\}\}/);
+  assert.match(template, /\{\{#if mime_type\}\}\nMimeType=\{\{mime_type\}\};\n\{\{\/if\}\}/);
 });
 
 test('verifyDesktopEntryFile validates categories, exec field code, MIME list, and duplicate/malformed entries', () => {
@@ -90,7 +90,7 @@ test('verifyDesktopEntryFile validates categories, exec field code, MIME list, a
       'Name=Firelink',
       'Terminal=false',
       'Type=Application',
-      'MimeType=application/x-bittorrent;application/x-nzb;x-scheme-handler/firelink;x-scheme-handler/magnet',
+      'MimeType=application/x-bittorrent;application/x-nzb;x-scheme-handler/firelink;x-scheme-handler/magnet;',
       '',
     ].join('\n');
 
@@ -99,12 +99,19 @@ test('verifyDesktopEntryFile validates categories, exec field code, MIME list, a
     const keys = verifyDesktopEntryFile(desktopPath, 'deb');
     assert.equal(keys.get('Categories'), LINUX_DESKTOP_CATEGORIES);
 
-    // Trailing semicolon on MimeType and injected X-AppImage-* keys are also valid.
+    // Injected X-AppImage-* keys remain valid alongside the trailing-semicolon MimeType list.
     fs.writeFileSync(
       desktopPath,
-      `${validDesktop.replace('x-scheme-handler/magnet', 'x-scheme-handler/magnet;')}X-AppImage-Version=1.6.5\n`,
+      `${validDesktop}X-AppImage-Version=1.6.5\n`,
     );
     verifyDesktopEntryFile(desktopPath, 'AppImage');
+
+    // MimeType must end with a trailing semicolon per freedesktop.org desktop-file-validate rules.
+    fs.writeFileSync(
+      desktopPath,
+      validDesktop.replace('x-scheme-handler/magnet;', 'x-scheme-handler/magnet'),
+    );
+    assert.throws(() => verifyDesktopEntryFile(desktopPath, 'deb'), /trailing semicolon/);
 
     fs.writeFileSync(desktopPath, validDesktop.replace(`Categories=${LINUX_DESKTOP_CATEGORIES}`, 'Categories='));
     assert.throws(() => verifyDesktopEntryFile(desktopPath, 'deb'), /Categories/);

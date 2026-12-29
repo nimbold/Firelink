@@ -92,6 +92,10 @@ test('upsertDesktopEntryKeys inserts and updates only inside [Desktop Entry] and
   assert.equal(deduped, '[Desktop Entry]\nX-AppImage-Version=3\n');
 
   assert.throws(() => upsertDesktopEntryKeys('[Other]\nKey=Val\n', []), /missing a \[Desktop Entry\]/);
+  assert.throws(
+    () => upsertDesktopEntryKeys('[Desktop Entry]\nName=Firelink\n\n[Desktop Entry]\nName=Shadow\n', []),
+    /duplicate \[Desktop Entry\]/,
+  );
 });
 
 test('injectAppDirDesktopMetadata updates both symlinked and copied desktop entries and rejects escapes', () => {

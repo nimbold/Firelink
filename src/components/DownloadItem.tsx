@@ -26,6 +26,7 @@ import {
   isInvalidMediaCookieBrowserProfileError,
   isMediaCookiePermissionDeniedError,
 } from '../utils/downloadErrors';
+import { inferDesktopPlatform } from '../utils/platform';
 import {
   COLUMN_ALIGNMENT_JUSTIFY,
   getDownloadActionPosition,
@@ -284,11 +285,11 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
         ? t($ => $.downloads.errors.nameResolutionFailed)
         : downloadStatusLabel
     : downloadStatusLabel;
-  const isMac = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac');
+  const isMac = inferDesktopPlatform(typeof navigator !== 'undefined' ? navigator.userAgent : '') === 'macos';
   const visibleLastError = isInvalidMediaCookieBrowserProfileError(download.lastError)
     ? t($ => $.addDownloads.cookieBrowserProfileInvalid)
     : isMediaCookiePermissionDeniedError(download.lastError)
-      ? t($ => isMac ? $.addDownloads.cookieBrowserPermissionDeniedMacos : $.addDownloads.cookieBrowserPermissionDenied)
+      ? t($ => isMac ? $.downloads.errors.cookieBrowserPermissionDeniedMacos : $.downloads.errors.cookieBrowserPermissionDenied)
       : download.lastError;
   const downloadedSizeLabel = sizeDisplay.totalIsEstimate
     ? t($ => $.downloads.size.downloadedOfApproximate, {

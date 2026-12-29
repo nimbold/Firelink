@@ -116,6 +116,8 @@ const uk = {
     errors: {
       nameResolutionRetrying: 'Повторна спроба через системний DNS',
       nameResolutionFailed: 'Не вдалося визначити ім’я сервера. Перевірте VPN або DNS мережі.',
+      cookieBrowserPermissionDenied: 'Firelink не має дозволу на читання файлів cookie з вибраного браузера. Перевірте права доступу до папки профілю або виберіть файл cookie Netscape у налаштуваннях → Екстрактори медіа й повторіть завантаження.',
+      cookieBrowserPermissionDeniedMacos: 'macOS заблокувала Firelink доступ до файлів cookie вибраного браузера. Надайте Firelink дозвіл у Системних параметрах → Приватність і безпека → Повний доступ до диска (після оновлення Firelink видаліть і знову додайте його) або виберіть файл cookie Netscape й повторіть завантаження.',
     },
     values: {
       processing: 'Обробка…',
@@ -1184,6 +1186,7 @@ const uk = {
       browserCookieAccessGranted: 'Firelink може читати файли cookie з цього браузера.',
       browserCookieAccessDenied: 'Firelink не має дозволу на читання файлів cookie з цього браузера. Перевірте права доступу до папки або виберіть файл cookie Netscape нижче.',
       browserCookieAccessDeniedMacos: 'macOS заблокувала Firelink доступ до файлів cookie цього браузера. Увімкніть Firelink у Системних параметрах → Приватність і безпека → Повний доступ до диска (після оновлення Firelink видаліть і знову додайте його), а потім перезапустіть Firelink за запитом.',
+      browserCookieAccessLocked: 'База cookie цього браузера наразі заблокована, поки браузер запущено. Закрийте браузер або виберіть файл cookie Netscape нижче.',
       browserCookieAccessNotFound: 'Базу cookie для цього браузера не знайдено. Відкрийте браузер хоча б раз або виберіть папку його профілю нижче.',
       browserProfileFolder: 'Папка профілю браузера (необов’язково):',
       browserProfileFolderDescription: 'Залиште поле порожнім, щоб використовувати розташування yt-dlp за замовчуванням. Виберіть папку з даними профілю вибраного браузера. Firelink запам’ятовує окремий шлях для кожного браузера.',
