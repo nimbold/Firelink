@@ -111,17 +111,91 @@ impl DownloadStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, TS)]
 #[ts(export, export_to = "../../src/bindings/")]
-pub enum DownloadCategory {
-    Musics,
-    Movies,
-    Compressed,
-    Documents,
-    Pictures,
-    Applications,
-    Torrents,
-    Other,
+pub struct DownloadCategory(pub String);
+
+impl Serialize for DownloadCategory {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for DownloadCategory {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self)
+    }
+}
+
+impl DownloadCategory {
+    pub const MUSICS: &'static str = "Musics";
+    pub const MOVIES: &'static str = "Movies";
+    pub const COMPRESSED: &'static str = "Compressed";
+    pub const DOCUMENTS: &'static str = "Documents";
+    pub const PICTURES: &'static str = "Pictures";
+    pub const APPLICATIONS: &'static str = "Applications";
+    pub const TORRENTS: &'static str = "Torrents";
+    pub const OTHER: &'static str = "Other";
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for DownloadCategory {
+    fn default() -> Self {
+        Self(Self::OTHER.to_string())
+    }
+}
+
+impl From<&str> for DownloadCategory {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl From<String> for DownloadCategory {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl std::fmt::Display for DownloadCategory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl PartialEq<&str> for DownloadCategory {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/bindings/")]
+pub enum MacOsVisibilityMode {
+    #[default]
+    Both,
+    Dock,
+    MenuBar,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/bindings/")]
+pub struct DownloadCategoryRule {
+    pub id: String,
+    pub name: String,
+    pub is_built_in: bool,
+    pub extensions: Vec<String>,
+    pub subfolder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub directory_override: Option<String>,
+    pub icon: String,
+    pub color: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]
@@ -732,6 +806,8 @@ pub struct PersistedSettings {
     pub category_subfolders_enabled: bool,
     pub category_subfolders: HashMap<String, String>,
     pub category_directory_overrides: HashMap<String, String>,
+    #[serde(default = "crate::settings::default_download_categories")]
+    pub download_categories: Vec<DownloadCategoryRule>,
     pub approved_download_roots: Vec<String>,
     pub max_concurrent_downloads: usize,
     pub global_speed_limit: String,
@@ -785,6 +861,8 @@ pub struct PersistedSettings {
     pub show_menu_bar_icon: bool,
     #[serde(default)]
     pub hide_dock_icon_when_closed: bool,
+    #[serde(default)]
+    pub mac_os_visibility_mode: MacOsVisibilityMode,
     pub proxy_mode: ProxyMode,
     pub proxy_host: String,
     pub proxy_port: u16,

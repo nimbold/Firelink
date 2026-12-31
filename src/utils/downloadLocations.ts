@@ -1,5 +1,13 @@
 import { join, homeDir } from '@tauri-apps/api/path';
 import type { DownloadCategory } from '../bindings/DownloadCategory';
+import type { DownloadCategoryRule } from '../bindings/DownloadCategoryRule';
+import {
+  BUILT_IN_CATEGORY_IDS,
+  createDefaultDownloadCategories,
+  normalizeRelativeCategorySubfolder,
+  projectCategoryMaps,
+  sanitizeDownloadCategories,
+} from './downloadCategories';
 import { MAX_DOWNLOAD_FILENAME_BYTES, truncateUtf8ToBytes } from './downloads';
 
 export const expandTilde = async (path: string): Promise<string> => {
@@ -13,18 +21,9 @@ export const expandTilde = async (path: string): Promise<string> => {
   return path;
 };
 
-export const DOWNLOAD_CATEGORIES: DownloadCategory[] = [
-  'Musics',
-  'Movies',
-  'Compressed',
-  'Documents',
-  'Pictures',
-  'Applications',
-  'Torrents',
-  'Other'
-];
+export const DOWNLOAD_CATEGORIES: DownloadCategory[] = [...BUILT_IN_CATEGORY_IDS];
 
-export const DEFAULT_CATEGORY_SUBFOLDERS: Record<DownloadCategory, string> = {
+export const DEFAULT_CATEGORY_SUBFOLDERS: Record<string, string> = {
   Musics: 'Musics',
   Movies: 'Movies',
   Compressed: 'Compressed',
@@ -40,6 +39,7 @@ export interface DownloadLocationSettings {
   categorySubfoldersEnabled: boolean;
   categorySubfolders: Record<string, string>;
   categoryDirectoryOverrides: Record<string, string>;
+  downloadCategories?: DownloadCategoryRule[];
 }
 
 interface LegacyDownloadLocationSettings {
@@ -47,6 +47,7 @@ interface LegacyDownloadLocationSettings {
   categorySubfoldersEnabled?: unknown;
   categorySubfolders?: unknown;
   categoryDirectoryOverrides?: unknown;
+  downloadCategories?: unknown;
   defaultDownloadPath?: unknown;
   downloadDirectories?: unknown;
 }
@@ -308,17 +309,7 @@ export const subfolderFromDerivedCategoryPath = (
 export const normalizeCategorySubfolder = (
   value: string,
   fallback: string
-): string => {
-  const trimmed = value.trim();
-  if (!trimmed) return '';
-
-  const parts = value
-    .trim()
-    .replace(/\\/g, '/')
-    .split('/')
-    .filter(part => part && part !== '.' && part !== '..' && !part.endsWith(':'));
-  return parts.join('/') || fallback;
-};
+): string => normalizeRelativeCategorySubfolder(value, fallback);
 
 export const normalizeDownloadLocationSettings = (
   value: LegacyDownloadLocationSettings
@@ -342,7 +333,7 @@ export const normalizeDownloadLocationSettings = (
   );
   const categoryDirectoryOverrides = stringRecord(value.categoryDirectoryOverrides);
   const legacyDirectories = stringRecord(value.downloadDirectories);
-  const legacyAliases: Record<DownloadCategory, string> = {
+  const legacyAliases: Record<string, string> = {
     Musics: 'Audio',
     Movies: 'Video',
     Compressed: 'Archives',
@@ -363,11 +354,19 @@ export const normalizeDownloadLocationSettings = (
     }
   }
 
+  const downloadCategories = sanitizeDownloadCategories(
+    value.downloadCategories,
+    categorySubfolders,
+    categoryDirectoryOverrides
+  );
+  const projected = projectCategoryMaps(downloadCategories);
+
   return {
     baseDownloadFolder,
     categorySubfoldersEnabled,
-    categorySubfolders,
-    categoryDirectoryOverrides
+    categorySubfolders: projected.categorySubfolders,
+    categoryDirectoryOverrides: projected.categoryDirectoryOverrides,
+    downloadCategories,
   };
 };
 
@@ -379,15 +378,29 @@ export const resolveCategoryDestination = async (
   const expandedBase = await expandTilde(base);
   if (!settings.categorySubfoldersEnabled) return expandedBase;
 
-  const override = settings.categoryDirectoryOverrides[category]?.trim();
-  if (override) return expandTilde(override);
+  const directOverride = settings.categoryDirectoryOverrides[category]?.trim();
+  if (directOverride) return expandTilde(directOverride);
 
+  if (Array.isArray(settings.downloadCategories) && settings.downloadCategories.length > 0) {
+    const matched = settings.downloadCategories.find(rule => rule.id === category)
+      ?? settings.downloadCategories.find(rule => rule.id === 'Other')
+      ?? createDefaultDownloadCategories().find(rule => rule.id === 'Other');
+    if (matched) {
+      const override = matched.directoryOverride?.trim();
+      if (override) return expandTilde(override);
+      const subfolder = normalizeCategorySubfolder(matched.subfolder, matched.isBuiltIn ? matched.id : '');
+      if (!subfolder) return expandedBase;
+      return join(expandedBase, subfolder);
+    }
+  }
+
+  const fallbackSubfolder = DEFAULT_CATEGORY_SUBFOLDERS[category] ?? DEFAULT_CATEGORY_SUBFOLDERS.Other;
   const persistedValue = hasOwn(settings.categorySubfolders, category)
     ? settings.categorySubfolders[category]
-    : DEFAULT_CATEGORY_SUBFOLDERS[category];
+    : fallbackSubfolder;
   const subfolder = normalizeCategorySubfolder(
     persistedValue,
-    DEFAULT_CATEGORY_SUBFOLDERS[category]
+    fallbackSubfolder
   );
   if (!subfolder) return expandedBase;
   return join(expandedBase, subfolder);

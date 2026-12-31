@@ -8,10 +8,12 @@ import { useToast } from '../contexts/ToastContext';
 import { useSettingsStore } from '../store/useSettingsStore';
 import { SidebarFilter } from './Sidebar';
 import {
-  Play, Pause, Plus, FileText, Image as ImageIcon, Music, Film, Box, Archive, FileQuestion, Magnet,
+  Play, Pause, Plus,
   ArrowDownCircle, ArrowUp, ArrowDown, Command, ChevronUp, ChevronDown, MoreHorizontal,
   AlignLeft, AlignCenter, AlignRight, GripVertical, Search, X, Trash2, ChevronRight, Folder, FolderOpen, Copy, RefreshCw, Check
 } from 'lucide-react';
+import { getCategoryDisplayName } from '../utils/downloadCategories';
+import { getCategoryVisual } from './categoryIcons';
 import { DownloadItem as DownloadItemComponent } from './DownloadItem';
 import { invokeCommand as invoke } from '../ipc';
 import {
@@ -1554,6 +1556,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
   }, [openDownloadFile, openProperties]);
   openPropertiesRef.current = openProperties;
 
+  const downloadCategories = useSettingsStore(state => state.downloadCategories);
   const isQueueFilter = filter.startsWith('queue:');
   const hasSearchQuery = searchQuery.trim().length > 0;
   const groupNamesById = useMemo(() => new Map(groups.map(group => [group.id, group.name])), [groups]);
@@ -1571,9 +1574,12 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
       }
     })();
     return matchesFilter && matchesDownloadSearch(
-      d, searchQuery, d.groupId ? groupNamesById.get(d.groupId) : undefined
+      d,
+      searchQuery,
+      d.groupId ? groupNamesById.get(d.groupId) : undefined,
+      getCategoryDisplayName(d.category, downloadCategories, t)
     );
-  }), [downloads, filter, isQueueFilter, searchQuery, groupNamesById]);
+  }), [downloads, filter, isQueueFilter, searchQuery, groupNamesById, downloadCategories, t]);
 
   // Queue views use the persisted queue order until the user explicitly sorts
   // a column. This keeps move-up/down controls truthful while still making
@@ -2326,18 +2332,9 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
 
 
   const getCategoryIcon = useCallback((category: string) => {
-    switch(category) {
-      case 'Musics': return <Music size={16} className="text-pink-400" />;
-      case 'Movies': return <Film size={16} className="text-red-400" />;
-      case 'Documents': return <FileText size={16} className="text-blue-400" />;
-      case 'Applications': return <Box size={16} className="text-indigo-400" />;
-      case 'Pictures': return <ImageIcon size={16} className="text-purple-400" />;
-      case 'Compressed': return <Archive size={16} className="text-amber-600" />;
-      case 'Torrents': return <Magnet size={16} className="text-violet-400" />;
-      case 'Other': return <FileQuestion size={16} className="text-gray-400" />;
-      default: return <FileQuestion size={16} className="text-gray-400" />;
-    }
-  }, []);
+    const { icon: Icon, color } = getCategoryVisual(category, downloadCategories);
+    return <Icon size={16} className={color.textClass} />;
+  }, [downloadCategories]);
 
   const columnDefinitions: Array<{ key: DownloadTableColumnKey; label: string }> = [
     { key: 'File Name', label: t($ => $.downloadTable.headers.fileName) },

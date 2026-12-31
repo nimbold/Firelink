@@ -3,7 +3,7 @@ use std::{process::Stdio, time::Duration};
 use tokio::io::AsyncReadExt;
 use ts_rs::TS;
 
-use crate::ipc::DownloadCategory;
+use crate::ipc::{DownloadCategory, DownloadCategoryRule};
 
 #[tauri::command]
 pub async fn get_system_proxy(caller: tauri::WebviewWindow) -> Result<Option<String>, String> {
@@ -839,54 +839,67 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
     }
 }
 
-#[tauri::command]
-pub fn get_file_category(filename: String) -> DownloadCategory {
-    let ext = std::path::Path::new(&filename)
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_lowercase())
-        .unwrap_or_default();
-
-    let music_exts = [
-        "mp3", "wav", "aac", "flac", "ogg", "m4a", "wma", "alac", "ape", "mid", "midi",
-    ];
-    let movie_exts = [
-        "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpeg", "mpg", "3gp", "ts", "vob",
-    ];
-    let compressed_exts = [
-        "zip", "rar", "7z", "tar", "gz", "xz", "bz2", "lz", "lzma", "zst", "iso", "cab", "tgz",
-        "tbz", "z", "sit", "sitx",
-    ];
-    let picture_exts = [
-        "jpg", "jpeg", "png", "gif", "webp", "bmp", "tiff", "svg", "ico", "heic", "raw", "psd",
-        "ai",
-    ];
-    let document_exts = [
-        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "csv", "md", "epub",
-        "mobi", "azw3",
-    ];
-    let app_exts = [
-        "exe", "msi", "bat", "cmd", "app", "dmg", "pkg", "apk", "appx", "deb", "rpm", "appimage",
-        "run", "sh", "bin", "jar",
-    ];
-
-    if ext == "torrent" {
-        DownloadCategory::Torrents
-    } else if music_exts.contains(&ext.as_str()) {
-        DownloadCategory::Musics
-    } else if movie_exts.contains(&ext.as_str()) {
-        DownloadCategory::Movies
-    } else if compressed_exts.contains(&ext.as_str()) {
-        DownloadCategory::Compressed
-    } else if picture_exts.contains(&ext.as_str()) {
-        DownloadCategory::Pictures
-    } else if document_exts.contains(&ext.as_str()) {
-        DownloadCategory::Documents
-    } else if app_exts.contains(&ext.as_str()) {
-        DownloadCategory::Applications
-    } else {
-        DownloadCategory::Other
+fn extract_candidate_extensions(filename: &str) -> Vec<String> {
+    let leaf = filename
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if leaf.is_empty() {
+        return Vec::new();
     }
+    let trimmed = leaf.trim_start_matches('.');
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut candidates = Vec::new();
+    if parts.len() >= 3 {
+        let compound = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+        if let Some(normalized) = crate::settings::normalize_extension_token(&compound) {
+            candidates.push(normalized);
+        }
+    }
+    if let Some(last) = parts.last() {
+        if let Some(normalized) = crate::settings::normalize_extension_token(last) {
+            candidates.push(normalized);
+        }
+    }
+    candidates
+}
+
+pub fn classify_file_category(filename: &str, rules: &[DownloadCategoryRule]) -> DownloadCategory {
+    let candidates = extract_candidate_extensions(filename);
+    if candidates.is_empty() {
+        return DownloadCategory::from(DownloadCategory::OTHER);
+    }
+
+    for candidate in &candidates {
+        for rule in rules {
+            if rule.id == DownloadCategory::OTHER {
+                continue;
+            }
+            if rule
+                .extensions
+                .iter()
+                .any(|ext| ext.eq_ignore_ascii_case(candidate))
+            {
+                return DownloadCategory::from(rule.id.as_str());
+            }
+        }
+    }
+
+    DownloadCategory::from(DownloadCategory::OTHER)
+}
+
+#[tauri::command]
+pub fn get_file_category(app_handle: tauri::AppHandle, filename: String) -> DownloadCategory {
+    let rules = crate::settings::load_settings(&app_handle)
+        .map(|settings| settings.download_categories)
+        .unwrap_or_else(|_| crate::settings::default_download_categories());
+    classify_file_category(&filename, &rules)
 }
 
 #[derive(Serialize, Deserialize, Clone, TS)]
@@ -1329,19 +1342,74 @@ pub fn is_supported_media(url: String) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{get_file_category, is_supported_media};
-    use crate::ipc::DownloadCategory;
+    use super::{classify_file_category, is_supported_media};
+    use crate::ipc::{DownloadCategory, DownloadCategoryRule};
+    use crate::settings::default_download_categories;
 
     #[test]
     fn classifies_torrent_files_as_torrents() {
-        assert!(matches!(
-            get_file_category("Example.TORRENT".to_string()),
-            DownloadCategory::Torrents
-        ));
-        assert!(matches!(
-            get_file_category("Example.mkv".to_string()),
-            DownloadCategory::Movies
-        ));
+        let rules = default_download_categories();
+        assert_eq!(
+            classify_file_category("Example.TORRENT", &rules),
+            DownloadCategory::TORRENTS
+        );
+        assert_eq!(
+            classify_file_category("Example.mkv", &rules),
+            DownloadCategory::MOVIES
+        );
+        assert_eq!(
+            classify_file_category("README", &rules),
+            DownloadCategory::OTHER
+        );
+    }
+
+    #[test]
+    fn classifies_custom_categories_and_compound_extensions() {
+        let mut rules = default_download_categories();
+        for rule in &mut rules {
+            if rule.id == DownloadCategory::DOCUMENTS {
+                rule.extensions.retain(|ext| ext != "epub" && ext != "pdf");
+            }
+        }
+        rules.insert(
+            rules.len() - 1,
+            DownloadCategoryRule {
+                id: "custom:ebooks".to_string(),
+                name: "Ebooks".to_string(),
+                is_built_in: false,
+                extensions: vec!["epub".to_string(), "mobi".to_string()],
+                subfolder: "Ebooks".to_string(),
+                directory_override: None,
+                icon: "book-open".to_string(),
+                color: "emerald".to_string(),
+            },
+        );
+        rules.insert(
+            rules.len() - 1,
+            DownloadCategoryRule {
+                id: "custom:tarballs".to_string(),
+                name: "Tarballs".to_string(),
+                is_built_in: false,
+                extensions: vec!["tar.gz".to_string()],
+                subfolder: "Tarballs".to_string(),
+                directory_override: None,
+                icon: "archive".to_string(),
+                color: "amber".to_string(),
+            },
+        );
+
+        assert_eq!(
+            classify_file_category("novel.EPUB", &rules),
+            "custom:ebooks"
+        );
+        assert_eq!(
+            classify_file_category("release.tar.gz", &rules),
+            "custom:tarballs"
+        );
+        assert_eq!(
+            classify_file_category("single.gz", &rules),
+            DownloadCategory::COMPRESSED
+        );
     }
 
     #[test]

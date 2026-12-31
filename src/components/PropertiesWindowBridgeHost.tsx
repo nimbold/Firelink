@@ -6,6 +6,7 @@ import { useDownloadStore } from '../store/useDownloadStore';
 import type { DownloadItem } from '../store/useDownloadStore';
 import { useSettingsStore } from '../store/useSettingsStore';
 import { useDownloadProgressStore } from '../store/downloadProgressStore';
+import { getCategoryDisplayName } from '../utils/downloadCategories';
 import {
   MAX_TORRENT_STOP_TIMEOUT,
   isUsenetReference,
@@ -337,6 +338,7 @@ export const PropertiesWindowBridgeHost = () => {
           moveProgress: progress.moveProgressMap[downloadId],
         }, {
           queueName: queue?.name,
+          categoryLabel: getCategoryDisplayName(item.category, settings.downloadCategories, i18n.t.bind(i18n)),
           windowChrome,
           allocationPending: store.allocationPendingIds.has(downloadId),
           removalPhase: store.removalJobs[downloadId]?.phase,
@@ -775,6 +777,7 @@ export const PropertiesWindowBridgeHost = () => {
         language: state.language,
         windowControlStyle: state.windowControlStyle,
         sidebarPosition: state.sidebarPosition,
+        downloadCategories: state.downloadCategories,
       }),
       () => {
         for (const windowLabel of windows.keys()) {

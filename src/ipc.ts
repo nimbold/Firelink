@@ -5,6 +5,7 @@ import { invoke as tauriInvoke, type Channel } from '@tauri-apps/api/core';
 import { error as logError } from './utils/logger';
 import { listen as tauriListen, type EventCallback, type UnlistenFn } from '@tauri-apps/api/event';
 import type { DownloadCategory } from './bindings/DownloadCategory';
+import type { MacOsVisibilityMode } from './bindings/MacOsVisibilityMode';
 import type { DownloadProgressEvent } from './bindings/DownloadProgressEvent';
 import type { DownloadStateEvent } from './bindings/DownloadStateEvent';
 import type { DownloadAllocationEvent } from './bindings/DownloadAllocationEvent';
@@ -212,6 +213,10 @@ type CommandMap = {
   inspect_download_target: { args: { path: string }; result: DownloadTargetInfo };
   toggle_tray_icon: { args: { show: boolean }; result: void };
   set_hide_dock_icon_when_closed: { args: { enabled: boolean }; result: void };
+  set_macos_visibility_mode: {
+    args: { mode: MacOsVisibilityMode; hideDockIconWhenClosed: boolean };
+    result: void;
+  };
   has_startup_tray_warning: { args: undefined; result: boolean };
   mark_frontend_core_ready: { args: undefined; result: void };
   take_pending_tray_action: { args: undefined; result: PendingTrayAction | null };

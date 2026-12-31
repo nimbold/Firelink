@@ -6,7 +6,6 @@ import {
   type ListRowDensity,
   type SidebarPosition,
   type WindowControlStyle,
-  type SettingsState,
   SettingsTab,
   runSettingsPersistenceTransaction,
   useSettingsStore
@@ -31,12 +30,10 @@ import { MediaDefaultsSettingsCard } from './settings/MediaDefaultsSettingsCard'
 import { SettingsSearchBar } from './settings/SettingsSearchBar';
 import { useUpdateStore } from '../store/useUpdateStore';
 import {
-  DEFAULT_CATEGORY_SUBFOLDERS,
-  DOWNLOAD_CATEGORIES,
-  formatDerivedCategoryPath,
   normalizeCategorySubfolder,
-  subfolderFromDerivedCategoryPath
 } from '../utils/downloadLocations';
+import { MacOsVisibilitySetting } from './settings/MacOsVisibilitySetting';
+import { CategoryRulesSettingsCard } from './settings/CategoryRulesSettingsCard';
 import { usePlatformInfo } from '../utils/platform';
 import {
   getBrowserCookieSourceOptions,
@@ -221,85 +218,6 @@ const runEngineStatusCheck = (check: EngineCheck, force: boolean) => {
 
   engineStatusInFlight.set(check.kind, promise);
   return promise;
-};
-
-const CategoryFolderInput = ({
-  category,
-  categoryLabel,
-  settings,
-  onBrowse,
-  disabled = false
-}: {
-  category: string;
-  categoryLabel: string;
-  settings: SettingsState;
-  onBrowse: () => void;
-  disabled?: boolean;
-}) => {
-  const { t } = useTranslation();
-  const base = settings.baseDownloadFolder || '~/Downloads';
-  const sub = Object.prototype.hasOwnProperty.call(settings.categorySubfolders, category)
-    ? settings.categorySubfolders[category]
-    : DEFAULT_CATEGORY_SUBFOLDERS[category as keyof typeof DEFAULT_CATEGORY_SUBFOLDERS];
-  const override = settings.categoryDirectoryOverrides[category];
-  const displayPath = override ?? formatDerivedCategoryPath(base, sub);
-
-  const [localValue, setLocalValue] = useState<string | null>(null);
-
-  const value = localValue !== null ? localValue : displayPath;
-
-  return (
-    <div className="flex items-center gap-2 flex-1 justify-end">
-      <input
-        type="text"
-        value={value}
-        disabled={disabled}
-        onFocus={() => setLocalValue(displayPath)}
-        onChange={(e) => setLocalValue(e.target.value)}
-        onBlur={() => {
-          const val = localValue ?? displayPath;
-          const derivedSubfolder = subfolderFromDerivedCategoryPath(val, base);
-
-          if (!val.trim()) {
-            settings.setCategoryDirectoryOverride(category, undefined);
-            settings.setCategorySubfolder(category, '');
-          } else if (derivedSubfolder !== null) {
-            settings.setCategoryDirectoryOverride(category, undefined);
-            settings.setCategorySubfolder(
-              category,
-              normalizeCategorySubfolder(
-                derivedSubfolder,
-                DEFAULT_CATEGORY_SUBFOLDERS[category as keyof typeof DEFAULT_CATEGORY_SUBFOLDERS]
-              )
-            );
-          } else {
-            settings.setCategoryDirectoryOverride(category, val.trim());
-          }
-          setLocalValue(null);
-        }}
-        className="app-control flex-1 max-w-[280px] text-[12px] px-3 py-1.5 bg-surface-overlay/50 border-border-color/50 focus:border-accent focus:bg-surface-overlay disabled:opacity-60 disabled:cursor-not-allowed"
-        aria-label={t($ => $.settings.locations.categorySubfolder, { category: categoryLabel })}
-      />
-      <button
-        onClick={onBrowse}
-        disabled={disabled}
-        className="app-button px-3 py-1.5 text-xs text-text-secondary hover:text-text-primary hover:bg-surface-overlay disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-text-secondary"
-      >
-        {t($ => $.settings.locations.customFolder)}
-      </button>
-      {override && (
-        <button
-          onClick={() => {
-            settings.setCategoryDirectoryOverride(category, undefined);
-            setLocalValue(null);
-          }}
-          className="app-button px-3 py-1.5 text-xs text-text-secondary hover:text-red-400 hover:bg-red-500/10 hover:border-red-500/30"
-        >
-          {t($ => $.settings.locations.useAutomatic)}
-        </button>
-      )}
-    </div>
-  );
 };
 
 interface SettingsViewProps {
@@ -834,8 +752,7 @@ runEngineChecks(false);
     });
   };
 
-  const handleBrowseCategory = async (category: string) => {
-    const currentPath = settings.categoryDirectoryOverrides[category] || settings.baseDownloadFolder;
+  const handleBrowseApprovedFolder = async (currentPath: string): Promise<string | null> => {
     try {
       const selected = await open({
         directory: true,
@@ -843,11 +760,13 @@ runEngineChecks(false);
         defaultPath: currentPath.startsWith('~') ? undefined : currentPath
       });
       if (selected && typeof selected === 'string') {
-        const approvedPath = await settings.approveDownloadRoot(selected);
-        settings.setCategoryDirectoryOverride(category, approvedPath);
+        return await settings.approveDownloadRoot(selected);
       }
+      return null;
     } catch (e) {
-      console.error(`Failed to select folder for ${category}:`, e);
+      console.error('Failed to select category folder:', e);
+      showToast(e instanceof Error ? e.message : String(e), 'error');
+      return null;
     }
   };
 
@@ -865,15 +784,13 @@ runEngineChecks(false);
         try {
           if (settings.categorySubfoldersEnabled) {
             const safeSubfolders = Object.fromEntries(
-              DOWNLOAD_CATEGORIES.map(category => [
-                category,
-                normalizeCategorySubfolder(
-                  Object.prototype.hasOwnProperty.call(settings.categorySubfolders, category)
-                    ? settings.categorySubfolders[category]
-                    : DEFAULT_CATEGORY_SUBFOLDERS[category],
-                  DEFAULT_CATEGORY_SUBFOLDERS[category]
-                )
-              ])
+              settings.downloadCategories
+                .filter(rule => !rule.directoryOverride?.trim())
+                .map(rule => [
+                  rule.id,
+                  normalizeCategorySubfolder(rule.subfolder, rule.isBuiltIn ? rule.id : '')
+                ])
+                .filter(([, subfolder]) => Boolean(subfolder))
             );
             await invoke('create_category_directories', {
               baseFolder: approvedBase,
@@ -1051,18 +968,6 @@ runEngineChecks(false);
     about: t($ => $.settings.tabs.about),
   };
   const activeTabLabel = tabLabels[activeTab] ?? t($ => $.settings.tabs.downloads);
-  const categoryLabel = (category: string) => {
-    switch (category) {
-      case 'Musics': return t($ => $.navigation.categories.musics);
-      case 'Movies': return t($ => $.navigation.categories.movies);
-      case 'Compressed': return t($ => $.navigation.categories.compressed);
-      case 'Documents': return t($ => $.navigation.categories.documents);
-      case 'Pictures': return t($ => $.navigation.categories.pictures);
-      case 'Applications': return t($ => $.navigation.categories.applications);
-      case 'Torrents': return t($ => $.navigation.categories.torrents);
-      default: return t($ => $.navigation.categories.other);
-    }
-  };
   const languageOptions = [
     { value: 'system', label: t($ => $.settings.lookAndFeel.languageSystem) },
     { value: 'en', label: t($ => $.settings.lookAndFeel.languageEnglish) },
@@ -1507,30 +1412,38 @@ runEngineChecks(false);
               <div className="mac-settings-group">
                 {platform.os === 'macos' && (
                   <>
-                    <label className="mac-settings-row cursor-default">
-                      <div className="settings-row-label">
-                        <span>{t($ => $.settings.lookAndFeel.dockBadge)}</span>
-                        <small>{t($ => $.settings.lookAndFeel.dockBadgeDescription)}</small>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={settings.showDockBadge}
-                        onChange={(e) => settings.setShowDockBadge(e.target.checked)}
-                        className="mac-switch"
-                      />
-                    </label>
-                    <label className="mac-settings-row cursor-default">
-                      <div className="settings-row-label">
-                        <span>{t($ => $.settings.lookAndFeel.hideDockIconWhenClosed)}</span>
-                        <small>{t($ => $.settings.lookAndFeel.hideDockIconWhenClosedDescription)}</small>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={settings.hideDockIconWhenClosed}
-                        onChange={(e) => settings.setHideDockIconWhenClosed(e.target.checked)}
-                        className="mac-switch"
-                      />
-                    </label>
+                    <MacOsVisibilitySetting
+                      mode={settings.macOsVisibilityMode}
+                      onChange={mode => settings.setMacOsVisibilityMode(mode)}
+                    />
+                    {settings.macOsVisibilityMode === 'both' && (
+                      <label className="mac-settings-row cursor-default">
+                        <div className="settings-row-label">
+                          <span>{t($ => $.settings.lookAndFeel.hideDockIconWhenClosed)}</span>
+                          <small>{t($ => $.settings.lookAndFeel.hideDockIconWhenClosedDescription)}</small>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={settings.hideDockIconWhenClosed}
+                          onChange={(e) => settings.setHideDockIconWhenClosed(e.target.checked)}
+                          className="mac-switch"
+                        />
+                      </label>
+                    )}
+                    {settings.macOsVisibilityMode !== 'menuBar' && (
+                      <label className="mac-settings-row cursor-default">
+                        <div className="settings-row-label">
+                          <span>{t($ => $.settings.lookAndFeel.dockBadge)}</span>
+                          <small>{t($ => $.settings.lookAndFeel.dockBadgeDescription)}</small>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={settings.showDockBadge}
+                          onChange={(e) => settings.setShowDockBadge(e.target.checked)}
+                          className="mac-switch"
+                        />
+                      </label>
+                    )}
                   </>
                 )}
                 <div className="mac-settings-row">
@@ -1538,7 +1451,9 @@ runEngineChecks(false);
                     <span id="start-at-login-label">{t($ => $.settings.lookAndFeel.startAtLogin)}</span>
                     <small id="start-at-login-description">
                       {settings.startAtLoginSupported
-                        ? t($ => $.settings.lookAndFeel.startAtLoginDescription)
+                        ? platform.os === 'macos' && settings.macOsVisibilityMode === 'dock'
+                          ? t($ => $.settings.lookAndFeel.startAtLoginDockDescription)
+                          : t($ => $.settings.lookAndFeel.startAtLoginDescription)
                         : t($ => $.settings.lookAndFeel.startAtLoginUnsupported)}
                     </small>
                     {settings.startAtLoginRequiresApproval && (
@@ -1570,34 +1485,26 @@ runEngineChecks(false);
                     )}
                   </div>
                 </div>
-                <label className="mac-settings-row cursor-default">
-                  <div className="settings-row-label">
-                    <span>{trayIconLabel}</span>
-                    <small>
-                      {trayIconDescription}
-                      {settings.startAtLogin
-                        ? ` ${t($ => $.settings.lookAndFeel.trayRequiredForStartAtLogin)}`
-                        : ''}
-                      {platform.os === 'macos' && settings.hideDockIconWhenClosed
-                        ? ` ${t($ => $.settings.lookAndFeel.trayRequiredForMenuBarOnly)}`
-                        : ''}
-                    </small>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={
-                      settings.showMenuBarIcon
-                      || settings.startAtLogin
-                      || (platform.os === 'macos' && settings.hideDockIconWhenClosed)
-                    }
-                    onChange={(e) => settings.setShowMenuBarIcon(e.target.checked)}
-                    disabled={
-                      settings.startAtLogin
-                      || (platform.os === 'macos' && settings.hideDockIconWhenClosed)
-                    }
-                    className="mac-switch"
-                  />
-                </label>
+                {platform.os !== 'macos' && (
+                  <label className="mac-settings-row cursor-default">
+                    <div className="settings-row-label">
+                      <span>{trayIconLabel}</span>
+                      <small>
+                        {trayIconDescription}
+                        {settings.startAtLogin
+                          ? ` ${t($ => $.settings.lookAndFeel.trayRequiredForStartAtLogin)}`
+                          : ''}
+                      </small>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.showMenuBarIcon || settings.startAtLogin}
+                      onChange={(e) => settings.setShowMenuBarIcon(e.target.checked)}
+                      disabled={settings.startAtLogin}
+                      className="mac-switch"
+                    />
+                  </label>
+                )}
               </div>
             </div>
           )}
@@ -2205,55 +2112,11 @@ runEngineChecks(false);
                 </label>
               </div>
 
-              <div className="mac-settings-group">
-                <div className="mac-settings-row bg-item-hover/20">
-                  <span className="text-[13px] font-semibold text-text-primary">{t($ => $.settings.locations.categorySubfolders)}</span>
-                  <span className="text-[11px] text-text-muted">
-                    {settings.categorySubfoldersEnabled ? t($ => $.settings.locations.relativeToBase) : t($ => $.settings.locations.disabled)}
-                  </span>
-                </div>
-
-
-                <div
-                  className={`flex flex-col divide-y divide-border-color/30 ${
-                    settings.categorySubfoldersEnabled ? '' : 'opacity-50'
-                  }`}
-                  aria-disabled={!settings.categorySubfoldersEnabled}
-                >
-                  {DOWNLOAD_CATEGORIES.map((category) => (
-                    <div
-                      key={category}
-                      className={`flex flex-col gap-2 px-4 py-3 transition-colors ${
-                        settings.categorySubfoldersEnabled ? 'hover:bg-item-hover/20' : ''
-                      }`}
-                    >
-                      <div className="flex justify-between items-center">
-                        <span className="text-[13px] font-medium text-text-primary w-32 shrink-0">{categoryLabel(category)}</span>
-                        <CategoryFolderInput
-                          category={category}
-                          categoryLabel={categoryLabel(category)}
-                          settings={settings}
-                          onBrowse={() => handleBrowseCategory(category)}
-                          disabled={!settings.categorySubfoldersEnabled}
-                        />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-                
-                <div className="mac-settings-row justify-end border-t-0">
-                  <button
-                    onClick={() => {
-                      settings.resetCategoryLocations();
-                      showToast(t($ => $.settings.locations.resetToast), 'success');
-                    }}
-                    disabled={!settings.categorySubfoldersEnabled}
-                    className="app-control hover:bg-item-hover text-text-secondary px-4 py-1 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-transparent"
-                  >
-                    {t($ => $.settings.locations.resetDefaults)}
-                  </button>
-                </div>
-              </div>
+              <CategoryRulesSettingsCard
+                settings={settings}
+                onBrowseFolder={handleBrowseApprovedFolder}
+                onToast={showToast}
+              />
             </div>
           )}
 

@@ -1137,7 +1137,8 @@ const startDownloadListeners = async () => {
         updates.category = categoryForDownload(
           payload.fileName,
           current.isTorrent === true,
-          current.category
+          current.category,
+          useSettingsStore.getState().downloadCategories
         );
         updates.replaceExistingFingerprint = undefined;
       }

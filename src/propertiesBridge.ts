@@ -167,6 +167,7 @@ type SafePropertiesFields = Pick<DownloadItem, (typeof PROPERTIES_SNAPSHOT_KEYS)
 
 export type PropertiesSnapshotContext = {
   queueName?: string;
+  categoryLabel?: string;
   windowChrome?: PropertiesWindowChrome;
   allocationPending?: boolean;
   removalPhase?: "pending" | "running" | "failed" | "completed";
@@ -176,6 +177,7 @@ export type PropertiesSnapshot = SafePropertiesFields & {
   appearance: DocumentAppearance;
   windowChrome: PropertiesWindowChrome;
   queueName?: string;
+  categoryLabel?: string;
   allocationPending?: boolean;
   removalPhase?: "pending" | "running" | "failed" | "completed";
   lastErrorKind?: DownloadErrorKind;
@@ -422,6 +424,7 @@ const copyWithoutSecrets = (
     windowChrome: context?.windowChrome ?? DEFAULT_PROPERTIES_WINDOW_CHROME,
     ...(lastErrorKind ? { lastErrorKind } : {}),
     ...(context?.queueName ? { queueName: context.queueName } : {}),
+    ...(context?.categoryLabel ? { categoryLabel: context.categoryLabel } : {}),
     ...(context?.removalPhase ? { removalPhase: context.removalPhase } : {}),
     ...(context?.allocationPending === true ? { allocationPending: true } : {}),
     ...(liveProgress ? {

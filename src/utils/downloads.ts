@@ -1,8 +1,10 @@
 import type { DownloadCategory } from '../bindings/DownloadCategory';
+import type { DownloadCategoryRule } from '../bindings/DownloadCategoryRule';
 import type { DownloadStatus } from '../bindings/DownloadStatus';
 import type { DownloadItem } from '../bindings/DownloadItem';
 import type { TorrentWebSeed } from '../bindings/TorrentWebSeed';
 export type { DownloadCategory } from '../bindings/DownloadCategory';
+import { classifyFileCategory, DEFAULT_DOWNLOAD_CATEGORIES } from './downloadCategories';
 
 import { invokeCommand as invoke } from '../ipc';
 import mediaUrlPatterns from '../shared/media-url-patterns.json';
@@ -472,26 +474,18 @@ export const initMediaDomains = async () => {
 
 export const categoryForFileName = (
   fileName: string,
-  isTorrent = false
-): DownloadCategory => {
-  if (isTorrent || fileName.trim().toLowerCase().endsWith('.torrent')) return 'Torrents';
-  const ext = fileName.split('.').pop()?.toLowerCase() || '';
-  if (['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'm4v', 'mpeg', 'mpg', '3gp', 'ts', 'vob'].includes(ext)) return 'Movies';
-  if (['mp3', 'wav', 'aac', 'flac', 'ogg', 'm4a', 'wma', 'alac', 'ape', 'mid', 'midi'].includes(ext)) return 'Musics';
-  if (['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'rtf', 'csv', 'md', 'epub', 'mobi', 'azw3'].includes(ext)) return 'Documents';
-  if (['exe', 'msi', 'bat', 'cmd', 'app', 'dmg', 'pkg', 'apk', 'appx', 'deb', 'rpm', 'appimage', 'run', 'sh', 'bin', 'jar'].includes(ext)) return 'Applications';
-  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tiff', 'svg', 'ico', 'heic', 'raw', 'psd', 'ai'].includes(ext)) return 'Pictures';
-  if (['zip', 'rar', '7z', 'tar', 'gz', 'xz', 'bz2', 'lz', 'lzma', 'zst', 'iso', 'cab', 'tgz', 'tbz', 'z', 'sit', 'sitx'].includes(ext)) return 'Compressed';
-  return 'Other';
-};
+  isTorrent = false,
+  categories: readonly DownloadCategoryRule[] = DEFAULT_DOWNLOAD_CATEGORIES
+): DownloadCategory => classifyFileCategory(fileName, isTorrent, categories);
 
 export const categoryForDownload = (
   fileName: string,
   isTorrent: boolean,
-  existingCategory?: DownloadCategory
+  existingCategory?: DownloadCategory,
+  categories: readonly DownloadCategoryRule[] = DEFAULT_DOWNLOAD_CATEGORIES
 ): DownloadCategory => {
   if (isTorrent && existingCategory === 'Other') return existingCategory;
-  return categoryForFileName(fileName, isTorrent);
+  return categoryForFileName(fileName, isTorrent, categories);
 };
 
 export const fileNameFromUrl = (rawUrl: string): string => {
@@ -929,7 +923,8 @@ export function matchesDownloadSearch(
     lastError?: string | null;
   },
   rawQuery: string,
-  groupName?: string
+  groupName?: string,
+  categoryLabel?: string
 ): boolean {
   const normalized = rawQuery.trim().toLowerCase();
   if (!normalized) return true;
@@ -938,6 +933,7 @@ export function matchesDownloadSearch(
     download.fileName?.toLowerCase() ?? '',
     download.url?.toLowerCase() ?? '',
     download.category?.toLowerCase() ?? '',
+    categoryLabel?.toLowerCase() ?? '',
     download.status?.toLowerCase() ?? '',
     download.lastError?.toLowerCase() ?? '',
     groupName?.toLowerCase() ?? '',

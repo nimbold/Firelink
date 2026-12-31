@@ -33,6 +33,8 @@ import {
   resolveInitialAddWindowLocation,
   runAddWindowFolderPrompt
 } from '../utils/downloadLocations';
+import { getCategoryDisplayName } from '../utils/downloadCategories';
+import { getCategoryVisual } from './categoryIcons';
 import { getPlatformInfo } from '../utils/platform';
 import { normalizeAndValidateMirrors } from '../utils/url';
 import { isTransferLocked } from '../utils/downloadActions';
@@ -582,7 +584,11 @@ export const AddDownloadsModal = () => {
       try {
         accepted = await addDownload({
           ...imported,
-          category: categoryForFileName(imported.fileName),
+          category: categoryForFileName(
+            imported.fileName,
+            false,
+            useSettingsStore.getState().downloadCategories
+          ),
           destination: group?.destination ?? (isSaveLocationManual ? (saveLocation.trim() || undefined) : undefined),
           groupId: group?.id,
           dateAdded: new Date().toISOString(),
@@ -1567,9 +1573,10 @@ export const AddDownloadsModal = () => {
     }
     const first = parsedItems[0];
     if (first.status !== 'ready' && first.status !== 'metadata-error') return;
+    const currentSettings = useSettingsStore.getState();
     void resolveCategoryDestination(
-      useSettingsStore.getState(),
-      categoryForFileName(first.file, first.isTorrent === true)
+      currentSettings,
+      categoryForFileName(first.file, first.isTorrent === true, currentSettings.downloadCategories)
     ).then(location => {
       if (requestId === locationResolutionRequestRef.current) {
         setSaveLocation(location);
@@ -1641,8 +1648,9 @@ export const AddDownloadsModal = () => {
   };
 
   const categoryLocationForFile = (fileName: string, isTorrent = false) => {
-    const category = categoryForFileName(fileName, isTorrent);
-    return resolveCategoryDestination(useSettingsStore.getState(), category);
+    const currentSettings = useSettingsStore.getState();
+    const category = categoryForFileName(fileName, isTorrent, currentSettings.downloadCategories);
+    return resolveCategoryDestination(currentSettings, category);
   };
 
   const commitDedicatedFolderName = () => {
@@ -2623,7 +2631,11 @@ export const AddDownloadsModal = () => {
               ...imported,
               fileName: nzbFileName,
               groupId: await ensureGroupId(),
-              category: categoryForFileName(nzbFileName),
+              category: categoryForFileName(
+                nzbFileName,
+                false,
+                useSettingsStore.getState().downloadCategories
+              ),
               destination: nzbDestination,
               dateAdded: new Date().toISOString(),
               resumable: true,
@@ -2678,7 +2690,11 @@ export const AddDownloadsModal = () => {
             ? mediaFileNameForSelectedFormat(item.file, item)
             : canonicalizeDownloadFileName(item.file);
           let formatSelector = mediaFormatSelectorForRow(item);
-        const category = categoryForFileName(finalFile, item.isTorrent === true);
+        const category = categoryForFileName(
+          finalFile,
+          item.isTorrent === true,
+          useSettingsStore.getState().downloadCategories
+        );
         const itemOverride = destinationOverrides[item.id] ?? destinationOverrides[itemIndex];
         const replacement = replacements.get(itemIndex);
         const draft: DownloadDraft = {
@@ -4344,6 +4360,34 @@ export const AddDownloadsModal = () => {
                     {t($ => $.addDownloads.browse)}
                   </button>
                 </div>
+                {!groupChoice && !isSaveLocationManual && parsedItems.length === 1 && (() => {
+                  const currentSettings = useSettingsStore.getState();
+                  if (!currentSettings.categorySubfoldersEnabled) return null;
+                  const first = parsedItems[0];
+                  if (!first || (first.status !== 'ready' && first.status !== 'metadata-error')) return null;
+                  const matchedId = categoryForFileName(
+                    first.file,
+                    first.isTorrent === true,
+                    currentSettings.downloadCategories
+                  );
+                  const { icon: CategoryIcon, color } = getCategoryVisual(
+                    matchedId,
+                    currentSettings.downloadCategories
+                  );
+                  const label = getCategoryDisplayName(
+                    matchedId,
+                    currentSettings.downloadCategories,
+                    t
+                  );
+                  return (
+                    <div className="mt-2 inline-flex items-center gap-1.5 text-[11px] text-text-muted">
+                      <span className={`category-rule-icon-badge category-rule-icon-badge--sm ${color.badgeClass}`}>
+                        <CategoryIcon size={11} aria-hidden="true" />
+                      </span>
+                      <span>{t($ => $.settings.locations.testFilenameMatch, { category: label })}</span>
+                    </div>
+                  );
+                })()}
                 {groupChoice === 'new' && newGroupDestination && (
                   <p className="mt-2 break-all text-xs text-text-muted">
                     {t($ => $.addDownloads.groupDestination)} · <span className="font-mono">{newGroupDestination}</span>

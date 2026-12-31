@@ -483,7 +483,11 @@ export const executeAutoStartExtensionDownload = async (
     return { outcome: 'fallback', reason: 'active-duplicate' };
   }
 
-  const category = categoryForFileName(fileName, isTorrent);
+  const category = categoryForFileName(
+    fileName,
+    isTorrent,
+    currentSettings.downloadCategories
+  );
   const initialLocation = resolveInitialAddWindowLocation(
     currentSettings.baseDownloadFolder,
     currentSettings.rememberLastUsedDownloadDirectory,
@@ -535,7 +539,11 @@ export const executeAutoStartExtensionDownload = async (
     id,
     url: downloadUrl,
     fileName,
-    category: categoryForFileName(fileName, isTorrent),
+    category: categoryForFileName(
+      fileName,
+      isTorrent,
+      currentSettings.downloadCategories
+    ),
     dateAdded: new Date().toISOString(),
     connections: isTorrent ? undefined : currentSettings.perServerConnections,
     headers: isTorrent ? undefined : headers || undefined,

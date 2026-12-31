@@ -1356,4 +1356,82 @@ describe('settings load recovery', () => {
     expect(secondToggle).toBe(false);
     expect(useSettingsStore.getState().globalSpeedLimit).toBe('');
   });
+
+  it('migrates macOsVisibilityMode from legacy flags and supports custom category lifecycle', () => {
+    const merge = useSettingsStore.persist.getOptions().merge;
+    const current = useSettingsStore.getState();
+
+    const migratedDockOnly = merge?.({ showMenuBarIcon: false, hideDockIconWhenClosed: false }, current);
+    expect(migratedDockOnly?.macOsVisibilityMode).toBe('dock');
+
+    const migrated52 = merge?.({ showMenuBarIcon: true, hideDockIconWhenClosed: true }, current);
+    expect(migrated52?.macOsVisibilityMode).toBe('both');
+    expect(migrated52?.hideDockIconWhenClosed).toBe(true);
+
+    const sanitizedInvalid = merge?.({ macOsVisibilityMode: 'invalid' as any }, current);
+    expect(sanitizedInvalid?.macOsVisibilityMode).toBe('both');
+
+    useSettingsStore.getState().setMacOsVisibilityMode('menuBar');
+    expect(useSettingsStore.getState().macOsVisibilityMode).toBe('menuBar');
+    expect(useSettingsStore.getState().showMenuBarIcon).toBe(true);
+
+    useSettingsStore.getState().setMacOsVisibilityMode('dock');
+    expect(useSettingsStore.getState().macOsVisibilityMode).toBe('dock');
+    expect(useSettingsStore.getState().showMenuBarIcon).toBe(false);
+
+    useSettingsStore.getState().setMacOsVisibilityMode('both');
+    useSettingsStore.getState().resetCategoryLocations();
+
+    const created = useSettingsStore.getState().addCustomCategory({
+      name: 'Ebooks',
+      extensions: ['epub', 'mobi', 'azw3'],
+      subfolder: 'Ebooks',
+      icon: 'book-open',
+      color: 'emerald',
+    });
+    expect(created).not.toBeNull();
+    expect(useSettingsStore.getState().downloadCategories.some(r => r.id === created!.id)).toBe(true);
+    expect(
+      useSettingsStore.getState().downloadCategories.find(r => r.id === 'Documents')?.extensions
+    ).not.toContain('epub');
+
+    // Resetting a built-in category restores its folder without stealing custom category extensions.
+    useSettingsStore.getState().setCategorySubfolder('Documents', 'MyDocs');
+    useSettingsStore.getState().resetBuiltInCategory('Documents');
+    expect(useSettingsStore.getState().categorySubfolders.Documents).toBe('Documents');
+    expect(
+      useSettingsStore.getState().downloadCategories.find(r => r.id === created!.id)?.extensions
+    ).toEqual(['epub', 'mobi', 'azw3']);
+
+    // Removing a custom category restores its built-in default extensions back to Documents.
+    expect(useSettingsStore.getState().removeCustomCategory(created!.id)).toBe(true);
+    expect(
+      useSettingsStore.getState().downloadCategories.find(r => r.id === 'Documents')?.extensions
+    ).toContain('epub');
+
+    const secondCustom = useSettingsStore.getState().addCustomCategory({
+      name: 'Code',
+      extensions: ['rs', 'toml'],
+      subfolder: 'Code',
+      icon: 'code',
+      color: 'teal',
+    });
+    expect(secondCustom).not.toBeNull();
+
+    // Keep custom categories intact when resetting built-ins only.
+    useSettingsStore.getState().setCategorySubfolder('Movies', 'Cinema');
+    useSettingsStore.getState().resetCategoryLocations({ keepCustomCategories: true });
+    expect(useSettingsStore.getState().categorySubfolders.Movies).toBe('Movies');
+    expect(useSettingsStore.getState().downloadCategories.some(r => r.id === secondCustom!.id)).toBe(true);
+    expect(
+      useSettingsStore.getState().downloadCategories.find(r => r.id === secondCustom!.id)?.extensions
+    ).toEqual(['rs', 'toml']);
+
+    // Full reset restores defaults and removes custom categories.
+    useSettingsStore.getState().resetCategoryLocations();
+    expect(useSettingsStore.getState().downloadCategories).toHaveLength(8);
+    expect(
+      useSettingsStore.getState().downloadCategories.find(r => r.id === 'Documents')?.extensions
+    ).toContain('epub');
+  });
 });

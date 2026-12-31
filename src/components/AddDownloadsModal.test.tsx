@@ -156,9 +156,12 @@ vi.mock('./AddDownloadPreviewRow', () => ({ AddDownloadPreviewRow: () => null })
 vi.mock('lucide-react', () => {
   const Icon = () => null;
   return {
-    FolderPlus: Icon, Save: Icon, Settings: Icon, Shield: Icon, RefreshCw: Icon, FileText: Icon,
-    HardDrive: Icon, Database: Icon, Link: Icon, ArrowRight: Icon, Play: Icon, ChevronDown: Icon,
-    ChevronRight: Icon, Video: Icon, Film: Icon, Music: Icon, Copy: Icon,
+    Archive: Icon, ArrowRight: Icon, BookOpen: Icon, Box: Icon, ChevronDown: Icon,
+    ChevronRight: Icon, Code2: Icon, Copy: Icon, Cpu: Icon, Database: Icon, FileCode2: Icon,
+    FileQuestion: Icon, FileText: Icon, Film: Icon, Folder: Icon, FolderPlus: Icon,
+    Gamepad2: Icon, Globe: Icon, HardDrive: Icon, Image: Icon, Link: Icon, Magnet: Icon,
+    Music: Icon, Palette: Icon, Play: Icon, RefreshCw: Icon, Save: Icon, Settings: Icon,
+    Shield: Icon, Sparkles: Icon, Terminal: Icon, Type: Icon, Video: Icon,
   };
 });
 vi.mock('../utils/platform', () => ({ getPlatformInfo: vi.fn(async () => ({ os: 'linux' })) }));

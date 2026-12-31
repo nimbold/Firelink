@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import {
   Inbox, Zap, CheckCircle2, CircleDashed,
-  Film, Music, FileText, Box, Image as ImageIcon, Archive, FileQuestion, Magnet,
   List, CalendarClock, Gauge, Bug, Settings, Plus, Play, Pause, Edit2, Trash2, PanelLeft,
   ChevronDown, ArrowUpCircle,
   type LucideIcon
@@ -14,6 +13,8 @@ import { useUpdateStore } from '../store/useUpdateStore';
 import { WindowDragRegion } from './WindowDragRegion';
 import { useToast } from '../contexts/ToastContext';
 import { isTransferActiveStatus } from '../utils/downloads';
+import { getCategoryDisplayName } from '../utils/downloadCategories';
+import { getCategoryIconComponent } from './categoryIcons';
 import { clampFloatingPosition } from '../utils/floatingPosition';
 import { useTranslation } from 'react-i18next';
 
@@ -249,6 +250,7 @@ export const Sidebar = React.memo(function Sidebar(props: SidebarProps) {
     toggleSidebar,
     isFoldersCollapsed: foldersCollapsed,
     toggleFoldersCollapsed,
+    downloadCategories,
   } = useSettingsStore(
     useShallow((state) => ({
       activeView: state.activeView,
@@ -256,6 +258,7 @@ export const Sidebar = React.memo(function Sidebar(props: SidebarProps) {
       toggleSidebar: state.toggleSidebar,
       isFoldersCollapsed: state.isFoldersCollapsed,
       toggleFoldersCollapsed: state.toggleFoldersCollapsed,
+      downloadCategories: state.downloadCategories,
     }))
   );
   const { addToast } = useToast();
@@ -567,14 +570,16 @@ export const Sidebar = React.memo(function Sidebar(props: SidebarProps) {
             inert={foldersCollapsed}
           >
             <div className="sidebar-collapse-content">
-              <NavItem icon={Music} label={t($ => $.navigation.categories.musics)} filter="Musics" selectedFilter={selectedFilter} onSelectFilter={onSelectFilter} />
-              <NavItem icon={Film} label={t($ => $.navigation.categories.movies)} filter="Movies" selectedFilter={selectedFilter} onSelectFilter={onSelectFilter} />
-              <NavItem icon={Archive} label={t($ => $.navigation.categories.compressed)} filter="Compressed" selectedFilter={selectedFilter} onSelectFilter={onSelectFilter} />
-              <NavItem icon={FileText} label={t($ => $.navigation.categories.documents)} filter="Documents" selectedFilter={selectedFilter} onSelectFilter={onSelectFilter} />
-              <NavItem icon={ImageIcon} label={t($ => $.navigation.categories.pictures)} filter="Pictures" selectedFilter={selectedFilter} onSelectFilter={onSelectFilter} />
-              <NavItem icon={Box} label={t($ => $.navigation.categories.applications)} filter="Applications" selectedFilter={selectedFilter} onSelectFilter={onSelectFilter} />
-              <NavItem icon={Magnet} label={t($ => $.navigation.categories.torrents)} filter="Torrents" selectedFilter={selectedFilter} onSelectFilter={onSelectFilter} />
-              <NavItem icon={FileQuestion} label={t($ => $.navigation.categories.other)} filter="Other" selectedFilter={selectedFilter} onSelectFilter={onSelectFilter} />
+              {downloadCategories.map(rule => (
+                <NavItem
+                  key={rule.id}
+                  icon={getCategoryIconComponent(rule.icon)}
+                  label={getCategoryDisplayName(rule.id, downloadCategories, t)}
+                  filter={rule.id}
+                  selectedFilter={selectedFilter}
+                  onSelectFilter={onSelectFilter}
+                />
+              ))}
             </div>
           </div>
         </section>

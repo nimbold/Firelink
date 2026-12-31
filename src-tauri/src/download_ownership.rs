@@ -534,7 +534,7 @@ fn legacy_download_queue_path_records<R: tauri::Runtime>(
 
     let mut paths: Vec<(String, PathBuf)> = Vec::new();
     for download in downloads {
-        let category = format!("{:?}", download.category);
+        let category = download.category.as_str();
         let mut destinations = Vec::new();
 
         if let Some(destination) = download
@@ -545,29 +545,9 @@ fn legacy_download_queue_path_records<R: tauri::Runtime>(
             destinations.push(destination);
         }
 
-        let category_destination = settings.as_ref().map(|settings| {
-            if !settings.category_subfolders_enabled {
-                return settings.base_download_folder.clone();
-            }
-            settings
-                .category_directory_overrides
-                .get(&category)
-                .cloned()
-                .unwrap_or_else(|| {
-                    let subfolder = settings
-                        .category_subfolders
-                        .get(&category)
-                        .cloned()
-                        .unwrap_or_else(|| category.clone());
-                    let base = std::path::PathBuf::from(&settings.base_download_folder);
-                    let destination = if subfolder.is_empty() {
-                        base
-                    } else {
-                        base.join(subfolder)
-                    };
-                    destination.to_string_lossy().to_string()
-                })
-        });
+        let category_destination = settings
+            .as_ref()
+            .map(|settings| crate::settings::resolve_category_destination_path(settings, category));
         let default_destination = settings
             .as_ref()
             .map(|settings| settings.base_download_folder.clone());

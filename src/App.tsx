@@ -252,6 +252,8 @@ function App() {
     dockBadgeSyncVersion,
     showMenuBarIcon,
     hideDockIconWhenClosed,
+    macOsVisibilityMode,
+    downloadCategories,
     startAtLogin,
     syncStartAtLogin,
     extensionPairingToken,
@@ -282,6 +284,8 @@ function App() {
       dockBadgeSyncVersion: state.dockBadgeSyncVersion,
       showMenuBarIcon: state.showMenuBarIcon,
       hideDockIconWhenClosed: state.hideDockIconWhenClosed,
+      macOsVisibilityMode: state.macOsVisibilityMode,
+      downloadCategories: state.downloadCategories,
       startAtLogin: state.startAtLogin,
       syncStartAtLogin: state.syncStartAtLogin,
       extensionPairingToken: state.extensionPairingToken,
@@ -1347,9 +1351,26 @@ function App() {
 
   useEffect(() => {
     if (platform.os === 'macos') {
-      updateDockBadge(showDockBadge ? activeDownloadCount : 0).catch(() => {});
+      const dockVisible = macOsVisibilityMode !== 'menuBar';
+      updateDockBadge(dockVisible && showDockBadge ? activeDownloadCount : 0).catch(() => {});
     }
-  }, [platform.os, showDockBadge, dockBadgeSyncVersion, activeDownloadCount]);
+  }, [platform.os, macOsVisibilityMode, showDockBadge, dockBadgeSyncVersion, activeDownloadCount]);
+
+  useEffect(() => {
+    if (
+      filter === 'all'
+      || filter === 'active'
+      || filter === 'completed'
+      || filter === 'unfinished'
+      || filter === 'settings'
+      || filter.startsWith('queue:')
+    ) {
+      return;
+    }
+    if (!downloadCategories.some(rule => rule.id === filter)) {
+      setFilter('all');
+    }
+  }, [downloadCategories, filter]);
 
   useEffect(() => {
     const synchronizeLogin = () => {
@@ -1412,50 +1433,44 @@ function App() {
   const suppressNextTrayErrorAfterDockRollback = useRef(false);
 
   useEffect(() => {
-    if (!coreReady) return;
-    if (platform.os === 'unknown' && hideDockIconWhenClosed) return;
+    if (!coreReady || platform.os === 'unknown') return;
     let active = true;
 
     const syncTrayAvailability = async () => {
-      const hideDockEnabled = platform.os === 'macos' && hideDockIconWhenClosed;
-      const trayRequested = showMenuBarIcon || startAtLogin || hideDockEnabled;
-
-      if (hideDockEnabled) {
+      if (platform.os === 'macos') {
+        const rolledBackFromDockFailure = suppressNextTrayErrorAfterDockRollback.current;
         suppressNextTrayErrorAfterDockRollback.current = false;
-        try {
-          await invoke('toggle_tray_icon', { show: true });
-        } catch (error) {
-          console.warn('System tray icon is unavailable:', error);
-          if (active) {
-            suppressNextTrayErrorAfterDockRollback.current = true;
-            useSettingsStore.getState().setHideDockIconWhenClosed(false);
-            showTrayUnavailableNotice();
+        if (rolledBackFromDockFailure && macOsVisibilityMode !== 'menuBar') {
+          if (macOsVisibilityMode === 'dock') {
+            await invoke('set_macos_visibility_mode', {
+              mode: 'dock',
+              hideDockIconWhenClosed: false
+            }).catch(() => undefined);
           }
           return;
         }
         try {
-          await invoke('set_hide_dock_icon_when_closed', { enabled: true });
+          await invoke('set_macos_visibility_mode', {
+            mode: macOsVisibilityMode,
+            hideDockIconWhenClosed
+          });
         } catch (error) {
-          console.warn('Could not enable menu-bar-only Dock policy:', error);
+          console.warn('Could not apply macOS Dock/menu bar visibility mode:', error);
           if (active) {
-            suppressNextTrayErrorAfterDockRollback.current = true;
-            useSettingsStore.getState().setHideDockIconWhenClosed(false);
+            if (macOsVisibilityMode === 'menuBar') {
+              suppressNextTrayErrorAfterDockRollback.current = true;
+              useSettingsStore.getState().setMacOsVisibilityMode('dock');
+            } else if (hideDockIconWhenClosed) {
+              suppressNextTrayErrorAfterDockRollback.current = true;
+              useSettingsStore.getState().setHideDockIconWhenClosed(false);
+            }
             showTrayUnavailableNotice();
           }
           return;
         }
       } else {
-        const rolledBackFromDockFailure = suppressNextTrayErrorAfterDockRollback.current;
-        suppressNextTrayErrorAfterDockRollback.current = false;
-        if (platform.os === 'macos') {
-          try {
-            await invoke('set_hide_dock_icon_when_closed', { enabled: false });
-          } catch (error) {
-            console.warn('Could not disable menu-bar-only Dock policy:', error);
-          }
-        }
+        const trayRequested = showMenuBarIcon || startAtLogin;
         if (trayRequested) {
-          if (rolledBackFromDockFailure) return;
           try {
             await invoke('toggle_tray_icon', { show: true });
           } catch (error) {
@@ -1492,6 +1507,7 @@ function App() {
   }, [
     coreReady,
     hideDockIconWhenClosed,
+    macOsVisibilityMode,
     platform.os,
     showMenuBarIcon,
     startAtLogin,

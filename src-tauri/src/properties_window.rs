@@ -421,10 +421,11 @@ pub async fn open_download_properties_window(
     let _window_creation_guard = registry.lock_window_creation().await;
     if let Some(previous) = registry.window_for_download(&id)? {
         if let Some(window) = app.get_webview_window(&previous) {
-            crate::ensure_macos_regular_activation_policy(&app);
+            crate::sync_macos_activation_policy_for_visible_window(&app);
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
+            crate::activate_macos_app_for_window(&app, Some(&previous));
             return Ok(previous);
         }
         // A delayed Destroyed event or probe for a lost window must never
@@ -471,10 +472,11 @@ pub async fn open_download_properties_window(
             // Prefer that registered native owner over discarding its registry
             // entry and leaving the child inaccessible.
             if let Some(window) = app.get_webview_window(&label) {
-                crate::ensure_macos_regular_activation_policy(&app);
+                crate::sync_macos_activation_policy_for_visible_window(&app);
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
+                crate::activate_macos_app_for_window(&app, Some(&label));
                 crate::renderer::monitor(&window, surface);
                 return Ok(label);
             }
@@ -535,10 +537,11 @@ pub fn properties_window_reveal(
             return Err("Properties window session is no longer current".to_string());
         }
     }
-    crate::ensure_macos_regular_activation_policy(caller.app_handle());
+    crate::sync_macos_activation_policy_for_visible_window(caller.app_handle());
     caller.show().map_err(|error| error.to_string())?;
     registry.mark_ready(caller.label())?;
     let _ = caller.set_focus();
+    crate::activate_macos_app_for_window(caller.app_handle(), Some(caller.label()));
     Ok(())
 }
 

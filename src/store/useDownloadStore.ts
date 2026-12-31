@@ -6,6 +6,7 @@ import { subscribeWithSelector } from 'zustand/middleware';
 import { info } from '../utils/logger';
 import { invokeCommand as invoke } from '../ipc';
 
+import type { DownloadCategory } from '../bindings/DownloadCategory';
 import type { DownloadItem } from '../bindings/DownloadItem';
 import type { DownloadErrorKind } from '../bindings/DownloadErrorKind';
 import type { DownloadStatus } from '../bindings/DownloadStatus';
@@ -24,7 +25,8 @@ import {
 import { isUsenetReference, canonicalizeDownloadFileName, categoryForDownload, categoryForFileName, fileNameFromUrl, hasCredentialBearingHeaders, headerNameHasCredentialMaterial, headersWithoutCredentialMaterial, isActiveDownloadStatus, isDirectMediaManifestUrl, isMediaUrl, isTransferActiveStatus, isValidTorrentExcludeTrackerList, isValidTorrentTrackerList, MAX_TORRENT_STOP_TIMEOUT, normalizeSpeedLimitForBackend, normalizeTorrentEncryptionPolicy, normalizeTorrentFileAllocation, normalizeTorrentPrioritizePiece, normalizeTorrentTrackerInterval, normalizeTorrentTrackerTimeout, redactDownloadForPersistence, resolveDownloadConnections } from '../utils/downloads';
 import type { MediaMode } from '../utils/downloads';
 import {
-  resolveCategoryDestination
+  resolveCategoryDestination,
+  type DownloadLocationSettings
 } from '../utils/downloadLocations';
 import { canPauseDownload, canStartDownload } from '../utils/downloadActions';
 import { updateDockBadge } from '../utils/dockBadge';
@@ -755,7 +757,8 @@ async function dispatchItemInternal(
           category: categoryForDownload(
             acceptedFilename,
             item.isTorrent === true,
-            item.category
+            item.category,
+            useSettingsStore.getState().downloadCategories
           )
         });
       }
@@ -1525,6 +1528,10 @@ interface DownloadState {
   addDownload: (item: DownloadDraft, action: AddDownloadAction) => Promise<boolean>;
   replaceDownload: (id: string, updates: Partial<DownloadItem>, action: AddDownloadAction) => Promise<boolean>;
   updateDownload: (id: string, updates: Partial<DownloadItem>) => void;
+  reassignCategoriesToOther: (
+    fromCategories: readonly DownloadCategory[],
+    settingsSnapshot?: DownloadLocationSettings
+  ) => Promise<number>;
   removeDownload: (
     id: string,
     deleteFile?: boolean,
@@ -2921,7 +2928,11 @@ export const useDownloadStore = create<DownloadState>()(
               id: crypto.randomUUID(),
               url: targetUrl,
               fileName: fallbackName,
-              category: categoryForFileName(fallbackName, isTorrent),
+              category: categoryForFileName(
+                fallbackName,
+                isTorrent,
+                useSettingsStore.getState().downloadCategories
+              ),
               dateAdded: new Date().toISOString(),
               connections: isTorrent ? undefined : useSettingsStore.getState().perServerConnections,
               headers: isTorrent ? undefined : combinedHeaders || undefined,
@@ -2985,7 +2996,11 @@ export const useDownloadStore = create<DownloadState>()(
                 id: crypto.randomUUID(),
                 url: targetUrl,
                 fileName: fallbackName,
-                category: categoryForFileName(fallbackName, isTorrent),
+                category: categoryForFileName(
+                fallbackName,
+                isTorrent,
+                useSettingsStore.getState().downloadCategories
+              ),
                 dateAdded: new Date().toISOString(),
                 connections: isTorrent ? undefined : useSettingsStore.getState().perServerConnections,
                 headers: isTorrent ? undefined : combinedHeaders || undefined,
@@ -3165,7 +3180,11 @@ export const useDownloadStore = create<DownloadState>()(
           }
         : {}),
       fileName: canonicalizeDownloadFileName(item.fileName),
-      category: categoryForFileName(item.fileName, item.isTorrent === true)
+      category: categoryForFileName(
+        item.fileName,
+        item.isTorrent === true,
+        settings.downloadCategories
+      )
     };
     const destPath = await effectiveDestinationForItem(normalizedItem, settings);
     if (
@@ -3447,6 +3466,63 @@ export const useDownloadStore = create<DownloadState>()(
     true,
     preemptDispatch
   ),
+  reassignCategoriesToOther: async (fromCategories, settingsSnapshot) => {
+    const targetSet = new Set(fromCategories.filter(cat => cat && cat !== 'Other'));
+    if (targetSet.size === 0) return 0;
+    const effectiveSettings = settingsSnapshot ?? useSettingsStore.getState();
+    const affected = get().downloads.filter(download => targetSet.has(download.category));
+    if (affected.length === 0) return 0;
+
+    // Materialize implicit automatic destinations before changing category to
+    // 'Other' so existing files on disk remain openable, revealable, and
+    // removable after the custom category rule is deleted.
+    const materializedDestinations = new Map<string, string>();
+    await Promise.all(
+      affected.map(async download => {
+        if (download.destination?.trim()) return;
+        const resolved = await resolveCategoryDestination(effectiveSettings, download.category);
+        if (resolved) materializedDestinations.set(download.id, resolved);
+      })
+    );
+
+    const previousState = new Map<string, { category: DownloadCategory; destination: string | undefined }>();
+    set((state) => {
+      let changed = false;
+      const downloads = state.downloads.map((download) => {
+        if (!targetSet.has(download.category)) return download;
+        changed = true;
+        previousState.set(download.id, {
+          category: download.category,
+          destination: download.destination,
+        });
+        const materialized = !download.destination?.trim()
+          ? materializedDestinations.get(download.id)
+          : undefined;
+        return materialized
+          ? { ...download, category: 'Other', destination: materialized }
+          : { ...download, category: 'Other' };
+      });
+      return changed ? { downloads } : { downloads: state.downloads };
+    });
+
+    if (previousState.size === 0) return 0;
+    try {
+      await commitDownloadState();
+      return previousState.size;
+    } catch (error) {
+      // Revert only the fields we mutated while preserving concurrent transfer progress.
+      set(current => ({
+        downloads: current.downloads.map(download => {
+          const prev = previousState.get(download.id);
+          return prev
+            ? { ...download, category: prev.category, destination: prev.destination }
+            : download;
+        })
+      }));
+      await commitDownloadState().catch(() => undefined);
+      throw error;
+    }
+  },
   updateDownload: (id, updates) => {
     if (get().removalJobs[id] && updates.status !== 'completed') return;
     set((state) => {
@@ -5054,7 +5130,8 @@ export const useDownloadStore = create<DownloadState>()(
                             category: categoryForDownload(
                               acceptedFilenames.get(download.id)!,
                               download.isTorrent === true,
-                              download.category
+                              download.category,
+                              useSettingsStore.getState().downloadCategories
                             )
                           }
                         : {}),

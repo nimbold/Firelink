@@ -67,14 +67,14 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
     { tab: 'lookandfeel', label: t($ => $.settings.lookAndFeel.appTheme), keywords: 'theme dark light dracula nord appearance' },
     { tab: 'lookandfeel', label: t($ => $.settings.lookAndFeel.display), keywords: 'font size density compact relaxed sidebar window controls layout' },
     { tab: 'lookandfeel', label: t($ => $.settings.lookAndFeel.languageAndRegion), keywords: 'language locale calendar persian hebrew rtl' },
-    { tab: 'lookandfeel', label: t($ => $.settings.lookAndFeel.osIntegration), keywords: 'tray dock menu bar login autostart' },
+    { tab: 'lookandfeel', label: t($ => $.settings.lookAndFeel.osIntegration), keywords: 'tray dock menu bar visibility dock only menu bar only login autostart' },
     { tab: 'network', networkSection: 'general', label: t($ => $.settings.network.proxy), keywords: 'proxy socks5 http bypass no_proxy test' },
     { tab: 'network', networkSection: 'general', label: t($ => $.settings.network.identity), keywords: 'user agent ua browser', sectionId: 'network-settings-group-general-identity' },
     { tab: 'network', networkSection: 'discovery', label: t($ => $.settings.network.torrentPeerDiscovery), keywords: 'torrent dht pex lpd ipv6' },
     { tab: 'network', networkSection: 'connection', label: t($ => $.settings.network.torrentNetwork), keywords: 'torrent port listen bind external ip' },
     { tab: 'network', networkSection: 'limits', label: t($ => $.settings.network.torrentResourceLimits), keywords: 'torrent seed upload cache disk open files' },
     { tab: 'network', networkSection: 'advanced', label: t($ => $.settings.network.torrentAdvanced), keywords: 'torrent dht timeout advanced' },
-    { tab: 'locations', label: t($ => $.settings.tabs.locations), keywords: 'folder directory save path categories subfolders ask where' },
+    { tab: 'locations', label: t($ => $.settings.tabs.locations), keywords: 'folder directory save path categories custom categories extensions file rules subfolders ask where' },
     { tab: 'sitelogins', label: t($ => $.settings.siteLogins.title), keywords: 'login credentials password auth keychain' },
     { tab: 'power', label: t($ => $.settings.tabs.power), keywords: 'sleep display wake shutdown power' },
     { tab: 'engine', label: t($ => $.settings.engine.title), keywords: 'aria2 yt-dlp ffmpeg quickjs cookies usenet nzb nzbget' },
@@ -101,7 +101,7 @@ export const SettingsSearchBar: React.FC<SettingsSearchBarProps> = ({
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {
       if ((event.key === 'f' || event.key === 'F') && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey) {
-        if (document.querySelector('.app-modal-backdrop, .app-modal, [role="dialog"][aria-modal="true"]')) return;
+        if (document.querySelector('.app-modal-backdrop, .app-modal, dialog[open], [role="dialog"][aria-modal="true"]')) return;
         event.preventDefault();
         inputRef.current?.focus();
         inputRef.current?.select();

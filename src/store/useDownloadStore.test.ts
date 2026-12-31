@@ -7241,4 +7241,102 @@ describe('useDownloadStore', () => {
       vi.mocked(useSettingsStore.getState).mockReturnValue(originalSettings);
     }
   });
+
+  it('materializes implicit destinations and persists to SQLite when reassigning deleted custom categories', async () => {
+    const customSettings = {
+      baseDownloadFolder: '/Users/test/Downloads',
+      categorySubfoldersEnabled: true,
+      categorySubfolders: { 'custom:ebooks': 'Ebooks', Other: 'Other' },
+      categoryDirectoryOverrides: {},
+      downloadCategories: [
+        {
+          id: 'custom:ebooks',
+          name: 'Ebooks',
+          isBuiltIn: false,
+          extensions: ['epub'],
+          subfolder: 'Ebooks',
+          icon: 'book-open',
+          color: 'emerald',
+        },
+        {
+          id: 'Other',
+          name: '',
+          isBuiltIn: true,
+          extensions: [],
+          subfolder: 'Other',
+          icon: 'file-question',
+          color: 'slate',
+        },
+      ],
+    };
+
+    useDownloadStore.setState({
+      downloads: [
+        {
+          id: 'dl-ebook-auto',
+          url: 'https://example.com/book.epub',
+          fileName: 'book.epub',
+          status: 'completed',
+          category: 'custom:ebooks',
+          dateAdded: '2026-12-31T00:00:00.000Z',
+        },
+        {
+          id: 'dl-ebook-explicit',
+          url: 'https://example.com/book2.epub',
+          fileName: 'book2.epub',
+          status: 'completed',
+          category: 'custom:ebooks',
+          destination: '/Volumes/Library',
+          dateAdded: '2026-12-31T00:00:00.000Z',
+        },
+      ],
+    });
+
+    vi.mocked(ipc.invokeCommand).mockClear();
+    vi.mocked(ipc.invokeCommand).mockResolvedValue(undefined as never);
+    const disposePersistence = initializeDownloadPersistence('main');
+
+    try {
+      const moved = await useDownloadStore
+        .getState()
+        .reassignCategoriesToOther(['custom:ebooks'], customSettings);
+      expect(moved).toBe(2);
+
+      const autoRow = useDownloadStore.getState().downloads.find(d => d.id === 'dl-ebook-auto')!;
+      const explicitRow = useDownloadStore.getState().downloads.find(d => d.id === 'dl-ebook-explicit')!;
+      expect(autoRow.category).toBe('Other');
+      expect(autoRow.destination).toBe('/Users/test/Downloads/Ebooks');
+      expect(explicitRow.category).toBe('Other');
+      expect(explicitRow.destination).toBe('/Volumes/Library');
+      expect(
+        vi.mocked(ipc.invokeCommand).mock.calls.some(call => call[0] === 'db_commit_download_state')
+      ).toBe(true);
+
+      // On persistence failure, revert category and destination cleanly.
+      useDownloadStore.setState({
+        downloads: [
+          {
+            id: 'dl-ebook-rollback',
+            url: 'https://example.com/book3.epub',
+            fileName: 'book3.epub',
+            status: 'completed',
+            category: 'custom:ebooks',
+            dateAdded: '2026-12-31T00:00:00.000Z',
+          },
+        ],
+      });
+      await commitDownloadState();
+      vi.mocked(ipc.invokeCommand).mockImplementationOnce(async () => {
+        throw new Error('SQLite busy');
+      });
+      await expect(
+        useDownloadStore.getState().reassignCategoriesToOther(['custom:ebooks'], customSettings)
+      ).rejects.toThrow('SQLite busy');
+      const reverted = useDownloadStore.getState().downloads.find(d => d.id === 'dl-ebook-rollback')!;
+      expect(reverted.category).toBe('custom:ebooks');
+      expect(reverted.destination).toBeUndefined();
+    } finally {
+      disposePersistence();
+    }
+  });
 });

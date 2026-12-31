@@ -4,8 +4,10 @@ import { invokeCommand as invoke } from '../ipc';
 import { info } from '../utils/logger';
 import type { ActiveView } from '../bindings/ActiveView';
 import type { AppFontSize } from '../bindings/AppFontSize';
+import type { DownloadCategoryRule } from '../bindings/DownloadCategoryRule';
 import type { FontFamily } from '../bindings/FontFamily';
 import type { ListRowDensity } from '../bindings/ListRowDensity';
+import type { MacOsVisibilityMode } from '../bindings/MacOsVisibilityMode';
 import type { MediaCookieSource } from '../bindings/MediaCookieSource';
 import type { PostQueueAction } from '../bindings/PostQueueAction';
 import type { PersistedSettings } from '../bindings/PersistedSettings';
@@ -18,8 +20,23 @@ import type { Theme } from '../bindings/Theme';
 import type { WindowControlStyle } from '../bindings/WindowControlStyle';
 import {
   DEFAULT_CATEGORY_SUBFOLDERS,
+  normalizeCategorySubfolder,
   normalizeDownloadLocationSettings
 } from '../utils/downloadLocations';
+import {
+  applyCategoryExtensions,
+  createCustomCategoryId,
+  createDefaultDownloadCategories,
+  effectiveBuiltInDefaultExtensions,
+  MAX_CUSTOM_CATEGORIES,
+  normalizeCategoryName,
+  projectCategoryMaps,
+  restoreOrphanedBuiltInExtensions,
+  sanitizeCategorySubfolderSuggestion,
+  sanitizeDownloadCategories,
+  type CategoryColorId,
+  type CategoryIconId,
+} from '../utils/downloadCategories';
 import {
   DEFAULT_TORRENT_MAX_OPEN_FILES,
   MAX_TORRENT_MAX_OPEN_FILES,
@@ -171,6 +188,7 @@ const FONT_FAMILY_VALUES = [
 const WINDOW_CONTROL_STYLE_VALUES = ['auto', 'macos', 'windows', 'gnome', 'minimal'] as const;
 const APP_FONT_SIZE_VALUES = ['small', 'standard', 'large'] as const;
 const LIST_ROW_DENSITY_VALUES = ['compact', 'standard', 'relaxed'] as const;
+const MACOS_VISIBILITY_MODE_VALUES = ['both', 'dock', 'menuBar'] as const;
 const SIDEBAR_POSITION_VALUES = ['auto', 'left', 'right'] as const;
 const PROXY_MODE_VALUES = ['none', 'system', 'custom'] as const;
 const MEDIA_COOKIE_SOURCE_VALUES = [
@@ -267,6 +285,21 @@ const sanitizeSiteLogins = (value: unknown): SiteLogin[] => {
       && typeof login.urlPattern === 'string'
       && typeof login.username === 'string'
   );
+};
+
+const resolvePersistedMacOsVisibilityMode = (
+  persisted: Partial<SettingsState>,
+  fallback: MacOsVisibilityMode
+): MacOsVisibilityMode => {
+  if (Object.prototype.hasOwnProperty.call(persisted, 'macOsVisibilityMode')) {
+    return isAllowedSetting(MACOS_VISIBILITY_MODE_VALUES, persisted.macOsVisibilityMode)
+      ? persisted.macOsVisibilityMode
+      : fallback;
+  }
+  if (persisted.showMenuBarIcon === false && persisted.hideDockIconWhenClosed !== true) {
+    return 'dock';
+  }
+  return fallback;
 };
 
 const persistedBoolean = (value: unknown, fallback: boolean) =>
@@ -417,6 +450,7 @@ export interface SettingsState {
   categorySubfoldersEnabled: boolean;
   categorySubfolders: Record<string, string>;
   categoryDirectoryOverrides: Record<string, string>;
+  downloadCategories: DownloadCategoryRule[];
   rememberLastUsedDownloadDirectory: boolean;
   /** Session-only path selected in the Add window; intentionally not persisted. */
   lastUsedDownloadDirectory: string | null;
@@ -458,6 +492,7 @@ export interface SettingsState {
   dockBadgeSyncVersion: number;
   showMenuBarIcon: boolean;
   hideDockIconWhenClosed: boolean;
+  macOsVisibilityMode: MacOsVisibilityMode;
   /** Session-only OS-backed startup state; intentionally not persisted. */
   startAtLogin: boolean;
   startAtLoginSupported: boolean;
@@ -553,6 +588,7 @@ export interface SettingsState {
   setShowDockBadge: (show: boolean) => void;
   setShowMenuBarIcon: (show: boolean) => void;
   setHideDockIconWhenClosed: (hide: boolean) => void;
+  setMacOsVisibilityMode: (mode: MacOsVisibilityMode) => void;
   syncStartAtLogin: () => Promise<LoginStartStatus>;
   setStartAtLogin: (enabled: boolean) => Promise<LoginStartStatus>;
   openLoginItemsSettings: () => Promise<void>;
@@ -593,7 +629,25 @@ export interface SettingsState {
   setCategorySubfoldersEnabled: (enabled: boolean) => void;
   setCategorySubfolder: (category: string, subfolder: string) => void;
   setCategoryDirectoryOverride: (category: string, path?: string) => void;
-  resetCategoryLocations: () => void;
+  addCustomCategory: (draft: {
+    name: string;
+    extensions: string[];
+    subfolder: string;
+    directoryOverride?: string;
+    icon?: CategoryIconId;
+    color?: CategoryColorId;
+  }) => DownloadCategoryRule | null;
+  updateCategory: (categoryId: string, patch: {
+    name?: string;
+    extensions?: string[];
+    subfolder?: string;
+    directoryOverride?: string | null;
+    icon?: CategoryIconId;
+    color?: CategoryColorId;
+  }) => boolean;
+  removeCustomCategory: (categoryId: string) => boolean;
+  resetBuiltInCategory: (categoryId: string) => boolean;
+  resetCategoryLocations: (options?: { keepCustomCategories?: boolean }) => void;
   addSiteLogin: (login: SiteLogin) => void;
   removeSiteLogin: (id: string) => void;
   regeneratePairingToken: () => Promise<void>;
@@ -618,6 +672,7 @@ export const useSettingsStore = create<SettingsState>()(
       categorySubfoldersEnabled: true,
       categorySubfolders: { ...DEFAULT_CATEGORY_SUBFOLDERS },
       categoryDirectoryOverrides: {},
+      downloadCategories: createDefaultDownloadCategories(),
       rememberLastUsedDownloadDirectory: false,
       lastUsedDownloadDirectory: null,
       approvedDownloadRoots: [],
@@ -666,6 +721,7 @@ export const useSettingsStore = create<SettingsState>()(
       dockBadgeSyncVersion: 0,
       showMenuBarIcon: true,
       hideDockIconWhenClosed: false,
+      macOsVisibilityMode: 'both',
       startAtLogin: false,
       startAtLoginSupported: true,
       startAtLoginRequiresApproval: false,
@@ -915,6 +971,16 @@ export const useSettingsStore = create<SettingsState>()(
       },
       setShowMenuBarIcon: (showMenuBarIcon) => set({ showMenuBarIcon }),
       setHideDockIconWhenClosed: (hideDockIconWhenClosed) => set({ hideDockIconWhenClosed }),
+      setMacOsVisibilityMode: (macOsVisibilityMode) => {
+        const safe = isAllowedSetting(MACOS_VISIBILITY_MODE_VALUES, macOsVisibilityMode)
+          ? macOsVisibilityMode
+          : 'both';
+        info(`Settings updated: macOsVisibilityMode=${safe}`);
+        set({
+          macOsVisibilityMode: safe,
+          showMenuBarIcon: safe !== 'dock',
+        });
+      },
       syncStartAtLogin: () => {
         if (startAtLoginSyncRequest) return startAtLoginSyncRequest;
 
@@ -1092,24 +1158,218 @@ export const useSettingsStore = create<SettingsState>()(
       },
       setCategorySubfolder: (category, subfolder) => {
         info(`Settings updated: category subfolder ${category}`);
-        set((state) => ({
-          categorySubfolders: { ...state.categorySubfolders, [category]: subfolder }
-        }));
+        set((state) => {
+          const nextCategories = state.downloadCategories.map(rule =>
+            rule.id === category
+              ? {
+                  ...rule,
+                  subfolder: normalizeCategorySubfolder(
+                    subfolder,
+                    rule.isBuiltIn
+                      ? (DEFAULT_CATEGORY_SUBFOLDERS[rule.id] ?? rule.id)
+                      : sanitizeCategorySubfolderSuggestion(rule.name)
+                  ),
+                }
+              : rule
+          );
+          const projected = projectCategoryMaps(nextCategories);
+          return {
+            downloadCategories: nextCategories,
+            categorySubfolders: projected.categorySubfolders,
+            categoryDirectoryOverrides: projected.categoryDirectoryOverrides,
+          };
+        });
       },
       setCategoryDirectoryOverride: (category, path) => {
         info(`Settings updated: category directory override ${category}`);
         set((state) => {
-          const next = { ...state.categoryDirectoryOverrides };
-          if (path?.trim()) next[category] = path.trim();
-          else delete next[category];
-          return { categoryDirectoryOverrides: next };
+          const trimmed = path?.trim();
+          const nextCategories = state.downloadCategories.map(rule => {
+            if (rule.id !== category) return rule;
+            const updated: DownloadCategoryRule = { ...rule };
+            if (trimmed) updated.directoryOverride = trimmed;
+            else delete updated.directoryOverride;
+            return updated;
+          });
+          const projected = projectCategoryMaps(nextCategories);
+          return {
+            downloadCategories: nextCategories,
+            categorySubfolders: projected.categorySubfolders,
+            categoryDirectoryOverrides: projected.categoryDirectoryOverrides,
+          };
         });
       },
-      resetCategoryLocations: () => {
-        info('Settings updated: resetCategoryLocations');
+      addCustomCategory: (draft) => {
+        const name = normalizeCategoryName(draft.name);
+        if (!name) return null;
+        const current = get().downloadCategories;
+        const customCount = current.filter(rule => !rule.isBuiltIn).length;
+        if (customCount >= MAX_CUSTOM_CATEGORIES) return null;
+
+        const id = createCustomCategoryId();
+        const fallbackSubfolder = sanitizeCategorySubfolderSuggestion(name) || 'Custom';
+        const subfolder = normalizeCategorySubfolder(draft.subfolder, fallbackSubfolder);
+        const override = draft.directoryOverride?.trim();
+        const newRule: DownloadCategoryRule = {
+          id,
+          name,
+          isBuiltIn: false,
+          extensions: [],
+          subfolder,
+          ...(override ? { directoryOverride: override } : {}),
+          icon: draft.icon ?? 'folder',
+          color: draft.color ?? 'sky',
+        };
+
+        const otherIndex = current.findIndex(rule => rule.id === 'Other');
+        const inserted = otherIndex >= 0
+          ? [...current.slice(0, otherIndex), newRule, ...current.slice(otherIndex)]
+          : [...current, newRule];
+        const withExtensions = applyCategoryExtensions(inserted, id, draft.extensions);
+        const sanitized = sanitizeDownloadCategories(withExtensions);
+        const projected = projectCategoryMaps(sanitized);
+        const created = sanitized.find(rule => rule.id === id) ?? null;
+        if (!created) return null;
+
+        info(`Settings updated: added custom category ${id}`);
         set({
-          categorySubfolders: { ...DEFAULT_CATEGORY_SUBFOLDERS },
-          categoryDirectoryOverrides: {}
+          downloadCategories: sanitized,
+          categorySubfolders: projected.categorySubfolders,
+          categoryDirectoryOverrides: projected.categoryDirectoryOverrides,
+        });
+        return created;
+      },
+      updateCategory: (categoryId, patch) => {
+        const current = get().downloadCategories;
+        const existing = current.find(rule => rule.id === categoryId);
+        if (!existing) return false;
+
+        let nextName = existing.name;
+        if (!existing.isBuiltIn && patch.name !== undefined) {
+          const normalized = normalizeCategoryName(patch.name);
+          if (!normalized) return false;
+          nextName = normalized;
+        }
+
+        const nextSubfolder = patch.subfolder !== undefined
+          ? normalizeCategorySubfolder(
+              patch.subfolder,
+              existing.isBuiltIn
+                ? (DEFAULT_CATEGORY_SUBFOLDERS[existing.id] ?? existing.id)
+                : sanitizeCategorySubfolderSuggestion(nextName)
+            )
+          : existing.subfolder;
+
+        let nextOverride = existing.directoryOverride;
+        if (patch.directoryOverride !== undefined) {
+          const trimmed = patch.directoryOverride?.trim();
+          nextOverride = trimmed || undefined;
+        }
+
+        let updatedList = current.map(rule => {
+          if (rule.id !== categoryId) return rule;
+          const updated: DownloadCategoryRule = {
+            ...rule,
+            name: rule.isBuiltIn ? '' : nextName,
+            subfolder: nextSubfolder,
+            icon: patch.icon ?? rule.icon,
+            color: patch.color ?? rule.color,
+          };
+          if (nextOverride) updated.directoryOverride = nextOverride;
+          else delete updated.directoryOverride;
+          return updated;
+        });
+
+        if (patch.extensions !== undefined && categoryId !== 'Other') {
+          updatedList = applyCategoryExtensions(updatedList, categoryId, patch.extensions);
+        }
+
+        const sanitized = sanitizeDownloadCategories(updatedList);
+        const projected = projectCategoryMaps(sanitized);
+        info(`Settings updated: updated category ${categoryId}`);
+        set({
+          downloadCategories: sanitized,
+          categorySubfolders: projected.categorySubfolders,
+          categoryDirectoryOverrides: projected.categoryDirectoryOverrides,
+        });
+        return true;
+      },
+      removeCustomCategory: (categoryId) => {
+        const current = get().downloadCategories;
+        const existing = current.find(rule => rule.id === categoryId);
+        if (!existing || existing.isBuiltIn) return false;
+
+        const remaining = current.filter(rule => rule.id !== categoryId);
+        const restored = restoreOrphanedBuiltInExtensions(existing.extensions, remaining);
+        const sanitized = sanitizeDownloadCategories(restored);
+        const projected = projectCategoryMaps(sanitized);
+        info(`Settings updated: removed custom category ${categoryId}`);
+        set({
+          downloadCategories: sanitized,
+          categorySubfolders: projected.categorySubfolders,
+          categoryDirectoryOverrides: projected.categoryDirectoryOverrides,
+        });
+        return true;
+      },
+      resetBuiltInCategory: (categoryId) => {
+        const defaults = createDefaultDownloadCategories();
+        const builtInDefault = defaults.find(rule => rule.id === categoryId);
+        if (!builtInDefault) return false;
+
+        const current = get().downloadCategories;
+        // Restore built-in default extensions without silently stealing
+        // extensions that the user explicitly assigned to custom categories.
+        const restoredExtensions = effectiveBuiltInDefaultExtensions(categoryId, current);
+        let nextCategories = current.map(rule =>
+          rule.id === categoryId
+            ? {
+                ...builtInDefault,
+                extensions: [...restoredExtensions],
+              }
+            : rule
+        );
+        if (categoryId !== 'Other') {
+          nextCategories = applyCategoryExtensions(
+            nextCategories,
+            categoryId,
+            restoredExtensions
+          );
+        }
+        const sanitized = sanitizeDownloadCategories(nextCategories);
+        const projected = projectCategoryMaps(sanitized);
+        info(`Settings updated: reset built-in category ${categoryId}`);
+        set({
+          downloadCategories: sanitized,
+          categorySubfolders: projected.categorySubfolders,
+          categoryDirectoryOverrides: projected.categoryDirectoryOverrides,
+        });
+        return true;
+      },
+      resetCategoryLocations: (options) => {
+        info('Settings updated: resetCategoryLocations');
+        const defaults = createDefaultDownloadCategories();
+        if (options?.keepCustomCategories) {
+          const customCategories = get().downloadCategories.filter(rule => !rule.isBuiltIn);
+          const otherDefault = defaults.find(rule => rule.id === 'Other')!;
+          const combined = [
+            ...defaults.filter(rule => rule.id !== 'Other'),
+            ...customCategories,
+            otherDefault,
+          ];
+          const sanitized = sanitizeDownloadCategories(combined);
+          const projected = projectCategoryMaps(sanitized);
+          set({
+            downloadCategories: sanitized,
+            categorySubfolders: projected.categorySubfolders,
+            categoryDirectoryOverrides: projected.categoryDirectoryOverrides,
+          });
+          return;
+        }
+        const projected = projectCategoryMaps(defaults);
+        set({
+          downloadCategories: defaults,
+          categorySubfolders: projected.categorySubfolders,
+          categoryDirectoryOverrides: projected.categoryDirectoryOverrides,
         });
       },
       addSiteLogin: (login) => set((state) => ({
@@ -1183,9 +1443,11 @@ export const useSettingsStore = create<SettingsState>()(
             downloadDirectories?: unknown;
           }
         );
+        const macOsVisibilityMode = resolvePersistedMacOsVisibilityMode(persisted, 'both');
         return {
           ...persisted,
           ...locations,
+          macOsVisibilityMode,
           scheduler: persisted.scheduler
             ? {
                 ...persisted.scheduler,
@@ -1229,6 +1491,7 @@ export const useSettingsStore = create<SettingsState>()(
         categorySubfoldersEnabled: state.categorySubfoldersEnabled,
         categorySubfolders: state.categorySubfolders,
         categoryDirectoryOverrides: state.categoryDirectoryOverrides,
+        downloadCategories: state.downloadCategories,
         rememberLastUsedDownloadDirectory: state.rememberLastUsedDownloadDirectory,
         approvedDownloadRoots: state.approvedDownloadRoots,
         maxConcurrentDownloads: state.maxConcurrentDownloads,
@@ -1263,6 +1526,7 @@ export const useSettingsStore = create<SettingsState>()(
         showDockBadge: state.showDockBadge,
         showMenuBarIcon: state.showMenuBarIcon,
         hideDockIconWhenClosed: state.hideDockIconWhenClosed,
+        macOsVisibilityMode: state.macOsVisibilityMode,
         proxyMode: state.proxyMode,
         proxyHost: state.proxyHost,
         proxyPort: state.proxyPort,
@@ -1463,6 +1727,10 @@ export const useSettingsStore = create<SettingsState>()(
           hideDockIconWhenClosed: persistedBoolean(
             persisted.hideDockIconWhenClosed,
             currentState.hideDockIconWhenClosed
+          ),
+          macOsVisibilityMode: resolvePersistedMacOsVisibilityMode(
+            persisted,
+            currentState.macOsVisibilityMode
           ),
           askWhereToSaveEachFile: persistedBoolean(
             persisted.askWhereToSaveEachFile,
