@@ -41,7 +41,8 @@ The app bundles its core download and media engines, so you can start downloadin
 ### Organization & workflow
 
 - ➕ **Add window** — Preview metadata, configure media options, resolve duplicates, pick destinations, or drop links, text, `.torrent`, and `.nzb` files directly into Firelink.
-- 📋 **Persistent queues** — Pause, resume, retry, redownload, and schedule transfers with categories and custom save locations.
+- 📋 **Persistent queues** — Pause, resume, retry, redownload, and schedule transfers with custom save locations.
+- 🏷️ **Custom categories & file rules** — Organize downloads automatically with custom categories, icons, colors, destination folders, compound file-extension rules, and a built-in filename tester.
 - 📁 **Reusable download groups** — Group batches into named folders in the Add window, assign existing transfers, and pause or resume entire groups at once.
 - 🔍 **Search & bulk actions** — Press **Cmd/Ctrl+F** to search downloads, logs, or Settings; multi-select transfers to resume, pause, retry failed, copy URLs, or remove together.
 - 📊 **Properties & checksum verifier** — Live transfer details, allocation and resume status, Torrent diagnostics, data relocation, and local `SHA-256`/`SHA-512`/`SHA-384`/`SHA-1`/`MD5` verification.
@@ -52,7 +53,7 @@ The app bundles its core download and media engines, so you can start downloadin
 - 🔄 **In-app updates** — Ed25519-verified updates with skipped-release notes, automatic transfer pausing, database backups, and Linux AppImage `.zsync` metadata.
 - 🧩 **Browser handoff & live popup** — Capture downloads, media, Torrents, and `.nzb` files from Firefox, Edge, Chromium, and Safari (macOS preview) with capture/exclusion rules, auto-start, and live popup transfer controls.
 - 🎨 **Customizable display** — Toggleable, sortable, and reorderable table columns, 4 themes (Light, Dark, Dracula, Nord), window styles, multilingual fonts, localized dates, and RTL support.
-- 🖥️ **Desktop & network controls** — Launch at login, rich tray and macOS menu-bar-only mode, notifications, sleep prevention, SOCKS5/HTTP proxies with bypass lists and reachability testing, and secure credential storage.
+- 🖥️ **Desktop & network controls** — Launch at login, rich tray and configurable macOS Dock / menu-bar visibility modes, notifications, sleep prevention, SOCKS5/HTTP proxies with bypass lists and reachability testing, and secure credential storage.
 
 <details>
 <summary><strong>Optional Usenet setup</strong></summary>
@@ -67,9 +68,9 @@ Usenet is off by default. Open **Settings → Engine → Usenet downloads** to c
 
 ## Status
 
-Firelink `1.6.6` adds browser cookie access diagnostics with macOS permission recovery, Linux desktop menu categories (`Network;FileTransfer`), Safari cookie fixes, and stronger proxy, network, and queue reliability.
+Firelink `1.6.7` adds custom download categories and file-extension rules, configurable macOS Dock and menu bar visibility modes (`Dock & Menu Bar`, `Dock Only`, `Menu Bar Only`), and updated security and platform dependencies.
 
-Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.6.6 pairs with [Companion 2.2.11](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.11).
+Use the [latest Firelink Companion](https://github.com/nimbold/Firelink-Extension/releases/latest). Firelink 1.6.7 pairs with [Companion 2.2.11](https://github.com/nimbold/Firelink-Extension/releases/tag/v2.2.11).
 
 Current stack and engine baseline:
 

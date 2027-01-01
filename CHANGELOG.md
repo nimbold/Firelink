@@ -5,6 +5,30 @@ All notable changes to Firelink will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.7] - 2027-01-01
+
+Update directly in-app from Firelink 1.6.6. This release adds customizable download categories and file-extension rules, configurable Dock and menu bar visibility modes on macOS, and updated security and platform dependencies.
+
+### New features
+
+- **Custom download categories & file-extension rules** (addressing [#57](https://github.com/nimbold/Firelink/issues/57))
+  - Create custom categories in **Settings → Locations** under **Categories & File Rules** with your own name, icon, color, destination folder (or subfolder), and file extensions—or start from built-in presets (`Ebooks`, `Markdown`, `Code`, `PDF`, and `Fonts & Graphics`).
+  - Edit built-in categories and match multi-part compound extensions such as `.tar.gz` or `.pkg.tar.zst` (also preserved when auto-renaming duplicate files), and use **Test a filename** to see which category a file matches.
+  - Keep rules conflict-free automatically: reassigning an extension flags the move clearly, and deleting a custom category moves its existing list entries to **Other** without touching files on disk.
+  - Use custom categories across Firelink—in the Sidebar **Folders** list, download table icons and search, Add window previews, and the Properties window—with localized support across all 6 languages and RTL layouts.
+- **Configurable Dock and menu bar visibility on macOS** (addressing [#56](https://github.com/nimbold/Firelink/issues/56))
+  - Choose where Firelink appears under **Settings → Look & Feel → OS Integration** with three modes: **Dock & Menu Bar**, **Dock Only**, or **Menu Bar Only**.
+  - Run strictly from the menu bar in **Menu Bar Only** mode even while windows are open (with automatic Dock fallback if the menu bar icon cannot be created), or hide the menu bar icon completely in **Dock Only** mode (now also supporting **Start at Login** on macOS).
+  - Existing **Hide Dock icon when windows are closed** settings migrate seamlessly under **Dock & Menu Bar**, and Dock badges stay suppressed in **Menu Bar Only** mode.
+
+### Improvements
+
+- **Updated security, WebView & keyring dependencies:** Replaced a yanked Linux Secret Service keyring release that could cause hangs, resolved an upstream `zbus` security advisory, and refreshed bundled Fontsource variable fonts, icons, localization, and desktop WebView (`tao`/`wry`) dependencies.
+
+### Compatibility
+
+- Use the [latest Firelink Companion (`2.2.11`)](https://github.com/nimbold/Firelink-Extension/releases/latest) from the [Firelink-Extension repository](https://github.com/nimbold/Firelink-Extension) with Firelink `1.6.7` (no extension update is required if you already have `2.2.11`).
+
 ## [1.6.6] - 2026-12-29
 
 Update directly in-app from Firelink 1.6.5. This release adds browser cookie access diagnostics with macOS permission recovery, Linux desktop menu categories, Safari cookie fixes, and stronger proxy, network, and queue reliability.
