@@ -283,12 +283,27 @@ const legacyDerivedPath = (base: string, subfolder: string): string =>
 const isWindowsLikePath = (value: string): boolean =>
   /^[a-z]:[\\/]/i.test(value) || value.startsWith('\\\\') || value.includes('\\');
 
+const trimNonRootTrailingSeparators = (value: string): string => {
+  if (/^[a-zA-Z]:[\\/]+$/.test(value)) {
+    return `${value.slice(0, 2)}\\`;
+  }
+  if (/^\/+$/.test(value)) {
+    return '/';
+  }
+  return value.replace(/[\\/]+$/, '');
+};
+
 export const formatDerivedCategoryPath = (base: string, subfolder: string): string => {
   const trimmedBase = base.trim() || '~/Downloads';
+  const normalizedBase = trimNonRootTrailingSeparators(trimmedBase);
   const relative = subfolder.replace(/^[\\/]+|[\\/]+$/g, '');
-  if (!relative) return trimmedBase.replace(/[\\/]+$/, '');
+  if (!relative) return normalizedBase;
   const separator = isWindowsLikePath(trimmedBase) ? '\\' : '/';
-  return `${trimmedBase.replace(/[\\/]+$/, '')}${separator}${relative}`;
+  const normalizedRelative = relative.replace(/[\\/]+/g, separator);
+  if (normalizedBase.endsWith('/') || normalizedBase.endsWith('\\')) {
+    return `${normalizedBase}${normalizedRelative}`;
+  }
+  return `${normalizedBase}${separator}${normalizedRelative}`;
 };
 
 export const subfolderFromDerivedCategoryPath = (
@@ -378,9 +393,6 @@ export const resolveCategoryDestination = async (
   const expandedBase = await expandTilde(base);
   if (!settings.categorySubfoldersEnabled) return expandedBase;
 
-  const directOverride = settings.categoryDirectoryOverrides[category]?.trim();
-  if (directOverride) return expandTilde(directOverride);
-
   if (Array.isArray(settings.downloadCategories) && settings.downloadCategories.length > 0) {
     const matched = settings.downloadCategories.find(rule => rule.id === category)
       ?? settings.downloadCategories.find(rule => rule.id === 'Other')
@@ -390,11 +402,18 @@ export const resolveCategoryDestination = async (
       if (override) return expandTilde(override);
       const subfolder = normalizeCategorySubfolder(matched.subfolder, matched.isBuiltIn ? matched.id : '');
       if (!subfolder) return expandedBase;
-      return join(expandedBase, subfolder);
+      return join(expandedBase, ...subfolder.split('/').filter(Boolean));
     }
   }
 
-  const fallbackSubfolder = DEFAULT_CATEGORY_SUBFOLDERS[category] ?? DEFAULT_CATEGORY_SUBFOLDERS.Other;
+  const directOverride = hasOwn(settings.categoryDirectoryOverrides, category)
+    ? settings.categoryDirectoryOverrides[category]?.trim()
+    : undefined;
+  if (directOverride) return expandTilde(directOverride);
+
+  const fallbackSubfolder = hasOwn(DEFAULT_CATEGORY_SUBFOLDERS, category)
+    ? DEFAULT_CATEGORY_SUBFOLDERS[category]
+    : DEFAULT_CATEGORY_SUBFOLDERS.Other;
   const persistedValue = hasOwn(settings.categorySubfolders, category)
     ? settings.categorySubfolders[category]
     : fallbackSubfolder;
@@ -403,7 +422,7 @@ export const resolveCategoryDestination = async (
     fallbackSubfolder
   );
   if (!subfolder) return expandedBase;
-  return join(expandedBase, subfolder);
+  return join(expandedBase, ...subfolder.split('/').filter(Boolean));
 };
 
 export const resolveDownloadFilePath = async (

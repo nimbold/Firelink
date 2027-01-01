@@ -141,7 +141,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({ downloadTableSu
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        if (document.querySelector('.app-modal-backdrop, .app-modal, [role="dialog"][aria-modal="true"]')) {
+        if (document.querySelector('.app-modal-backdrop, .app-modal, dialog[open], [role="dialog"][aria-modal="true"]')) {
           return;
         }
         event.preventDefault();

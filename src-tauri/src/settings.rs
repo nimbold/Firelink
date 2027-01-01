@@ -754,6 +754,11 @@ fn sanitize_persisted_setting_values(state: &mut Value) {
             state.remove("categorySubfolders");
         }
     }
+    if let Some(categories) = state.get("downloadCategories") {
+        if !categories.is_array() {
+            state.remove("downloadCategories");
+        }
+    }
     sanitize_torrent_network_string(state, "torrentListenPort", |value| {
         crate::queue::normalize_torrent_port_spec(Some(value), "TCP listen ports").is_ok()
     });
@@ -821,7 +826,17 @@ fn sanitize_persisted_setting_values(state: &mut Value) {
     sanitize_allowed_string(state, "sidebarPosition", &["auto", "left", "right"]);
     sanitize_allowed_string(state, "appFontSize", &["small", "standard", "large"]);
     sanitize_allowed_string(state, "listRowDensity", &["compact", "standard", "relaxed"]);
-    sanitize_allowed_string(state, "macOsVisibilityMode", &["both", "dock", "menuBar"]);
+    if let Some(value) = state.get("macOsVisibilityMode") {
+        if !value
+            .as_str()
+            .is_some_and(|mode| matches!(mode, "both" | "dock" | "menuBar"))
+        {
+            state.insert(
+                "macOsVisibilityMode".to_string(),
+                Value::String("both".to_string()),
+            );
+        }
+    }
     sanitize_allowed_string(state, "activeSettingsTab", &[
         "downloads",
         "lookandfeel",
@@ -1241,7 +1256,11 @@ pub fn default_download_categories() -> Vec<DownloadCategoryRule> {
 
 pub fn normalize_extension_token(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_start_matches('.').to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed.len() > 32 || trimmed.contains("..") {
+    if trimmed.is_empty()
+        || trimmed.len() > 32
+        || trimmed.contains("..")
+        || trimmed.bytes().filter(|&b| b == b'.').count() > 2
+    {
         return None;
     }
     let bytes = trimmed.as_bytes();
@@ -1261,14 +1280,18 @@ pub fn normalize_extension_token(raw: &str) -> Option<String> {
 }
 
 fn is_valid_custom_category_id(id: &str) -> bool {
-    if id.is_empty() || id.len() > MAX_CATEGORY_ID_LEN {
+    if id.len() > MAX_CATEGORY_ID_LEN {
         return false;
     }
-    let bytes = id.as_bytes();
-    bytes[0].is_ascii_alphanumeric()
+    let Some(suffix) = id.strip_prefix("custom:") else {
+        return false;
+    };
+    let bytes = suffix.as_bytes();
+    !bytes.is_empty()
+        && bytes[0].is_ascii_alphanumeric()
         && bytes
             .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b':' | b'_' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-'))
 }
 
 fn normalize_category_name(raw: &str) -> String {
@@ -1297,8 +1320,34 @@ fn sanitize_category_color(color: &str, fallback: &str) -> String {
     }
 }
 
-pub fn sanitize_download_categories(
-    raw_rules: &[DownloadCategoryRule],
+struct RawDownloadCategoryRule {
+    id: String,
+    name: String,
+    extensions: Option<Vec<String>>,
+    subfolder: Option<String>,
+    directory_override: Option<String>,
+    icon: String,
+    color: String,
+}
+
+fn normalize_dedup_extensions(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for ext in raw {
+        if let Some(normalized) = normalize_extension_token(ext) {
+            if seen.insert(normalized.clone()) {
+                out.push(normalized);
+                if out.len() >= MAX_EXTENSIONS_PER_CATEGORY {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_raw_download_categories(
+    raw_rules: &[RawDownloadCategoryRule],
     legacy_subfolders: &HashMap<String, String>,
     legacy_overrides: &HashMap<String, String>,
 ) -> Vec<DownloadCategoryRule> {
@@ -1318,11 +1367,16 @@ pub fn sanitize_download_categories(
 
     for rule in raw_rules {
         let trimmed_id = rule.id.trim();
-        if trimmed_id.is_empty() || !seen_ids.insert(trimmed_id.to_ascii_lowercase()) {
+        let id_lower = trimmed_id.to_ascii_lowercase();
+        if trimmed_id.is_empty() || seen_ids.contains(&id_lower) {
             continue;
         }
         if let Some(default_rule) = built_in_by_id.get(trimmed_id) {
-            let subfolder = normalize_category_subfolder(&rule.subfolder, &default_rule.subfolder);
+            let subfolder = rule
+                .subfolder
+                .as_deref()
+                .map(|sub| normalize_category_subfolder(sub, &default_rule.subfolder))
+                .unwrap_or_else(|| default_rule.subfolder.clone());
             let directory_override = rule
                 .directory_override
                 .as_deref()
@@ -1331,13 +1385,12 @@ pub fn sanitize_download_categories(
                 .map(str::to_string);
             let extensions = if trimmed_id == DownloadCategory::OTHER {
                 Vec::new()
+            } else if let Some(raw_exts) = rule.extensions.as_deref() {
+                normalize_dedup_extensions(raw_exts)
             } else {
-                rule.extensions
-                    .iter()
-                    .filter_map(|ext| normalize_extension_token(ext))
-                    .take(MAX_EXTENSIONS_PER_CATEGORY)
-                    .collect()
+                default_rule.extensions.clone()
             };
+            seen_ids.insert(id_lower);
             provided_built_ins.insert(
                 default_rule.id.clone(),
                 DownloadCategoryRule {
@@ -1352,15 +1405,19 @@ pub fn sanitize_download_categories(
                 },
             );
         } else if custom_rules.len() < MAX_CUSTOM_CATEGORIES
-            && !built_in_ids_lower.contains(&trimmed_id.to_ascii_lowercase())
+            && !built_in_ids_lower.contains(&id_lower)
             && is_valid_custom_category_id(trimmed_id)
         {
             let name = normalize_category_name(&rule.name);
             if name.is_empty() {
                 continue;
             }
-            let fallback_subfolder = normalize_category_subfolder(&name, "Custom");
-            let subfolder = normalize_category_subfolder(&rule.subfolder, &fallback_subfolder);
+            let fallback_subfolder = sanitize_category_subfolder_suggestion(&name);
+            let subfolder = rule
+                .subfolder
+                .as_deref()
+                .map(|sub| normalize_category_subfolder(sub, &fallback_subfolder))
+                .unwrap_or(fallback_subfolder);
             let directory_override = rule
                 .directory_override
                 .as_deref()
@@ -1369,10 +1426,10 @@ pub fn sanitize_download_categories(
                 .map(str::to_string);
             let extensions = rule
                 .extensions
-                .iter()
-                .filter_map(|ext| normalize_extension_token(ext))
-                .take(MAX_EXTENSIONS_PER_CATEGORY)
-                .collect();
+                .as_deref()
+                .map(normalize_dedup_extensions)
+                .unwrap_or_default();
+            seen_ids.insert(id_lower);
             custom_rules.push(DownloadCategoryRule {
                 id: trimmed_id.to_string(),
                 name,
@@ -1429,6 +1486,26 @@ pub fn sanitize_download_categories(
     result
 }
 
+pub fn sanitize_download_categories(
+    raw_rules: &[DownloadCategoryRule],
+    legacy_subfolders: &HashMap<String, String>,
+    legacy_overrides: &HashMap<String, String>,
+) -> Vec<DownloadCategoryRule> {
+    let raw: Vec<RawDownloadCategoryRule> = raw_rules
+        .iter()
+        .map(|rule| RawDownloadCategoryRule {
+            id: rule.id.clone(),
+            name: rule.name.clone(),
+            extensions: Some(rule.extensions.clone()),
+            subfolder: Some(rule.subfolder.clone()),
+            directory_override: rule.directory_override.clone(),
+            icon: rule.icon.clone(),
+            color: rule.color.clone(),
+        })
+        .collect();
+    sanitize_raw_download_categories(&raw, legacy_subfolders, legacy_overrides)
+}
+
 fn project_category_maps(
     categories: &[DownloadCategoryRule],
 ) -> (HashMap<String, String>, HashMap<String, String>) {
@@ -1479,10 +1556,7 @@ pub fn resolve_category_destination_path(settings: &PersistedSettings, category_
         if subfolder.is_empty() {
             return base.to_string();
         }
-        return std::path::PathBuf::from(base)
-            .join(subfolder)
-            .to_string_lossy()
-            .to_string();
+        return join_relative_subfolder(base, subfolder);
     }
 
     if let Some(override_path) = settings
@@ -1501,11 +1575,16 @@ pub fn resolve_category_destination_path(settings: &PersistedSettings, category_
     if subfolder.is_empty() {
         base.to_string()
     } else {
-        std::path::PathBuf::from(base)
-            .join(subfolder)
-            .to_string_lossy()
-            .to_string()
+        join_relative_subfolder(base, subfolder)
     }
+}
+
+fn join_relative_subfolder(base: &str, subfolder: &str) -> String {
+    let mut path = std::path::PathBuf::from(base);
+    for segment in subfolder.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        path.push(segment);
+    }
+    path.to_string_lossy().to_string()
 }
 
 fn migrate_visibility_settings(state: &mut Value) -> Result<(), String> {
@@ -1550,7 +1629,7 @@ fn default_category_subfolders() -> HashMap<String, String> {
     .collect()
 }
 
-fn parse_persisted_download_categories(value: Option<&Value>) -> Vec<DownloadCategoryRule> {
+fn parse_persisted_download_categories(value: Option<&Value>) -> Vec<RawDownloadCategoryRule> {
     let Some(items) = value.and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -1567,10 +1646,6 @@ fn parse_persisted_download_categories(value: Option<&Value>) -> Vec<DownloadCat
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let is_built_in = obj
-            .get("isBuiltIn")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let extensions = obj
             .get("extensions")
             .and_then(Value::as_array)
@@ -1579,19 +1654,11 @@ fn parse_persisted_download_categories(value: Option<&Value>) -> Vec<DownloadCat
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         let subfolder = obj
             .get("subfolder")
             .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                if is_built_in {
-                    id.to_string()
-                } else {
-                    normalize_category_subfolder(&name, "Custom")
-                }
-            });
+            .map(str::to_string);
         let directory_override = obj
             .get("directoryOverride")
             .and_then(Value::as_str)
@@ -1608,10 +1675,9 @@ fn parse_persisted_download_categories(value: Option<&Value>) -> Vec<DownloadCat
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        parsed.push(DownloadCategoryRule {
+        parsed.push(RawDownloadCategoryRule {
             id: id.to_string(),
             name,
-            is_built_in,
             extensions,
             subfolder,
             directory_override,
@@ -1622,7 +1688,7 @@ fn parse_persisted_download_categories(value: Option<&Value>) -> Vec<DownloadCat
     parsed
 }
 
-fn is_windows_reserved_segment(segment: &str) -> bool {
+pub(crate) fn is_windows_reserved_segment(segment: &str) -> bool {
     let stem = segment
         .split('.')
         .next()
@@ -1647,6 +1713,9 @@ fn is_windows_reserved_segment(segment: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM¹"
+            | "COM²"
+            | "COM³"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -1656,7 +1725,52 @@ fn is_windows_reserved_segment(segment: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
     )
+}
+
+pub(crate) fn is_valid_category_subfolder_segment(segment: &str) -> bool {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return false;
+    }
+    if segment.ends_with('.') || segment.ends_with(char::is_whitespace) || segment.starts_with(char::is_whitespace) {
+        return false;
+    }
+    !segment
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+}
+
+fn sanitize_category_subfolder_suggestion(name: &str) -> String {
+    let replaced: String = name
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_control()
+                || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '-'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let collapsed = replaced
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned = collapsed.trim_matches(|ch: char| ch == ' ' || ch == '.' || ch == '-');
+    if cleaned.is_empty() {
+        return "Custom".to_string();
+    }
+    let normalized = normalize_category_subfolder(cleaned, "Custom");
+    if normalized.is_empty() {
+        "Custom".to_string()
+    } else {
+        normalized
+    }
 }
 
 fn normalize_category_subfolder(value: &str, fallback: &str) -> String {
@@ -1666,13 +1780,28 @@ fn normalize_category_subfolder(value: &str, fallback: &str) -> String {
 
     let parts = value
         .split(['/', '\\'])
-        .map(str::trim)
-        .filter(|part| !part.is_empty() && *part != "." && *part != ".." && !part.ends_with(':'))
-        .map(|part| {
+        .filter_map(|raw_part| {
+            let cleaned: String = raw_part
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .collect();
+            let part = cleaned
+                .trim()
+                .trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace())
+                .trim();
+            if part.is_empty()
+                || part == "."
+                || part == ".."
+                || part
+                    .chars()
+                    .any(|ch| matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+            {
+                return None;
+            }
             if is_windows_reserved_segment(part) {
-                format!("category-{part}")
+                Some(format!("category-{part}"))
             } else {
-                part.to_string()
+                Some(part.to_string())
             }
         })
         .collect::<Vec<_>>();
@@ -1766,7 +1895,8 @@ fn migrate_location_settings(state: &mut Value) -> Result<(), String> {
         .collect();
 
     let raw_categories = parse_persisted_download_categories(state.get("downloadCategories"));
-    let categories = sanitize_download_categories(&raw_categories, &subfolders, &override_strings);
+    let categories =
+        sanitize_raw_download_categories(&raw_categories, &subfolders, &override_strings);
     let (projected_subfolders, projected_overrides) = project_category_maps(&categories);
 
     state.insert("baseDownloadFolder".to_string(), Value::String(base));
@@ -3142,5 +3272,78 @@ mod tests {
         assert_eq!(markdown.subfolder, "Markdown");
         assert_eq!(markdown.icon, "folder");
         assert_eq!(markdown.color, "sky");
+    }
+
+    #[test]
+    fn hardens_category_ids_subfolders_partial_builtins_and_visibility_canonicalization() {
+        // 1. canonicalize_torrent_network_settings must preserve an invalid
+        // macOsVisibilityMode normalized to "both" rather than deleting it and
+        // letting legacy showMenuBarIcon=false drift to "dock" in the frontend.
+        let malformed_vis = json!({
+            "state": {
+                "macOsVisibilityMode": "everywhere",
+                "showMenuBarIcon": false,
+                "hideDockIconWhenClosed": false
+            },
+            "version": 7
+        });
+        let canonical =
+            super::canonicalize_torrent_network_settings(&malformed_vis.to_string()).unwrap();
+        let canonical_value: Value = serde_json::from_str(&canonical).unwrap();
+        assert_eq!(
+            canonical_value["state"]["macOsVisibilityMode"],
+            Value::String("both".to_string())
+        );
+
+        // 2. Reject prototype/filter/non-custom IDs, don't poison seen_ids on
+        // invalid entries, preserve omitted built-in extensions/subfolder,
+        // deduplicate before 64-cap, and reject Windows drive-relative/ADS/illegal subfolders.
+        let mut many_dups: Vec<Value> = (0..70).map(|_| json!("pdf")).collect();
+        many_dups.push(json!("pkg.tar.zst"));
+        many_dups.push(json!("a.b.c.d")); // 4-part extension rejected
+
+        let stored = json!({
+            "state": {
+                "baseDownloadFolder": "/Users/test/Downloads",
+                "downloadCategories": [
+                    { "id": "documents", "extensions": ["should-not-poison"] },
+                    { "id": "Documents" },
+                    { "id": "toString", "name": "Proto", "extensions": ["xyz"] },
+                    { "id": "constructor", "name": "Proto2", "extensions": ["xyz2"] },
+                    { "id": "all", "name": "AllFilter", "extensions": ["all1"] },
+                    { "id": "queue:main", "name": "QueueFilter", "extensions": ["q1"] },
+                    { "id": "custom:books", "name": "   ", "extensions": ["bad"] },
+                    {
+                        "id": "custom:books",
+                        "name": "Books: Sci-Fi?",
+                        "extensions": many_dups,
+                        "subfolder": "C:Evil/Books:stream/CON .txt/Sub./Good"
+                    }
+                ]
+            },
+            "version": 7
+        });
+
+        let settings = decode_stored_settings(&Value::String(stored.to_string())).unwrap();
+        assert!(!settings.download_categories.iter().any(|r| {
+            matches!(r.id.as_str(), "toString" | "constructor" | "all" | "queue:main")
+        }));
+
+        let docs = settings
+            .download_categories
+            .iter()
+            .find(|r| r.id == "Documents")
+            .unwrap();
+        assert_eq!(docs.subfolder, "Documents");
+        assert!(docs.extensions.contains(&"docx".to_string()));
+
+        let books = settings
+            .download_categories
+            .iter()
+            .find(|r| r.id == "custom:books")
+            .expect("valid custom:books after empty-name sibling must survive");
+        assert_eq!(books.extensions, vec!["pdf", "pkg.tar.zst"]);
+        // C:Evil and Books:stream dropped; CON .txt prefixed; trailing dot stripped from Sub.
+        assert_eq!(books.subfolder, "category-CON .txt/Sub/Good");
     }
 }

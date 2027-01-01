@@ -1149,6 +1149,8 @@ const ru = {
       resetToast: 'Настройки папок категорий сброшены по умолчанию',
       categoryRulesTitle: 'Категории и правила файлов',
       categoryRulesSummary: '{{builtIn}} встроенных',
+      categoryRulesSummaryWithCustomOne: '{{builtIn}} встроенных · {{custom}} пользовательская',
+      categoryRulesSummaryWithCustomFew: '{{builtIn}} встроенных · {{custom}} пользовательские',
       categoryRulesSummaryWithCustom: '{{builtIn}} встроенных · {{custom}} пользовательских',
       newCategory: 'Новая категория',
       createCategoryTitle: 'Создать свою категорию',

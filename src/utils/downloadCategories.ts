@@ -96,19 +96,19 @@ export interface CategoryColorOption {
 }
 
 export const CATEGORY_COLOR_OPTIONS: readonly CategoryColorOption[] = [
-  { id: 'sky', textClass: 'text-sky-400', badgeClass: 'bg-sky-500/12 text-sky-400 border-sky-500/25', swatchClass: 'bg-sky-400' },
-  { id: 'emerald', textClass: 'text-emerald-400', badgeClass: 'bg-emerald-500/12 text-emerald-400 border-emerald-500/25', swatchClass: 'bg-emerald-400' },
-  { id: 'blue', textClass: 'text-blue-400', badgeClass: 'bg-blue-500/12 text-blue-400 border-blue-500/25', swatchClass: 'bg-blue-400' },
-  { id: 'indigo', textClass: 'text-indigo-400', badgeClass: 'bg-indigo-500/12 text-indigo-400 border-indigo-500/25', swatchClass: 'bg-indigo-400' },
-  { id: 'violet', textClass: 'text-violet-400', badgeClass: 'bg-violet-500/12 text-violet-400 border-violet-500/25', swatchClass: 'bg-violet-400' },
-  { id: 'purple', textClass: 'text-purple-400', badgeClass: 'bg-purple-500/12 text-purple-400 border-purple-500/25', swatchClass: 'bg-purple-400' },
-  { id: 'pink', textClass: 'text-pink-400', badgeClass: 'bg-pink-500/12 text-pink-400 border-pink-500/25', swatchClass: 'bg-pink-400' },
-  { id: 'rose', textClass: 'text-rose-400', badgeClass: 'bg-rose-500/12 text-rose-400 border-rose-500/25', swatchClass: 'bg-rose-400' },
-  { id: 'red', textClass: 'text-red-400', badgeClass: 'bg-red-500/12 text-red-400 border-red-500/25', swatchClass: 'bg-red-400' },
-  { id: 'orange', textClass: 'text-orange-400', badgeClass: 'bg-orange-500/12 text-orange-400 border-orange-500/25', swatchClass: 'bg-orange-400' },
-  { id: 'amber', textClass: 'text-amber-500', badgeClass: 'bg-amber-500/12 text-amber-500 border-amber-500/25', swatchClass: 'bg-amber-500' },
-  { id: 'teal', textClass: 'text-teal-400', badgeClass: 'bg-teal-500/12 text-teal-400 border-teal-500/25', swatchClass: 'bg-teal-400' },
-  { id: 'slate', textClass: 'text-slate-400', badgeClass: 'bg-slate-500/12 text-slate-400 border-slate-500/25', swatchClass: 'bg-slate-400' },
+  { id: 'sky', textClass: 'text-sky-600 dark:text-sky-400', badgeClass: 'bg-sky-500/12 text-sky-700 dark:text-sky-400 border-sky-500/25', swatchClass: 'bg-sky-500 dark:bg-sky-400' },
+  { id: 'emerald', textClass: 'text-emerald-600 dark:text-emerald-400', badgeClass: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 border-emerald-500/25', swatchClass: 'bg-emerald-500 dark:bg-emerald-400' },
+  { id: 'blue', textClass: 'text-blue-600 dark:text-blue-400', badgeClass: 'bg-blue-500/12 text-blue-700 dark:text-blue-400 border-blue-500/25', swatchClass: 'bg-blue-500 dark:bg-blue-400' },
+  { id: 'indigo', textClass: 'text-indigo-600 dark:text-indigo-400', badgeClass: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-400 border-indigo-500/25', swatchClass: 'bg-indigo-500 dark:bg-indigo-400' },
+  { id: 'violet', textClass: 'text-violet-600 dark:text-violet-400', badgeClass: 'bg-violet-500/12 text-violet-700 dark:text-violet-400 border-violet-500/25', swatchClass: 'bg-violet-500 dark:bg-violet-400' },
+  { id: 'purple', textClass: 'text-purple-600 dark:text-purple-400', badgeClass: 'bg-purple-500/12 text-purple-700 dark:text-purple-400 border-purple-500/25', swatchClass: 'bg-purple-500 dark:bg-purple-400' },
+  { id: 'pink', textClass: 'text-pink-600 dark:text-pink-400', badgeClass: 'bg-pink-500/12 text-pink-700 dark:text-pink-400 border-pink-500/25', swatchClass: 'bg-pink-500 dark:bg-pink-400' },
+  { id: 'rose', textClass: 'text-rose-600 dark:text-rose-400', badgeClass: 'bg-rose-500/12 text-rose-700 dark:text-rose-400 border-rose-500/25', swatchClass: 'bg-rose-500 dark:bg-rose-400' },
+  { id: 'red', textClass: 'text-red-600 dark:text-red-400', badgeClass: 'bg-red-500/12 text-red-700 dark:text-red-400 border-red-500/25', swatchClass: 'bg-red-500 dark:bg-red-400' },
+  { id: 'orange', textClass: 'text-orange-600 dark:text-orange-400', badgeClass: 'bg-orange-500/12 text-orange-700 dark:text-orange-400 border-orange-500/25', swatchClass: 'bg-orange-500 dark:bg-orange-400' },
+  { id: 'amber', textClass: 'text-amber-700 dark:text-amber-400', badgeClass: 'bg-amber-500/12 text-amber-700 dark:text-amber-400 border-amber-500/25', swatchClass: 'bg-amber-500' },
+  { id: 'teal', textClass: 'text-teal-600 dark:text-teal-400', badgeClass: 'bg-teal-500/12 text-teal-700 dark:text-teal-400 border-teal-500/25', swatchClass: 'bg-teal-500 dark:bg-teal-400' },
+  { id: 'slate', textClass: 'text-slate-600 dark:text-slate-400', badgeClass: 'bg-slate-500/12 text-slate-700 dark:text-slate-400 border-slate-500/25', swatchClass: 'bg-slate-500 dark:bg-slate-400' },
 ] as const;
 
 const CATEGORY_COLOR_MAP = new Map<string, CategoryColorOption>(
@@ -252,10 +252,14 @@ export const isBuiltInCategoryId = (id: string): id is BuiltInCategoryId =>
   DEFAULT_BUILT_IN_MAP.has(id);
 
 export const normalizeExtensionToken = (raw: string): string | null => {
-  const trimmed = raw.trim().replace(/^\.+/, '').toLowerCase();
+  const trimmed = raw.trim().replace(/^\.+/, '');
   if (!trimmed || trimmed.length > 32 || trimmed.includes('..')) return null;
-  if (!/^[a-z0-9](?:[a-z0-9._+-]{0,30}[a-z0-9+])?$/.test(trimmed)) return null;
-  return trimmed;
+  // Validate ASCII characters before lowercasing so Unicode case folds such as
+  // U+212A (Kelvin sign) cannot diverge from Rust's to_ascii_lowercase().
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9._+-]{0,30}[A-Za-z0-9+])?$/.test(trimmed)) return null;
+  const dotCount = (trimmed.match(/\./g) ?? []).length;
+  if (dotCount > 2) return null;
+  return trimmed.toLowerCase();
 };
 
 export const parseExtensionTokens = (raw: string): { valid: string[]; invalid: string[] } => {
@@ -280,17 +284,21 @@ export const parseExtensionTokens = (raw: string): { valid: string[]; invalid: s
   return { valid, invalid };
 };
 
-export const normalizeCategoryName = (raw: string): string =>
-  raw
+export const normalizeCategoryName = (raw: string): string => {
+  const stripped = raw
     .trim()
-    .replace(/[\u0000-\u001f\u007f]/g, '')
-    .slice(0, MAX_CATEGORY_NAME_CHARS)
-    .trim();
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+  const scalarChars = Array.from(stripped).filter(ch => {
+    const code = ch.codePointAt(0) ?? 0;
+    return code < 0xd800 || code > 0xdfff;
+  });
+  return scalarChars.slice(0, MAX_CATEGORY_NAME_CHARS).join('').trim();
+};
 
 export const isValidCustomCategoryId = (id: string): boolean =>
   id.length > 0
   && id.length <= MAX_CATEGORY_ID_LEN
-  && /^[A-Za-z0-9][A-Za-z0-9:_-]*$/.test(id)
+  && /^custom:[A-Za-z0-9][A-Za-z0-9_-]*$/.test(id)
   && !BUILT_IN_IDS_LOWER.has(id.toLowerCase());
 
 export const createCustomCategoryId = (): string => {
@@ -301,7 +309,9 @@ export const createCustomCategoryId = (): string => {
 };
 
 const WINDOWS_RESERVED_SEGMENT_RE =
-  /^(?:con|prn|aux|nul|clock\$|conin\$|conout\$|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+  /^(?:con|prn|aux|nul|clock\$|conin\$|conout\$|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])\s*(?:\..*)?$/i;
+
+const ILLEGAL_SUBFOLDER_SEGMENT_RE = /[<>:"|?*\u0000-\u001f\u007f-\u009f]/;
 
 export const isExplicitDestinationPath = (value: string): boolean =>
   /^(?:~(?:[\\/]|$)|\/|\\|[a-zA-Z]:[\\/])/.test(value.trim());
@@ -315,8 +325,20 @@ export const normalizeRelativeCategorySubfolder = (
   const parts = trimmed
     .replace(/\\/g, '/')
     .split('/')
-    .map(part => part.trim())
-    .filter(part => part && part !== '.' && part !== '..' && !part.endsWith(':'))
+    .map(rawPart =>
+      rawPart
+        .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+        .trim()
+        .replace(/[. ]+$/g, '')
+        .trim()
+    )
+    .filter(
+      part =>
+        part.length > 0
+        && part !== '.'
+        && part !== '..'
+        && !ILLEGAL_SUBFOLDER_SEGMENT_RE.test(part)
+    )
     .map(part => (WINDOWS_RESERVED_SEGMENT_RE.test(part) ? `category-${part}` : part));
   return parts.join('/') || fallback;
 };
@@ -324,7 +346,7 @@ export const normalizeRelativeCategorySubfolder = (
 export const sanitizeCategorySubfolderSuggestion = (name: string): string => {
   const cleaned = name
     .trim()
-    .replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '-')
+    .replace(/[<>:"/\\|?*\u0000-\u001f\u007f-\u009f]/g, '-')
     .replace(/\s+/g, ' ')
     .replace(/^[ .-]+|[ .-]+$/g, '');
   if (!cleaned) return 'Custom';
@@ -341,6 +363,20 @@ const sanitizeColor = (color: unknown, fallback: CategoryColorId): CategoryColor
     ? (color as CategoryColorId)
     : fallback;
 
+const normalizeDedupExtensions = (raw: readonly unknown[]): string[] => {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const normalized = normalizeExtensionToken(item);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+    if (out.length >= MAX_EXTENSIONS_PER_CATEGORY) break;
+  }
+  return out;
+};
+
 export const sanitizeDownloadCategories = (
   rawRules: unknown,
   legacySubfolders: Record<string, string> = {},
@@ -356,8 +392,8 @@ export const sanitizeDownloadCategories = (
       if (!candidate || typeof candidate !== 'object') continue;
       const entry = candidate as Partial<DownloadCategoryRule>;
       const trimmedId = typeof entry.id === 'string' ? entry.id.trim() : '';
-      if (!trimmedId || seenIds.has(trimmedId.toLowerCase())) continue;
-      seenIds.add(trimmedId.toLowerCase());
+      const idLower = trimmedId.toLowerCase();
+      if (!trimmedId || seenIds.has(idLower)) continue;
 
       const builtInDefault = DEFAULT_BUILT_IN_MAP.get(trimmedId);
       if (builtInDefault) {
@@ -370,13 +406,10 @@ export const sanitizeDownloadCategories = (
         const extensions = trimmedId === 'Other'
           ? []
           : Array.isArray(entry.extensions)
-            ? entry.extensions
-                .filter((ext): ext is string => typeof ext === 'string')
-                .map(normalizeExtensionToken)
-                .filter((ext): ext is string => ext !== null)
-                .slice(0, MAX_EXTENSIONS_PER_CATEGORY)
+            ? normalizeDedupExtensions(entry.extensions)
             : [...builtInDefault.extensions];
 
+        seenIds.add(idLower);
         providedBuiltIns.set(builtInDefault.id, {
           id: builtInDefault.id,
           name: '',
@@ -396,13 +429,10 @@ export const sanitizeDownloadCategories = (
           ? entry.directoryOverride.trim()
           : undefined;
         const extensions = Array.isArray(entry.extensions)
-          ? entry.extensions
-              .filter((ext): ext is string => typeof ext === 'string')
-              .map(normalizeExtensionToken)
-              .filter((ext): ext is string => ext !== null)
-              .slice(0, MAX_EXTENSIONS_PER_CATEGORY)
+          ? normalizeDedupExtensions(entry.extensions)
           : [];
 
+        seenIds.add(idLower);
         customRules.push({
           id: trimmedId,
           name,
@@ -557,13 +587,34 @@ const extractCandidateExtensions = (fileName: string): string[] => {
   if (parts.length < 2) return [];
 
   const candidates: string[] = [];
-  if (parts.length >= 3) {
-    const compound = normalizeExtensionToken(`${parts[parts.length - 2]}.${parts[parts.length - 1]}`);
-    if (compound) candidates.push(compound);
+  const maxDepth = Math.min(3, parts.length - 1);
+  for (let depth = maxDepth; depth >= 1; depth -= 1) {
+    const suffixParts = parts.slice(parts.length - depth);
+    if (suffixParts.some(part => !part)) continue;
+    const normalized = normalizeExtensionToken(suffixParts.join('.'));
+    if (normalized && !candidates.includes(normalized)) {
+      candidates.push(normalized);
+    }
   }
-  const last = normalizeExtensionToken(parts[parts.length - 1] ?? '');
-  if (last) candidates.push(last);
   return candidates;
+};
+
+export const matchedExtensionForFileName = (
+  fileName: string,
+  categories: readonly DownloadCategoryRule[] = DEFAULT_DOWNLOAD_CATEGORIES
+): string | null => {
+  const candidates = extractCandidateExtensions(fileName);
+  if (candidates.length === 0) return null;
+
+  for (const candidate of candidates) {
+    for (const rule of categories) {
+      if (rule.id === 'Other') continue;
+      if (rule.extensions.some(ext => ext.toLowerCase() === candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
 };
 
 export const classifyFileCategory = (
@@ -587,6 +638,12 @@ export const classifyFileCategory = (
   }
   return 'Other';
 };
+
+export const resolveEffectiveCategoryId = (
+  categoryId: string,
+  categories: readonly DownloadCategoryRule[]
+): DownloadCategory =>
+  categories.some(rule => rule.id === categoryId) ? categoryId : 'Other';
 
 export const getCategoryRule = (
   categoryId: string,

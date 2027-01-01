@@ -1149,6 +1149,8 @@ const uk = {
       resetToast: 'Розташування категорій скинуто до стандартних',
       categoryRulesTitle: 'Категорії та правила файлів',
       categoryRulesSummary: '{{builtIn}} вбудованих',
+      categoryRulesSummaryWithCustomOne: '{{builtIn}} вбудованих · {{custom}} власна',
+      categoryRulesSummaryWithCustomFew: '{{builtIn}} вбудованих · {{custom}} власні',
       categoryRulesSummaryWithCustom: '{{builtIn}} вбудованих · {{custom}} власних',
       newCategory: 'Нова категорія',
       createCategoryTitle: 'Створити власну категорію',

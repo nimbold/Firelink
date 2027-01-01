@@ -4,7 +4,7 @@ import type { DownloadStatus } from '../bindings/DownloadStatus';
 import type { DownloadItem } from '../bindings/DownloadItem';
 import type { TorrentWebSeed } from '../bindings/TorrentWebSeed';
 export type { DownloadCategory } from '../bindings/DownloadCategory';
-import { classifyFileCategory, DEFAULT_DOWNLOAD_CATEGORIES } from './downloadCategories';
+import { classifyFileCategory, DEFAULT_DOWNLOAD_CATEGORIES, matchedExtensionForFileName } from './downloadCategories';
 
 import { invokeCommand as invoke } from '../ipc';
 import mediaUrlPatterns from '../shared/media-url-patterns.json';
@@ -546,14 +546,30 @@ export const canonicalizeDownloadFileName = (fileName: string): string => {
  * component limit as canonicalizeDownloadFileName. The suffix is intended for
  * trusted generated values such as " (1)".
  */
-export const downloadFileNameWithSuffix = (fileName: string, suffix: string): string => {
+export const downloadFileNameWithSuffix = (
+  fileName: string,
+  suffix: string,
+  categories?: readonly DownloadCategoryRule[]
+): string => {
   const canonical = canonicalizeDownloadFileName(fileName);
   const safeSuffix = suffix
     .replace(/[\u0000-\u001f\u007f-\u009f<>:"/\\|?*]/g, '-')
     .replace(/[. ]+$/g, '');
   if (!safeSuffix.trim()) return canonical;
 
-  const extensionStart = canonical.lastIndexOf('.');
+  const matchedCompound = categories
+    ? matchedExtensionForFileName(canonical, categories)
+    : null;
+  let extensionStart = canonical.lastIndexOf('.');
+  if (matchedCompound && matchedCompound.includes('.')) {
+    const compoundWithDot = `.${matchedCompound}`;
+    if (
+      canonical.length > compoundWithDot.length
+      && canonical.toLowerCase().endsWith(compoundWithDot)
+    ) {
+      extensionStart = canonical.length - compoundWithDot.length;
+    }
+  }
   const hasExtension = extensionStart > 0;
   const base = hasExtension ? canonical.slice(0, extensionStart) : canonical;
   const extension = hasExtension ? canonical.slice(extensionStart) : '';
@@ -929,10 +945,13 @@ export function matchesDownloadSearch(
   const normalized = rawQuery.trim().toLowerCase();
   if (!normalized) return true;
   const tokens = normalized.split(/\s+/);
+  const categoryToken = download.category && !download.category.startsWith('custom:')
+    ? download.category.toLowerCase()
+    : '';
   const fields = [
     download.fileName?.toLowerCase() ?? '',
     download.url?.toLowerCase() ?? '',
-    download.category?.toLowerCase() ?? '',
+    categoryToken,
     categoryLabel?.toLowerCase() ?? '',
     download.status?.toLowerCase() ?? '',
     download.lastError?.toLowerCase() ?? '',

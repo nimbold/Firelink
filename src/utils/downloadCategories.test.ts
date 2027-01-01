@@ -6,8 +6,11 @@ import {
   findExtensionConflicts,
   isBuiltInCategoryModified,
   isExplicitDestinationPath,
+  normalizeCategoryName,
   normalizeExtensionToken,
+  normalizeRelativeCategorySubfolder,
   parseExtensionTokens,
+  resolveEffectiveCategoryId,
   restoreOrphanedBuiltInExtensions,
   sanitizeCategorySubfolderSuggestion,
   sanitizeDownloadCategories,
@@ -181,5 +184,57 @@ describe('downloadCategories', () => {
     );
     expect(classifyFileCategory('ubuntu.torrent', false, reassigned)).toBe('custom:linux');
     expect(classifyFileCategory('ubuntu.torrent', true, reassigned)).toBe('Torrents');
+  });
+
+  it('hardens custom IDs, Unicode names, 3-part extensions, subfolders, and orphaned category fallback', () => {
+    expect(normalizeExtensionToken('\u212A')).toBeNull(); // Kelvin sign U+212A
+    expect(normalizeExtensionToken('pkg.tar.zst')).toBe('pkg.tar.zst');
+    expect(normalizeExtensionToken('tar.gz.asc')).toBe('tar.gz.asc');
+    expect(normalizeExtensionToken('a.b.c.d')).toBeNull();
+
+    // Unicode code-point truncation must never split a surrogate pair or retain control chars.
+    const emojiName = normalizeCategoryName(`${'a'.repeat(47)}📚\u0085\u0007`);
+    expect(Array.from(emojiName)).toHaveLength(48);
+    expect(emojiName.endsWith('📚')).toBe(true);
+    expect(emojiName.includes('\u0085')).toBe(false);
+    expect(emojiName.includes('\u0007')).toBe(false);
+
+    // Windows reserved names are prefixed safely, while drive-relative paths, NTFS ADS,
+    // traversal segments, and trailing dots are stripped/normalized (matching Rust).
+    expect(sanitizeCategorySubfolderSuggestion('CON .txt')).toBe('category-CON .txt');
+    expect(sanitizeCategorySubfolderSuggestion('COM¹')).toBe('category-COM¹');
+    expect(normalizeRelativeCategorySubfolder('C:Evil/Books:stream/CON .txt/Notes./Sub', 'Fallback'))
+      .toBe('category-CON .txt/Notes/Sub');
+    expect(normalizeRelativeCategorySubfolder('C:Evil/Books:stream/COM¹', 'Fallback'))
+      .toBe('category-COM¹');
+    expect(normalizeRelativeCategorySubfolder('C:Evil/Books:stream/..', 'Fallback'))
+      .toBe('Fallback');
+
+    const duplicatedExtensions = [
+      ...Array.from({ length: 70 }, () => 'epub'),
+      'mobi',
+    ];
+    const sanitized = sanitizeDownloadCategories([
+      { id: 'toString', name: 'Proto', isBuiltIn: false, extensions: ['foo'], subfolder: 'Proto', icon: 'folder', color: 'sky' },
+      { id: 'constructor', name: 'Ctor', isBuiltIn: false, extensions: ['bar'], subfolder: 'Ctor', icon: 'folder', color: 'sky' },
+      { id: 'all', name: 'Reserved', isBuiltIn: false, extensions: ['baz'], subfolder: 'Reserved', icon: 'folder', color: 'sky' },
+      { id: 'queue:main', name: 'QueueCollision', isBuiltIn: false, extensions: ['qux'], subfolder: 'Queue', icon: 'folder', color: 'sky' },
+      // Empty-name entry must not poison seenIds for a subsequent valid entry with the same ID.
+      { id: 'custom:books', name: '   ', isBuiltIn: false, extensions: ['bad'], subfolder: 'Bad', icon: 'folder', color: 'sky' },
+      { id: 'custom:books', name: 'Books', isBuiltIn: false, extensions: duplicatedExtensions, subfolder: 'Books', icon: 'book-open', color: 'emerald' },
+      { id: 'custom:pkgs', name: 'Packages', isBuiltIn: false, extensions: ['pkg.tar.zst'], subfolder: 'Packages', icon: 'archive', color: 'amber' },
+    ]);
+
+    expect(sanitized.some(rule => rule.id === 'toString')).toBe(false);
+    expect(sanitized.some(rule => rule.id === 'constructor')).toBe(false);
+    expect(sanitized.some(rule => rule.id === 'all')).toBe(false);
+    expect(sanitized.some(rule => rule.id === 'queue:main')).toBe(false);
+
+    const books = sanitized.find(rule => rule.id === 'custom:books');
+    expect(books?.extensions).toEqual(['epub', 'mobi']);
+    expect(classifyFileCategory('firefox.pkg.tar.zst', false, sanitized)).toBe('custom:pkgs');
+    expect(resolveEffectiveCategoryId('custom:books', sanitized)).toBe('custom:books');
+    expect(resolveEffectiveCategoryId('custom:deleted-id', sanitized)).toBe('Other');
+    expect(resolveEffectiveCategoryId('toString', sanitized)).toBe('Other');
   });
 });

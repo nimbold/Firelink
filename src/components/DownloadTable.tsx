@@ -12,7 +12,7 @@ import {
   ArrowDownCircle, ArrowUp, ArrowDown, Command, ChevronUp, ChevronDown, MoreHorizontal,
   AlignLeft, AlignCenter, AlignRight, GripVertical, Search, X, Trash2, ChevronRight, Folder, FolderOpen, Copy, RefreshCw, Check
 } from 'lucide-react';
-import { getCategoryDisplayName } from '../utils/downloadCategories';
+import { getCategoryDisplayName, resolveEffectiveCategoryId } from '../utils/downloadCategories';
 import { getCategoryVisual } from './categoryIcons';
 import { DownloadItem as DownloadItemComponent } from './DownloadItem';
 import { invokeCommand as invoke } from '../ipc';
@@ -1570,7 +1570,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
         case 'active': return isTransferActiveStatus(d.status);
         case 'completed': return d.status === 'completed';
         case 'unfinished': return d.status !== 'completed';
-        default: return d.category === filter;
+        default: return resolveEffectiveCategoryId(d.category, downloadCategories) === filter;
       }
     })();
     return matchesFilter && matchesDownloadSearch(
@@ -2158,15 +2158,7 @@ export const DownloadTable: React.FC<DownloadTableProps> = ({ filter, onSummaryC
       case 'active': return t($ => $.downloadTable.active);
       case 'completed': return t($ => $.downloadTable.completed);
       case 'unfinished': return t($ => $.downloadTable.unfinished);
-      case 'Musics': return t($ => $.navigation.categories.musics);
-      case 'Movies': return t($ => $.navigation.categories.movies);
-      case 'Compressed': return t($ => $.navigation.categories.compressed);
-      case 'Documents': return t($ => $.navigation.categories.documents);
-      case 'Pictures': return t($ => $.navigation.categories.pictures);
-      case 'Applications': return t($ => $.navigation.categories.applications);
-      case 'Torrents': return t($ => $.navigation.categories.torrents);
-      case 'Other': return t($ => $.navigation.categories.other);
-      default: return filter;
+      default: return getCategoryDisplayName(filter, downloadCategories, t);
     }
   };
 

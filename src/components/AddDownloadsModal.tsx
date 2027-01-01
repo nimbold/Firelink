@@ -316,6 +316,8 @@ export const AddDownloadsModal = () => {
 
   const {
     baseDownloadFolder,
+    categorySubfoldersEnabled,
+    downloadCategories,
     rememberLastUsedDownloadDirectory,
     lastUsedDownloadDirectory,
     perServerConnections,
@@ -325,6 +327,8 @@ export const AddDownloadsModal = () => {
   } = useSettingsStore(
     useShallow((state) => ({
       baseDownloadFolder: state.baseDownloadFolder,
+      categorySubfoldersEnabled: state.categorySubfoldersEnabled,
+      downloadCategories: state.downloadCategories,
       rememberLastUsedDownloadDirectory: state.rememberLastUsedDownloadDirectory,
       lastUsedDownloadDirectory: state.lastUsedDownloadDirectory,
       perServerConnections: state.perServerConnections,
@@ -1574,15 +1578,18 @@ export const AddDownloadsModal = () => {
     const first = parsedItems[0];
     if (first.status !== 'ready' && first.status !== 'metadata-error') return;
     const currentSettings = useSettingsStore.getState();
+    const effectiveFile = first.isMedia
+      ? mediaFileNameForSelectedFormat(first.file, first)
+      : canonicalizeDownloadFileName(first.file);
     void resolveCategoryDestination(
       currentSettings,
-      categoryForFileName(first.file, first.isTorrent === true, currentSettings.downloadCategories)
+      categoryForFileName(effectiveFile, first.isTorrent === true, downloadCategories)
     ).then(location => {
       if (requestId === locationResolutionRequestRef.current) {
         setSaveLocation(location);
       }
     });
-  }, [isSaveLocationManual, parsedItems]);
+  }, [categorySubfoldersEnabled, downloadCategories, isSaveLocationManual, parsedItems]);
 
   useEffect(() => {
     if (
@@ -2338,9 +2345,13 @@ export const AddDownloadsModal = () => {
                  }
                  
                  while (exists && count < 1000) {
-          newName = downloadFileNameWithSuffix(finalFile, ` (${count})`);
-          let storeHas = false;
           const currentSettings = useSettingsStore.getState();
+          newName = downloadFileNameWithSuffix(
+            finalFile,
+            ` (${count})`,
+            currentSettings.downloadCategories
+          );
+          let storeHas = false;
           for (const download of useDownloadStore.getState().downloads) {
             const destination = download.destination ||
               await resolveCategoryDestination(currentSettings, download.category);
@@ -4360,23 +4371,24 @@ export const AddDownloadsModal = () => {
                     {t($ => $.addDownloads.browse)}
                   </button>
                 </div>
-                {!groupChoice && !isSaveLocationManual && parsedItems.length === 1 && (() => {
-                  const currentSettings = useSettingsStore.getState();
-                  if (!currentSettings.categorySubfoldersEnabled) return null;
+                {!groupChoice && !isSaveLocationManual && parsedItems.length === 1 && categorySubfoldersEnabled && (() => {
                   const first = parsedItems[0];
                   if (!first || (first.status !== 'ready' && first.status !== 'metadata-error')) return null;
+                  const effectiveFile = first.isMedia
+                    ? mediaFileNameForSelectedFormat(first.file, first)
+                    : canonicalizeDownloadFileName(first.file);
                   const matchedId = categoryForFileName(
-                    first.file,
+                    effectiveFile,
                     first.isTorrent === true,
-                    currentSettings.downloadCategories
+                    downloadCategories
                   );
                   const { icon: CategoryIcon, color } = getCategoryVisual(
                     matchedId,
-                    currentSettings.downloadCategories
+                    downloadCategories
                   );
                   const label = getCategoryDisplayName(
                     matchedId,
-                    currentSettings.downloadCategories,
+                    downloadCategories,
                     t
                   );
                   return (

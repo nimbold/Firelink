@@ -14311,10 +14311,19 @@ fn update_dock_badge(
             }
             *state = (session, generation);
             drop(state);
-            if let Some(policy_state) = badge_app_handle.try_state::<DockIconPolicyState>() {
+            let effective_count = if let Some(policy_state) =
+                badge_app_handle.try_state::<DockIconPolicyState>()
+            {
                 policy_state.set_last_badge_count(count);
-            }
-            apply_macos_dock_badge_on_main_thread(main_thread, count);
+                if matches!(policy_state.mode(), crate::ipc::MacOsVisibilityMode::MenuBar) {
+                    0
+                } else {
+                    count
+                }
+            } else {
+                count
+            };
+            apply_macos_dock_badge_on_main_thread(main_thread, effective_count);
         }) {
             log::warn!("could not schedule macOS Dock badge update: {error}");
         }
@@ -21535,8 +21544,23 @@ fn toggle_tray_icon(
     show: bool,
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
+    #[cfg(target_os = "macos")]
+    let policy_state = app_handle.try_state::<DockIconPolicyState>();
+    #[cfg(target_os = "macos")]
+    let _transition_guard = policy_state
+        .as_ref()
+        .and_then(|state| state.lock_transition());
     if show {
         build_main_tray(&app_handle)?;
+        #[cfg(target_os = "macos")]
+        if let Some(policy_state) = app_handle.try_state::<DockIconPolicyState>() {
+            if matches!(policy_state.mode(), crate::ipc::MacOsVisibilityMode::Dock) {
+                policy_state.set_policy(
+                    crate::ipc::MacOsVisibilityMode::Both,
+                    policy_state.hide_when_closed(),
+                );
+            }
+        }
         sync_macos_activation_policy_with_overrides(&app_handle, None, None);
         Ok(())
     } else {
@@ -21560,6 +21584,10 @@ fn toggle_tray_icon(
         if let Some(label_state) = app_handle.try_state::<TrayMenuLabelState>() {
             label_state.set_handles(None);
         }
+        #[cfg(target_os = "macos")]
+        if let Some(policy_state) = app_handle.try_state::<DockIconPolicyState>() {
+            policy_state.set_policy(crate::ipc::MacOsVisibilityMode::Dock, false);
+        }
         sync_macos_activation_policy_with_overrides(&app_handle, None, None);
         Ok(())
     }
@@ -21572,6 +21600,12 @@ fn set_hide_dock_icon_when_closed(
     enabled: bool,
 ) -> Result<(), String> {
     properties_window::ensure_main_window(&caller)?;
+    #[cfg(target_os = "macos")]
+    let policy_state = app_handle.try_state::<DockIconPolicyState>();
+    #[cfg(target_os = "macos")]
+    let _transition_guard = policy_state
+        .as_ref()
+        .and_then(|state| state.lock_transition());
     #[cfg(target_os = "macos")]
     if enabled && app_handle.tray_by_id("main").is_none() {
         build_main_tray(&app_handle).map_err(|error| {
@@ -21597,9 +21631,17 @@ fn set_macos_visibility_mode(
     properties_window::ensure_main_window(&caller)?;
     #[cfg(target_os = "macos")]
     {
+        let policy_state = app_handle.try_state::<DockIconPolicyState>();
+        let _transition_guard = policy_state
+            .as_ref()
+            .and_then(|state| state.lock_transition());
         let previous_policy = app_handle
             .try_state::<DockIconPolicyState>()
-            .map(|state| (state.mode(), state.hide_when_closed()));
+            .map(|state| state.snapshot_policy());
+        let effective_hide_when_closed = match mode {
+            crate::ipc::MacOsVisibilityMode::Both => hide_dock_icon_when_closed,
+            _ => false,
+        };
         let wants_tray = !matches!(mode, crate::ipc::MacOsVisibilityMode::Dock);
         let mut created_tray = false;
         if wants_tray && app_handle.tray_by_id("main").is_none() {
@@ -21611,7 +21653,7 @@ fn set_macos_visibility_mode(
             created_tray = true;
         }
         if let Some(policy_state) = app_handle.try_state::<DockIconPolicyState>() {
-            policy_state.set_policy(mode, hide_dock_icon_when_closed);
+            policy_state.set_policy(mode, effective_hide_when_closed);
         }
         // Sync activation policy BEFORE removing the tray so a Regular-policy
         // switch failure never leaves Firelink invisible in both Dock and menu bar.
@@ -29711,30 +29753,17 @@ fn log_startup_phase(phase: &str, phase_started_at: Instant, app_started_at: Ins
 }
 
 #[cfg(target_os = "macos")]
-fn encode_macos_visibility_mode(mode: crate::ipc::MacOsVisibilityMode) -> u8 {
-    match mode {
-        crate::ipc::MacOsVisibilityMode::Both => 0,
-        crate::ipc::MacOsVisibilityMode::Dock => 1,
-        crate::ipc::MacOsVisibilityMode::MenuBar => 2,
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn decode_macos_visibility_mode(raw: u8) -> crate::ipc::MacOsVisibilityMode {
-    match raw {
-        1 => crate::ipc::MacOsVisibilityMode::Dock,
-        2 => crate::ipc::MacOsVisibilityMode::MenuBar,
-        _ => crate::ipc::MacOsVisibilityMode::Both,
-    }
+struct DockIconPolicyInner {
+    mode: crate::ipc::MacOsVisibilityMode,
+    hide_when_closed: bool,
+    is_accessory: bool,
 }
 
 struct DockIconPolicyState {
     #[cfg(target_os = "macos")]
-    mode: std::sync::atomic::AtomicU8,
+    transition_lock: std::sync::Mutex<()>,
     #[cfg(target_os = "macos")]
-    hide_when_closed: AtomicBool,
-    #[cfg(target_os = "macos")]
-    is_accessory: std::sync::Mutex<bool>,
+    inner: std::sync::Mutex<DockIconPolicyInner>,
     #[cfg(target_os = "macos")]
     last_badge_count: std::sync::atomic::AtomicI32,
 }
@@ -29749,45 +29778,63 @@ impl DockIconPolicyState {
         let _ = (mode, hide_when_closed, initial_accessory);
         Self {
             #[cfg(target_os = "macos")]
-            mode: std::sync::atomic::AtomicU8::new(encode_macos_visibility_mode(mode)),
+            transition_lock: std::sync::Mutex::new(()),
             #[cfg(target_os = "macos")]
-            hide_when_closed: AtomicBool::new(hide_when_closed),
-            #[cfg(target_os = "macos")]
-            is_accessory: std::sync::Mutex::new(initial_accessory),
+            inner: std::sync::Mutex::new(DockIconPolicyInner {
+                mode,
+                hide_when_closed,
+                is_accessory: initial_accessory,
+            }),
             #[cfg(target_os = "macos")]
             last_badge_count: std::sync::atomic::AtomicI32::new(0),
         }
     }
 
     #[cfg(target_os = "macos")]
+    fn lock_transition(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        self.transition_lock.lock().ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn snapshot_policy(&self) -> (crate::ipc::MacOsVisibilityMode, bool) {
+        self.inner
+            .lock()
+            .map(|guard| (guard.mode, guard.hide_when_closed))
+            .unwrap_or((crate::ipc::MacOsVisibilityMode::Both, false))
+    }
+
+    #[cfg(target_os = "macos")]
     fn mode(&self) -> crate::ipc::MacOsVisibilityMode {
-        decode_macos_visibility_mode(self.mode.load(Ordering::Acquire))
+        self.snapshot_policy().0
     }
 
     #[cfg(target_os = "macos")]
     fn hide_when_closed(&self) -> bool {
-        self.hide_when_closed.load(Ordering::Acquire)
+        self.snapshot_policy().1
     }
 
     #[cfg(target_os = "macos")]
     fn set_policy(&self, mode: crate::ipc::MacOsVisibilityMode, hide_when_closed: bool) {
-        self.mode
-            .store(encode_macos_visibility_mode(mode), Ordering::Release);
-        self.hide_when_closed.store(hide_when_closed, Ordering::Release);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.mode = mode;
+            guard.hide_when_closed = hide_when_closed;
+        }
     }
 
     fn set_hide_when_closed(&self, enabled: bool) {
         #[cfg(target_os = "macos")]
-        self.hide_when_closed.store(enabled, Ordering::Release);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.hide_when_closed = enabled;
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = enabled;
     }
 
     #[cfg(target_os = "macos")]
     fn is_accessory(&self) -> bool {
-        self.is_accessory
+        self.inner
             .lock()
-            .map(|guard| *guard)
+            .map(|guard| guard.is_accessory)
             .unwrap_or(false)
     }
 
@@ -29803,9 +29850,9 @@ fn dock_icon_policy_requires_tray(app_handle: &tauri::AppHandle) -> bool {
         app_handle
             .try_state::<DockIconPolicyState>()
             .is_some_and(|state| {
-                matches!(state.mode(), crate::ipc::MacOsVisibilityMode::MenuBar)
-                    || (matches!(state.mode(), crate::ipc::MacOsVisibilityMode::Both)
-                        && state.hide_when_closed())
+                let (mode, hide_when_closed) = state.snapshot_policy();
+                matches!(mode, crate::ipc::MacOsVisibilityMode::MenuBar)
+                    || (matches!(mode, crate::ipc::MacOsVisibilityMode::Both) && hide_when_closed)
             })
     }
     #[cfg(not(target_os = "macos"))]
@@ -29833,11 +29880,11 @@ fn apply_macos_dock_badge_on_main_thread(
 }
 
 #[cfg(target_os = "macos")]
-fn has_visible_firelink_window(
+fn first_visible_firelink_window_label(
     app_handle: &tauri::AppHandle,
     assumed_main_visible: Option<bool>,
     excluding_window_label: Option<&str>,
-) -> bool {
+) -> Option<String> {
     let main_visible = assumed_main_visible.unwrap_or_else(|| {
         app_handle
             .get_webview_window("main")
@@ -29845,13 +29892,17 @@ fn has_visible_firelink_window(
             .unwrap_or(false)
     });
     if main_visible {
-        return true;
+        return Some("main".to_string());
     }
-    app_handle.webview_windows().iter().any(|(label, window)| {
-        label != "main"
-            && excluding_window_label != Some(label.as_str())
-            && window.is_visible().unwrap_or(false)
-    })
+    app_handle
+        .webview_windows()
+        .iter()
+        .find_map(|(label, window)| {
+            (label != "main"
+                && excluding_window_label != Some(label.as_str())
+                && window.is_visible().unwrap_or(false))
+            .then(|| label.clone())
+        })
 }
 
 fn try_sync_macos_activation_policy_with_overrides(
@@ -29864,22 +29915,23 @@ fn try_sync_macos_activation_policy_with_overrides(
         let Some(policy_state) = app_handle.try_state::<DockIconPolicyState>() else {
             return Ok(());
         };
-        let Ok(mut current_accessory) = policy_state.is_accessory.lock() else {
+        let Ok(mut inner) = policy_state.inner.lock() else {
             return Ok(());
         };
         let tray_available = app_handle.tray_by_id("main").is_some();
-        let has_visible = has_visible_firelink_window(
+        let visible_window_label = first_visible_firelink_window_label(
             app_handle,
             assumed_main_visible,
             excluding_window_label,
         );
+        let has_visible = visible_window_label.is_some();
         let desired_accessory = should_use_accessory_activation_policy(
-            policy_state.mode(),
-            policy_state.hide_when_closed(),
+            inner.mode,
+            inner.hide_when_closed,
             tray_available,
             has_visible,
         );
-        if *current_accessory == desired_accessory {
+        if inner.is_accessory == desired_accessory {
             return Ok(());
         }
         let target_policy = if desired_accessory {
@@ -29890,8 +29942,9 @@ fn try_sync_macos_activation_policy_with_overrides(
         if let Err(error) = app_handle.set_activation_policy(target_policy) {
             return Err(format!("Could not update macOS activation policy: {error}"));
         }
-        *current_accessory = desired_accessory;
-        drop(current_accessory);
+        inner.is_accessory = desired_accessory;
+        let mode_after_sync = inner.mode;
+        drop(inner);
 
         if !desired_accessory {
             // Re-apply the current Dock badge after macOS recreates the Dock tile.
@@ -29901,15 +29954,19 @@ fn try_sync_macos_activation_policy_with_overrides(
                     return;
                 };
                 if let Some(state) = handle.try_state::<DockIconPolicyState>() {
-                    let count = state.last_badge_count.load(Ordering::Acquire);
+                    let count = if matches!(mode_after_sync, crate::ipc::MacOsVisibilityMode::MenuBar) {
+                        0
+                    } else {
+                        state.last_badge_count.load(Ordering::Acquire)
+                    };
                     apply_macos_dock_badge_on_main_thread(mtm, count);
                 }
             });
-        } else if has_visible {
+        } else if let Some(focus_label) = visible_window_label {
             // Switching live from Regular -> Accessory deactivates the app on
             // macOS unless we explicitly re-activate and focus the visible window
             // sequentially on the main thread after the policy transition.
-            activate_macos_app_for_window(app_handle, Some("main"));
+            activate_macos_app_for_window(app_handle, Some(&focus_label));
         }
     }
     #[cfg(not(target_os = "macos"))]

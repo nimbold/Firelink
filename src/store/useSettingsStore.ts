@@ -1317,9 +1317,14 @@ export const useSettingsStore = create<SettingsState>()(
         if (!builtInDefault) return false;
 
         const current = get().downloadCategories;
+        const previousRule = current.find(rule => rule.id === categoryId);
         // Restore built-in default extensions without silently stealing
         // extensions that the user explicitly assigned to custom categories.
         const restoredExtensions = effectiveBuiltInDefaultExtensions(categoryId, current);
+        const restoredSet = new Set(restoredExtensions.map(ext => ext.toLowerCase()));
+        const removedExtensions = (previousRule?.extensions ?? []).filter(
+          ext => !restoredSet.has(ext.toLowerCase())
+        );
         let nextCategories = current.map(rule =>
           rule.id === categoryId
             ? {
@@ -1334,6 +1339,9 @@ export const useSettingsStore = create<SettingsState>()(
             categoryId,
             restoredExtensions
           );
+        }
+        if (removedExtensions.length > 0) {
+          nextCategories = restoreOrphanedBuiltInExtensions(removedExtensions, nextCategories);
         }
         const sanitized = sanitizeDownloadCategories(nextCategories);
         const projected = projectCategoryMaps(sanitized);

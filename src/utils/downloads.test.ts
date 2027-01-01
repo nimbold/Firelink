@@ -484,4 +484,36 @@ describe('download filename matching', () => {
     expect(isDirectMediaManifestUrl('https://cdn.example/video.ism/manifest(format=mpd-time-csf)')).toBe(true);
     expect(isDirectMediaManifestUrl('https://cdn.example/video.ism/manifest(format=a)/other')).toBe(false);
   });
+
+  it('preserves matched compound extensions when inserting duplicate filename suffixes', () => {
+    const categories = [
+      {
+        id: 'custom:tarballs',
+        name: 'Tarballs',
+        isBuiltIn: false,
+        extensions: ['tar.gz', 'pkg.tar.zst'],
+        subfolder: 'Tarballs',
+        icon: 'archive',
+        color: 'amber',
+      },
+    ];
+    expect(downloadFileNameWithSuffix('release.tar.gz', ' (1)', categories))
+      .toBe('release (1).tar.gz');
+    expect(downloadFileNameWithSuffix('firefox.pkg.tar.zst', ' (1)', categories))
+      .toBe('firefox (1).pkg.tar.zst');
+    expect(downloadFileNameWithSuffix('archive.zip', ' (1)', categories))
+      .toBe('archive (1).zip');
+  });
+
+  it('does not match internal custom category IDs in search while matching display labels', () => {
+    const customItem = {
+      fileName: 'novel.epub',
+      url: 'https://example.com/novel.epub',
+      category: 'custom:deadbeef-1234',
+      status: 'completed',
+    };
+    expect(matchesDownloadSearch(customItem, 'deadbeef', undefined, 'Ebooks')).toBe(false);
+    expect(matchesDownloadSearch(customItem, 'custom:', undefined, 'Ebooks')).toBe(false);
+    expect(matchesDownloadSearch(customItem, 'ebooks', undefined, 'Ebooks')).toBe(true);
+  });
 });

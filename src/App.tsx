@@ -1430,60 +1430,109 @@ function App() {
     t
   ]);
 
-  const suppressNextTrayErrorAfterDockRollback = useRef(false);
+  const lastConfirmedMacOsVisibilityRef = useRef<{
+    mode: typeof macOsVisibilityMode;
+    hideDockIconWhenClosed: boolean;
+  } | null>(null);
+  const macOsInitialFallbackAttemptedRef = useRef(false);
+
+  // macOS visibility sync is isolated from Start at Login so focus-triggered
+  // login-item checks never re-run AppKit activation policy transitions, and
+  // any IPC error rolls back atomically to the exact last-confirmed policy.
+  useEffect(() => {
+    if (!coreReady || platform.os !== 'macos') return;
+    let active = true;
+    const requestedHide = macOsVisibilityMode === 'both' ? hideDockIconWhenClosed : false;
+
+    const syncMacOsVisibility = async () => {
+      const confirmed = lastConfirmedMacOsVisibilityRef.current;
+      if (
+        confirmed
+        && confirmed.mode === macOsVisibilityMode
+        && confirmed.hideDockIconWhenClosed === requestedHide
+      ) {
+        return;
+      }
+
+      try {
+        await invoke('set_macos_visibility_mode', {
+          mode: macOsVisibilityMode,
+          hideDockIconWhenClosed: requestedHide
+        });
+        lastConfirmedMacOsVisibilityRef.current = {
+          mode: macOsVisibilityMode,
+          hideDockIconWhenClosed: requestedHide
+        };
+        macOsInitialFallbackAttemptedRef.current = false;
+      } catch (error) {
+        console.warn('Could not apply macOS Dock/menu bar visibility mode:', error);
+        if (active) {
+          const store = useSettingsStore.getState();
+          if (confirmed) {
+            store.setMacOsVisibilityMode(confirmed.mode);
+            if (store.hideDockIconWhenClosed !== confirmed.hideDockIconWhenClosed) {
+              store.setHideDockIconWhenClosed(confirmed.hideDockIconWhenClosed);
+            }
+          } else if (!macOsInitialFallbackAttemptedRef.current) {
+            macOsInitialFallbackAttemptedRef.current = true;
+            if (macOsVisibilityMode === 'both' && hideDockIconWhenClosed) {
+              store.setHideDockIconWhenClosed(false);
+            } else if (macOsVisibilityMode !== 'dock') {
+              store.setMacOsVisibilityMode('dock');
+              if (store.hideDockIconWhenClosed) {
+                store.setHideDockIconWhenClosed(false);
+              }
+            }
+          }
+          showTrayUnavailableNotice();
+        }
+        return;
+      }
+
+      try {
+        const startupTrayUnavailable = await invoke('has_startup_tray_warning');
+        if (active && startupTrayUnavailable) showTrayUnavailableNotice();
+      } catch (error) {
+        console.error('Could not read startup tray availability:', error);
+      }
+    };
+
+    trayAndDockPolicySync = trayAndDockPolicySync
+      .catch(() => undefined)
+      .then(() => {
+        if (!active) return;
+        return syncMacOsVisibility();
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    coreReady,
+    hideDockIconWhenClosed,
+    macOsVisibilityMode,
+    platform.os,
+    showTrayUnavailableNotice
+  ]);
 
   useEffect(() => {
-    if (!coreReady || platform.os === 'unknown') return;
+    if (!coreReady || platform.os === 'unknown' || platform.os === 'macos') return;
     let active = true;
 
     const syncTrayAvailability = async () => {
-      if (platform.os === 'macos') {
-        const rolledBackFromDockFailure = suppressNextTrayErrorAfterDockRollback.current;
-        suppressNextTrayErrorAfterDockRollback.current = false;
-        if (rolledBackFromDockFailure && macOsVisibilityMode !== 'menuBar') {
-          if (macOsVisibilityMode === 'dock') {
-            await invoke('set_macos_visibility_mode', {
-              mode: 'dock',
-              hideDockIconWhenClosed: false
-            }).catch(() => undefined);
-          }
-          return;
-        }
+      const trayRequested = showMenuBarIcon || startAtLogin;
+      if (trayRequested) {
         try {
-          await invoke('set_macos_visibility_mode', {
-            mode: macOsVisibilityMode,
-            hideDockIconWhenClosed
-          });
+          await invoke('toggle_tray_icon', { show: true });
         } catch (error) {
-          console.warn('Could not apply macOS Dock/menu bar visibility mode:', error);
-          if (active) {
-            if (macOsVisibilityMode === 'menuBar') {
-              suppressNextTrayErrorAfterDockRollback.current = true;
-              useSettingsStore.getState().setMacOsVisibilityMode('dock');
-            } else if (hideDockIconWhenClosed) {
-              suppressNextTrayErrorAfterDockRollback.current = true;
-              useSettingsStore.getState().setHideDockIconWhenClosed(false);
-            }
-            showTrayUnavailableNotice();
-          }
+          console.warn('System tray icon is unavailable:', error);
+          if (active) showTrayUnavailableNotice();
           return;
         }
       } else {
-        const trayRequested = showMenuBarIcon || startAtLogin;
-        if (trayRequested) {
-          try {
-            await invoke('toggle_tray_icon', { show: true });
-          } catch (error) {
-            console.warn('System tray icon is unavailable:', error);
-            if (active) showTrayUnavailableNotice();
-            return;
-          }
-        } else {
-          try {
-            await invoke('toggle_tray_icon', { show: false });
-          } catch (error) {
-            console.warn('Could not synchronize the system tray preference:', error);
-          }
+        try {
+          await invoke('toggle_tray_icon', { show: false });
+        } catch (error) {
+          console.warn('Could not synchronize the system tray preference:', error);
         }
       }
 
@@ -1506,8 +1555,6 @@ function App() {
     };
   }, [
     coreReady,
-    hideDockIconWhenClosed,
-    macOsVisibilityMode,
     platform.os,
     showMenuBarIcon,
     startAtLogin,
@@ -1883,7 +1930,7 @@ function App() {
     const handlePaste = (e: ClipboardEvent) => {
       if (!coreReady || useSettingsStore.getState().showKeychainModal || useDownloadStore.getState().pendingAddModalBusy) return;
       if (
-        (document.querySelector('.app-modal-backdrop') || document.querySelector('.app-modal'))
+        document.querySelector('.app-modal-backdrop, .app-modal, dialog[open], [role="dialog"][aria-modal="true"]')
         && !useDownloadStore.getState().isAddModalOpen
       ) {
         return;
@@ -1913,7 +1960,7 @@ function App() {
 
     const handleGlobalShortcuts = (e: KeyboardEvent) => {
       if (frontendExitPreparing) return;
-      if (document.querySelector('.app-modal-backdrop') || document.querySelector('.app-modal')) return;
+      if (document.querySelector('.app-modal-backdrop, .app-modal, dialog[open], [role="dialog"][aria-modal="true"]')) return;
       const activeEl = document.activeElement as HTMLElement | null;
       const isInput = activeEl && (
         activeEl.tagName === 'INPUT'
@@ -1949,7 +1996,7 @@ function App() {
     if (!coreReady || showKeychainModal || exitPreparing) return;
 
     const handleDragOver = (e: DragEvent) => {
-      if (frontendExitPreparing || document.querySelector('.app-modal-backdrop') || document.querySelector('.app-modal')) return;
+      if (frontendExitPreparing || document.querySelector('.app-modal-backdrop, .app-modal, dialog[open], [role="dialog"][aria-modal="true"]')) return;
       const types = e.dataTransfer?.types ? Array.from(e.dataTransfer.types) : [];
       if (types.includes('text/uri-list') || types.includes('text/plain')) {
         e.preventDefault();
@@ -1957,7 +2004,7 @@ function App() {
     };
 
     const handleDrop = (e: DragEvent) => {
-      if (frontendExitPreparing || document.querySelector('.app-modal-backdrop') || document.querySelector('.app-modal')) return;
+      if (frontendExitPreparing || document.querySelector('.app-modal-backdrop, .app-modal, dialog[open], [role="dialog"][aria-modal="true"]')) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
         return;
@@ -2044,7 +2091,7 @@ function App() {
           currentSettings.showKeychainModal ||
           currentStore.pendingAddModalBusy ||
           currentStore.isAddModalOpen ||
-          Boolean(document.querySelector('.app-modal-backdrop') || document.querySelector('.app-modal')) ||
+          Boolean(document.querySelector('.app-modal-backdrop, .app-modal, dialog[open], [role="dialog"][aria-modal="true"]')) ||
           currentStore.pendingAddRequestVersion !== requestVersionBeforeRead
         ) {
           return;

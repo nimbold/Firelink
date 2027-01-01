@@ -856,15 +856,17 @@ fn extract_candidate_extensions(filename: &str) -> Vec<String> {
     }
 
     let mut candidates = Vec::new();
-    if parts.len() >= 3 {
-        let compound = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
-        if let Some(normalized) = crate::settings::normalize_extension_token(&compound) {
-            candidates.push(normalized);
+    let max_depth = std::cmp::min(3, parts.len() - 1);
+    for depth in (1..=max_depth).rev() {
+        let suffix_parts = &parts[parts.len() - depth..];
+        if suffix_parts.iter().any(|part| part.is_empty()) {
+            continue;
         }
-    }
-    if let Some(last) = parts.last() {
-        if let Some(normalized) = crate::settings::normalize_extension_token(last) {
-            candidates.push(normalized);
+        let joined = suffix_parts.join(".");
+        if let Some(normalized) = crate::settings::normalize_extension_token(&joined) {
+            if !candidates.contains(&normalized) {
+                candidates.push(normalized);
+            }
         }
     }
     candidates
@@ -1243,6 +1245,45 @@ fn cmp_versions(a: &str, b: &str) -> std::cmp::Ordering {
     a_ver.cmp(&b_ver)
 }
 
+fn validate_relative_category_subfolder(subfolder: &str) -> Result<Vec<String>, String> {
+    let trimmed = subfolder.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(format!(
+            "Category subfolder must be a relative path: {subfolder}"
+        ));
+    }
+    let mut segments = Vec::new();
+    for segment in normalized.split('/') {
+        if segment.is_empty() {
+            return Err(format!(
+                "Category subfolder must be a relative path: {subfolder}"
+            ));
+        }
+        if !crate::settings::is_valid_category_subfolder_segment(segment)
+            || crate::settings::is_windows_reserved_segment(segment)
+        {
+            return Err(format!(
+                "Category subfolder contains an invalid path segment: {subfolder}"
+            ));
+        }
+        let path_segment = std::path::Path::new(segment);
+        let mut comps = path_segment.components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) => segments.push(segment.to_string()),
+            _ => {
+                return Err(format!(
+                    "Category subfolder must be a relative path: {subfolder}"
+                ));
+            }
+        }
+    }
+    Ok(segments)
+}
+
 #[tauri::command]
 pub async fn create_category_directories(
     caller: tauri::WebviewWindow,
@@ -1252,22 +1293,27 @@ pub async fn create_category_directories(
 ) -> Result<(), String> {
     crate::properties_window::ensure_main_window(&caller)?;
     let base = crate::resolve_path(&base_folder, &app_handle);
+    if !crate::is_safe_path(&base, &app_handle) {
+        return Err(format!(
+            "Base folder is outside allowed download locations: {base_folder}"
+        ));
+    }
     let mut errors = Vec::new();
 
     for subfolder in subfolders.values() {
-        let normalized = subfolder.replace('\\', "/");
-        let relative = std::path::Path::new(&normalized);
-        if relative.is_absolute()
-            || normalized
-                .split('/')
-                .any(|part| part == ".." || part.ends_with(':'))
-        {
+        let segments = validate_relative_category_subfolder(subfolder)?;
+        if segments.is_empty() {
+            continue;
+        }
+        let mut expanded = base.clone();
+        for segment in segments {
+            expanded.push(segment);
+        }
+        if !crate::is_safe_path(&expanded, &app_handle) {
             return Err(format!(
-                "Category subfolder must be a relative path: {subfolder}"
+                "Category subfolder escapes allowed download locations: {subfolder}"
             ));
         }
-
-        let expanded = base.join(relative);
         if !expanded.exists() {
             if let Err(e) = tokio::fs::create_dir_all(&expanded).await {
                 errors.push(format!("{}: {}", expanded.display(), e));
@@ -1410,6 +1456,54 @@ mod tests {
             classify_file_category("single.gz", &rules),
             DownloadCategory::COMPRESSED
         );
+
+        // 3-part compound extension support (e.g. Arch packages) and double-dot hygiene.
+        rules.insert(
+            rules.len() - 1,
+            DownloadCategoryRule {
+                id: "custom:arch".to_string(),
+                name: "Arch Packages".to_string(),
+                is_built_in: false,
+                extensions: vec!["pkg.tar.zst".to_string()],
+                subfolder: "Arch".to_string(),
+                directory_override: None,
+                icon: "box".to_string(),
+                color: "blue".to_string(),
+            },
+        );
+        assert_eq!(
+            classify_file_category("firefox-1.0.pkg.tar.zst", &rules),
+            "custom:arch"
+        );
+        assert_eq!(
+            classify_file_category("archive..gz", &rules),
+            DownloadCategory::COMPRESSED
+        );
+    }
+
+    #[test]
+    fn validates_relative_category_subfolders_strictly() {
+        assert_eq!(
+            super::validate_relative_category_subfolder("Library/Ebooks").unwrap(),
+            vec!["Library", "Ebooks"]
+        );
+        assert!(super::validate_relative_category_subfolder("").unwrap().is_empty());
+        for bad in [
+            "C:Evil",
+            "C:\\Windows",
+            "/etc",
+            "../escape",
+            "Books:stream",
+            "CON/Books",
+            "NUL.txt",
+            "Books.",
+            "Bad?Name",
+        ] {
+            assert!(
+                super::validate_relative_category_subfolder(bad).is_err(),
+                "expected subfolder '{bad}' to be rejected"
+            );
+        }
     }
 
     #[test]

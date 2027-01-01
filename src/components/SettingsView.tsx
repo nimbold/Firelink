@@ -1408,7 +1408,7 @@ runEngineChecks(false);
                 </div>
               </div>
 
-              <h2 className="settings-section-title">{t($ => $.settings.lookAndFeel.osIntegration)}</h2>
+              <h2 id="settings-section-os-integration" className="settings-section-title">{t($ => $.settings.lookAndFeel.osIntegration)}</h2>
               <div className="mac-settings-group">
                 {platform.os === 'macos' && (
                   <>
@@ -2112,11 +2112,13 @@ runEngineChecks(false);
                 </label>
               </div>
 
-              <CategoryRulesSettingsCard
-                settings={settings}
-                onBrowseFolder={handleBrowseApprovedFolder}
-                onToast={showToast}
-              />
+              <div id="settings-section-category-rules">
+                <CategoryRulesSettingsCard
+                  settings={settings}
+                  onBrowseFolder={handleBrowseApprovedFolder}
+                  onToast={showToast}
+                />
+              </div>
             </div>
           )}
 

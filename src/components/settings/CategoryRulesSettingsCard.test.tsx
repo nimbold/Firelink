@@ -13,6 +13,7 @@ vi.mock('react-i18next', async (importOriginal) => {
   return {
     ...actual,
     useTranslation: () => ({
+      i18n: { language: 'en' },
       t: (
         selector: (catalog: typeof enCatalog) => string,
         vars?: Record<string, string | number>,
@@ -89,5 +90,29 @@ describe('CategoryRulesSettingsCard', () => {
 
     expect(markup).toContain(enCatalog.settings.locations.disabled);
     expect(markup).toContain('aria-disabled="true"');
+  });
+
+  it('renders accessible radiogroup icon/color pickers and confirmation dialogs', () => {
+    useSettingsStore.getState().addCustomCategory({
+      name: 'Ebooks',
+      extensions: ['epub'],
+      subfolder: 'Ebooks',
+      icon: 'book-open',
+      color: 'emerald',
+    });
+
+    const settings = useSettingsStore.getState();
+    const markup = renderToStaticMarkup(
+      <CategoryRulesSettingsCard
+        settings={settings}
+        onBrowseFolder={async () => null}
+        onToast={() => undefined}
+      />
+    );
+
+    expect(markup).toContain('role="radiogroup"');
+    expect(markup).toContain('role="radio"');
+    expect(markup).toContain('aria-checked="true"');
+    expect(markup).toContain('<dialog class="category-confirm-dialog"');
   });
 });

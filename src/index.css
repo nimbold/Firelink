@@ -3648,7 +3648,7 @@ html[dir="rtl"] .app-popover--from-bottom {
     flex: 1;
   }
 
-  .visually-hidden:where(:not(:focus-within, :active)) {
+  .visually-hidden {
     position: absolute !important;
     clip-path: inset(50%) !important;
     overflow: hidden !important;
@@ -3722,7 +3722,7 @@ html[dir="rtl"] .app-popover--from-bottom {
     justify-content: flex-end;
     height: 8px;
     padding-inline: 4px;
-    background: hsl(var(--border-color) / 0.55);
+    background: hsl(var(--border-color));
   }
 
   .macos-visibility-preview-dot {
@@ -3818,7 +3818,7 @@ html[dir="rtl"] .app-popover--from-bottom {
   }
 
   .category-rule-summary:hover {
-    background: hsl(var(--item-hover) / 0.35);
+    background: hsl(var(--item-hover));
   }
 
   .category-rule-summary:focus-visible {
@@ -3881,8 +3881,13 @@ html[dir="rtl"] .app-popover--from-bottom {
   }
 
   .category-meta-pill--modified {
+    background: hsl(38 92% 45% / 0.14);
+    color: hsl(32 95% 32%);
+  }
+
+  .dark .category-meta-pill--modified {
     background: hsl(38 92% 50% / 0.14);
-    color: hsl(38 92% 56%);
+    color: hsl(38 92% 62%);
   }
 
   .category-ext-preview-chip {
@@ -3891,7 +3896,7 @@ html[dir="rtl"] .app-popover--from-bottom {
     padding: 1px 5px;
     border-radius: 4px;
     background: hsl(var(--bg-input));
-    border: 1px solid hsl(var(--border-color) / 0.7);
+    border: 1px solid color-mix(in srgb, hsl(var(--border-color)) 75%, transparent);
     color: hsl(var(--text-secondary));
     font-family: "SF Mono", Monaco, "Cascadia Code", "Fira Code", "JetBrains Mono", monospace;
     font-size: 10.5px;
@@ -3922,7 +3927,7 @@ html[dir="rtl"] .app-popover--from-bottom {
     padding: 10px 14px 14px;
     padding-inline-start: 52px;
     background: hsl(var(--bg-input) / 0.25);
-    border-top: 1px solid hsl(var(--border-color) / 0.45);
+    border-top: 1px solid color-mix(in srgb, hsl(var(--border-color)) 65%, transparent);
   }
 
   .category-ext-input-box {
@@ -3945,9 +3950,8 @@ html[dir="rtl"] .app-popover--from-bottom {
   }
 
   .category-ext-input-box.is-invalid,
-  .category-input-invalid,
-  .category-composer input:user-invalid {
-    border-color: hsl(0 84% 60%);
+  .category-input-invalid {
+    border-color: hsl(0 72% 51%);
   }
 
   .category-ext-chip {
@@ -4009,7 +4013,11 @@ html[dir="rtl"] .app-popover--from-bottom {
     gap: 5px;
     margin: 0;
     font-size: 11px;
-    color: hsl(0 84% 65%);
+    color: hsl(0 72% 45%);
+  }
+
+  .dark .category-inline-error {
+    color: hsl(0 84% 68%);
   }
 
   .category-conflict-banner {
@@ -4032,7 +4040,7 @@ html[dir="rtl"] .app-popover--from-bottom {
     width: 28px;
     height: 28px;
     border-radius: 6px;
-    border: 1px solid hsl(var(--border-color) / 0.7);
+    border: 1px solid color-mix(in srgb, hsl(var(--border-color)) 75%, transparent);
     background: hsl(var(--surface-overlay) / 0.6);
     color: hsl(var(--text-secondary));
     cursor: pointer;
@@ -4080,8 +4088,9 @@ html[dir="rtl"] .app-popover--from-bottom {
   }
 
   .category-confirm-dialog {
+    margin: auto;
+    padding: 0;
     width: min(420px, calc(100vw - 32px));
-    padding: 18px 20px;
     border-radius: 12px;
     border: 1px solid hsl(var(--border-modal));
     background: hsl(var(--bg-modal));
@@ -4089,8 +4098,13 @@ html[dir="rtl"] .app-popover--from-bottom {
     box-shadow: 0 24px 48px hsl(0 0% 0% / 0.38);
   }
 
+  .category-confirm-dialog-content {
+    padding: 18px 20px;
+  }
+
   .category-confirm-dialog::backdrop {
     background: hsl(0 0% 0% / 0.45);
+    -webkit-backdrop-filter: blur(4px);
     backdrop-filter: blur(4px);
   }
 

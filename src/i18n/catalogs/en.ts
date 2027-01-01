@@ -1149,6 +1149,8 @@ const common = {
       resetToast: 'Reset category locations to default',
       categoryRulesTitle: 'Categories & File Rules',
       categoryRulesSummary: '{{builtIn}} built-in',
+      categoryRulesSummaryWithCustomOne: '{{builtIn}} built-in · {{custom}} custom',
+      categoryRulesSummaryWithCustomFew: '{{builtIn}} built-in · {{custom}} custom',
       categoryRulesSummaryWithCustom: '{{builtIn}} built-in · {{custom}} custom',
       newCategory: 'New Category',
       createCategoryTitle: 'Create custom category',

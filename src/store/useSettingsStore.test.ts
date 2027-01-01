@@ -1403,6 +1403,21 @@ describe('settings load recovery', () => {
       useSettingsStore.getState().downloadCategories.find(r => r.id === created!.id)?.extensions
     ).toEqual(['epub', 'mobi', 'azw3']);
 
+    // Moving a built-in extension (.png) from Pictures to Documents and resetting Documents
+    // returns .png to its default built-in owner (Pictures) instead of orphaning it to Other.
+    const docsExtensions = useSettingsStore.getState().downloadCategories.find(r => r.id === 'Documents')!.extensions;
+    useSettingsStore.getState().updateCategory('Documents', { extensions: [...docsExtensions, 'png'] });
+    expect(
+      useSettingsStore.getState().downloadCategories.find(r => r.id === 'Pictures')?.extensions
+    ).not.toContain('png');
+    useSettingsStore.getState().resetBuiltInCategory('Documents');
+    expect(
+      useSettingsStore.getState().downloadCategories.find(r => r.id === 'Documents')?.extensions
+    ).not.toContain('png');
+    expect(
+      useSettingsStore.getState().downloadCategories.find(r => r.id === 'Pictures')?.extensions
+    ).toContain('png');
+
     // Removing a custom category restores its built-in default extensions back to Documents.
     expect(useSettingsStore.getState().removeCustomCategory(created!.id)).toBe(true);
     expect(

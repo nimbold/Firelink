@@ -138,8 +138,12 @@ describe('download locations', () => {
     expect(await resolveCategoryDestination(automatic, 'Movies'))
       .toBe('/Users/test/Downloads/Video Files');
 
-    automatic.categoryDirectoryOverrides.Movies = '/Volumes/Media';
-    expect(await resolveCategoryDestination(automatic, 'Movies')).toBe('/Volumes/Media');
+    const overridden = normalizeDownloadLocationSettings({
+      baseDownloadFolder: '/Users/test/Downloads',
+      categorySubfolders: { Movies: 'Video Files' },
+      categoryDirectoryOverrides: { Movies: '/Volumes/Media' }
+    });
+    expect(await resolveCategoryDestination(overridden, 'Movies')).toBe('/Volumes/Media');
   });
 
   it('defaults Torrent downloads to the Torrents folder and respects overrides', async () => {
@@ -151,12 +155,15 @@ describe('download locations', () => {
     expect(await resolveCategoryDestination(settings, 'Torrents'))
       .toBe('/Users/test/Downloads/Torrents');
 
-    settings.categoryDirectoryOverrides.Torrents = '/Volumes/Archive/Torrents';
-    expect(await resolveCategoryDestination(settings, 'Torrents'))
+    const overridden = normalizeDownloadLocationSettings({
+      baseDownloadFolder: '/Users/test/Downloads',
+      categoryDirectoryOverrides: { Torrents: '/Volumes/Archive/Torrents' }
+    });
+    expect(await resolveCategoryDestination(overridden, 'Torrents'))
       .toBe('/Volumes/Archive/Torrents');
 
-    settings.categorySubfoldersEnabled = false;
-    expect(await resolveCategoryDestination(settings, 'Torrents'))
+    overridden.categorySubfoldersEnabled = false;
+    expect(await resolveCategoryDestination(overridden, 'Torrents'))
       .toBe('/Users/test/Downloads');
   });
 
@@ -402,5 +409,36 @@ describe('download locations', () => {
 
       expect(await runAddWindowFolderPrompt(args)).toEqual({ status: 'stale' });
     });
+  });
+
+  it('preserves root paths and platform separators in formatDerivedCategoryPath', () => {
+    expect(formatDerivedCategoryPath('D:\\', 'Books')).toBe('D:\\Books');
+    expect(formatDerivedCategoryPath('D:\\Downloads', 'Library/Ebooks'))
+      .toBe('D:\\Downloads\\Library\\Ebooks');
+    expect(formatDerivedCategoryPath('/', 'Downloads/Books')).toBe('/Downloads/Books');
+    expect(formatDerivedCategoryPath('/', '')).toBe('/');
+    expect(formatDerivedCategoryPath('D:\\', '')).toBe('D:\\');
+  });
+
+  it('prioritizes downloadCategories over stale categoryDirectoryOverrides and guards prototype keys', async () => {
+    const settings = normalizeDownloadLocationSettings({
+      baseDownloadFolder: '/Users/test/Downloads',
+      categorySubfolders: { Movies: 'Cinema' },
+    });
+    // Mutating legacy projection directly must not override authoritative downloadCategories rules.
+    settings.categoryDirectoryOverrides.Movies = '/Volumes/Stale';
+    expect(await resolveCategoryDestination(settings, 'Movies'))
+      .toBe('/Users/test/Downloads/Cinema');
+
+    // Legacy settings without downloadCategories still fall back to categoryDirectoryOverrides safely.
+    const legacy = {
+      baseDownloadFolder: '/Users/test/Downloads',
+      categorySubfoldersEnabled: true,
+      categorySubfolders: { Movies: 'Cinema' },
+      categoryDirectoryOverrides: { Movies: '/Volumes/Legacy' },
+    };
+    expect(await resolveCategoryDestination(legacy, 'Movies')).toBe('/Volumes/Legacy');
+    expect(await resolveCategoryDestination(legacy, 'toString')).toBe('/Users/test/Downloads/Other');
+    expect(await resolveCategoryDestination(legacy, 'constructor')).toBe('/Users/test/Downloads/Other');
   });
 });

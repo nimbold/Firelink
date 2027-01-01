@@ -13,6 +13,7 @@ import { useUpdateStore } from '../store/useUpdateStore';
 import { WindowDragRegion } from './WindowDragRegion';
 import { useToast } from '../contexts/ToastContext';
 import { isTransferActiveStatus } from '../utils/downloads';
+import type { DownloadCategoryRule } from '../bindings/DownloadCategoryRule';
 import { getCategoryDisplayName } from '../utils/downloadCategories';
 import { getCategoryIconComponent } from './categoryIcons';
 import { clampFloatingPosition } from '../utils/floatingPosition';
@@ -74,7 +75,11 @@ const getSidebarDownloadCounts = (downloads: SidebarDownloads): SidebarDownloadC
   return counts;
 };
 
-const getDownloadCount = (downloads: SidebarDownloads, filter: SidebarFilter): number => {
+const getDownloadCount = (
+  downloads: SidebarDownloads,
+  filter: SidebarFilter,
+  categories: readonly DownloadCategoryRule[] = []
+): number => {
   const counts = getSidebarDownloadCounts(downloads);
   if (filter.startsWith('queue:')) {
     const queueId = filter.slice('queue:'.length);
@@ -85,6 +90,16 @@ const getDownloadCount = (downloads: SidebarDownloads, filter: SidebarFilter): n
     case 'active': return counts.active;
     case 'completed': return counts.completed;
     case 'unfinished': return counts.unfinished;
+    case 'Other': {
+      const knownIds = new Set(categories.map(rule => rule.id));
+      let total = counts.categories.get('Other') ?? 0;
+      for (const [categoryId, count] of counts.categories.entries()) {
+        if (categoryId !== 'Other' && !knownIds.has(categoryId)) {
+          total += count;
+        }
+      }
+      return total;
+    }
     default: return counts.categories.get(filter as DownloadCategory) ?? 0;
   }
 };
@@ -99,7 +114,8 @@ interface NavItemProps {
 
 const NavItem = React.memo(function NavItem({ icon: Icon, label, filter, selectedFilter, onSelectFilter }: NavItemProps) {
   const activeView = useSettingsStore(state => state.activeView);
-  const count = useDownloadStore(state => getDownloadCount(state.downloads, filter));
+  const downloadCategories = useSettingsStore(state => state.downloadCategories);
+  const count = useDownloadStore(state => getDownloadCount(state.downloads, filter, downloadCategories));
   const isSelected = activeView === 'downloads' && selectedFilter === filter;
 
   return (

@@ -302,7 +302,11 @@ export const findUniqueAutoStartFileName = async (params: {
     }
 
     for (let count = 1; count < 1000; count += 1) {
-      const candidate = downloadFileNameWithSuffix(canonicalBase, ` (${count})`);
+      const candidate = downloadFileNameWithSuffix(
+        canonicalBase,
+        ` (${count})`,
+        settings.downloadCategories
+      );
       if (!(await isTaken(candidate))) {
         return { ok: true, fileName: candidate };
       }
@@ -535,20 +539,21 @@ export const executeAutoStartExtensionDownload = async (
     }
   }
 
+  const finalCategory = categoryForFileName(
+    fileName,
+    isTorrent,
+    currentSettings.downloadCategories
+  );
   const draft: DownloadDraft = {
     id,
     url: downloadUrl,
     fileName,
-    category: categoryForFileName(
-      fileName,
-      isTorrent,
-      currentSettings.downloadCategories
-    ),
+    category: finalCategory,
     dateAdded: new Date().toISOString(),
     connections: isTorrent ? undefined : currentSettings.perServerConnections,
     headers: isTorrent ? undefined : headers || undefined,
     cookies: isTorrent ? undefined : cookies || undefined,
-    destination: initialLocation.isManual ? destination : undefined,
+    destination: initialLocation.isManual || finalCategory !== category ? destination : undefined,
     isMedia: false,
     resumable,
     isTorrent,

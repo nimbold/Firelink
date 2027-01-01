@@ -1149,6 +1149,8 @@ const zhCN = {
       resetToast: '已将类别位置重置为默认值',
       categoryRulesTitle: '类别与文件规则',
       categoryRulesSummary: '{{builtIn}} 个内置类别',
+      categoryRulesSummaryWithCustomOne: '{{builtIn}} 个内置 · {{custom}} 个自定义',
+      categoryRulesSummaryWithCustomFew: '{{builtIn}} 个内置 · {{custom}} 个自定义',
       categoryRulesSummaryWithCustom: '{{builtIn}} 个内置 · {{custom}} 个自定义',
       newCategory: '新建类别',
       createCategoryTitle: '创建自定义类别',

@@ -13,8 +13,9 @@ import {
 import { useTranslation } from 'react-i18next';
 import { useShallow } from 'zustand/react/shallow';
 import type { DownloadCategoryRule } from '../../bindings/DownloadCategoryRule';
-import type { SettingsState } from '../../store/useSettingsStore';
+import { flushSettingsPersistence, useSettingsStore, type SettingsState } from '../../store/useSettingsStore';
 import { useDownloadStore } from '../../store/useDownloadStore';
+import { localeDirection, localePluralVariant, resolveAppLocale } from '../../i18n/locales';
 import {
   CATEGORY_COLOR_OPTIONS,
   CATEGORY_PRESETS,
@@ -61,10 +62,13 @@ interface ExtensionTagInputProps {
   onDraftChange?: (nextDraft: string) => void;
   externalError?: string | null;
   onClearExternalError?: () => void;
+  resetKey?: number;
   inputRef?: React.RefObject<HTMLInputElement | null>;
   onChange: (nextExtensions: string[]) => void;
   onCommitConflicts?: (conflicts: Array<{ ownerName: string; extensions: string[] }>) => void;
 }
+
+const isolateLtr = (value: string): string => `\u2066${value}\u2069`;
 
 const ExtensionTagInput: React.FC<ExtensionTagInputProps> = ({
   id,
@@ -76,6 +80,7 @@ const ExtensionTagInput: React.FC<ExtensionTagInputProps> = ({
   onDraftChange,
   externalError,
   onClearExternalError,
+  resetKey,
   inputRef: externalInputRef,
   onChange,
   onCommitConflicts,
@@ -90,6 +95,18 @@ const ExtensionTagInput: React.FC<ExtensionTagInputProps> = ({
   const [invalidFeedback, setInvalidFeedback] = useState<string | null>(null);
   const internalInputRef = useRef<HTMLInputElement>(null);
   const inputRef = externalInputRef ?? internalInputRef;
+
+  useEffect(() => {
+    if (resetKey === undefined) return;
+    setUncontrolledDraft('');
+    setInvalidFeedback(null);
+  }, [resetKey]);
+
+  useEffect(() => {
+    if (draftValue === '' && invalidFeedback) {
+      setInvalidFeedback(null);
+    }
+  }, [draftValue, invalidFeedback]);
   const activeError = externalError ?? invalidFeedback;
   const hintId = `${id}-hint`;
   const errorId = `${id}-error`;
@@ -215,7 +232,7 @@ const ExtensionTagInput: React.FC<ExtensionTagInputProps> = ({
             ref={inputRef}
             id={id}
             type="text"
-            dir="ltr"
+            dir={draft ? 'ltr' : 'auto'}
             value={draft}
             disabled={disabled}
             autoCorrect="off"
@@ -291,7 +308,7 @@ const ExtensionTagInput: React.FC<ExtensionTagInputProps> = ({
             {groupedConflicts.map(conflict => (
               <span key={conflict.ownerName}>
                 {t($ => $.settings.locations.extensionConflictNotice, {
-                  extensions: conflict.extensions.join(', '),
+                  extensions: isolateLtr(conflict.extensions.join(', ')),
                   owner: conflict.ownerName,
                 })}
               </span>
@@ -331,10 +348,15 @@ const CategoryDestinationInput: React.FC<CategoryDestinationInputProps> = ({
   const { t } = useTranslation();
   const displayPath = directoryOverride ?? formatDerivedCategoryPath(base, subfolder);
   const [localValue, setLocalValue] = useState<string | null>(null);
+  const skipNextBlurRef = useRef(false);
   const value = localValue !== null ? localValue : displayPath;
 
   const commitPath = (rawValue: string) => {
     const trimmed = rawValue.trim();
+    if (trimmed === displayPath.trim()) {
+      setLocalValue(null);
+      return;
+    }
     const derivedSubfolder = subfolderFromDerivedCategoryPath(rawValue, base);
     if (!trimmed) {
       onChangeOverride(undefined);
@@ -363,20 +385,30 @@ const CategoryDestinationInput: React.FC<CategoryDestinationInputProps> = ({
           dir="ltr"
           value={value}
           disabled={disabled}
-          onFocus={() => setLocalValue(displayPath)}
+          onFocus={() => {
+            skipNextBlurRef.current = false;
+            setLocalValue(displayPath);
+          }}
           onChange={event => setLocalValue(event.target.value)}
           onKeyDown={event => {
             if (event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key === 'Enter') {
               event.preventDefault();
-              commitPath(localValue ?? displayPath);
               event.currentTarget.blur();
             } else if (event.key === 'Escape') {
+              event.preventDefault();
+              skipNextBlurRef.current = true;
               setLocalValue(null);
               event.currentTarget.blur();
             }
           }}
-          onBlur={() => commitPath(localValue ?? displayPath)}
+          onBlur={event => {
+            if (skipNextBlurRef.current) {
+              skipNextBlurRef.current = false;
+              return;
+            }
+            commitPath(event.currentTarget.value);
+          }}
           className="app-control flex-1 min-w-[200px] text-[12px] px-3 py-1.5 bg-surface-overlay/50 border-border-color/50 focus:border-accent focus:bg-surface-overlay disabled:opacity-60 disabled:cursor-not-allowed"
           aria-label={t($ => $.settings.locations.categorySubfolder, { category: label })}
         />
@@ -396,7 +428,7 @@ const CategoryDestinationInput: React.FC<CategoryDestinationInputProps> = ({
               onChangeOverride(undefined);
               setLocalValue(null);
             }}
-            className="app-button px-3 py-1.5 text-xs text-text-secondary hover:text-red-400 hover:bg-red-500/10 hover:border-red-500/30 disabled:opacity-50 disabled:cursor-not-allowed"
+            className="app-button px-3 py-1.5 text-xs text-text-secondary hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 hover:border-red-500/30 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {t($ => $.settings.locations.useAutomatic)}
           </button>
@@ -414,6 +446,8 @@ interface IconColorPickerProps {
   onChangeColor: (color: CategoryColorId) => void;
 }
 
+const SELECTABLE_CATEGORY_ICONS = CATEGORY_ICON_OPTIONS.filter(opt => opt.id !== 'file-question');
+
 const IconColorPicker: React.FC<IconColorPickerProps> = ({
   icon,
   color,
@@ -421,26 +455,76 @@ const IconColorPicker: React.FC<IconColorPickerProps> = ({
   onChangeIcon,
   onChangeColor,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const pickerId = useId();
+  const isRtl = localeDirection(resolveAppLocale(i18n?.language)) === 'rtl';
+  const iconButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const colorButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const handleRadioGroupKeyDown = <T,>(
+    event: React.KeyboardEvent<HTMLButtonElement>,
+    options: readonly T[],
+    currentIndex: number,
+    onSelect: (option: T) => void,
+    refs: React.RefObject<Array<HTMLButtonElement | null>>
+  ) => {
+    if (disabled || options.length === 0) return;
+    let delta = 0;
+    let targetIndex: number | null = null;
+    if (event.key === 'ArrowRight') delta = isRtl ? -1 : 1;
+    else if (event.key === 'ArrowLeft') delta = isRtl ? 1 : -1;
+    else if (event.key === 'ArrowDown') delta = 1;
+    else if (event.key === 'ArrowUp') delta = -1;
+    else if (event.key === 'Home') targetIndex = 0;
+    else if (event.key === 'End') targetIndex = options.length - 1;
+    else return;
+
+    event.preventDefault();
+    const nextIndex = targetIndex ?? (currentIndex + delta + options.length) % options.length;
+    onSelect(options[nextIndex]);
+    refs.current[nextIndex]?.focus();
+  };
+
+  const activeIconIndex = Math.max(
+    0,
+    SELECTABLE_CATEGORY_ICONS.findIndex(opt => opt.id === icon)
+  );
+  const activeColorIndex = Math.max(
+    0,
+    CATEGORY_COLOR_OPTIONS.findIndex(opt => opt.id === color)
+  );
+
   return (
     <div className="grid gap-3 sm:grid-cols-2">
       <div className="flex flex-col gap-1.5">
-        <span className="text-[11.5px] font-medium text-text-secondary">
+        <span id={`${pickerId}-icon-label`} className="text-[11.5px] font-medium text-text-secondary">
           {t($ => $.settings.locations.categoryIcon)}
         </span>
-        <div className="flex flex-wrap gap-1">
-          {CATEGORY_ICON_OPTIONS.filter(opt => opt.id !== 'file-question').map(opt => {
+        <div role="radiogroup" aria-labelledby={`${pickerId}-icon-label`} className="flex flex-wrap gap-1">
+          {SELECTABLE_CATEGORY_ICONS.map((opt, index) => {
             const Icon = opt.icon;
             const active = icon === opt.id;
             return (
               <button
                 key={opt.id}
+                ref={el => { iconButtonRefs.current[index] = el; }}
                 type="button"
+                role="radio"
                 disabled={disabled}
-                aria-pressed={active}
+                aria-checked={active}
+                tabIndex={index === activeIconIndex ? 0 : -1}
                 aria-label={opt.label}
                 title={opt.label}
                 onClick={() => onChangeIcon(opt.id)}
+                onKeyDown={event =>
+                  handleRadioGroupKeyDown(
+                    event,
+                    SELECTABLE_CATEGORY_ICONS,
+                    index,
+                    next => onChangeIcon(next.id),
+                    iconButtonRefs
+                  )
+                }
                 className={`category-icon-btn ${active ? 'is-active' : ''}`}
               >
                 <Icon size={14} aria-hidden="true" />
@@ -450,21 +534,33 @@ const IconColorPicker: React.FC<IconColorPickerProps> = ({
         </div>
       </div>
       <div className="flex flex-col gap-1.5">
-        <span className="text-[11.5px] font-medium text-text-secondary">
+        <span id={`${pickerId}-color-label`} className="text-[11.5px] font-medium text-text-secondary">
           {t($ => $.settings.locations.categoryColor)}
         </span>
-        <div className="flex flex-wrap gap-1.5 pt-0.5">
-          {CATEGORY_COLOR_OPTIONS.map(opt => {
+        <div role="radiogroup" aria-labelledby={`${pickerId}-color-label`} className="flex flex-wrap gap-1.5 pt-0.5">
+          {CATEGORY_COLOR_OPTIONS.map((opt, index) => {
             const active = color === opt.id;
             return (
               <button
                 key={opt.id}
+                ref={el => { colorButtonRefs.current[index] = el; }}
                 type="button"
+                role="radio"
                 disabled={disabled}
-                aria-pressed={active}
+                aria-checked={active}
+                tabIndex={index === activeColorIndex ? 0 : -1}
                 aria-label={opt.id}
                 title={opt.id}
                 onClick={() => onChangeColor(opt.id)}
+                onKeyDown={event =>
+                  handleRadioGroupKeyDown(
+                    event,
+                    CATEGORY_COLOR_OPTIONS,
+                    index,
+                    next => onChangeColor(next.id),
+                    colorButtonRefs
+                  )
+                }
                 className={`category-swatch-btn ${active ? 'is-active' : ''}`}
               >
                 <span className={`category-swatch-dot ${opt.swatchClass}`} aria-hidden="true" />
@@ -482,7 +578,7 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
   onBrowseFolder,
   onToast,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const baseId = useId();
   const baseFolder = settings.baseDownloadFolder || '~/Downloads';
   const disabled = !settings.categorySubfoldersEnabled;
@@ -516,9 +612,14 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
   const [newExtensions, setNewExtensions] = useState<string[]>([]);
   const [newExtensionsDraft, setNewExtensionsDraft] = useState('');
   const [newExtensionsSubmitError, setNewExtensionsSubmitError] = useState<string | null>(null);
+  const [composerExtResetKey, setComposerExtResetKey] = useState(0);
+  const [rowExtResetKeys, setRowExtResetKeys] = useState<Record<string, number>>({});
   const [newIcon, setNewIcon] = useState<CategoryIconId>('folder');
   const [newColor, setNewColor] = useState<CategoryColorId>('emerald');
   const [isMutatingCategory, setIsMutatingCategory] = useState(false);
+  const mutatingCategoryRef = useRef(false);
+  const overrideRequestSeqRef = useRef<Map<string, number>>(new Map());
+  const pendingComposerOverrideRef = useRef<{ seq: number; promise: Promise<string | null> } | null>(null);
   const composerNameRef = useRef<HTMLInputElement>(null);
   const composerExtensionsRef = useRef<HTMLInputElement>(null);
 
@@ -536,6 +637,7 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
 
   // Local rename draft state for custom categories
   const [renameDrafts, setRenameDrafts] = useState<Record<string, string>>({});
+  const skipRenameBlurIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const dialog = deleteDialogRef.current;
@@ -579,6 +681,8 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
   }, [existingCategoryNamesLower, newNameTouched, normalizedNewName, t]);
 
   const resetComposer = () => {
+    nextOverrideRequestSeq('__composer__');
+    pendingComposerOverrideRef.current = null;
     setNewName('');
     setNewNameTouched(false);
     setNewSubfolder('');
@@ -587,6 +691,7 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
     setNewExtensions([]);
     setNewExtensionsDraft('');
     setNewExtensionsSubmitError(null);
+    setComposerExtResetKey(prev => prev + 1);
     setNewIcon('folder');
     setNewColor('emerald');
   };
@@ -602,6 +707,8 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
   };
 
   const applyPreset = (preset: CategoryPreset) => {
+    nextOverrideRequestSeq('__composer__');
+    pendingComposerOverrideRef.current = null;
     setNewName(preset.name);
     setNewNameTouched(false);
     setNewSubfolder(preset.subfolder);
@@ -610,13 +717,106 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
     setNewExtensions([...preset.extensions]);
     setNewExtensionsDraft('');
     setNewExtensionsSubmitError(null);
+    setComposerExtResetKey(prev => prev + 1);
     setNewIcon(preset.icon);
     setNewColor(preset.color);
     composerNameRef.current?.focus();
   };
 
-  const handleCreateCategory = (event: React.FormEvent) => {
+  const nextOverrideRequestSeq = (key: string): number => {
+    const next = (overrideRequestSeqRef.current.get(key) ?? 0) + 1;
+    overrideRequestSeqRef.current.set(key, next);
+    return next;
+  };
+
+  const approveTypedOverridePath = async (rawPath: string): Promise<string | null> => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return null;
+    try {
+      return await useSettingsStore.getState().approveDownloadRoot(trimmed);
+    } catch (error) {
+      onToast(error instanceof Error ? error.message : String(error), 'error');
+      return null;
+    }
+  };
+
+  const executeCategoryRemovalTransaction = async (
+    targetIds: string[],
+    mutateSettings: () => boolean | void
+  ): Promise<boolean> => {
+    if (mutatingCategoryRef.current) return false;
+    mutatingCategoryRef.current = true;
+    setIsMutatingCategory(true);
+    try {
+      const liveSettings = useSettingsStore.getState();
+      const previousCategories = liveSettings.downloadCategories;
+      const previousSubfolders = liveSettings.categorySubfolders;
+      const previousOverrides = liveSettings.categoryDirectoryOverrides;
+      const settingsSnapshot = {
+        baseDownloadFolder: liveSettings.baseDownloadFolder,
+        categorySubfoldersEnabled: liveSettings.categorySubfoldersEnabled,
+        categorySubfolders: previousSubfolders,
+        categoryDirectoryOverrides: previousOverrides,
+        downloadCategories: previousCategories,
+      };
+
+      // Preserve approval for any directoryOverride on deleted categories that
+      // existing downloads reference, so materialized paths stay authorized by
+      // Rust's is_safe_path after the category rule is removed.
+      const targetSet = new Set(targetIds);
+      const currentDownloads = useDownloadStore.getState().downloads;
+      const overridesToPreserve = new Set<string>();
+      for (const rule of previousCategories) {
+        if (!targetSet.has(rule.id)) continue;
+        const overridePath = rule.directoryOverride?.trim();
+        if (
+          overridePath
+          && currentDownloads.some(download => download.category === rule.id)
+        ) {
+          overridesToPreserve.add(overridePath);
+        }
+      }
+      for (const overridePath of overridesToPreserve) {
+        await useSettingsStore.getState().approveDownloadRoot(overridePath).catch(() => undefined);
+      }
+
+      // Remove the category rules from settings and durably persist them BEFORE
+      // reassigning downloads so no concurrent download arrival can be
+      // classified into a dying category ID.
+      const mutated = mutateSettings();
+      if (mutated === false) return false;
+      try {
+        await flushSettingsPersistence();
+      } catch (persistError) {
+        useSettingsStore.setState({
+          downloadCategories: previousCategories,
+          categorySubfolders: previousSubfolders,
+          categoryDirectoryOverrides: previousOverrides,
+        });
+        throw persistError;
+      }
+
+      try {
+        await reassignCategoriesToOther(targetIds, settingsSnapshot);
+      } catch (reassignError) {
+        useSettingsStore.setState({
+          downloadCategories: previousCategories,
+          categorySubfolders: previousSubfolders,
+          categoryDirectoryOverrides: previousOverrides,
+        });
+        await flushSettingsPersistence().catch(() => undefined);
+        throw reassignError;
+      }
+      return true;
+    } finally {
+      mutatingCategoryRef.current = false;
+      setIsMutatingCategory(false);
+    }
+  };
+
+  const handleCreateCategory = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (mutatingCategoryRef.current) return;
     setNewNameTouched(true);
     if (!normalizedNewName || existingCategoryNamesLower.has(normalizedNewName.toLowerCase())) {
       composerNameRef.current?.focus();
@@ -643,13 +843,30 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
       }
       finalExtensions = merged;
     }
-    const created = settings.addCustomCategory({
+
+    let resolvedOverride = newOverride;
+    const pendingOverride = pendingComposerOverrideRef.current;
+    if (pendingOverride) {
+      mutatingCategoryRef.current = true;
+      setIsMutatingCategory(true);
+      try {
+        const approved = await pendingOverride.promise;
+        if (overrideRequestSeqRef.current.get('__composer__') === pendingOverride.seq) {
+          resolvedOverride = approved ?? undefined;
+        }
+      } finally {
+        mutatingCategoryRef.current = false;
+        setIsMutatingCategory(false);
+      }
+    }
+
+    const created = useSettingsStore.getState().addCustomCategory({
       name: normalizedNewName,
       extensions: finalExtensions,
       subfolder: newSubfolderEdited
         ? newSubfolder
         : sanitizeCategorySubfolderSuggestion(normalizedNewName),
-      directoryOverride: newOverride,
+      directoryOverride: resolvedOverride,
       icon: newIcon,
       color: newColor,
     });
@@ -658,34 +875,49 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
       return;
     }
     onToast(t($ => $.settings.locations.categoryCreatedToast, { name: created.name }), 'success');
+    nextOverrideRequestSeq('__composer__');
+    pendingComposerOverrideRef.current = null;
     resetComposer();
     setComposerOpen(false);
   };
 
   const handleDeleteCustomCategory = (rule: DownloadCategoryRule) => {
-    const count = downloadCountByCategory.get(rule.id) ?? 0;
-    if (count > 0) {
-      setPendingDelete({ rule, downloadCount: count });
+    if (mutatingCategoryRef.current) return;
+    const liveCount = useDownloadStore
+      .getState()
+      .downloads.filter(download => download.category === rule.id).length;
+    if (liveCount > 0) {
+      setPendingDelete({ rule, downloadCount: liveCount });
       return;
     }
-    if (settings.removeCustomCategory(rule.id)) {
-      onToast(t($ => $.settings.locations.categoryDeletedToast, { name: rule.name }), 'success');
-    }
+    void executeCategoryRemovalTransaction(
+      [rule.id],
+      () => useSettingsStore.getState().removeCustomCategory(rule.id)
+    )
+      .then(removed => {
+        if (removed) {
+          onToast(t($ => $.settings.locations.categoryDeletedToast, { name: rule.name }), 'success');
+        }
+      })
+      .catch(error => {
+        onToast(error instanceof Error ? error.message : String(error), 'error');
+      });
   };
 
   const confirmDeleteCustomCategory = async () => {
-    if (!pendingDelete || isMutatingCategory) return;
+    if (!pendingDelete || mutatingCategoryRef.current) return;
     const { rule } = pendingDelete;
-    setIsMutatingCategory(true);
     try {
-      await reassignCategoriesToOther([rule.id], settings);
-      settings.removeCustomCategory(rule.id);
-      setPendingDelete(null);
-      onToast(t($ => $.settings.locations.categoryDeletedToast, { name: rule.name }), 'success');
+      const removed = await executeCategoryRemovalTransaction(
+        [rule.id],
+        () => useSettingsStore.getState().removeCustomCategory(rule.id)
+      );
+      if (removed) {
+        setPendingDelete(null);
+        onToast(t($ => $.settings.locations.categoryDeletedToast, { name: rule.name }), 'success');
+      }
     } catch (error) {
       onToast(error instanceof Error ? error.message : String(error), 'error');
-    } finally {
-      setIsMutatingCategory(false);
     }
   };
 
@@ -697,6 +929,22 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
     settings.resetCategoryLocations();
     onToast(t($ => $.settings.locations.resetToast), 'success');
   };
+
+  const customSummaryLabel = useMemo(() => {
+    if (disabled) return t($ => $.settings.locations.disabled);
+    if (customCount <= 0) {
+      return t($ => $.settings.locations.categoryRulesSummary, { builtIn: builtInCount });
+    }
+    const params = { builtIn: builtInCount, custom: customCount };
+    switch (localePluralVariant(i18n?.language, customCount)) {
+      case 'one':
+        return t($ => $.settings.locations.categoryRulesSummaryWithCustomOne, params);
+      case 'few':
+        return t($ => $.settings.locations.categoryRulesSummaryWithCustomFew, params);
+      default:
+        return t($ => $.settings.locations.categoryRulesSummaryWithCustom, params);
+    }
+  }, [builtInCount, customCount, disabled, i18n?.language, t]);
 
   const testMatch = useMemo(() => {
     const trimmed = testFilename.trim();
@@ -731,14 +979,7 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
             {t($ => $.settings.locations.categoryRulesTitle)}
           </span>
           <span className="text-[11px] text-text-muted">
-            {disabled
-              ? t($ => $.settings.locations.disabled)
-              : customCount > 0
-                ? t($ => $.settings.locations.categoryRulesSummaryWithCustom, {
-                    builtIn: builtInCount,
-                    custom: customCount,
-                  })
-                : t($ => $.settings.locations.categoryRulesSummary, { builtIn: builtInCount })}
+            {customSummaryLabel}
           </span>
         </div>
         <button
@@ -848,6 +1089,7 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
             onDraftChange={setNewExtensionsDraft}
             externalError={newExtensionsSubmitError}
             onClearExternalError={() => setNewExtensionsSubmitError(null)}
+            resetKey={composerExtResetKey}
             inputRef={composerExtensionsRef}
             onChange={setNewExtensions}
           />
@@ -864,9 +1106,28 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
               setNewSubfolderEdited(true);
               setNewSubfolder(next);
             }}
-            onChangeOverride={setNewOverride}
+            onChangeOverride={next => {
+              const seq = nextOverrideRequestSeq('__composer__');
+              if (!next) {
+                pendingComposerOverrideRef.current = null;
+                setNewOverride(undefined);
+                return;
+              }
+              const promise = approveTypedOverridePath(next);
+              pendingComposerOverrideRef.current = { seq, promise };
+              void promise.then(approved => {
+                if (pendingComposerOverrideRef.current?.seq === seq) {
+                  pendingComposerOverrideRef.current = null;
+                }
+                if (overrideRequestSeqRef.current.get('__composer__') !== seq) return;
+                if (approved) setNewOverride(approved);
+              });
+            }}
             onBrowse={async () => {
+              const seq = nextOverrideRequestSeq('__composer__');
+              pendingComposerOverrideRef.current = null;
               const selected = await onBrowseFolder(newOverride || baseFolder);
+              if (overrideRequestSeqRef.current.get('__composer__') !== seq) return;
               if (selected) setNewOverride(selected);
             }}
           />
@@ -943,22 +1204,22 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-1 flex-wrap" dir="ltr">
+                  <div className="flex items-center gap-1 flex-wrap">
                     {isOther ? (
-                      <span className="text-[11px] text-text-muted" dir="auto">
+                      <span className="text-[11px] text-text-muted">
                         {t($ => $.settings.locations.catchAllDescription)}
                       </span>
                     ) : visibleExtensions.length > 0 ? (
                       <>
                         {visibleExtensions.map(ext => (
-                          <span key={ext} className="category-ext-preview-chip">.{ext}</span>
+                          <span key={ext} className="category-ext-preview-chip" dir="ltr">.{ext}</span>
                         ))}
                         {extraExtensionsCount > 0 && (
-                          <span className="category-ext-preview-more">+{extraExtensionsCount}</span>
+                          <span className="category-ext-preview-more" dir="ltr">+{extraExtensionsCount}</span>
                         )}
                       </>
                     ) : (
-                      <span className="text-[11px] text-text-muted italic" dir="auto">
+                      <span className="text-[11px] text-text-muted italic">
                         {t($ => $.settings.locations.noExtensionsAssigned)}
                       </span>
                     )}
@@ -993,11 +1254,17 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
                         maxLength={MAX_CATEGORY_NAME_CHARS}
                         disabled={disabled}
                         value={renameValue}
+                        onFocus={() => {
+                          skipRenameBlurIdsRef.current.delete(rule.id);
+                        }}
                         onChange={event =>
                           setRenameDrafts(prev => ({ ...prev, [rule.id]: event.target.value }))
                         }
-                        onBlur={() => {
-                          const normalized = normalizeCategoryName(renameValue);
+                        onBlur={event => {
+                          if (skipRenameBlurIdsRef.current.delete(rule.id)) {
+                            return;
+                          }
+                          const normalized = normalizeCategoryName(event.currentTarget.value);
                           if (normalized && normalized !== rule.name) {
                             const duplicate = categories.some(
                               other =>
@@ -1024,6 +1291,7 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
                             event.currentTarget.blur();
                           } else if (event.key === 'Escape') {
                             event.preventDefault();
+                            skipRenameBlurIdsRef.current.add(rule.id);
                             setRenameDrafts(prev => {
                               const next = { ...prev };
                               delete next[rule.id];
@@ -1055,14 +1323,48 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
                   label={label}
                   disabled={disabled}
                   onChangeSubfolder={nextSub => settings.updateCategory(rule.id, { subfolder: nextSub })}
-                  onChangeOverride={nextOverride =>
-                    settings.updateCategory(rule.id, { directoryOverride: nextOverride ?? null })
-                  }
-                  onBrowse={async () => {
-                    const selected = await onBrowseFolder(rule.directoryOverride || baseFolder);
-                    if (selected) {
-                      settings.updateCategory(rule.id, { directoryOverride: selected });
+                  onChangeOverride={nextOverride => {
+                    const seq = nextOverrideRequestSeq(rule.id);
+                    const prevOverride = rule.directoryOverride?.trim();
+                    const preservePreviousOverride = () => {
+                      if (
+                        prevOverride
+                        && prevOverride !== nextOverride?.trim()
+                        && useDownloadStore.getState().downloads.some(d => d.category === rule.id)
+                      ) {
+                        void useSettingsStore.getState().approveDownloadRoot(prevOverride).catch(() => undefined);
+                      }
+                    };
+                    if (!nextOverride) {
+                      preservePreviousOverride();
+                      settings.updateCategory(rule.id, { directoryOverride: null });
+                      return;
                     }
+                    void approveTypedOverridePath(nextOverride).then(approved => {
+                      if (overrideRequestSeqRef.current.get(rule.id) !== seq) return;
+                      if (!approved) return;
+                      const currentSettings = useSettingsStore.getState();
+                      if (!currentSettings.downloadCategories.some(item => item.id === rule.id)) return;
+                      preservePreviousOverride();
+                      currentSettings.updateCategory(rule.id, { directoryOverride: approved });
+                    });
+                  }}
+                  onBrowse={async () => {
+                    const seq = nextOverrideRequestSeq(rule.id);
+                    const prevOverride = rule.directoryOverride?.trim();
+                    const selected = await onBrowseFolder(rule.directoryOverride || baseFolder);
+                    if (overrideRequestSeqRef.current.get(rule.id) !== seq) return;
+                    if (!selected) return;
+                    const currentSettings = useSettingsStore.getState();
+                    if (!currentSettings.downloadCategories.some(item => item.id === rule.id)) return;
+                    if (
+                      prevOverride
+                      && prevOverride !== selected.trim()
+                      && useDownloadStore.getState().downloads.some(d => d.category === rule.id)
+                    ) {
+                      void currentSettings.approveDownloadRoot(prevOverride).catch(() => undefined);
+                    }
+                    currentSettings.updateCategory(rule.id, { directoryOverride: selected });
                   }}
                 />
 
@@ -1075,6 +1377,7 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
                       targetCategoryId={rule.id}
                       categories={categories}
                       disabled={disabled}
+                      resetKey={rowExtResetKeys[rule.id] ?? 0}
                       onChange={nextExtensions =>
                         settings.updateCategory(rule.id, { extensions: nextExtensions })
                       }
@@ -1082,7 +1385,7 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
                         for (const conflict of conflicts) {
                           onToast(
                             t($ => $.settings.locations.extensionMovedToast, {
-                              extensions: conflict.extensions.join(', '),
+                              extensions: isolateLtr(conflict.extensions.join(', ')),
                               owner: conflict.ownerName,
                               target: label,
                             }),
@@ -1107,7 +1410,15 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
                         type="button"
                         disabled={disabled}
                         onClick={() => {
+                          const prevOverride = rule.directoryOverride?.trim();
+                          if (
+                            prevOverride
+                            && useDownloadStore.getState().downloads.some(d => d.category === rule.id)
+                          ) {
+                            void useSettingsStore.getState().approveDownloadRoot(prevOverride).catch(() => undefined);
+                          }
                           settings.resetBuiltInCategory(rule.id);
+                          setRowExtResetKeys(prev => ({ ...prev, [rule.id]: (prev[rule.id] ?? 0) + 1 }));
                           onToast(
                             t($ => $.settings.locations.categoryResetToast, { name: label }),
                             'success'
@@ -1124,7 +1435,7 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
                         type="button"
                         disabled={disabled}
                         onClick={() => handleDeleteCustomCategory(rule)}
-                        className="app-button inline-flex items-center gap-1.5 px-2.5 py-1 text-[11.5px] text-red-400 hover:bg-red-500/10 hover:border-red-500/30 disabled:opacity-50"
+                        className="app-button inline-flex items-center gap-1.5 px-2.5 py-1 text-[11.5px] text-red-600 dark:text-red-400 hover:bg-red-500/10 hover:border-red-500/30 disabled:opacity-50"
                       >
                         <Trash2 size={12} aria-hidden="true" />
                         <span>{t($ => $.settings.locations.deleteCategory)}</span>
@@ -1148,7 +1459,7 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
             <input
               id={`${baseId}-test-filename`}
               type="text"
-              dir="ltr"
+              dir={testFilename ? 'ltr' : 'auto'}
               value={testFilename}
               onChange={event => setTestFilename(event.target.value)}
               placeholder={t($ => $.settings.locations.testFilenamePlaceholder)}
@@ -1160,8 +1471,9 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
                   <testMatch.Icon size={11} aria-hidden="true" />
                 </span>
                 <span className="font-medium text-text-primary shrink-0">{testMatch.label}</span>
+                <span className="text-text-muted shrink-0" aria-hidden="true">·</span>
                 <span className="text-text-muted truncate" dir="ltr" title={testMatch.path}>
-                  · {testMatch.path}
+                  {testMatch.path}
                 </span>
               </div>
             )}
@@ -1194,7 +1506,7 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
         }}
       >
         {pendingDelete && (
-          <div className="flex flex-col gap-3">
+          <div className="category-confirm-dialog-content flex flex-col gap-3">
             <h2 id={`${baseId}-delete-title`} className="text-[14px] font-semibold text-text-primary m-0">
               {t($ => $.settings.locations.deleteCategoryConfirmTitle, {
                 name: pendingDelete.rule.name,
@@ -1202,7 +1514,7 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
             </h2>
             <p className="text-[12.5px] leading-relaxed text-text-secondary m-0">
               {t($ => $.settings.locations.deleteCategoryConfirmBody, {
-                count: pendingDelete.downloadCount,
+                count: downloadCountByCategory.get(pendingDelete.rule.id) ?? pendingDelete.downloadCount,
               })}
             </p>
             <div className="flex justify-end gap-2 pt-1">
@@ -1218,7 +1530,7 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
                 type="button"
                 disabled={isMutatingCategory}
                 onClick={() => { void confirmDeleteCustomCategory(); }}
-                className="app-button px-3 py-1.5 text-xs font-medium text-red-400 border-red-500/40 bg-red-500/12 hover:bg-red-500/20 disabled:opacity-50"
+                className="app-button px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 border-red-500/40 bg-red-500/12 hover:bg-red-500/20 disabled:opacity-50"
               >
                 {t($ => $.settings.locations.deleteCategory)}
               </button>
@@ -1243,7 +1555,7 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
         }}
       >
         {resetDialogOpen && (
-          <div className="flex flex-col gap-3">
+          <div className="category-confirm-dialog-content flex flex-col gap-3">
             <h2 id={`${baseId}-reset-title`} className="text-[14px] font-semibold text-text-primary m-0">
               {t($ => $.settings.locations.resetDialogTitle)}
             </h2>
@@ -1275,23 +1587,27 @@ export const CategoryRulesSettingsCard: React.FC<CategoryRulesSettingsCardProps>
                 type="button"
                 disabled={isMutatingCategory}
                 onClick={async () => {
-                  if (isMutatingCategory) return;
-                  setIsMutatingCategory(true);
+                  const customIds = useSettingsStore
+                    .getState()
+                    .downloadCategories.filter(rule => !rule.isBuiltIn)
+                    .map(rule => rule.id);
                   try {
-                    const customIds = categories
-                      .filter(rule => !rule.isBuiltIn)
-                      .map(rule => rule.id);
-                    await reassignCategoriesToOther(customIds, settings);
-                    settings.resetCategoryLocations({ keepCustomCategories: false });
-                    setResetDialogOpen(false);
-                    onToast(t($ => $.settings.locations.resetToast), 'success');
+                    const ok = await executeCategoryRemovalTransaction(
+                      customIds,
+                      () => {
+                        useSettingsStore.getState().resetCategoryLocations({ keepCustomCategories: false });
+                        return true;
+                      }
+                    );
+                    if (ok) {
+                      setResetDialogOpen(false);
+                      onToast(t($ => $.settings.locations.resetToast), 'success');
+                    }
                   } catch (error) {
                     onToast(error instanceof Error ? error.message : String(error), 'error');
-                  } finally {
-                    setIsMutatingCategory(false);
                   }
                 }}
-                className="app-button px-3 py-1.5 text-xs font-medium text-red-400 border-red-500/40 bg-red-500/12 hover:bg-red-500/20 disabled:opacity-50"
+                className="app-button px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 border-red-500/40 bg-red-500/12 hover:bg-red-500/20 disabled:opacity-50"
               >
                 {t($ => $.settings.locations.resetAllCategories)}
               </button>

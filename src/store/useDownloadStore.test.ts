@@ -7335,8 +7335,129 @@ describe('useDownloadStore', () => {
       const reverted = useDownloadStore.getState().downloads.find(d => d.id === 'dl-ebook-rollback')!;
       expect(reverted.category).toBe('custom:ebooks');
       expect(reverted.destination).toBeUndefined();
+
+      // Rows with active removalJobs are skipped, and rollback preserves concurrent edits
+      // to destination made by another operation while persistence is in flight.
+      useDownloadStore.setState({
+        downloads: [
+          {
+            id: 'dl-being-removed',
+            url: 'https://example.com/removing.epub',
+            fileName: 'removing.epub',
+            status: 'completed',
+            category: 'custom:ebooks',
+            dateAdded: '2026-12-31T00:00:00.000Z',
+          },
+          {
+            id: 'dl-concurrent-move',
+            url: 'https://example.com/moving.epub',
+            fileName: 'moving.epub',
+            status: 'paused',
+            category: 'custom:ebooks',
+            dateAdded: '2026-12-31T00:00:00.000Z',
+          },
+        ],
+        removalJobs: {
+          'dl-being-removed': {
+            id: 'dl-being-removed',
+            deleteData: false,
+            startedAt: Date.now(),
+          },
+        } as any,
+      });
+      await commitDownloadState();
+      vi.mocked(ipc.invokeCommand).mockImplementationOnce(async () => {
+        // Yield a microtask like real IPC so commitDownloadState() is awaiting
+        // this snapshot before a concurrent move updates destination.
+        await Promise.resolve();
+        useDownloadStore.setState(state => ({
+          downloads: state.downloads.map(d =>
+            d.id === 'dl-concurrent-move' ? { ...d, destination: '/Volumes/Moved' } : d
+          ),
+        }));
+        throw new Error('SQLite busy 2');
+      });
+      await expect(
+        useDownloadStore.getState().reassignCategoriesToOther(['custom:ebooks'], customSettings)
+      ).rejects.toThrow('SQLite busy 2');
+      const skippedRow = useDownloadStore.getState().downloads.find(d => d.id === 'dl-being-removed')!;
+      const movedRow = useDownloadStore.getState().downloads.find(d => d.id === 'dl-concurrent-move')!;
+      expect(skippedRow.category).toBe('custom:ebooks');
+      expect(skippedRow.destination).toBeUndefined();
+      expect(movedRow.category).toBe('custom:ebooks');
+      expect(movedRow.destination).toBe('/Volumes/Moved');
     } finally {
+      useDownloadStore.setState({ removalJobs: {} });
       disposePersistence();
+    }
+  });
+
+  it('suppresses Dock badge counts in menuBar-only visibility mode and classifies canonicalized filenames', async () => {
+    const originalSettings = useSettingsStore.getState();
+    useDownloadStore.setState({
+      queues: [{ id: MAIN_QUEUE_ID, name: 'Main Queue', isMain: true }],
+      downloads: [
+        {
+          id: 'dl-active-menubar',
+          url: 'https://example.com/file.zip',
+          fileName: 'file.zip',
+          status: 'paused',
+          category: 'Compressed',
+          dateAdded: '2026-12-31T00:00:00.000Z',
+        },
+      ],
+    });
+    vi.mocked(ipc.invokeCommand).mockClear();
+    vi.mocked(ipc.invokeCommand).mockImplementation(async (command: string) => {
+      if (command === 'begin_dock_badge_session') return 1 as never;
+      return undefined as never;
+    });
+
+    try {
+      // Establish a non-zero Dock badge while in 'both' mode, then confirm
+      // switching to 'menuBar' clears it to 0 even with active transfers.
+      vi.mocked(useSettingsStore.getState).mockReturnValue({
+        ...originalSettings,
+        showDockBadge: true,
+        macOsVisibilityMode: 'both',
+      });
+      useDownloadStore.getState().updateDownload('dl-active-menubar', { status: 'downloading' });
+      await vi.waitFor(() => {
+        expect(vi.mocked(ipc.invokeCommand)).toHaveBeenCalledWith(
+          'update_dock_badge',
+          expect.objectContaining({ count: 1 })
+        );
+      });
+
+      vi.mocked(ipc.invokeCommand).mockClear();
+      vi.mocked(useSettingsStore.getState).mockReturnValue({
+        ...originalSettings,
+        showDockBadge: true,
+        macOsVisibilityMode: 'menuBar',
+      });
+      useDownloadStore.getState().updateDownload('dl-active-menubar', { status: 'downloading' });
+      await vi.waitFor(() => {
+        expect(vi.mocked(ipc.invokeCommand)).toHaveBeenCalledWith(
+          'update_dock_badge',
+          expect.objectContaining({ count: 0 })
+        );
+      });
+
+      await useDownloadStore.getState().addDownload(
+        {
+          id: 'dl-trailing-dot',
+          url: 'https://example.com/report.pdf',
+          fileName: 'report.pdf.',
+          category: 'Other',
+          dateAdded: '2026-12-31T00:00:00.000Z',
+        },
+        { type: 'add-to-queue', queueId: MAIN_QUEUE_ID }
+      );
+      const added = useDownloadStore.getState().downloads.find(d => d.id === 'dl-trailing-dot')!;
+      expect(added.fileName).toBe('report.pdf');
+      expect(added.category).toBe('Documents');
+    } finally {
+      vi.mocked(useSettingsStore.getState).mockReturnValue(originalSettings);
     }
   });
 });

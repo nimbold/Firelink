@@ -980,7 +980,8 @@ export const getSiteLogin = (url: string, settings: ReturnType<typeof useSetting
 const syncSystemIntegrations = () => {
   const settings = useSettingsStore.getState();
   const activeCount = useDownloadStore.getState().downloads.filter(d => isTransferActiveStatus(d.status)).length;
-  updateDockBadge(settings.showDockBadge ? activeCount : 0).catch(() => {});
+  const dockVisible = settings.macOsVisibilityMode !== 'menuBar';
+  updateDockBadge(dockVisible && settings.showDockBadge ? activeCount : 0).catch(() => {});
 };
 
 const effectiveDestinationForItem = async (
@@ -3168,6 +3169,7 @@ export const useDownloadStore = create<DownloadState>()(
       throw new Error('Queue no longer exists.');
     }
     const settings = useSettingsStore.getState();
+    const canonicalFileName = canonicalizeDownloadFileName(item.fileName);
     const normalizedItem = {
       ...item,
       ...(item.isTorrent === true
@@ -3179,9 +3181,9 @@ export const useDownloadStore = create<DownloadState>()(
             credentialsRequired: undefined,
           }
         : {}),
-      fileName: canonicalizeDownloadFileName(item.fileName),
+      fileName: canonicalFileName,
       category: categoryForFileName(
-        item.fileName,
+        canonicalFileName,
         item.isTorrent === true,
         settings.downloadCategories
       )
@@ -3470,34 +3472,47 @@ export const useDownloadStore = create<DownloadState>()(
     const targetSet = new Set(fromCategories.filter(cat => cat && cat !== 'Other'));
     if (targetSet.size === 0) return 0;
     const effectiveSettings = settingsSnapshot ?? useSettingsStore.getState();
-    const affected = get().downloads.filter(download => targetSet.has(download.category));
-    if (affected.length === 0) return 0;
+    const materializedDestinations = new Map<string, string>();
+    const previousState = new Map<
+      string,
+      { category: DownloadCategory; destination: string | undefined; materialized: string | undefined }
+    >();
 
     // Materialize implicit automatic destinations before changing category to
     // 'Other' so existing files on disk remain openable, revealable, and
-    // removable after the custom category rule is deleted.
-    const materializedDestinations = new Map<string, string>();
-    await Promise.all(
-      affected.map(async download => {
-        if (download.destination?.trim()) return;
-        const resolved = await resolveCategoryDestination(effectiveSettings, download.category);
-        if (resolved) materializedDestinations.set(download.id, resolved);
-      })
-    );
+    // removable after the custom category rule is deleted. Re-check after
+    // awaiting in case a concurrent download entered targetSet mid-resolution.
+    for (let pass = 0; pass < 3; pass += 1) {
+      const currentState = get();
+      const unmaterialized = currentState.downloads.filter(
+        download =>
+          targetSet.has(download.category)
+          && !currentState.removalJobs[download.id]
+          && !download.destination?.trim()
+          && !materializedDestinations.has(download.id)
+      );
+      if (unmaterialized.length === 0) break;
+      await Promise.all(
+        unmaterialized.map(async download => {
+          const resolved = await resolveCategoryDestination(effectiveSettings, download.category);
+          if (resolved) materializedDestinations.set(download.id, resolved);
+        })
+      );
+    }
 
-    const previousState = new Map<string, { category: DownloadCategory; destination: string | undefined }>();
     set((state) => {
       let changed = false;
       const downloads = state.downloads.map((download) => {
-        if (!targetSet.has(download.category)) return download;
+        if (!targetSet.has(download.category) || state.removalJobs[download.id]) return download;
+        const materialized = !download.destination?.trim()
+          ? materializedDestinations.get(download.id)
+          : undefined;
         changed = true;
         previousState.set(download.id, {
           category: download.category,
           destination: download.destination,
+          materialized,
         });
-        const materialized = !download.destination?.trim()
-          ? materializedDestinations.get(download.id)
-          : undefined;
         return materialized
           ? { ...download, category: 'Other', destination: materialized }
           : { ...download, category: 'Other' };
@@ -3510,13 +3525,18 @@ export const useDownloadStore = create<DownloadState>()(
       await commitDownloadState();
       return previousState.size;
     } catch (error) {
-      // Revert only the fields we mutated while preserving concurrent transfer progress.
+      // Revert only the exact mutations we made so concurrent updates (such as
+      // move_torrent_data or Properties edits) are never clobbered.
       set(current => ({
         downloads: current.downloads.map(download => {
           const prev = previousState.get(download.id);
-          return prev
-            ? { ...download, category: prev.category, destination: prev.destination }
-            : download;
+          if (!prev) return download;
+          const nextCategory = download.category === 'Other' ? prev.category : download.category;
+          const nextDestination = prev.materialized !== undefined
+            && download.destination === prev.materialized
+            ? prev.destination
+            : download.destination;
+          return { ...download, category: nextCategory, destination: nextDestination };
         })
       }));
       await commitDownloadState().catch(() => undefined);
