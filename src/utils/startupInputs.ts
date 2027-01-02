@@ -11,7 +11,7 @@ export const takeSettledStartupInputs = <T extends StartupInput>(
   pendingInputs: T[],
   startAtLoginSettled: boolean
 ): T[] | null => {
-  if (!startAtLoginSettled && pendingInputs.some(input => input.type === 'deep-link')) {
+  if (!startAtLoginSettled && pendingInputs.some(input => input.type === 'deep-link' || input.type === 'deep-link-context')) {
     return null;
   }
   return pendingInputs.splice(0);

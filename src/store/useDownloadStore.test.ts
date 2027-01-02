@@ -7460,4 +7460,82 @@ describe('useDownloadStore', () => {
       vi.mocked(useSettingsStore.getState).mockReturnValue(originalSettings);
     }
   });
+
+  it('handles structured deep links by stripping credentials and opening Add modal for review', () => {
+    useDownloadStore.getState().handleStructuredDeepLink({
+      urls: ['https://cdn.example.com/live/master.m3u8?token=abc'],
+      referer: 'https://player.example.com/watch/1',
+      filename: 'live-stream.mkv',
+      mediaMode: 'media',
+      headers: 'Origin: https://player.example.com\nCookie: session=secret\nAuthorization: Bearer secret',
+    });
+
+    const state = useDownloadStore.getState();
+    expect(state.isAddModalOpen).toBe(true);
+    expect(state.pendingAddUrls).toBe('https://cdn.example.com/live/master.m3u8?token=abc');
+    expect(state.pendingAddReferer).toBe('https://player.example.com/watch/1');
+    expect(state.pendingAddFilename).toBe('live-stream.mkv');
+    expect(state.pendingAddMediaUrls).toEqual(['https://cdn.example.com/live/master.m3u8?token=abc']);
+    expect(state.pendingAddHeaders).toBe('Origin: https://player.example.com');
+  });
+
+  it('keeps decryption keys ephemeral in memory, forwards to enqueue_download, and clears on completion', async () => {
+    vi.mocked(ipc.invokeCommand).mockClear();
+    vi.mocked(ipc.invokeCommand).mockImplementation(async (command: string) => {
+      if (command === 'enqueue_download') return { id: 'dl-cenc-live', filename: 'stream.mkv' } as never;
+      if (command === 'resume_download') return false as never;
+      if (command === 'get_pending_order') return [] as never;
+      if (command === 'stop_and_save_live_recording') return true as never;
+      return undefined as never;
+    });
+
+    const started = await useDownloadStore.getState().addDownload(
+      {
+        id: 'dl-cenc-live',
+        url: 'https://cdn.example.com/stream/manifest.mpd',
+        fileName: 'stream.mkv',
+        destination: '/tmp',
+        category: 'Movies',
+        dateAdded: '2026-12-31T00:00:00.000Z',
+        isMedia: true,
+        isLive: true,
+        decryptionConfig: {
+          cencKeys: ['00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100'],
+        },
+      },
+      { type: 'start-now' }
+    );
+    expect(started).toBe(true);
+
+    // Must never persist decryptionConfig into store DownloadItem state.
+    const stored = useDownloadStore.getState().downloads.find(d => d.id === 'dl-cenc-live')!;
+    expect(stored).toBeDefined();
+    expect(stored.isLive).toBe(true);
+    expect('decryptionConfig' in stored).toBe(false);
+
+    // Transiently forwarded to enqueue_download payload.
+    const enqueueCall = vi.mocked(ipc.invokeCommand).mock.calls.find(([cmd]) => cmd === 'enqueue_download');
+    expect(enqueueCall).toBeDefined();
+    expect((enqueueCall?.[1] as { item?: { is_live?: boolean; decryption_config?: unknown } })?.item).toMatchObject({
+      is_live: true,
+      decryption_config: {
+        cencKeys: ['00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100'],
+      },
+    });
+
+    // Stop & Save live recording guards on active downloading status and invokes the backend command.
+    await expect(useDownloadStore.getState().stopAndSaveLiveRecording('dl-cenc-live')).resolves.toBe(false);
+    useDownloadStore.getState().updateDownload('dl-cenc-live', { status: 'downloading' });
+    await expect(useDownloadStore.getState().stopAndSaveLiveRecording('dl-cenc-live')).resolves.toBe(true);
+    expect(vi.mocked(ipc.invokeCommand)).toHaveBeenCalledWith('stop_and_save_live_recording', { id: 'dl-cenc-live' });
+
+    // Completing the download clears the ephemeral key so a subsequent resume/retry won't retain stale keys.
+    useDownloadStore.getState().updateDownload('dl-cenc-live', { status: 'completed' });
+    useDownloadStore.getState().updateDownload('dl-cenc-live', { status: 'failed' });
+    vi.mocked(ipc.invokeCommand).mockClear();
+    await useDownloadStore.getState().resumeDownload('dl-cenc-live');
+    const secondEnqueue = vi.mocked(ipc.invokeCommand).mock.calls.find(([cmd]) => cmd === 'enqueue_download');
+    expect(secondEnqueue).toBeDefined();
+    expect((secondEnqueue?.[1] as { item?: { decryption_config?: unknown } })?.item?.decryption_config).toBeUndefined();
+  });
 });

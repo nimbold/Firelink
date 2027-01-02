@@ -221,18 +221,22 @@ export const DEFAULT_MEDIA_DEFAULTS: MediaDefaults = {
   preferredVideoContainer: 'mkv',
   preferredAudioFormat: 'm4a',
   subtitleMode: 'none',
+  subtitleFormat: 'srt',
   subtitleLangs: [],
   includeAutoSubtitles: false,
   embedMetadata: false,
   embedThumbnail: false,
   embedChapters: false,
   sponsorBlock: 'off',
+  strictSegments: false,
+  hlsUseMpegtsLive: true,
 };
 
 const MEDIA_QUALITY_VALUES = ['best', '2160p', '1440p', '1080p', '720p', '480p', '360p', 'audio'] as const;
 const MEDIA_VIDEO_CONTAINER_VALUES = ['mkv', 'mp4', 'webm'] as const;
 const MEDIA_AUDIO_FORMAT_VALUES = ['m4a', 'mp3', 'opus'] as const;
-const MEDIA_SUBTITLE_MODE_VALUES = ['none', 'embed', 'sidecar'] as const;
+const MEDIA_SUBTITLE_MODE_VALUES = ['none', 'embed', 'sidecar', 'only'] as const;
+const MEDIA_SUBTITLE_FORMAT_VALUES = ['srt', 'vtt', 'original'] as const;
 const SPONSOR_BLOCK_MODE_VALUES = ['off', 'mark', 'remove'] as const;
 
 export const sanitizeMediaDefaults = (value: unknown): MediaDefaults => {
@@ -261,6 +265,9 @@ export const sanitizeMediaDefaults = (value: unknown): MediaDefaults => {
     subtitleMode: isAllowedSetting(MEDIA_SUBTITLE_MODE_VALUES, value.subtitleMode)
       ? value.subtitleMode
       : DEFAULT_MEDIA_DEFAULTS.subtitleMode,
+    subtitleFormat: isAllowedSetting(MEDIA_SUBTITLE_FORMAT_VALUES, value.subtitleFormat)
+      ? value.subtitleFormat
+      : DEFAULT_MEDIA_DEFAULTS.subtitleFormat,
     subtitleLangs,
     includeAutoSubtitles: persistedBoolean(value.includeAutoSubtitles, false),
     embedMetadata: persistedBoolean(value.embedMetadata, false),
@@ -269,6 +276,8 @@ export const sanitizeMediaDefaults = (value: unknown): MediaDefaults => {
     sponsorBlock: isAllowedSetting(SPONSOR_BLOCK_MODE_VALUES, value.sponsorBlock)
       ? value.sponsorBlock
       : DEFAULT_MEDIA_DEFAULTS.sponsorBlock,
+    strictSegments: persistedBoolean(value.strictSegments, false),
+    hlsUseMpegtsLive: persistedBoolean(value.hlsUseMpegtsLive, true),
   };
 };
 
@@ -530,6 +539,7 @@ export interface SettingsState {
   mediaCookieBrowserProfiles: Record<string, string>;
   mediaCookieFile: string;
   mediaDefaults: MediaDefaults;
+  externalHandoffApiEnabled: boolean;
   siteLogins: SiteLogin[];
   extensionPairingToken: string;
   isPairingTokenPersistent: boolean;
@@ -624,6 +634,7 @@ export interface SettingsState {
   setMediaCookieBrowserProfile: (browser: MediaCookieSource, profile: string) => void;
   setMediaCookieFile: (path: string) => void;
   setMediaDefaults: (defaults: Partial<MediaDefaults>) => void;
+  setExternalHandoffApiEnabled: (enabled: boolean) => void;
   setRememberLastUsedDownloadDirectory: (enabled: boolean) => void;
   setLastUsedDownloadDirectory: (path: string) => void;
   setCategorySubfoldersEnabled: (enabled: boolean) => void;
@@ -758,6 +769,7 @@ export const useSettingsStore = create<SettingsState>()(
       mediaCookieBrowserProfiles: {},
       mediaCookieFile: '',
       mediaDefaults: { ...DEFAULT_MEDIA_DEFAULTS, subtitleLangs: [] },
+      externalHandoffApiEnabled: false,
       siteLogins: [],
       extensionPairingToken: '',
       isPairingTokenPersistent: false,
@@ -1139,6 +1151,10 @@ export const useSettingsStore = create<SettingsState>()(
         set(state => ({
           mediaDefaults: sanitizeMediaDefaults({ ...state.mediaDefaults, ...partial })
         }));
+      },
+      setExternalHandoffApiEnabled: (externalHandoffApiEnabled) => {
+        info(`Settings updated: externalHandoffApiEnabled=${externalHandoffApiEnabled}`);
+        set({ externalHandoffApiEnabled: Boolean(externalHandoffApiEnabled) });
       },
       setRememberLastUsedDownloadDirectory: (rememberLastUsedDownloadDirectory) => {
         info('Settings updated: rememberLastUsedDownloadDirectory');
@@ -1567,6 +1583,7 @@ export const useSettingsStore = create<SettingsState>()(
         mediaCookieBrowserProfiles: state.mediaCookieBrowserProfiles,
         mediaCookieFile: state.mediaCookieFile,
         mediaDefaults: state.mediaDefaults,
+        externalHandoffApiEnabled: state.externalHandoffApiEnabled,
         siteLogins: state.siteLogins,
         keychainAccessGranted: state.keychainAccessGranted,
         keychainAccessVersion: state.keychainAccessVersion,
@@ -1713,6 +1730,10 @@ export const useSettingsStore = create<SettingsState>()(
           ),
           mediaCookieFile: persistedString(persisted.mediaCookieFile, currentState.mediaCookieFile),
           mediaDefaults: sanitizeMediaDefaults(persisted.mediaDefaults),
+          externalHandoffApiEnabled: persistedBoolean(
+            persisted.externalHandoffApiEnabled,
+            currentState.externalHandoffApiEnabled
+          ),
           activeSettingsTab: isAllowedSetting(SETTINGS_TAB_VALUES, persisted.activeSettingsTab)
             ? persisted.activeSettingsTab
             : currentState.activeSettingsTab,

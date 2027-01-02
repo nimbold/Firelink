@@ -14,6 +14,8 @@ import type { DownloadAssetRemovalPolicy } from '../bindings/DownloadAssetRemova
 import type { ExtensionDownload } from '../bindings/ExtensionDownload';
 import type { ExtensionMediaDiscoveryUpdate } from '../bindings/ExtensionMediaDiscoveryUpdate';
 import type { ExtensionCookieScope } from '../bindings/ExtensionCookieScope';
+import type { MediaDecryptionConfig } from '../bindings/MediaDecryptionConfig';
+import type { DeepLinkHandoffPayload } from '../ipc';
 import type { Queue } from '../bindings/Queue';
 import { useSettingsStore } from './useSettingsStore';
 import { useDownloadProgressStore } from './downloadProgressStore';
@@ -693,6 +695,8 @@ async function dispatchItemInternal(
         proxy,
         format_selector: item.mediaFormatSelector || null,
         media_options: item.mediaOptions ?? undefined,
+        is_live: item.isLive || undefined,
+        decryption_config: ephemeralMediaDecryptionConfigs.get(id) ?? undefined,
         cookie_source: item.isMedia === true && hasConfiguredMediaCookieSource(item, settings)
           ? settings.mediaCookieSource
           : null,
@@ -1399,6 +1403,9 @@ const sameQueueConcurrencyConfig = (left: Queue[], right: Queue[]): boolean =>
       && (queue.maxConcurrent ?? null) === (other.maxConcurrent ?? null);
   });
 
+/** Transient in-memory decryption keys per download ID; never persisted to SQLite. */
+const ephemeralMediaDecryptionConfigs = new Map<string, MediaDecryptionConfig>();
+
 export type { DownloadItem, Queue };
 export type ExtensionDownloadRequest = ExtensionDownload;
 export type AddDownloadAction =
@@ -1407,6 +1414,8 @@ export type AddDownloadAction =
 export type DownloadDraft = Omit<DownloadItem, 'status' | 'queueId' | 'hasBeenDispatched'> & {
   /** Numeric format estimate supplied by the media Add window. */
   sizeBytes?: number;
+  /** Transient user-supplied decryption keys; stripped before store/DB persistence. */
+  decryptionConfig?: MediaDecryptionConfig;
 };
 export type PendingAddRequestContext = {
   version: number;
@@ -1519,6 +1528,7 @@ interface DownloadState {
     handoffId?: string
   ) => void;
   handleExtensionDownload: (request: ExtensionDownloadRequest) => Promise<boolean>;
+  handleStructuredDeepLink: (payload: DeepLinkHandoffPayload) => void;
   handleExtensionMediaDiscoveryUpdate: (
     update: ExtensionMediaDiscoveryUpdate
   ) => Promise<MediaDiscoveryDisposition>;
@@ -1541,6 +1551,7 @@ interface DownloadState {
     replacement?: { item: DownloadItem; generation: string }
   ) => Promise<void>;
   pauseDownload: (id: string) => Promise<void>;
+  stopAndSaveLiveRecording: (id: string) => Promise<boolean>;
   redownload: (id: string) => Promise<void>;
   resumeDownload: (id: string, options?: ResumeDownloadOptions) => Promise<boolean>;
   startSelected: (ids: string[]) => Promise<number>;
@@ -3044,6 +3055,20 @@ export const useDownloadStore = create<DownloadState>()(
     resolvePendingAddHandoff(request.request_id);
     return true;
   },
+  handleStructuredDeepLink: (payload) => {
+    const joinedUrls = Array.isArray(payload.urls) ? payload.urls.filter(Boolean).join('\n') : '';
+    if (!joinedUrls) return;
+    const isMedia = payload.mediaMode === 'media';
+    const safeHeaders = payload.headers ? stripSensitiveMediaHeaders(payload.headers) : null;
+    get().openAddModalWithUrls(
+      joinedUrls,
+      payload.referer ?? null,
+      payload.filename ?? null,
+      safeHeaders,
+      null,
+      isMedia
+    );
+  },
   handleExtensionMediaDiscoveryUpdate: async (update) => {
     const handoffId = update.handoff_id?.trim();
     const discoveredUrl = update.urls?.length === 1 ? update.urls[0]?.trim() : '';
@@ -3203,7 +3228,12 @@ export const useDownloadStore = create<DownloadState>()(
     );
     const maxPos = queueItems.reduce((max, d) => Math.max(max, d.queuePosition ?? 0), -1);
     const queuePosition = maxPos + 1;
-    const { sizeBytes, ...downloadDraft } = normalizedItem;
+    const { sizeBytes, decryptionConfig, ...downloadDraft } = normalizedItem;
+    if (decryptionConfig && (decryptionConfig.cencKeys.length > 0 || decryptionConfig.hlsKey)) {
+      ephemeralMediaDecryptionConfigs.set(normalizedItem.id, decryptionConfig);
+    } else {
+      ephemeralMediaDecryptionConfigs.delete(normalizedItem.id);
+    }
     const ownedItem: DownloadItem = {
       ...downloadDraft,
       totalBytes: normalizedItem.totalBytes ?? sizeBytes,
@@ -3259,6 +3289,7 @@ export const useDownloadStore = create<DownloadState>()(
     id,
     'replace',
     async () => {
+      ephemeralMediaDecryptionConfigs.delete(id);
       cancelPendingPostAction();
       const replaceable = () => get().downloads.some(row => row.id === id && row.status !== 'completed');
       if (!replaceable()) return false;
@@ -3582,6 +3613,9 @@ export const useDownloadStore = create<DownloadState>()(
     });
     
     if (updates.status && ['completed', 'failed', 'paused'].includes(updates.status)) {
+      if (updates.status === 'completed') {
+        ephemeralMediaDecryptionConfigs.delete(id);
+      }
       info(`Download ${id} status changed to ${updates.status}`);
       syncSystemIntegrations();
     } else if (updates.status === 'downloading' || updates.status === 'seeding') {
@@ -3683,6 +3717,7 @@ export const useDownloadStore = create<DownloadState>()(
       }
       throw error;
     }
+    ephemeralMediaDecryptionConfigs.delete(id);
     useDownloadProgressStore.getState().resetDownloadProgress(id);
     info(`Download ${id} removed`);
     syncSystemIntegrations();
@@ -3740,6 +3775,14 @@ export const useDownloadStore = create<DownloadState>()(
       clearDownloadControlIntent(id, 'pause');
     }
   }, true, preemptStartSelected),
+  stopAndSaveLiveRecording: async (id) => {
+    const item = get().downloads.find(download => download.id === id);
+    if (!item || item.isMedia !== true || item.status !== 'downloading') {
+      return false;
+    }
+    info(`Requesting graceful live recording finalization for ${id}`);
+    return invoke('stop_and_save_live_recording', { id });
+  },
   redownload: (id) => runDownloadLifecycleOperation(id, 'redownload', async () => {
     cancelPendingPostAction();
     await waitForPendingStartupResume();

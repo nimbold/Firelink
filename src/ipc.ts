@@ -47,6 +47,14 @@ export type { ExtensionDesktopStatus } from './bindings/ExtensionDesktopStatus';
 export type { ProxyTestResult } from './bindings/ProxyTestResult';
 export type { MediaCookieBrowserAccessStatus } from './bindings/MediaCookieBrowserAccessStatus';
 
+export type DeepLinkHandoffPayload = {
+  urls: string[];
+  referer?: string | null;
+  filename?: string | null;
+  mediaMode?: 'auto' | 'media' | 'file' | null;
+  headers?: string | null;
+};
+
 export type TrayActionName = 'pause-all' | 'resume-all' | 'add-from-clipboard' | 'toggle-speed-limit';
 export type PendingTrayAction = { id: string; action: TrayActionName };
 export type TrayActionResult = {
@@ -137,6 +145,7 @@ type CommandMap = {
   open_downloaded_file: { args: { path: string }; result: void };
   /** True when the pause won; false when a terminal/inactive lifecycle won. */
   pause_download: { args: { id: string }; result: boolean };
+  stop_and_save_live_recording: { args: { id: string }; result: boolean };
   resume_download: { args: { id: string; queueId: string; lifecycleGeneration?: string }; result: boolean };
   submit_download_removals: { args: { ids: string[]; deleteAssets: boolean }; result: DownloadRemovalJob[] };
   list_download_removals: { args: undefined; result: DownloadRemovalJob[] };
@@ -385,6 +394,7 @@ type EventMap = {
   'extension-add-download': ExtensionDownload;
   'extension-media-discovery': ExtensionMediaDiscoveryUpdate;
   'deep-link-add-download': string;
+  'deep-link-add-download-context': DeepLinkHandoffPayload;
   'tray-action-available': null;
   'tray-action-result': TrayActionResult;
   'app-exit-requested': { requestId: string; hasPendingTrayActions?: boolean };

@@ -6,6 +6,7 @@ use aria2_recovery::*;
 mod tray_actions;
 use tray_actions::*;
 mod media_options;
+mod stream_manifest;
 mod checksum;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
@@ -577,6 +578,20 @@ pub struct MediaMetadata {
     pub subtitles: Vec<media_options::MediaSubtitleTrack>,
     #[serde(default)]
     pub audio_tracks: Vec<media_options::MediaAudioTrack>,
+    #[serde(default)]
+    pub is_live: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub live_status: Option<String>,
+    #[serde(default)]
+    pub has_encrypted_formats: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stream_protocol: Option<String>,
+    #[serde(default)]
+    pub raw_tracks: Vec<media_options::MediaStreamTrack>,
+    #[serde(default)]
+    pub dash_periods: Vec<stream_manifest::MediaDashPeriod>,
 }
 
 #[derive(Debug, Serialize, serde::Deserialize, Clone, TS)]
@@ -1265,6 +1280,185 @@ fn build_media_format_options(
     }
 }
 
+fn parse_raw_media_stream_tracks(
+    formats_arr: &[serde_json::Value],
+    duration_seconds: Option<f64>,
+) -> Vec<media_options::MediaStreamTrack> {
+    let mut tracks = Vec::new();
+    for format in formats_arr {
+        if is_excluded_yt_dlp_format(format) {
+            continue;
+        }
+        let Some(format_id) = json_str(format, "format_id").map(str::to_string) else {
+            continue;
+        };
+        let has_v = has_video_stream(format);
+        let has_a = has_audio_stream(format);
+        let kind = if has_v && has_a {
+            "combined"
+        } else if has_v {
+            "video"
+        } else if has_a
+            || json_str(format, "vcodec").is_some_and(|v| v.eq_ignore_ascii_case("none"))
+        {
+            "audio"
+        } else {
+            "combined"
+        };
+        let ext = json_str(format, "ext").unwrap_or("mp4").to_string();
+        let resolution = format_height(format)
+            .map(|h| {
+                if let Some(w) = json_u64(format, "width").filter(|w| *w > 0) {
+                    format!("{w}x{h}")
+                } else {
+                    format!("{h}p")
+                }
+            })
+            .or_else(|| {
+                json_str(format, "resolution")
+                    .filter(|r| !r.eq_ignore_ascii_case("audio only"))
+                    .map(str::to_string)
+            });
+        let fps = json_f64(format, "fps").filter(|v| v.is_finite() && *v > 0.0);
+        let vcodec = json_str(format, "vcodec")
+            .filter(|v| !v.eq_ignore_ascii_case("none"))
+            .map(|v| display_codec(Some(v), v));
+        let acodec = json_str(format, "acodec")
+            .filter(|v| !v.eq_ignore_ascii_case("none"))
+            .map(|v| display_codec(Some(v), v));
+        let dynamic_range = json_str(format, "dynamic_range")
+            .filter(|r| !r.eq_ignore_ascii_case("sdr") && !r.is_empty())
+            .map(str::to_string);
+        let tbr_kbps = json_f64(format, "tbr")
+            .or_else(|| json_f64(format, "vbr"))
+            .or_else(|| json_f64(format, "abr"))
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let language = json_str(format, "language")
+            .filter(|l| !l.eq_ignore_ascii_case("und"))
+            .map(str::to_string);
+        let channels = json_u64(format, "audio_channels")
+            .and_then(|c| u32::try_from(c).ok())
+            .filter(|c| *c > 0 && *c <= 32);
+        let protocol = json_str(format, "protocol").map(str::to_string);
+        let format_note = json_str(format, "format_note").map(str::to_string);
+        let (filesize, filesize_approx) =
+            split_size_estimate(estimated_stream_bytes(format, duration_seconds));
+        let has_drm = format
+            .get("has_drm")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || format
+                .get("has_drm")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("false"));
+        tracks.push(media_options::MediaStreamTrack {
+            format_id,
+            kind: kind.to_string(),
+            ext,
+            resolution,
+            fps,
+            vcodec,
+            acodec,
+            dynamic_range,
+            tbr_kbps,
+            language,
+            channels,
+            protocol,
+            format_note,
+            filesize,
+            filesize_approx,
+            has_drm,
+        });
+    }
+    tracks.sort_by(|left, right| {
+        let kind_rank = |k: &str| match k {
+            "video" => 0u8,
+            "combined" => 1u8,
+            _ => 2u8,
+        };
+        kind_rank(&left.kind)
+            .cmp(&kind_rank(&right.kind))
+            .then_with(|| {
+                let lh = left
+                    .resolution
+                    .as_deref()
+                    .and_then(|r| r.split('x').last())
+                    .and_then(|p| p.trim_end_matches('p').parse::<u64>().ok())
+                    .unwrap_or(0);
+                let rh = right
+                    .resolution
+                    .as_deref()
+                    .and_then(|r| r.split('x').last())
+                    .and_then(|p| p.trim_end_matches('p').parse::<u64>().ok())
+                    .unwrap_or(0);
+                rh.cmp(&lh)
+            })
+            .then_with(|| {
+                right
+                    .tbr_kbps
+                    .unwrap_or(0.0)
+                    .partial_cmp(&left.tbr_kbps.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    tracks.truncate(96);
+    tracks
+}
+
+fn detect_stream_protocol(
+    url: &str,
+    formats_slice: Option<&Vec<serde_json::Value>>,
+) -> Option<String> {
+    if let Some(kind) = stream_manifest::url_looks_like_direct_manifest(url) {
+        return Some(match kind {
+            "m3u8" => "hls".to_string(),
+            "mpd" => "dash".to_string(),
+            "ism" => "ism".to_string(),
+            other => other.to_string(),
+        });
+    }
+    if let Some(formats) = formats_slice {
+        for format in formats {
+            let proto = json_lower(format, "protocol");
+            if proto.contains("m3u8") {
+                return Some("hls".to_string());
+            }
+            if proto.contains("dash") {
+                return Some("dash".to_string());
+            }
+            if proto == "ism" {
+                return Some("ism".to_string());
+            }
+        }
+    }
+    None
+}
+
+fn url_has_expiring_signature_params(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    parsed.query_pairs().any(|(key, _)| {
+        let lower = key.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "exp"
+                | "expires"
+                | "expire"
+                | "sig"
+                | "signature"
+                | "token"
+                | "hdnts"
+                | "hdnea"
+                | "policy"
+                | "x-amz-signature"
+                | "x-amz-expires"
+                | "x-goog-signature"
+                | "x-goog-expires"
+        )
+    })
+}
+
 const MEDIA_PROGRESS_PREFIX: &str = "__FIRELINK_PROGRESS__";
 const MEDIA_OUTPUT_PREFIX: &str = "__FIRELINK_OUTPUT__";
 
@@ -1571,6 +1765,75 @@ fn parse_media_progress_line(line: &str) -> Option<MediaProgress> {
         downloaded_bytes,
         total_bytes,
         total_is_estimate,
+        track_id: None,
+    })
+}
+
+fn parse_ffmpeg_time_seconds(raw: &str) -> Option<f64> {
+    let parts: Vec<&str> = raw.trim().split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let h: f64 = parts[0].parse().ok()?;
+    let m: f64 = parts[1].parse().ok()?;
+    let s: f64 = parts[2].parse().ok()?;
+    let total = h * 3600.0 + m * 60.0 + s;
+    (total.is_finite() && total >= 0.0).then_some(total)
+}
+
+fn parse_ffmpeg_live_progress_line(
+    line: &str,
+    live_record_limit_secs: Option<u64>,
+) -> Option<MediaProgress> {
+    if !line.contains("time=") || (!line.contains("size=") && !line.contains("Lsize=")) {
+        return None;
+    }
+    static SIZE_RE: OnceLock<Regex> = OnceLock::new();
+    static TIME_RE: OnceLock<Regex> = OnceLock::new();
+    static BITRATE_RE: OnceLock<Regex> = OnceLock::new();
+
+    let time_str = TIME_RE
+        .get_or_init(|| Regex::new(r"\btime=(\d{2,}:\d{2}:\d{2}(?:\.\d+)?)").unwrap())
+        .captures(line)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())?;
+    let elapsed_secs = parse_ffmpeg_time_seconds(time_str)?;
+    let size_token = SIZE_RE
+        .get_or_init(|| Regex::new(r"\bL?size=\s*([0-9.]+)\s*([A-Za-z]+)").unwrap())
+        .captures(line)
+        .and_then(|c| Some((c.get(1)?.as_str(), c.get(2)?.as_str())));
+    let downloaded_bytes = size_token.and_then(|(num, unit)| parse_human_size(&format!("{num}{unit}")));
+    let bitrate_str = BITRATE_RE
+        .get_or_init(|| Regex::new(r"\bbitrate=\s*([0-9.]+[A-Za-z/]+)").unwrap())
+        .captures(line)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string());
+    let speed = bitrate_str
+        .map(|br| {
+            let clean = br.trim();
+            if let Some(kbps) = clean.strip_suffix("kbits/s").and_then(|v| v.parse::<f64>().ok()) {
+                format!("{}/s", crate::download::format_size(kbps * 1000.0 / 8.0))
+            } else {
+                clean.to_string()
+            }
+        })
+        .unwrap_or_else(|| "-".to_string());
+    let (fraction, eta) = if let Some(limit) = live_record_limit_secs.filter(|l| *l > 0) {
+        let ratio = (elapsed_secs / (limit as f64)).clamp(0.0, 0.99);
+        let remaining = (limit as f64 - elapsed_secs).max(0.0);
+        (ratio, crate::download::format_duration(remaining))
+    } else {
+        (0.0, format!("LIVE {}", crate::download::format_duration(elapsed_secs)))
+    };
+    let size = downloaded_bytes.map(crate::download::format_size);
+    Some(MediaProgress {
+        fraction,
+        speed,
+        eta,
+        size,
+        downloaded_bytes,
+        total_bytes: None,
+        total_is_estimate: true,
         track_id: None,
     })
 }
@@ -5025,6 +5288,23 @@ fn cacheable_media_info_json(
     {
         return None;
     }
+    let live_status = value.get("live_status").and_then(|v| v.as_str());
+    let is_live = value.get("is_live").and_then(|v| v.as_bool()).unwrap_or(false)
+        || matches!(live_status, Some("is_live" | "is_upcoming"));
+    if is_live {
+        return None;
+    }
+    let has_drm = value.get("has_drm").and_then(|v| v.as_bool()).unwrap_or(false)
+        || value
+            .get("formats")
+            .and_then(|v| v.as_array())
+            .is_some_and(|fmts| {
+                fmts.iter()
+                    .any(|f| f.get("has_drm").and_then(|v| v.as_bool()).unwrap_or(false))
+            });
+    if has_drm {
+        return None;
+    }
     Some(std::sync::Arc::new(raw.to_vec()))
 }
 
@@ -5919,6 +6199,26 @@ fn is_ytdlp_js_runtime_error(lower: &str) -> bool {
         || lower.contains("js runtime")
 }
 
+fn is_ytdlp_drm_or_unplayable_error(lower: &str) -> bool {
+    lower.contains("drm protected")
+        || lower.contains("known to be drm")
+        || lower.contains("unplayable formats")
+        || lower.contains("widevine")
+        || lower.contains("playready")
+}
+
+fn is_ytdlp_impersonate_candidate_error(url: &str, lower: &str) -> bool {
+    if is_youtube_url(url) {
+        return false;
+    }
+    lower.contains("http error 403")
+        || lower.contains("cloudflare")
+        || lower.contains("impersonat")
+        || lower.contains("forbidden")
+        || lower.contains("tls")
+        || lower.contains("just a moment")
+}
+
 fn is_ytdlp_ipv6_fallback_error(lower: &str) -> bool {
     lower.contains("network is unreachable")
         || lower.contains("network unreachable")
@@ -6146,6 +6446,8 @@ async fn fetch_media_metadata_uncached(
     let mut youtube_profile_idx: u8 = 0;
     let mut force_bundled_quickjs = false;
     let mut force_ipv4_fallback = false;
+    let mut use_impersonate = false;
+    let mut allow_unplayable = false;
     let mut last_err = String::new();
     let bundled_quickjs_args = build_ytdlp_js_runtime_args(None, &quickjs_path);
     loop {
@@ -6176,6 +6478,13 @@ async fn fetch_media_metadata_uncached(
             .arg("no-youtube-unavailable-videos")
             .args(ytdlp_youtube_extractor_args_for_profile(youtube_profile_idx))
             .arg("--dump-single-json");
+
+        if use_impersonate {
+            cmd = cmd.arg("--impersonate").arg("chrome");
+        }
+        if allow_unplayable {
+            cmd = cmd.arg("--allow-u");
+        }
 
         cmd = cmd.args(ytdlp_cookie_args(
             cookie_file.as_deref(),
@@ -6251,8 +6560,39 @@ async fn fetch_media_metadata_uncached(
             let audio_tracks = formats_slice
                 .map(|formats_arr| media_options::parse_media_audio_tracks(formats_arr))
                 .unwrap_or_default();
+            let raw_tracks = formats_slice
+                .map(|formats_arr| parse_raw_media_stream_tracks(formats_arr, duration_seconds))
+                .unwrap_or_default();
+            let live_status = value
+                .get("live_status")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let is_live = value
+                .get("is_live")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || live_status.as_deref() == Some("is_live");
+            let has_encrypted_formats = allow_unplayable
+                || value.get("has_drm").and_then(|v| v.as_bool()).unwrap_or(false)
+                || raw_tracks.iter().any(|t| t.has_drm);
+            let stream_protocol = detect_stream_protocol(&url, formats_slice);
+            let dash_periods = stream_manifest::probe_dash_periods_if_mpd(
+                &url,
+                headers.as_deref(),
+                cookies.as_deref(),
+                user_agent.as_deref(),
+                proxy.as_deref(),
+                &proxy_bypass,
+            )
+            .await;
 
-            let info_json = cacheable_media_info_json(&output.stdout, &value);
+            let info_json = if url_has_expiring_signature_params(&url) {
+                None
+            } else {
+                cacheable_media_info_json(&output.stdout, &value)
+            };
             return Ok(CachedMediaMetadata {
                 metadata: MediaMetadata {
                     title,
@@ -6261,12 +6601,28 @@ async fn fetch_media_metadata_uncached(
                     formats,
                     subtitles,
                     audio_tracks,
+                    is_live,
+                    live_status,
+                    has_encrypted_formats,
+                    stream_protocol,
+                    raw_tracks,
+                    dash_periods,
                 },
                 info_json,
             });
         }
         let err = redact_log_line(String::from_utf8_lossy(&output.stderr).trim());
         let lower_err = err.to_ascii_lowercase();
+        if !allow_unplayable && is_ytdlp_drm_or_unplayable_error(&lower_err) {
+            allow_unplayable = true;
+            last_err = err;
+            continue;
+        }
+        if !use_impersonate && is_ytdlp_impersonate_candidate_error(&url, &lower_err) {
+            use_impersonate = true;
+            last_err = err;
+            continue;
+        }
         if !force_bundled_quickjs
             && js_runtime_args.len() > bundled_quickjs_args.len()
             && is_ytdlp_js_runtime_error(&lower_err)
@@ -8318,7 +8674,19 @@ const MAX_DEEP_LINK_URLS: usize = 200;
 enum FirelinkDeepLink {
     Launch,
     Add(Vec<String>),
+    AddStructured(download::DeepLinkHandoff),
     Invalid,
+}
+
+fn sanitize_deep_link_header_value(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_len
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 fn parse_firelink_deep_link(deep_link: &url::Url) -> FirelinkDeepLink {
@@ -8358,10 +8726,60 @@ fn parse_firelink_deep_link(deep_link: &url::Url) -> FirelinkDeepLink {
         return FirelinkDeepLink::Invalid;
     }
 
-    let Some(raw_urls) = deep_link
-        .query_pairs()
-        .find_map(|(key, value)| (key == "url").then(|| value.into_owned()))
-    else {
+    let mut raw_urls_opt: Option<String> = None;
+    let mut referer: Option<String> = None;
+    let mut filename: Option<String> = None;
+    let mut media_mode: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut user_agent_header: Option<String> = None;
+
+    for (key, value) in deep_link.query_pairs() {
+        match key.as_ref() {
+            "url" if raw_urls_opt.is_none() => raw_urls_opt = Some(value.into_owned()),
+            "referer" | "referrer" if referer.is_none() => {
+                if let Some(clean) = sanitize_deep_link_header_value(&value, 4096) {
+                    if let Ok(mut parsed) = url::Url::parse(&clean) {
+                        if matches!(parsed.scheme(), "http" | "https")
+                            && parsed.host_str().is_some_and(|h| !h.is_empty())
+                            && parsed.username().is_empty()
+                            && parsed.password().is_none()
+                        {
+                            parsed.set_fragment(None);
+                            referer = Some(parsed.to_string());
+                        }
+                    }
+                }
+            }
+            "filename" | "name" if filename.is_none() => {
+                filename = extension_server::sanitize_filename(&value);
+            }
+            "mode" if media_mode.is_none() => {
+                let lower = value.trim().to_ascii_lowercase();
+                if matches!(lower.as_str(), "auto" | "media" | "file") {
+                    media_mode = Some(lower);
+                }
+            }
+            "origin" if origin_header.is_none() => {
+                if let Some(clean) = sanitize_deep_link_header_value(&value, 512) {
+                    if let Ok(parsed) = url::Url::parse(&clean) {
+                        if matches!(parsed.scheme(), "http" | "https")
+                            && parsed.host_str().is_some_and(|h| !h.is_empty())
+                            && parsed.username().is_empty()
+                            && parsed.password().is_none()
+                        {
+                            origin_header = Some(parsed.origin().ascii_serialization());
+                        }
+                    }
+                }
+            }
+            "user_agent" | "ua" if user_agent_header.is_none() => {
+                user_agent_header = sanitize_deep_link_header_value(&value, 512);
+            }
+            _ => {}
+        }
+    }
+
+    let Some(raw_urls) = raw_urls_opt else {
         return FirelinkDeepLink::Invalid;
     };
     if raw_urls.is_empty() || raw_urls.chars().count() >= MAX_DEEP_LINK_PAYLOAD_LEN {
@@ -8390,7 +8808,26 @@ fn parse_firelink_deep_link(deep_link: &url::Url) -> FirelinkDeepLink {
     }
 
     if captured.is_empty() {
-        FirelinkDeepLink::Invalid
+        return FirelinkDeepLink::Invalid;
+    }
+
+    let mut header_lines = Vec::new();
+    if let Some(origin) = origin_header {
+        header_lines.push(format!("Origin: {origin}"));
+    }
+    if let Some(ua) = user_agent_header {
+        header_lines.push(format!("User-Agent: {ua}"));
+    }
+    let headers = (!header_lines.is_empty()).then(|| header_lines.join("\n"));
+
+    if referer.is_some() || filename.is_some() || media_mode.is_some() || headers.is_some() {
+        FirelinkDeepLink::AddStructured(download::DeepLinkHandoff {
+            urls: captured,
+            referer,
+            filename,
+            media_mode,
+            headers,
+        })
     } else {
         FirelinkDeepLink::Add(captured)
     }
@@ -8550,6 +8987,7 @@ fn restore_pending_main_window(app_handle: &tauri::AppHandle) {
 fn dispatch_deep_links(app_handle: tauri::AppHandle, deep_links: Vec<url::Url>) {
     let mut should_restore = false;
     let mut urls = Vec::new();
+    let mut structured = Vec::new();
     for deep_link in deep_links {
         match parse_firelink_deep_link(&deep_link) {
             FirelinkDeepLink::Launch => should_restore = true,
@@ -8561,6 +8999,12 @@ fn dispatch_deep_links(app_handle: tauri::AppHandle, deep_links: Vec<url::Url>) 
                     }
                 }
             }
+            FirelinkDeepLink::AddStructured(payload) => {
+                should_restore = true;
+                if structured.len() < 16 {
+                    structured.push(payload);
+                }
+            }
             FirelinkDeepLink::Invalid => {}
         }
     }
@@ -8569,16 +9013,26 @@ fn dispatch_deep_links(app_handle: tauri::AppHandle, deep_links: Vec<url::Url>) 
     }
 
     restore_main_window(&app_handle);
-    if urls.is_empty() {
+    if urls.is_empty() && structured.is_empty() {
         return;
     }
     let coordinator = app_handle.state::<AppState>().download_coordinator.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(error) = coordinator
-            .send(download::DownloadCmd::CaptureUrls(urls))
-            .await
-        {
-            eprintln!("Failed to dispatch deep link to download coordinator: {error}");
+        if !urls.is_empty() {
+            if let Err(error) = coordinator
+                .send(download::DownloadCmd::CaptureUrls(urls))
+                .await
+            {
+                eprintln!("Failed to dispatch deep link to download coordinator: {error}");
+            }
+        }
+        for payload in structured {
+            if let Err(error) = coordinator
+                .send(download::DownloadCmd::CaptureStructuredHandoff(payload))
+                .await
+            {
+                eprintln!("Failed to dispatch structured deep link to download coordinator: {error}");
+            }
         }
     });
 }
@@ -9508,6 +9962,357 @@ fn media_format_and_container_args(format: &str, safe_filename: &str) -> Vec<Str
     args
 }
 
+const MEDIA_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+const LIVE_FINALIZE_SIGINT_GRACE: Duration = Duration::from_secs(8);
+
+fn next_stepped_down_fragments(current: i32) -> i32 {
+    match current {
+        n if n > 8 => 8,
+        n if n > 4 => 4,
+        n if n > 2 => 2,
+        _ => 1,
+    }
+}
+
+fn build_ffmpeg_downloader_args(
+    include_http_resilience: bool,
+    live_record_limit_secs: Option<u64>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if include_http_resilience {
+        args.push("--downloader-args".to_string());
+        args.push(
+            "ffmpeg_i:-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_on_http_error 429,500,502,503,504 -reconnect_delay_max 5 -rw_timeout 20000000 -http_persistent 1 -http_multiple 1 -seg_max_retry 7"
+                .to_string(),
+        );
+    }
+    if let Some(limit) = live_record_limit_secs.filter(|secs| *secs > 0) {
+        args.push("--downloader-args".to_string());
+        args.push(format!("ffmpeg_o:-t {limit}"));
+    }
+    args
+}
+
+fn convert_merge_selector_to_separate_tracks(selector: &str) -> String {
+    let primary = selector.split('/').next().unwrap_or(selector).trim();
+    let unwrapped = primary
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .map(str::trim)
+        .unwrap_or(primary);
+    if unwrapped.contains('+') {
+        unwrapped
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(",")
+    } else {
+        selector.to_string()
+    }
+}
+
+fn find_subtitle_only_output(
+    resolved_dest: &Path,
+    out_path: &Path,
+) -> Option<PathBuf> {
+    let stem = out_path.file_stem()?.to_str()?;
+    let prefix = format!("{stem}.");
+    let mut candidates = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(resolved_dest) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if name.starts_with(&prefix)
+                && (lower.ends_with(".srt")
+                    || lower.ends_with(".vtt")
+                    || lower.ends_with(".ass")
+                    || lower.ends_with(".lrc"))
+                && path.is_file()
+            {
+                candidates.push(path);
+            }
+        }
+    }
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+fn find_live_recording_part_file(resolved_dest: &Path, out_path: &Path) -> Option<PathBuf> {
+    let base_name = out_path.file_name()?.to_str()?;
+    let stem = out_path.file_stem()?.to_str()?;
+    let direct_part = PathBuf::from(format!("{}.part", out_path.to_string_lossy()));
+    if direct_part.is_file()
+        && std::fs::metadata(&direct_part).is_ok_and(|m| m.len() > 0)
+    {
+        return Some(direct_part);
+    }
+    let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(resolved_dest) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let matches_name = name.starts_with(base_name)
+                || (name.starts_with(stem)
+                    && name
+                        .as_bytes()
+                        .get(stem.len())
+                        .is_some_and(|b| *b == b'.'));
+            let is_part_or_ts = name.ends_with(".part") || name.ends_with(".ts");
+            if matches_name && is_part_or_ts && path.is_file() {
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    if meta.len() > 0 {
+                        candidates.push((meta.len(), path));
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_by_key(|(len, _)| std::cmp::Reverse(*len));
+    candidates.into_iter().next().map(|(_, p)| p)
+}
+
+async fn run_bundled_ffmpeg_checked(
+    app_handle: &tauri::AppHandle,
+    ffmpeg_path: &Path,
+    trusted_path: &OsStr,
+    args: Vec<String>,
+) -> Result<(), String> {
+    use tauri_plugin_shell::ShellExt;
+    let cmd = app_handle
+        .shell()
+        .command(ffmpeg_path)
+        .env("PATH", trusted_path.to_string_lossy().as_ref())
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-nostats",
+            "-y",
+        ])
+        .args(args)
+        .set_process_group(true)
+        .kill_on_drop(true);
+    let auxiliary_sidecars = app_handle
+        .try_state::<AppState>()
+        .map(|state| Arc::clone(&state.auxiliary_sidecars));
+    let output = shell_command_output_with_timeout(
+        cmd,
+        Duration::from_secs(600),
+        "bundled ffmpeg media finalization",
+        auxiliary_sidecars.as_ref(),
+    )
+    .await?;
+    if output.status_code == Some(0) {
+        Ok(())
+    } else {
+        let stderr = redact_log_line(String::from_utf8_lossy(&output.stderr).trim());
+        Err(if stderr.is_empty() {
+            format!("FFmpeg exited with code {:?}", output.status_code)
+        } else {
+            format!("FFmpeg failed: {stderr}")
+        })
+    }
+}
+
+fn publish_staged_media_no_clobber(
+    temp_final: &Path,
+    out_path: &Path,
+) -> Result<PathBuf, String> {
+    match crate::platform::publish_new_file(temp_final, out_path) {
+        Ok(()) => return Ok(out_path.to_path_buf()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if let (Some(parent), Some(stem)) = (
+                out_path.parent(),
+                out_path.file_stem().and_then(|s| s.to_str()),
+            ) {
+                let ext = out_path.extension().and_then(|e| e.to_str());
+                for idx in 1..=100u32 {
+                    let candidate = match ext {
+                        Some(ext) if !ext.is_empty() => {
+                            parent.join(format!("{stem} ({idx}).{ext}"))
+                        }
+                        _ => parent.join(format!("{stem} ({idx})")),
+                    };
+                    if crate::platform::publish_new_file(temp_final, &candidate).is_ok() {
+                        return Ok(candidate);
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(temp_final);
+            Err(format!("Failed to publish output file without overwriting existing file: {err}"))
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(temp_final);
+            Err(format!("Failed to publish output file: {err}"))
+        }
+    }
+}
+
+fn salvage_cenc_sidecar_subtitles(
+    stage_dir: &Path,
+    resolved_dest: &Path,
+    out_path: &Path,
+    subtitle_format: media_options::MediaSubtitleFormat,
+) {
+    let Some(out_stem) = out_path.file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(stage_dir) else {
+        return;
+    };
+    let mut moved_any = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !(lower.ends_with(".srt")
+            || lower.ends_with(".vtt")
+            || lower.ends_with(".ass")
+            || lower.ends_with(".lrc"))
+        {
+            continue;
+        }
+        // `track-<format_id>.<lang>.<ext>` -> `<out_stem>.<lang>.<ext>`
+        let suffix = name
+            .find('.')
+            .map(|idx| &name[idx..])
+            .unwrap_or("");
+        if suffix.is_empty() {
+            continue;
+        }
+        let dest = resolved_dest.join(format!("{out_stem}{suffix}"));
+        if crate::platform::publish_new_file(&path, &dest).is_ok() {
+            moved_any = true;
+        }
+    }
+    if moved_any && subtitle_format != media_options::MediaSubtitleFormat::Original {
+        media_options::convert_downloaded_subtitle_files(resolved_dest, out_stem, subtitle_format);
+    }
+}
+
+async fn decrypt_and_mux_cenc_tracks(
+    app_handle: &tauri::AppHandle,
+    ffmpeg_path: &Path,
+    trusted_path: &OsStr,
+    tracks: &[PathBuf],
+    decryption: &media_options::MediaDecryptionConfig,
+    out_path: &Path,
+) -> Result<PathBuf, String> {
+    if tracks.is_empty() {
+        return Err("No encrypted tracks were downloaded for decryption".to_string());
+    }
+    let key_args = media_options::build_ffmpeg_cenc_input_args(decryption);
+    if key_args.is_empty() {
+        return Err("No valid CENC decryption keys were provided".to_string());
+    }
+    let parent = out_path
+        .parent()
+        .ok_or_else(|| "Invalid output path for decrypted media".to_string())?;
+    let ext = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("mkv");
+    let temp_final = parent.join(format!(
+        ".firelink-decrypt-{}.{}",
+        uuid::Uuid::new_v4().simple(),
+        ext
+    ));
+
+    let mut args = Vec::new();
+    for track in tracks {
+        args.extend(key_args.iter().cloned());
+        args.push("-i".to_string());
+        args.push(track.to_string_lossy().to_string());
+    }
+    for idx in 0..tracks.len() {
+        args.push("-map".to_string());
+        args.push(idx.to_string());
+    }
+    args.push("-c".to_string());
+    args.push("copy".to_string());
+    if ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("m4a") {
+        args.push("-movflags".to_string());
+        args.push("+faststart".to_string());
+    }
+    args.push(temp_final.to_string_lossy().to_string());
+
+    let res = run_bundled_ffmpeg_checked(app_handle, ffmpeg_path, trusted_path, args).await;
+    if let Err(err) = res {
+        let _ = tokio::fs::remove_file(&temp_final).await;
+        return Err(err);
+    }
+    publish_staged_media_no_clobber(&temp_final, out_path)
+}
+
+async fn finalize_live_recording_from_part(
+    app_handle: &tauri::AppHandle,
+    ffmpeg_path: &Path,
+    trusted_path: &OsStr,
+    part_path: &Path,
+    out_path: &Path,
+) -> Result<PathBuf, String> {
+    let parent = out_path
+        .parent()
+        .ok_or_else(|| "Invalid output path for live recording".to_string())?;
+    let ext = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("mkv");
+    let temp_final = parent.join(format!(
+        ".firelink-live-final-{}.{}",
+        uuid::Uuid::new_v4().simple(),
+        ext
+    ));
+    let mut args = vec![
+        "-fflags".to_string(),
+        "+genpts".to_string(),
+        "-i".to_string(),
+        part_path.to_string_lossy().to_string(),
+        "-c".to_string(),
+        "copy".to_string(),
+    ];
+    if ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("m4a") {
+        args.push("-movflags".to_string());
+        args.push("+faststart".to_string());
+    }
+    args.push(temp_final.to_string_lossy().to_string());
+
+    if let Err(err) = run_bundled_ffmpeg_checked(app_handle, ffmpeg_path, trusted_path, args).await {
+        let _ = tokio::fs::remove_file(&temp_final).await;
+        return Err(err);
+    }
+    let published = publish_staged_media_no_clobber(&temp_final, out_path)?;
+    let _ = tokio::fs::remove_file(part_path).await;
+    Ok(published)
+}
+
+#[cfg(unix)]
+fn signal_process_group_sigint(pid: u32) -> bool {
+    let Ok(pgid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    unsafe { libc::kill(-pgid, libc::SIGINT) == 0 }
+}
+
+#[cfg(not(unix))]
+fn signal_process_group_sigint(_pid: u32) -> bool {
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_media_download_internal(
     app_handle: tauri::AppHandle,
@@ -9518,6 +10323,8 @@ pub(crate) async fn start_media_download_internal(
     filename: String,
     format_selector: Option<String>,
     media_options: Option<media_options::MediaPostProcessOptions>,
+    is_live: bool,
+    decryption_config: Option<media_options::MediaDecryptionConfig>,
     connections: Option<i32>,
     cookie_source: Option<String>,
     cookie_browser_profile: Option<String>,
@@ -9664,10 +10471,25 @@ pub(crate) async fn start_media_download_internal(
     let mut format_fallback_used = false;
     let mut effective_concurrent_fragments = concurrent_fragments;
     let mut use_ffmpeg_downloader = false;
+    let mut use_impersonate = false;
     let mut youtube_client_fallback_idx = 0_u8;
     let mut force_ipv4_fallback = false;
     let mut force_bundled_quickjs = false;
     let mut attempt_index = 0_usize;
+    let normalized_decryption = match decryption_config.as_ref() {
+        Some(cfg) => media_options::normalize_media_decryption_config(cfg)?,
+        None => None,
+    };
+    let cenc_decryption_active = normalized_decryption
+        .as_ref()
+        .is_some_and(|cfg| !cfg.cenc_keys.is_empty());
+    let hls_custom_key_bytes = normalized_decryption
+        .as_ref()
+        .and_then(|cfg| cfg.hls_key.as_deref())
+        .and_then(media_options::decode_hex_16_bytes);
+    let hls_custom_iv_hex = normalized_decryption
+        .as_ref()
+        .and_then(|cfg| cfg.hls_iv.clone());
     let normalized_user_agent = user_agent
         .as_deref()
         .map(str::trim)
@@ -9700,11 +10522,68 @@ pub(crate) async fn start_media_download_internal(
         .as_ref()
         .map(media_options::normalize_media_post_process_options)
         .filter(|opts| !opts.is_noop());
+    let is_subtitle_only = normalized_media_options.as_ref().is_some_and(|opts| {
+        opts.subtitle_mode == media_options::MediaSubtitleMode::Only
+            && !opts.subtitle_langs.is_empty()
+    });
+    let live_record_limit_secs = normalized_media_options
+        .as_ref()
+        .and_then(|opts| opts.live_record_limit_secs);
+    let waiting_for_scheduled_live = normalized_media_options
+        .as_ref()
+        .is_some_and(|opts| opts.wait_for_video);
+    let effective_is_live = is_live
+        || live_record_limit_secs.is_some()
+        || normalized_media_options
+            .as_ref()
+            .is_some_and(|opts| opts.live_from_start || opts.wait_for_video);
+    let manifest_rewrite_options = stream_manifest::ManifestRewriteOptions {
+        append_url_params: normalized_media_options
+            .as_ref()
+            .is_some_and(|opts| opts.append_url_params),
+        root_query_pairs: Vec::new(),
+        ad_keywords: normalized_media_options
+            .as_ref()
+            .map(|opts| opts.ad_keywords.clone())
+            .unwrap_or_default(),
+        selected_dash_periods: normalized_media_options
+            .as_ref()
+            .map(|opts| opts.selected_dash_periods.clone())
+            .unwrap_or_default(),
+        hls_custom_key_bytes,
+        hls_custom_iv_hex,
+    };
+    let manifest_proxy_handle = if manifest_rewrite_options.is_active() {
+        stream_manifest::ManifestProxyHandle::start_if_manifest(
+            stream_manifest::ManifestProxyConfig {
+                manifest_url: url.clone(),
+                headers: normalized_headers.clone(),
+                cookies: normalized_cookies.clone(),
+                user_agent: normalized_user_agent.clone(),
+                proxy: normalized_proxy.clone(),
+                proxy_bypass: proxy_bypass.clone(),
+                options: manifest_rewrite_options,
+            },
+        )
+        .await?
+    } else {
+        None
+    };
+    let effective_download_url = manifest_proxy_handle
+        .as_ref()
+        .map(|handle| handle.manifest_url().to_string())
+        .unwrap_or_else(|| url.clone());
     let media_options_require_live_fetch = normalized_media_options
         .as_ref()
         .is_some_and(|opts| {
             opts.subtitle_mode != media_options::MediaSubtitleMode::None
                 || opts.sponsor_block != media_options::SponsorBlockMode::Off
+                || opts.time_range_start.is_some()
+                || opts.time_range_end.is_some()
+                || opts.live_from_start
+                || opts.live_record_limit_secs.is_some()
+                || opts.wait_for_video
+                || opts.hls_split_discontinuity
         });
 
     while strike <= max_retries {
@@ -9716,6 +10595,10 @@ pub(crate) async fn start_media_download_internal(
             && !info_json_fallback_used
             && !format_fallback_used
             && !use_ffmpeg_downloader
+            && !use_impersonate
+            && !cenc_decryption_active
+            && !effective_is_live
+            && manifest_proxy_handle.is_none()
             && youtube_client_fallback_idx == 0
             && !force_ipv4_fallback
             && !force_bundled_quickjs
@@ -9772,6 +10655,25 @@ pub(crate) async fn start_media_download_internal(
         } else {
             js_runtime_args.clone()
         };
+        let cenc_stage_dir = if cenc_decryption_active {
+            let dir = resolved_dest.join(format!(
+                ".firelink-cenc-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            tokio::fs::create_dir_all(&dir)
+                .await
+                .map_err(|e| format!("Failed to prepare staging directory for decryption: {e}"))?;
+            Some(dir)
+        } else {
+            None
+        };
+        let active_output_template = if let Some(stage_dir) = cenc_stage_dir.as_ref() {
+            PathBuf::from(stage_dir.to_string_lossy().replace('%', "%%"))
+                .join("track-%(format_id)s.%(ext)s")
+        } else {
+            output_template.clone()
+        };
+
         cmd = cmd
             .arg("--socket-timeout")
             .arg("20")
@@ -9784,7 +10686,11 @@ pub(crate) async fn start_media_download_internal(
             .arg("--extractor-retries")
             .arg("0")
             .arg("--fragment-retries")
-            .arg("3")
+            .arg("10")
+            .arg("--retry-sleep")
+            .arg("fragment:exp=1:10")
+            .arg("--retry-sleep")
+            .arg("http:exp=1:10")
             .arg("--ffmpeg-location")
             .arg(&ffmpeg_path)
             .args(&effective_js_runtime_args)
@@ -9803,8 +10709,15 @@ pub(crate) async fn start_media_download_internal(
             .arg("--print")
             .arg(format!("after_move:{MEDIA_OUTPUT_PREFIX}%(filepath)j"))
             .arg("-o")
-            .arg(output_template.to_string_lossy().to_string())
+            .arg(active_output_template.to_string_lossy().to_string())
             .env("PATH", &trusted_path);
+
+        if use_impersonate {
+            cmd = cmd.arg("--impersonate").arg("chrome");
+        }
+        if cenc_decryption_active {
+            cmd = cmd.arg("--allow-u");
+        }
 
         if let Some(limit) = speed_limit
             .as_deref()
@@ -9813,15 +10726,51 @@ pub(crate) async fn start_media_download_internal(
             cmd = cmd.arg("--limit-rate").arg(limit);
         }
 
-        if let Some(proxy) = route.ytdlp_proxy_value() {
-            cmd = cmd.arg("--proxy").arg(proxy);
-        }
-        if !matches!(route, crate::network::NetworkRoute::Direct) {
-            if let Some(no_proxy) = crate::network::merged_env_no_proxy_value(
-                &proxy_bypass,
-                matches!(route, crate::network::NetworkRoute::Inherited),
-            ) {
-                cmd = cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+        if manifest_proxy_handle.is_some() {
+            // yt-dlp's `--proxy` CLI flag ignores `NO_PROXY=127.0.0.1` and would
+            // route our local 127.0.0.1 manifest proxy URL through the user's
+            // external proxy. Pass explicit proxies through environment
+            // variables paired with `NO_PROXY=127.0.0.1,localhost,...` so
+            // loopback manifest fetches stay direct while remote segments still
+            // traverse the configured proxy.
+            let loopback_bypass = if proxy_bypass.trim().is_empty() {
+                "127.0.0.1,localhost".to_string()
+            } else {
+                format!("127.0.0.1,localhost,{}", proxy_bypass.trim())
+            };
+            match route.ytdlp_proxy_value() {
+                Some("") => {
+                    cmd = cmd.arg("--proxy").arg("");
+                }
+                Some(proxy_url) => {
+                    cmd = cmd
+                        .env("HTTP_PROXY", proxy_url)
+                        .env("HTTPS_PROXY", proxy_url)
+                        .env("ALL_PROXY", proxy_url)
+                        .env("http_proxy", proxy_url)
+                        .env("https_proxy", proxy_url)
+                        .env("all_proxy", proxy_url);
+                    let no_proxy = crate::network::merged_env_no_proxy_value(&loopback_bypass, false)
+                        .unwrap_or(loopback_bypass);
+                    cmd = cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+                }
+                None => {
+                    let no_proxy = crate::network::merged_env_no_proxy_value(&loopback_bypass, true)
+                        .unwrap_or(loopback_bypass);
+                    cmd = cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+                }
+            }
+        } else {
+            if let Some(proxy) = route.ytdlp_proxy_value() {
+                cmd = cmd.arg("--proxy").arg(proxy);
+            }
+            if !matches!(route, crate::network::NetworkRoute::Direct) {
+                if let Some(no_proxy) = crate::network::merged_env_no_proxy_value(
+                    &proxy_bypass,
+                    matches!(route, crate::network::NetworkRoute::Inherited),
+                ) {
+                    cmd = cmd.env("NO_PROXY", &no_proxy).env("no_proxy", &no_proxy);
+                }
             }
         }
 
@@ -9847,40 +10796,56 @@ pub(crate) async fn start_media_download_internal(
         }
 
         if use_ffmpeg_downloader {
-            cmd = cmd.arg("--downloader").arg("m3u8:ffmpeg");
+            cmd = cmd.arg("--downloader").arg("m3u8,dash:ffmpeg");
+        }
+        for arg in build_ffmpeg_downloader_args(
+            use_ffmpeg_downloader || effective_is_live,
+            live_record_limit_secs,
+        ) {
+            cmd = cmd.arg(arg);
         }
 
         if force_ipv4_fallback && route.allows_direct_fallback() {
             cmd = cmd.arg("--force-ipv4");
         }
 
+        let selected_audio_ids = normalized_media_options
+            .as_ref()
+            .map(media_options::MediaPostProcessOptions::effective_audio_format_ids)
+            .unwrap_or_default();
         let resolved_effective_format = if let Some(format) = effective_format_selector.as_ref() {
-            if !format_fallback_used {
-                if let Some(audio_id) = normalized_media_options
-                    .as_ref()
-                    .and_then(|opts| opts.audio_format_id.as_deref())
-                {
-                    Some(media_options::apply_preferred_audio_format(format, &safe_filename, Some(audio_id)))
-                } else {
-                    Some(format.clone())
-                }
+            if !format_fallback_used && !selected_audio_ids.is_empty() {
+                Some(media_options::apply_preferred_audio_formats(
+                    format,
+                    &safe_filename,
+                    &selected_audio_ids,
+                ))
             } else {
                 Some(format.clone())
             }
-        } else if !format_fallback_used {
-            normalized_media_options
-                .as_ref()
-                .and_then(|opts| opts.audio_format_id.as_deref())
-                .map(|audio_id| media_options::apply_preferred_audio_format("", &safe_filename, Some(audio_id)))
+        } else if !format_fallback_used && !selected_audio_ids.is_empty() {
+            Some(media_options::apply_preferred_audio_formats(
+                "",
+                &safe_filename,
+                &selected_audio_ids,
+            ))
         } else {
             None
         };
         total_tracks = resolved_effective_format
             .as_deref()
-            .is_some_and(|fmt| fmt.contains('+'))
-            .then_some(2.0)
+            .map(|fmt| {
+                let primary = fmt.split('/').next().unwrap_or(fmt);
+                (primary.matches('+').count() + 1) as f64
+            })
             .unwrap_or(1.0);
-        if let Some(resolved_format) = resolved_effective_format.as_deref() {
+        if cenc_decryption_active {
+            let separate_selector = resolved_effective_format
+                .as_deref()
+                .map(convert_merge_selector_to_separate_tracks)
+                .unwrap_or_else(|| "bestvideo,bestaudio/best".to_string());
+            cmd = cmd.arg("-f").arg(separate_selector);
+        } else if let Some(resolved_format) = resolved_effective_format.as_deref() {
             for arg in media_format_and_container_args(resolved_format, &safe_filename) {
                 cmd = cmd.arg(arg);
             }
@@ -9893,7 +10858,7 @@ pub(crate) async fn start_media_download_internal(
         }
 
         if let Some(opts) = normalized_media_options.as_ref() {
-            let effective_opts = if strip_optional_postprocess {
+            let mut effective_opts = if strip_optional_postprocess {
                 let mut reduced = opts.clone();
                 reduced.subtitle_mode = media_options::MediaSubtitleMode::None;
                 reduced.sponsor_block = media_options::SponsorBlockMode::Off;
@@ -9902,6 +10867,14 @@ pub(crate) async fn start_media_download_internal(
             } else {
                 opts.clone()
             };
+            if cenc_decryption_active {
+                // Keep yt-dlp focused on fetching encrypted tracks cleanly;
+                // FFmpeg performs decryption + muxing in one pass below.
+                effective_opts.embed_thumbnail = false;
+                if effective_opts.subtitle_mode == media_options::MediaSubtitleMode::Embed {
+                    effective_opts.subtitle_mode = media_options::MediaSubtitleMode::Sidecar;
+                }
+            }
             for arg in media_options::build_media_post_process_args(&effective_opts, &safe_filename) {
                 cmd = cmd.arg(arg);
             }
@@ -9910,7 +10883,7 @@ pub(crate) async fn start_media_download_internal(
         if let Some(info_path) = cached_info_json_path.as_ref() {
             cmd = cmd.arg("--load-info-json").arg(info_path);
         } else {
-            cmd = cmd.arg("--").arg(&url);
+            cmd = cmd.arg("--").arg(&effective_download_url);
         }
         let _info_json_keep_alive = cached_info_json_path;
 
@@ -9938,11 +10911,109 @@ pub(crate) async fn start_media_download_internal(
 
         let mut stderr_tail = String::new();
         let mut final_output_path: Option<std::path::PathBuf> = None;
+        let mut cenc_collected_tracks: Vec<std::path::PathBuf> = Vec::new();
         let mut stdout_buffer = String::new();
         let mut stderr_buffer = String::new();
+        let stall_watchdog_enabled = !waiting_for_scheduled_live && !effective_is_live;
+        let mut stall_deadline = tokio::time::Instant::now() + MEDIA_STALL_TIMEOUT;
         let failure_reason = loop {
             let event = tokio::select! {
                 _ = cancel_rx.changed() => {
+                    let finalize_live = app_handle
+                        .try_state::<AppState>()
+                        .is_some_and(|st| st.download_coordinator.take_live_finalize_request(id, lifecycle_generation));
+                    if finalize_live {
+                        log::info!("Gracefully finalizing live media recording for id: {}", id);
+                        if let Some(child_ref) = child.as_ref() {
+                            let _ = signal_process_group_sigint(child_ref.pid());
+                        }
+                        let termination = terminate_and_wait_for_media_after_cancel(
+                            &mut rx,
+                            &mut stdout_buffer,
+                            &mut stderr_buffer,
+                            &mut final_output_path,
+                            &mut stderr_tail,
+                            STDERR_TAIL,
+                            LIVE_FINALIZE_SIGINT_GRACE,
+                            || async {
+                                if let Some(child) = child.take() {
+                                    tokio::task::spawn_blocking(move || {
+                                        child.kill().map_err(|error| error.to_string())
+                                    })
+                                    .await
+                                    .map_err(|error| format!("media termination task failed: {error}"))?
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                        )
+                        .await;
+                        match termination {
+                            Ok(MediaTerminationOutcome::Event(payload)) if payload.code == Some(0) && final_output_path.is_some() => {
+                                Some(tauri_plugin_shell::process::CommandEvent::Terminated(payload))
+                            }
+                            Ok(_) => {
+                                if let Some(part_file) = find_live_recording_part_file(&resolved_dest, &out_path) {
+                                    let _ = app_handle.emit(
+                                        "download-state",
+                                        DownloadStateEvent::new(id, crate::ipc::DownloadStatus::Processing)
+                                            .with_lifecycle_generation(lifecycle_generation),
+                                    );
+                                    match finalize_live_recording_from_part(
+                                        &app_handle,
+                                        &ffmpeg_path,
+                                        &trusted_path,
+                                        &part_file,
+                                        &out_path,
+                                    )
+                                    .await
+                                    {
+                                        Ok(finalized_path) => {
+                                            let size = tokio::fs::metadata(&finalized_path)
+                                                .await
+                                                .map(|m| m.len())
+                                                .unwrap_or(0);
+                                            let _ = app_handle.emit("download-progress", DownloadProgressEvent {
+                                                id: id.to_string(),
+                                                fraction: 1.0,
+                                                speed: "-".to_string(),
+                                                eta: "-".to_string(),
+                                                size: Some(crate::download::format_size(size as f64)),
+                                                size_is_final: true,
+                                                downloaded_bytes: Some(size as f64),
+                                                total_bytes: Some(size as f64),
+                                                total_is_estimate: Some(false),
+                                                active_connections: None,
+                                                requested_connections: None,
+                                                effective_connections: None,
+                                                uploaded_bytes: None,
+                                                upload_speed: None,
+                                                num_seeders: None,
+                                                torrent_seeded_seconds: None,
+                                                progress_checkpoint_epoch: Some(progress_checkpoint_epoch.clone()),
+                                                lifecycle_generation: Some(lifecycle_generation.to_string()),
+                                                control_epoch: None,
+                                                owner_revision: None,
+                                                gid: None,
+                                            });
+                                            return Ok(finalized_path);
+                                        }
+                                        Err(err) => {
+                                            log::warn!("Live recording salvage remux failed for {}: {}", id, err);
+                                            return Err(err);
+                                        }
+                                    }
+                                }
+                                if let Some(existing_path) = final_output_path.take() {
+                                    if completed_media_output(&existing_path, &resolved_dest).await.is_ok() {
+                                        return Ok(existing_path);
+                                    }
+                                }
+                                return Err(crate::queue::MEDIA_RUN_CANCELLED.to_string());
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    } else {
                     // The shell plugin queues Terminated after draining both
                     // output pipes. Give an already-finishing child a bounded
                     // chance to report successful exit before killing it, so
@@ -9975,6 +11046,9 @@ pub(crate) async fn start_media_download_internal(
                         }
                         Ok(MediaTerminationOutcome::Event(_)
                         | MediaTerminationOutcome::ConfirmedAfterKill) => {
+                            if let Some(stage_dir) = cenc_stage_dir.as_ref() {
+                                let _ = tokio::fs::remove_dir_all(stage_dir).await;
+                            }
                             if media_cancel_requires_processing_cleanup(processing_started) {
                                 cleanup_media_processing_artifacts(
                                     &app_handle,
@@ -9994,11 +11068,20 @@ pub(crate) async fn start_media_download_internal(
                             return Err(error);
                         }
                     }
+                    }
+                }
+                _ = tokio::time::sleep_until(stall_deadline), if stall_watchdog_enabled && !processing_started => {
+                    log::warn!("yt-dlp media download [{}] stalled with no progress for {}s; restarting", id, MEDIA_STALL_TIMEOUT.as_secs());
+                    if let Some(child) = child.take() {
+                        let _ = tokio::task::spawn_blocking(move || child.kill()).await;
+                    }
+                    break "media download stalled on a fragment with no progress".to_string();
                 }
                 event = rx.recv() => event,
             };
             match event {
                         Some(tauri_plugin_shell::process::CommandEvent::Stdout(line_bytes)) => {
+                            stall_deadline = tokio::time::Instant::now() + MEDIA_STALL_TIMEOUT;
                             let chunk = String::from_utf8_lossy(&line_bytes);
                             for line in drain_media_output_lines(&mut stdout_buffer, &chunk) {
                                     if let Some(progress) = parse_media_progress_line(&line) {
@@ -10014,7 +11097,16 @@ pub(crate) async fn start_media_download_internal(
                                     } else if !credit_already_downloaded_media_track(&line, &mut progress_state) {
                                         let trimmed = line.trim();
                                         if trimmed.starts_with(MEDIA_OUTPUT_PREFIX) {
-                                            capture_media_output_path(&mut final_output_path, &line);
+                                            let mut captured = None;
+                                            capture_media_output_path(&mut captured, &line);
+                                            if let Some(path) = captured {
+                                                if cenc_decryption_active {
+                                                    if !cenc_collected_tracks.contains(&path) {
+                                                        cenc_collected_tracks.push(path.clone());
+                                                    }
+                                                }
+                                                final_output_path = Some(path);
+                                            }
                                         } else if !processing_started
                                             && trimmed.starts_with('[')
                                             && is_media_processing_line(&line)
@@ -10056,10 +11148,13 @@ pub(crate) async fn start_media_download_internal(
                             }
                         }
                         Some(tauri_plugin_shell::process::CommandEvent::Stderr(line_bytes)) => {
+                            stall_deadline = tokio::time::Instant::now() + MEDIA_STALL_TIMEOUT;
                             let chunk = String::from_utf8_lossy(&line_bytes);
                             append_bounded_stderr_tail(&mut stderr_tail, &chunk, STDERR_TAIL);
                             for line in drain_media_output_lines(&mut stderr_buffer, &chunk) {
-                                if let Some(progress) = parse_media_progress_line(&line) {
+                                if let Some(progress) = parse_media_progress_line(&line)
+                                    .or_else(|| parse_ffmpeg_live_progress_line(&line, live_record_limit_secs))
+                                {
                                     emit_media_progress(
                                         &app_handle,
                                         id,
@@ -10134,7 +11229,16 @@ pub(crate) async fn start_media_download_internal(
                                     } else if !credit_already_downloaded_media_track(&line, &mut progress_state) {
                                         let trimmed = line.trim();
                                         if trimmed.starts_with(MEDIA_OUTPUT_PREFIX) {
-                                            capture_media_output_path(&mut final_output_path, &line);
+                                            let mut captured = None;
+                                            capture_media_output_path(&mut captured, &line);
+                                            if let Some(path) = captured {
+                                                if cenc_decryption_active {
+                                                    if !cenc_collected_tracks.contains(&path) {
+                                                        cenc_collected_tracks.push(path.clone());
+                                                    }
+                                                }
+                                                final_output_path = Some(path);
+                                            }
                                         } else if !processing_started
                                             && trimmed.starts_with('[')
                                             && is_media_processing_line(&line)
@@ -10198,7 +11302,108 @@ pub(crate) async fn start_media_download_internal(
                                 }
                             }
                             if payload.code == Some(0) {
-                                let Some(mut completed_path) = final_output_path else {
+                                if cenc_decryption_active {
+                                    let Some(decryption) = normalized_decryption.as_ref() else {
+                                        break "Missing decryption key configuration".to_string();
+                                    };
+                                    let _ = app_handle.emit(
+                                        "download-state",
+                                        DownloadStateEvent::new(id, crate::ipc::DownloadStatus::Processing)
+                                            .with_lifecycle_generation(lifecycle_generation),
+                                    );
+                                    let decrypt_result = decrypt_and_mux_cenc_tracks(
+                                        &app_handle,
+                                        &ffmpeg_path,
+                                        &trusted_path,
+                                        &cenc_collected_tracks,
+                                        decryption,
+                                        &out_path,
+                                    )
+                                    .await;
+                                    if let Some(stage_dir) = cenc_stage_dir.as_ref() {
+                                        if decrypt_result.is_ok() {
+                                            let sub_format = normalized_media_options
+                                                .as_ref()
+                                                .map(|o| o.subtitle_format)
+                                                .unwrap_or(media_options::MediaSubtitleFormat::Srt);
+                                            if let Ok(published_path) = decrypt_result.as_ref() {
+                                                salvage_cenc_sidecar_subtitles(
+                                                    stage_dir,
+                                                    &resolved_dest,
+                                                    published_path,
+                                                    sub_format,
+                                                );
+                                            }
+                                        }
+                                        let _ = tokio::fs::remove_dir_all(stage_dir).await;
+                                    }
+                                    match decrypt_result {
+                                        Ok(completed_path) => {
+                                            let size = match completed_media_output(&completed_path, &resolved_dest).await {
+                                                Ok(size) => size,
+                                                Err(error) => break error,
+                                            };
+                                            let _ = app_handle.emit("download-progress", DownloadProgressEvent {
+                                                id: id.to_string(),
+                                                fraction: 1.0,
+                                                speed: "-".to_string(),
+                                                eta: "-".to_string(),
+                                                size: Some(crate::download::format_size(size as f64)),
+                                                size_is_final: true,
+                                                downloaded_bytes: Some(size as f64),
+                                                total_bytes: Some(size as f64),
+                                                total_is_estimate: Some(false),
+                                                active_connections: None,
+                                                requested_connections: None,
+                                                effective_connections: None,
+                                                uploaded_bytes: None,
+                                                upload_speed: None,
+                                                num_seeders: None,
+                                                torrent_seeded_seconds: None,
+                                                progress_checkpoint_epoch: Some(progress_checkpoint_epoch.clone()),
+                                                lifecycle_generation: Some(lifecycle_generation.to_string()),
+                                                control_epoch: None,
+                                                owner_revision: None,
+                                                gid: None,
+                                            });
+                                            return Ok(completed_path);
+                                        }
+                                        Err(error) => break error,
+                                    }
+                                }
+                                if let Some(opts) = normalized_media_options.as_ref() {
+                                    if matches!(
+                                        opts.subtitle_mode,
+                                        media_options::MediaSubtitleMode::Sidecar
+                                            | media_options::MediaSubtitleMode::Only
+                                    ) && opts.subtitle_format
+                                        != media_options::MediaSubtitleFormat::Original
+                                    {
+                                        if let Some(stem) = out_path.file_stem().and_then(|s| s.to_str()) {
+                                            media_options::convert_downloaded_subtitle_files(
+                                                &resolved_dest,
+                                                stem,
+                                                opts.subtitle_format,
+                                            );
+                                        }
+                                        if let Some(final_stem) = final_output_path
+                                            .as_ref()
+                                            .and_then(|p| p.file_stem())
+                                            .and_then(|s| s.to_str())
+                                        {
+                                            if Some(final_stem) != out_path.file_stem().and_then(|s| s.to_str()) {
+                                                media_options::convert_downloaded_subtitle_files(
+                                                    &resolved_dest,
+                                                    final_stem,
+                                                    opts.subtitle_format,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                let Some(mut completed_path) = final_output_path.or_else(|| {
+                                    is_subtitle_only.then(|| find_subtitle_only_output(&resolved_dest, &out_path)).flatten()
+                                }) else {
                                     break "yt-dlp did not report a completed output file".to_string();
                                 };
                                 let size = match completed_media_output(&completed_path, &resolved_dest).await {
@@ -10259,6 +11464,9 @@ pub(crate) async fn start_media_download_internal(
                     }
         };
 
+        if let Some(stage_dir) = cenc_stage_dir.as_ref() {
+            let _ = tokio::fs::remove_dir_all(stage_dir).await;
+        }
         if used_cached_info_json {
             info_json_fallback_used = true;
             progress_state.speed_sampler.reset();
@@ -10268,7 +11476,8 @@ pub(crate) async fn start_media_download_internal(
             );
             continue;
         }
-        let transient = is_transient_network_error(&failure_reason);
+        let transient = is_transient_network_error(&failure_reason)
+            || failure_reason.to_ascii_lowercase().contains("stalled");
         let strikes_left = strike < max_retries;
         if should_fallback_from_browser_cookies(
             effective_cookie_source.as_deref(),
@@ -10322,8 +11531,7 @@ pub(crate) async fn start_media_download_internal(
                 || lower_failure.contains("format is not available")
                 || (normalized_media_options
                     .as_ref()
-                    .and_then(|opts| opts.audio_format_id.as_deref())
-                    .is_some()
+                    .is_some_and(|opts| !opts.effective_audio_format_ids().is_empty())
                     && (lower_failure.contains("only vp8 or vp9")
                         || lower_failure.contains("could not write header")
                         || lower_failure.contains("postprocessing:"))))
@@ -10396,6 +11604,7 @@ pub(crate) async fn start_media_download_internal(
             continue;
         }
         if !strip_optional_postprocess
+            && !is_subtitle_only
             && (media_options_require_live_fetch
                 || normalized_media_options
                     .as_ref()
@@ -10415,15 +11624,18 @@ pub(crate) async fn start_media_download_internal(
         }
         if effective_concurrent_fragments > 1
             && (lower_failure.contains("fragment")
+                || lower_failure.contains("stalled")
                 || lower_failure.contains("http error 403")
                 || rate_limited_failure)
         {
+            let next_fragments = next_stepped_down_fragments(effective_concurrent_fragments);
             log::warn!(
-                "yt-dlp fragment/rate error for {}; stepping down --concurrent-fragments from {} to 1",
+                "yt-dlp fragment/rate error for {}; stepping down --concurrent-fragments from {} to {}",
                 id,
-                effective_concurrent_fragments
+                effective_concurrent_fragments,
+                next_fragments
             );
-            effective_concurrent_fragments = 1;
+            effective_concurrent_fragments = next_fragments;
             if rate_limited_failure {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {}
@@ -10434,15 +11646,27 @@ pub(crate) async fn start_media_download_internal(
             }
             continue;
         }
+        if !use_impersonate && is_ytdlp_impersonate_candidate_error(&url, &lower_failure) {
+            log::warn!(
+                "yt-dlp generic TLS/403 block for {}; retrying with --impersonate chrome",
+                id
+            );
+            use_impersonate = true;
+            continue;
+        }
         if !use_ffmpeg_downloader
+            && !cenc_decryption_active
             && (lower_failure.contains("hls")
                 || lower_failure.contains("m3u8")
+                || lower_failure.contains("dash")
+                || lower_failure.contains("mpd")
                 || lower_failure.contains("fragment")
+                || lower_failure.contains("stalled")
                 || lower_failure.contains("did not get any data blocks")
                 || lower_failure.contains("downloaded file is empty"))
         {
             log::warn!(
-                "yt-dlp HLS/fragment failure for {}; retrying with --downloader m3u8:ffmpeg",
+                "yt-dlp HLS/DASH fragment failure for {}; retrying with --downloader m3u8,dash:ffmpeg",
                 id
             );
             use_ffmpeg_downloader = true;
@@ -10552,6 +11776,63 @@ async fn cancel_media_and_wait_for_finish(
         state
             .download_coordinator
             .finish_media(id.to_string(), lifecycle_generation)
+            .await;
+    }
+    Ok(media_was_registered)
+}
+
+#[tauri::command]
+async fn stop_and_save_live_recording(
+    caller: tauri::WebviewWindow,
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    properties_window::ensure_main_window(&caller)?;
+    log::info!("stop_and_save_live_recording called for id: {}", id);
+
+    let Some(_terminal_work) = state.shutdown_terminal_barrier.enter().await else {
+        return Err("Firelink is preparing to exit".to_string());
+    };
+    let mut control_guard = state.queue_manager.acquire_aria2_control(&id).await;
+    removal_jobs::ensure_not_removing(&app_handle, &id)?;
+    let active_kind = state.queue_manager.active_kind(&id).await;
+    if !matches!(active_kind, Some(crate::queue::TaskKind::Media)) {
+        return Ok(false);
+    }
+    let lifecycle_generation = state
+        .queue_manager
+        .registered_lifecycle_generation(&id)
+        .await
+        .unwrap_or_default();
+
+    control_guard.release();
+    let result = async {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        state
+            .download_coordinator
+            .finalize_live_media_with_ack(id.clone(), lifecycle_generation, ack_tx)
+            .await?;
+        ack_rx
+            .await
+            .map_err(|_| "live recording worker stopped without acknowledging finalize".to_string())
+    }
+    .await;
+    control_guard.reacquire().await;
+
+    let media_was_registered = match result {
+        Ok(registered) => registered,
+        Err(err) => {
+            state
+                .download_coordinator
+                .take_live_finalize_request(&id, lifecycle_generation);
+            return Err(err);
+        }
+    };
+    if !media_was_registered {
+        state
+            .download_coordinator
+            .finish_media(id.clone(), lifecycle_generation)
             .await;
     }
     Ok(media_was_registered)
@@ -16723,6 +18004,11 @@ async fn enqueue_download_locked(
     } else {
         item.sftp_host_key_md = queue::normalize_sftp_host_key_md(item.sftp_host_key_md.as_deref())
             .map_err(AppError::Internal)?;
+        if let Some(raw_decryption) = item.decryption_config.as_ref() {
+            item.decryption_config =
+                media_options::normalize_media_decryption_config(raw_decryption)
+                    .map_err(AppError::Internal)?;
+        }
         validate_enqueue_uris(&item.url, item.mirrors.as_deref())
             .await
             .map_err(AppError::Internal)?;
@@ -19034,6 +20320,8 @@ async fn verify_torrent_data(
         proxy: None,
         format_selector: None,
         media_options: None,
+        is_live: None,
+        decryption_config: None,
         cookie_source: None,
         cookie_browser_profile: None,
         cookie_file: None,
@@ -21367,6 +22655,16 @@ pub(crate) fn redact_sensitive_text(line: &str) -> String {
             .expect("valid quoted secret redaction regex")
         });
         if let Cow::Owned(next) = quoted_secret.replace_all(&redacted, "$1$2$3$4[redacted]") {
+            redacted = Cow::Owned(next);
+        }
+    }
+    if redacted.contains("-decryption_key") {
+        static FFMPEG_DECRYPT_KEY: OnceLock<regex::Regex> = OnceLock::new();
+        let re = FFMPEG_DECRYPT_KEY.get_or_init(|| {
+            regex::Regex::new(r"(?i)(-decryption_keys?|-cenc_decryption_keys?)\s+\S+")
+                .expect("valid ffmpeg decryption key redaction regex")
+        });
+        if let Cow::Owned(next) = re.replace_all(&redacted, "$1 [redacted]") {
             redacted = Cow::Owned(next);
         }
     }
@@ -27683,6 +28981,81 @@ mod tests {
     }
 
     #[test]
+    fn parses_structured_firelink_deep_link_and_strips_unsafe_params() {
+        let deep_link = url::Url::parse(
+            "firelink://add?url=https%3A%2F%2Fcdn.example%2Flive%2Fmaster.m3u8&referer=https%3A%2F%2Fwatch.example%2Fplay%3Fid%3D9%23frag&filename=Live.mkv&mode=media&origin=https%3A%2F%2Fwatch.example%2Fignored&user_agent=FireTest%2F1.0&cookie=secret",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_firelink_deep_link(&deep_link),
+            FirelinkDeepLink::AddStructured(crate::download::DeepLinkHandoff {
+                urls: vec!["https://cdn.example/live/master.m3u8".to_string()],
+                referer: Some("https://watch.example/play?id=9".to_string()),
+                filename: Some("Live.mkv".to_string()),
+                media_mode: Some("media".to_string()),
+                headers: Some("Origin: https://watch.example\nUser-Agent: FireTest/1.0".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_ffmpeg_live_progress_and_redacts_decryption_keys() {
+        let line = "frame=  120 fps= 30 q=-1.0 size=    2048KiB time=00:00:30.00 bitrate= 560.0kbits/s speed=1.00x";
+        let progress = super::parse_ffmpeg_live_progress_line(line, Some(60)).unwrap();
+        assert!((progress.fraction - 0.5).abs() < 0.01);
+        assert_eq!(progress.downloaded_bytes, Some(2048.0 * 1024.0));
+        assert!(progress.eta.contains("30s"));
+
+        let open_progress = super::parse_ffmpeg_live_progress_line(line, None).unwrap();
+        assert_eq!(open_progress.fraction, 0.0);
+        assert!(open_progress.eta.starts_with("LIVE "));
+
+        assert_eq!(super::next_stepped_down_fragments(16), 8);
+        assert_eq!(super::next_stepped_down_fragments(8), 4);
+        assert_eq!(super::next_stepped_down_fragments(4), 2);
+        assert_eq!(super::next_stepped_down_fragments(2), 1);
+
+        let redacted = crate::redact_sensitive_text(
+            "ffmpeg -decryption_key 76a6c65c5ea762046bd749a2e632ccbb -decryption_keys a7e61c373e219033c21091fa607bf3b8=76a6c65c5ea762046bd749a2e632ccbb -i track.mp4",
+        );
+        assert!(!redacted.contains("76a6c65c5ea762046bd749a2e632ccbb"));
+        assert!(!redacted.contains("a7e61c373e219033c21091fa607bf3b8"));
+    }
+
+    #[test]
+    fn publishes_staged_media_without_clobbering_existing_files_and_salvages_cenc_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("video.mkv");
+        std::fs::write(&existing, b"existing-user-file").unwrap();
+
+        let staged = dir.path().join(".firelink-decrypt-tmp.mkv");
+        std::fs::write(&staged, b"new-decrypted-video").unwrap();
+        let published = super::publish_staged_media_no_clobber(&staged, &existing).unwrap();
+        assert_eq!(published, dir.path().join("video (1).mkv"));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"existing-user-file");
+        assert_eq!(std::fs::read(&published).unwrap(), b"new-decrypted-video");
+
+        let stage_dir = dir.path().join(".firelink-cenc-stage");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        std::fs::write(
+            stage_dir.join("track-137.en.vtt"),
+            "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nSalvaged cue\n",
+        )
+        .unwrap();
+        super::salvage_cenc_sidecar_subtitles(
+            &stage_dir,
+            dir.path(),
+            &published,
+            crate::media_options::MediaSubtitleFormat::Srt,
+        );
+        let converted = dir.path().join("video (1).en.srt");
+        assert!(converted.is_file());
+        let srt = std::fs::read_to_string(&converted).unwrap();
+        assert!(srt.contains("00:00:00,000 --> 00:00:02,000"));
+        assert!(srt.contains("Salvaged cue"));
+    }
+
+    #[test]
     fn accepts_exact_launch_without_downloads() {
         let deep_link = url::Url::parse("firelink://launch").unwrap();
         assert_eq!(
@@ -33673,6 +35046,7 @@ pub fn run() {
         Box::new(tauri::generate_handler![set_global_speed_limit, db_save_settings]);
     let download_queue_handler: FirelinkInvokeHandler = Box::new(tauri::generate_handler![
         remove_download,
+        stop_and_save_live_recording,
         removal_jobs::submit_download_removals,
         removal_jobs::list_download_removals,
         removal_jobs::resume_download_removals,

@@ -1430,7 +1430,16 @@ export const AddDownloadsModal = () => {
                   selectedFormat: selectedFormatIndex,
                   mediaSubtitles: mediaData.subtitles ?? [],
                   mediaAudioTracks: mediaData.audio_tracks ?? [],
-                  mediaOptions: currentRow.mediaOptions ?? mediaOptionsFromDefaults(settingsStore.mediaDefaults),
+                  mediaRawTracks: mediaData.raw_tracks ?? [],
+                  mediaDashPeriods: mediaData.dash_periods ?? [],
+                  mediaIsLive: mediaData.is_live === true,
+                  mediaLiveStatus: mediaData.live_status,
+                  mediaHasEncryptedFormats: mediaData.has_encrypted_formats === true,
+                  mediaStreamProtocol: mediaData.stream_protocol,
+                  mediaOptions: currentRow.mediaOptions ?? mediaOptionsFromDefaults(settingsStore.mediaDefaults, {
+                    isLive: mediaData.is_live === true,
+                    liveStatus: mediaData.live_status,
+                  }),
                   playlistError: undefined,
                   mediaFormatFallback: undefined
                 })
@@ -2742,6 +2751,13 @@ export const AddDownloadsModal = () => {
               )
             : undefined),
           isMedia: item.isMedia,
+          isLive: item.isMedia && (
+            item.mediaIsLive === true
+            || item.mediaLiveStatus === 'is_live'
+            || item.mediaLiveStatus === 'is_upcoming'
+            || item.mediaOptions?.liveFromStart === true
+            || Boolean(item.mediaOptions?.liveRecordLimitSecs)
+          ) ? true : undefined,
           resumable: item.resumable,
           mediaFormatSelector: formatSelector,
           mediaQuality: mediaQualityForRow(item),
@@ -2750,6 +2766,7 @@ export const AddDownloadsModal = () => {
                 ? { ...item.mediaOptions, subtitleMode: 'sidecar' as const }
                 : item.mediaOptions)
             : undefined,
+          decryptionConfig: item.isMedia ? item.mediaDecryptionConfig : undefined,
           isTorrent: item.isTorrent,
           torrentPath,
           torrentInfoHash: item.torrentInfoHash,
@@ -4131,7 +4148,136 @@ export const AddDownloadsModal = () => {
                   ) : parsedItems[selectedItemIndex].formats ? (
                     <div className="space-y-3 relative z-10">
                       <div className="flex flex-col gap-1.5">
-                        <label className="text-[10px] uppercase font-bold tracking-wider text-text-muted">{t($ => $.addDownloads.availableStreams)}</label>
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-[10px] uppercase font-bold tracking-wider text-text-muted">{t($ => $.addDownloads.availableStreams)}</label>
+                          {(parsedItems[selectedItemIndex].mediaRawTracks?.length ?? 0) > 0 && (
+                            <div className="flex rounded-md border border-border-modal bg-bg-input p-0.5 text-[10px]">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const targetId = parsedItems[selectedItemIndex].id;
+                                  setParsedItems(current => current.map(row => (
+                                    row.id === targetId ? { ...row, showAllMediaTracks: false } : row
+                                  )));
+                                }}
+                                className={`rounded px-1.5 py-0.5 transition-colors ${
+                                  !parsedItems[selectedItemIndex].showAllMediaTracks
+                                    ? 'bg-accent text-accent-foreground font-semibold'
+                                    : 'text-text-secondary hover:bg-item-hover'
+                                }`}
+                              >
+                                {t($ => $.addDownloads.streamViewCompact)}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const targetId = parsedItems[selectedItemIndex].id;
+                                  setParsedItems(current => current.map(row => (
+                                    row.id === targetId ? { ...row, showAllMediaTracks: true } : row
+                                  )));
+                                }}
+                                className={`rounded px-1.5 py-0.5 transition-colors ${
+                                  parsedItems[selectedItemIndex].showAllMediaTracks
+                                    ? 'bg-accent text-accent-foreground font-semibold'
+                                    : 'text-text-secondary hover:bg-item-hover'
+                                }`}
+                              >
+                                {t($ => $.addDownloads.streamViewAllTracks, {
+                                  count: parsedItems[selectedItemIndex].mediaRawTracks?.length ?? 0,
+                                })}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                        {parsedItems[selectedItemIndex].showAllMediaTracks && (parsedItems[selectedItemIndex].mediaRawTracks?.length ?? 0) > 0 ? (
+                          <div className="flex flex-col gap-1 max-h-48 overflow-y-auto pe-1" role="radiogroup" aria-label={t($ => $.addDownloads.availableMediaStreams)}>
+                            {parsedItems[selectedItemIndex].mediaRawTracks!.map(track => {
+                              const currentRow = parsedItems[selectedItemIndex];
+                              const currentFmt = currentRow.formats?.[currentRow.selectedFormat ?? 0];
+                              const isSelected = currentFmt?.selector === track.formatId || currentFmt?.selector?.startsWith(`${track.formatId}+`);
+                              const Icon = track.kind === 'audio' ? Music : Film;
+                              const metaParts = [
+                                track.ext.toUpperCase(),
+                                track.vcodec,
+                                track.acodec,
+                                track.dynamicRange,
+                                track.fps ? `${Math.round(track.fps)}fps` : null,
+                                track.tbrKbps ? `${Math.round(track.tbrKbps)}k` : null,
+                                track.channels ? `${track.channels}ch` : null,
+                                track.language,
+                                track.protocol,
+                              ].filter(Boolean);
+                              const sizeBytes = track.filesize || track.filesizeApprox || 0;
+                              const isApprox = !track.filesize && Boolean(track.filesizeApprox);
+                              const selectRawTrack = () => {
+                                const targetId = currentRow.id;
+                                const ext = track.kind === 'audio'
+                                  ? (track.ext === 'mp4' ? 'm4a' : track.ext)
+                                  : (track.ext === 'webm' ? 'webm' : 'mkv');
+                                const selector = track.kind === 'video' ? `${track.formatId}+bestaudio/best` : track.formatId;
+                                const customFmt = {
+                                  name: `${track.resolution || (track.kind === 'audio' ? 'Audio' : 'Stream')} ${ext.toUpperCase()}`,
+                                  quality: track.resolution || (track.kind === 'audio' ? 'Audio only' : 'Video'),
+                                  ext,
+                                  bytes: sizeBytes,
+                                  isApproximate: isApprox,
+                                  formatLabel: metaParts.join(' • '),
+                                  detail: sizeBytes ? `${isApprox ? '~' : ''}${formatBytes(sizeBytes)}` : t($ => $.addDownloads.unknownSize),
+                                  selector,
+                                  type: (track.kind === 'audio' ? 'Audio' : 'Video') as 'Audio' | 'Video',
+                                };
+                                setParsedItems(current => current.map(row => {
+                                  if (row.id !== targetId) return row;
+                                  const existingFormats = row.formats ?? [];
+                                  const existingIdx = existingFormats.findIndex(f => f.selector === customFmt.selector);
+                                  const nextFormats = existingIdx >= 0 ? existingFormats : [...existingFormats, customFmt];
+                                  const nextIdx = existingIdx >= 0 ? existingIdx : nextFormats.length - 1;
+                                  const stem = row.file.replace(/\.[^.]+$/, '');
+                                  return {
+                                    ...row,
+                                    formats: nextFormats,
+                                    selectedFormat: nextIdx,
+                                    file: canonicalizeDownloadFileName(`${stem}.${customFmt.ext}`),
+                                    size: customFmt.bytes ? customFmt.detail : undefined,
+                                    sizeBytes: customFmt.bytes || undefined,
+                                  };
+                                }));
+                              };
+                              return (
+                                <div
+                                  key={track.formatId}
+                                  onClick={selectRawTrack}
+                                  onKeyDown={(event) => {
+                                    if (event.key === 'Enter' || event.key === ' ') {
+                                      event.preventDefault();
+                                      selectRawTrack();
+                                    }
+                                  }}
+                                  role="radio"
+                                  aria-checked={isSelected}
+                                  tabIndex={0}
+                                  className={`add-download-format-row flex items-center justify-between px-3 py-1.5 cursor-pointer text-xs border ${
+                                    isSelected ? 'is-selected text-purple-600 dark:text-purple-400 font-semibold' : 'text-text-secondary'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <Icon size={13} className={isSelected ? 'text-purple-500' : 'text-text-muted'} />
+                                    <div className="flex flex-col min-w-0">
+                                      <span className="truncate font-mono text-[11px]">
+                                        {track.resolution || (track.kind === 'audio' ? t($ => $.addDownloads.audio) : track.formatId)} [{track.formatId}]
+                                        {track.hasDrm ? ` 🔒` : ''}
+                                      </span>
+                                      <span className="text-[10px] font-normal text-text-muted truncate">{metaParts.join(' • ')}</span>
+                                    </div>
+                                  </div>
+                                  <span className="font-mono text-[10px] opacity-80 shrink-0">
+                                    {sizeBytes ? `${isApprox ? '~' : ''}${formatBytes(sizeBytes)}` : '-'}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
                         <div className="flex flex-col gap-1 max-h-48 overflow-y-auto pe-1" role="radiogroup" aria-label={t($ => $.addDownloads.availableMediaStreams)}>
                           {parsedItems[selectedItemIndex].formats!.map((f, idx) => {
                           const isSelected = parsedItems[selectedItemIndex].selectedFormat === idx;
@@ -4165,12 +4311,19 @@ export const AddDownloadsModal = () => {
                           );
                         })}
                       </div>
+                        )}
                     </div>
                     <MediaOptionsPanel
                       key={`${parsedItems[selectedItemIndex].id}:${parsedItems[selectedItemIndex].generation}`}
                       options={parsedItems[selectedItemIndex].mediaOptions ?? createEmptyMediaOptions()}
                       subtitles={parsedItems[selectedItemIndex].mediaSubtitles}
                       audioTracks={parsedItems[selectedItemIndex].mediaAudioTracks}
+                      dashPeriods={parsedItems[selectedItemIndex].mediaDashPeriods}
+                      isLive={parsedItems[selectedItemIndex].mediaIsLive}
+                      liveStatus={parsedItems[selectedItemIndex].mediaLiveStatus}
+                      hasEncryptedFormats={parsedItems[selectedItemIndex].mediaHasEncryptedFormats}
+                      streamProtocol={parsedItems[selectedItemIndex].mediaStreamProtocol}
+                      decryptionConfig={parsedItems[selectedItemIndex].mediaDecryptionConfig}
                       isAudioOnly={
                         (parsedItems[selectedItemIndex].formats?.[parsedItems[selectedItemIndex].selectedFormat ?? 0]?.type ?? '') === 'Audio'
                       }
@@ -4178,6 +4331,12 @@ export const AddDownloadsModal = () => {
                         const targetId = parsedItems[selectedItemIndex].id;
                         setParsedItems(current => current.map(row => (
                           row.id === targetId ? { ...row, mediaOptions: nextOptions } : row
+                        )));
+                      }}
+                      onDecryptionChange={nextDecryption => {
+                        const targetId = parsedItems[selectedItemIndex].id;
+                        setParsedItems(current => current.map(row => (
+                          row.id === targetId ? { ...row, mediaDecryptionConfig: nextDecryption } : row
                         )));
                       }}
                     />

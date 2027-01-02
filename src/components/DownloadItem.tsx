@@ -1,7 +1,7 @@
 import { useDownloadStore } from "../store/useDownloadStore";
 import React from 'react';
 import { useDownloadProgressStore } from '../store/downloadProgressStore';
-import { Play, Pause, MoreVertical, Clock, RefreshCw } from 'lucide-react';
+import { Play, Pause, Square, MoreVertical, Clock, RefreshCw } from 'lucide-react';
 import type { DownloadItem as DownloadItemType } from '../bindings/DownloadItem';
 import {
   canPauseDownload,
@@ -97,7 +97,14 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
   const [isRowKeyboardFocused, setIsRowKeyboardFocused] = React.useState(false);
   const [isActionHovered, setIsActionHovered] = React.useState(false);
   const [isActionFocused, setIsActionFocused] = React.useState(false);
+  const [finalizingLive, setFinalizingLive] = React.useState(false);
   const [actionPosition, setActionPosition] = React.useState<React.CSSProperties | undefined>();
+
+  React.useEffect(() => {
+    if (download.status !== 'downloading') {
+      setFinalizingLive(false);
+    }
+  }, [download.id, download.status]);
   const waitingForPeers = !removal && isTorrentWaitingForPeers({
     isTorrent: download.isTorrent,
     status: download.status,
@@ -323,6 +330,11 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
           <span className="download-file-name" title={download.fileName}>
             {download.fileName}
           </span>
+          {download.isMedia && download.isLive ? (
+            <span className="download-quality-chip shrink-0 !bg-red-500/15 !text-red-400" title={t($ => $.addDownloads.streamLive)}>
+              {t($ => $.addDownloads.streamLive)}
+            </span>
+          ) : null}
           {mediaQualityLabel ? (
             <span className="download-quality-chip shrink-0" title={t($ => $.addDownloads.quality)}>
               {mediaQualityLabel}
@@ -543,6 +555,26 @@ export const DownloadItem = React.memo<DownloadItemProps>(({
           </span>
         ) : null}
       </button>
+      {!isBulkSelection && download.isMedia && download.isLive && download.status === 'downloading' ? (
+        <button
+          type="button"
+          disabled={finalizingLive}
+          onClick={() => {
+            if (finalizingLive) return;
+            setFinalizingLive(true);
+            void useDownloadStore
+              .getState()
+              .stopAndSaveLiveRecording(download.id)
+              .catch(() => {})
+              .finally(() => setFinalizingLive(false));
+          }}
+          className="app-icon-button main-control-button text-red-400 hover:text-red-300 disabled:opacity-40"
+          title={t($ => $.downloads.actions.stopAndSaveLive)}
+          aria-label={t($ => $.downloads.actions.stopAndSaveLive)}
+        >
+          <Square size={12} fill="currentColor" />
+        </button>
+      ) : null}
       <button
         disabled={!canPauseAction}
         onClick={() => isBulkSelection ? handlePauseSelected() : handlePause(download.id)}

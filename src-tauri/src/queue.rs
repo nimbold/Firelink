@@ -1228,6 +1228,8 @@ pub struct SpawnPayload {
     pub proxy: Option<String>,
     pub format_selector: Option<String>,
     pub media_options: Option<crate::media_options::MediaPostProcessOptions>,
+    pub is_live: bool,
+    pub decryption_config: Option<crate::media_options::MediaDecryptionConfig>,
     pub cookie_source: Option<String>,
     pub cookie_browser_profile: Option<String>,
     pub cookie_file: Option<String>,
@@ -12534,6 +12536,8 @@ impl SidecarSpawner for ProductionSpawner {
                 payload.filename.clone(),
                 payload.format_selector.clone(),
                 payload.media_options.clone(),
+                payload.is_live,
+                payload.decryption_config.clone(),
                 payload.connections,
                 payload.cookie_source.clone(),
                 payload.cookie_browser_profile.clone(),
@@ -12581,12 +12585,30 @@ impl SidecarSpawner for ProductionSpawner {
                     if !crate::usenet::is_nzb_reference(&payload.url) {
                         let mut owned_paths = vec![path.clone()];
                         if payload.media_options.as_ref().is_some_and(|opts| {
-                            opts.subtitle_mode == crate::media_options::MediaSubtitleMode::Sidecar
+                            matches!(
+                                opts.subtitle_mode,
+                                crate::media_options::MediaSubtitleMode::Sidecar
+                                    | crate::media_options::MediaSubtitleMode::Only
+                            )
                         }) {
-                            if let (Some(parent), Some(stem)) = (
-                                path.parent(),
-                                path.file_stem().and_then(|s| s.to_str()),
-                            ) {
+                            let is_sub_only = payload.media_options.as_ref().is_some_and(|opts| {
+                                opts.subtitle_mode == crate::media_options::MediaSubtitleMode::Only
+                            });
+                            let requested_stem = is_sub_only
+                                .then(|| {
+                                    let canonical = crate::download_ownership::canonical_download_filename(
+                                        &payload.filename,
+                                    );
+                                    std::path::Path::new(&canonical)
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .map(str::to_owned)
+                                })
+                                .flatten();
+                            let effective_stem = requested_stem.as_deref().or_else(|| {
+                                path.file_stem().and_then(|s| s.to_str())
+                            });
+                            if let (Some(parent), Some(stem)) = (path.parent(), effective_stem) {
                                 let prefix = format!("{stem}.");
                                 if let Ok(entries) = std::fs::read_dir(parent) {
                                     for entry in entries.flatten() {
@@ -12596,8 +12618,12 @@ impl SidecarSpawner for ProductionSpawner {
                                         };
                                         let lower = name.to_ascii_lowercase();
                                         if name.starts_with(&prefix)
-                                            && lower.ends_with(".srt")
+                                            && (lower.ends_with(".srt")
+                                                || lower.ends_with(".vtt")
+                                                || lower.ends_with(".ass")
+                                                || lower.ends_with(".lrc"))
                                             && candidate.is_file()
+                                            && candidate != *path
                                         {
                                             owned_paths.push(candidate);
                                         }
@@ -12673,6 +12699,12 @@ pub struct EnqueueItem {
     #[serde(default)]
     #[ts(optional)]
     pub media_options: Option<crate::media_options::MediaPostProcessOptions>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub is_live: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub decryption_config: Option<crate::media_options::MediaDecryptionConfig>,
     pub cookie_source: Option<String>,
     #[serde(default)]
     #[ts(optional)]
@@ -12815,6 +12847,8 @@ impl EnqueueItem {
                 proxy: item.proxy,
                 format_selector: item.format_selector,
                 media_options: item.media_options,
+                is_live: item.is_live.unwrap_or(false),
+                decryption_config: item.decryption_config,
                 cookie_source: item.cookie_source,
                 cookie_browser_profile: item.cookie_browser_profile,
                 cookie_file: item.cookie_file,

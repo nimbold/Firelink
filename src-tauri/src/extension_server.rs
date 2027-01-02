@@ -305,6 +305,19 @@ struct ExtensionMediaDiscoveryRequest {
 }
 
 #[derive(Deserialize)]
+struct ExternalHandoffRequest {
+    url: String,
+    #[serde(default)]
+    referer: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    headers: Option<String>,
+    #[serde(default)]
+    media: Option<bool>,
+}
+
+#[derive(Deserialize)]
 struct ExtensionControlRequest {
     action: String,
 }
@@ -349,6 +362,10 @@ pub async fn start_server(
         .route(
             "/media-discovery",
             limited_route(post(media_discovery_handler), MAX_NON_TORRENT_REQUEST_BODY_BYTES),
+        )
+        .route(
+            "/api/handoff",
+            limited_route(post(external_handoff_handler), MAX_NON_TORRENT_REQUEST_BODY_BYTES),
         )
         .layer(cors)
         .layer(middleware::from_fn(add_server_identity))
@@ -1005,6 +1022,148 @@ async fn download_handler(
         SERVER_SESSION_HEADER,
         HeaderValue::from_str(&state.server_session)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    );
+    Ok(response)
+}
+
+fn verify_bearer_pairing_token(headers: &HeaderMap, pairing_token: &SharedExtensionToken) -> bool {
+    let provided = headers
+        .get("x-firelink-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .or_else(|| {
+            headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw| {
+                    let (scheme, rest) = raw.trim().split_once(char::is_whitespace)?;
+                    scheme.eq_ignore_ascii_case("bearer").then_some(rest.trim())
+                })
+        });
+    let Some(provided) = provided.filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let expected = pairing_token.read().unwrap_or_else(|e| e.into_inner());
+    if expected.is_empty() {
+        return false;
+    }
+    let Ok(mut mac) = HmacSha256::new_from_slice(expected.as_bytes()) else {
+        return false;
+    };
+    mac.update(b"firelink-external-handoff-token");
+    let expected_digest = mac.finalize().into_bytes();
+    let Ok(mut check_mac) = HmacSha256::new_from_slice(provided.as_bytes()) else {
+        return false;
+    };
+    check_mac.update(b"firelink-external-handoff-token");
+    check_mac.verify_slice(&expected_digest).is_ok()
+}
+
+fn normalize_external_handoff(payload: ExternalHandoffRequest) -> Option<ExtensionDownload> {
+    let media = payload.media.unwrap_or(true);
+    let url = if media {
+        normalize_media_url(&payload.url)?
+    } else {
+        normalize_url(&payload.url)?
+    };
+    let referer = normalize_referer(payload.referer);
+    let filename = payload.filename.and_then(|value| sanitize_filename(&value));
+    // External stream detectors must follow the strictest safe media header
+    // contract (Accept, Accept-Language, Origin, User-Agent only; never Cookie,
+    // Authorization, or arbitrary custom credentials) and never auto-start.
+    let headers = normalize_headers(payload.headers, true);
+    Some(ExtensionDownload {
+        request_id: None,
+        urls: vec![url],
+        referer,
+        silent: false,
+        filename,
+        headers,
+        cookies: None,
+        cookie_scopes: None,
+        media,
+        torrent: false,
+        nzb: None,
+        batch: false,
+        batch_name: None,
+        handoff_id: None,
+        phase: None,
+        torrent_path: None,
+        window_restored: None,
+        torrent_bytes: None,
+    })
+}
+
+async fn external_handoff_handler(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    if !has_allowed_request_origin(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !verify_bearer_pairing_token(&headers, &state.pairing_token) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let app_for_settings = state.app_handle.clone();
+    let external_enabled = tokio::task::spawn_blocking(move || {
+        crate::settings::load_settings(&app_for_settings)
+            .ok()
+            .is_some_and(|settings| settings.external_handoff_api_enabled)
+    })
+    .await
+    .unwrap_or(false);
+    if !external_enabled {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let payload: ExternalHandoffRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return Err(StatusCode::BAD_REQUEST),
+    };
+    let mut download = normalize_external_handoff(payload).ok_or(StatusCode::BAD_REQUEST)?;
+
+    let is_hidden = state
+        .app_handle
+        .get_webview_window("main")
+        .is_some_and(|window| {
+            !window.is_visible().unwrap_or(true) || window.is_minimized().unwrap_or(false)
+        });
+    crate::restore_main_window(&state.app_handle);
+    if is_hidden {
+        tokio::time::sleep(HIDDEN_WAKE_SETTLE_DELAY).await;
+    }
+
+    if !wait_for_frontend(&state.frontend_ready).await {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    let request_id = uuid::Uuid::new_v4().simple().to_string();
+    let Some(ack_receiver) = register_extension_ack(&state.extension_acks, request_id.clone())
+    else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    download.request_id = Some(request_id.clone());
+    download.window_restored = Some(true);
+
+    if state
+        .app_handle
+        .emit("extension-add-download", download)
+        .is_err()
+    {
+        remove_extension_ack(&state.extension_acks, &request_id);
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    if !wait_for_extension_acknowledgement(ack_receiver, EXTENSION_ACK_TIMEOUT).await {
+        remove_extension_ack(&state.extension_acks, &request_id);
+        return Err(StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    let mut response = Response::new(Body::from(r#"{"ok":true}"#));
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
     );
     Ok(response)
 }
@@ -4196,5 +4355,64 @@ mod tests {
             super::claim_request_status_at(&status_sig_a, now_ms, &cache, now_ms),
             super::ReplayClaim::Replay
         );
+    }
+
+    #[test]
+    fn external_handoff_verifies_token_and_strips_credentials() {
+        let token = Arc::new(RwLock::new("secret-pairing-token-123".to_string()));
+        let mut headers = HeaderMap::new();
+        assert!(!super::verify_bearer_pairing_token(&headers, &token));
+
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong-token"),
+        );
+        assert!(!super::verify_bearer_pairing_token(&headers, &token));
+
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret-pairing-token-123"),
+        );
+        assert!(super::verify_bearer_pairing_token(&headers, &token));
+
+        let mut token_headers = HeaderMap::new();
+        token_headers.insert(
+            "x-firelink-token",
+            HeaderValue::from_static("secret-pairing-token-123"),
+        );
+        assert!(super::verify_bearer_pairing_token(&token_headers, &token));
+
+        let handoff = super::normalize_external_handoff(super::ExternalHandoffRequest {
+            url: "https://cdn.example/live/master.m3u8?sig=abc#frag".to_string(),
+            referer: Some("https://watch.example/room?id=1#top".to_string()),
+            filename: Some("Stream.mkv".to_string()),
+            headers: Some(
+                "Cookie: session=secret\nAuthorization: Bearer nope\nOrigin: https://watch.example\nUser-Agent: CustomUA/1.0\nX-Custom-Token: hidden"
+                    .to_string(),
+            ),
+            media: Some(true),
+        })
+        .expect("normalized external handoff");
+        assert_eq!(handoff.urls, vec!["https://cdn.example/live/master.m3u8?sig=abc"]);
+        assert_eq!(
+            handoff.referer.as_deref(),
+            Some("https://watch.example/room?id=1")
+        );
+        assert_eq!(handoff.filename.as_deref(), Some("Stream.mkv"));
+        assert!(!handoff.silent);
+        assert!(handoff.cookies.is_none());
+        assert_eq!(
+            handoff.headers.as_deref(),
+            Some("Origin: https://watch.example\nUser-Agent: CustomUA/1.0")
+        );
+
+        assert!(super::normalize_external_handoff(super::ExternalHandoffRequest {
+            url: "https://user:pass@cdn.example/master.m3u8".to_string(),
+            referer: None,
+            filename: None,
+            headers: None,
+            media: Some(true),
+        })
+        .is_none());
     }
 }

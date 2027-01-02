@@ -320,6 +320,9 @@ pub struct DownloadItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub media_options: Option<crate::media_options::MediaPostProcessOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub is_live: Option<bool>,
     #[ts(optional)]
     pub queue_id: Option<String>,
     #[ts(optional)]
@@ -921,6 +924,8 @@ pub struct PersistedSettings {
     pub media_cookie_file: String,
     #[serde(default)]
     pub media_defaults: crate::media_options::MediaDefaults,
+    #[serde(default)]
+    pub external_handoff_api_enabled: bool,
     pub site_logins: Vec<SiteLogin>,
     pub auto_check_updates: bool,
     #[serde(default)]

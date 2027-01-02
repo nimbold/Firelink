@@ -9,6 +9,9 @@ import {
 import type { MediaPlaylistMetadata } from '../bindings/MediaPlaylistMetadata';
 import type { MediaSubtitleTrack } from '../bindings/MediaSubtitleTrack';
 import type { MediaAudioTrack } from '../bindings/MediaAudioTrack';
+import type { MediaStreamTrack } from '../bindings/MediaStreamTrack';
+import type { MediaDashPeriod } from '../bindings/MediaDashPeriod';
+import type { MediaDecryptionConfig } from '../bindings/MediaDecryptionConfig';
 import type { MediaPostProcessOptions } from '../bindings/MediaPostProcessOptions';
 import type { MediaDefaults } from '../bindings/MediaDefaults';
 import type { TorrentFile } from '../bindings/TorrentFile';
@@ -103,7 +106,16 @@ export interface AddDownloadDraftRow {
   selectedFormat?: number;
   mediaSubtitles?: MediaSubtitleTrack[];
   mediaAudioTracks?: MediaAudioTrack[];
+  mediaRawTracks?: MediaStreamTrack[];
+  mediaDashPeriods?: MediaDashPeriod[];
+  mediaIsLive?: boolean;
+  mediaLiveStatus?: string;
+  mediaHasEncryptedFormats?: boolean;
+  mediaStreamProtocol?: string;
   mediaOptions?: MediaPostProcessOptions;
+  /** Transient in-memory decryption keys; never persisted to disk/SQLite. */
+  mediaDecryptionConfig?: MediaDecryptionConfig;
+  showAllMediaTracks?: boolean;
   /** User-approved use of yt-dlp's default format after eligible metadata failure. */
   mediaFormatFallback?: 'yt-dlp-default';
   isPlaylist?: boolean;
@@ -179,17 +191,35 @@ export const normalizeLocalNzbPath = (value: string): string => {
 };
 
 export const mediaOptionsFromDefaults = (
-  defaults?: Partial<MediaDefaults> | null
-): MediaPostProcessOptions => ({
-  subtitleMode: defaults?.subtitleMode ?? 'none',
-  subtitleLangs: Array.isArray(defaults?.subtitleLangs) ? [...defaults.subtitleLangs] : [],
-  includeAutoSubtitles: defaults?.includeAutoSubtitles === true,
-  audioFormatId: undefined,
-  embedMetadata: defaults?.embedMetadata === true,
-  embedThumbnail: defaults?.embedThumbnail === true,
-  embedChapters: defaults?.embedChapters === true,
-  sponsorBlock: defaults?.sponsorBlock ?? 'off',
-});
+  defaults?: Partial<MediaDefaults> | null,
+  options?: { isLive?: boolean; liveStatus?: string }
+): MediaPostProcessOptions => {
+  const isLive = options?.isLive === true;
+  const isUpcoming = options?.liveStatus === 'is_upcoming';
+  return {
+    subtitleMode: defaults?.subtitleMode ?? 'none',
+    subtitleFormat: defaults?.subtitleFormat ?? 'srt',
+    subtitleLangs: Array.isArray(defaults?.subtitleLangs) ? [...defaults.subtitleLangs] : [],
+    includeAutoSubtitles: defaults?.includeAutoSubtitles === true,
+    audioFormatId: undefined,
+    audioFormatIds: [],
+    embedMetadata: defaults?.embedMetadata === true,
+    embedThumbnail: defaults?.embedThumbnail === true,
+    embedChapters: defaults?.embedChapters === true,
+    sponsorBlock: defaults?.sponsorBlock ?? 'off',
+    timeRangeStart: undefined,
+    timeRangeEnd: undefined,
+    liveFromStart: false,
+    liveRecordLimitSecs: undefined,
+    waitForVideo: isUpcoming,
+    hlsUseMpegts: (isLive || isUpcoming) && defaults?.hlsUseMpegtsLive !== false,
+    strictSegments: defaults?.strictSegments === true,
+    appendUrlParams: false,
+    hlsSplitDiscontinuity: false,
+    adKeywords: [],
+    selectedDashPeriods: [],
+  };
+};
 
 const parseMediaFormatHeight = (quality?: string): number | null => {
   if (!quality) return null;
@@ -602,7 +632,15 @@ export const reconcileDownloadRows = (
           selectedFormat: undefined,
           mediaSubtitles: undefined,
           mediaAudioTracks: undefined,
+          mediaRawTracks: undefined,
+          mediaDashPeriods: undefined,
+          mediaIsLive: undefined,
+          mediaLiveStatus: undefined,
+          mediaHasEncryptedFormats: undefined,
+          mediaStreamProtocol: undefined,
           mediaOptions: undefined,
+          mediaDecryptionConfig: undefined,
+          showAllMediaTracks: undefined,
           mediaFormatFallback: undefined,
           isPlaylist: input.isPlaylist,
           playlistSourceUrl: input.playlistSourceUrl,

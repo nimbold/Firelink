@@ -44,4 +44,14 @@ describe('startup input queue', () => {
     ]);
     expect(pending).toEqual([]);
   });
+
+  it('retains structured deep-link-context inputs until login-item sync settles', () => {
+    const pending = [{ type: 'deep-link-context', id: 'structured-link' }];
+
+    expect(takeSettledStartupInputs(pending, false)).toBeNull();
+    expect(takeSettledStartupInputs(pending, true)).toEqual([
+      { type: 'deep-link-context', id: 'structured-link' }
+    ]);
+    expect(pending).toEqual([]);
+  });
 });

@@ -61,6 +61,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { localeDirection, resolveAppLocale } from '../i18n';
 import { createEngineStatusRequestTracker } from '../utils/engineStatusRequests';
+import { writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager';
 import { writeClipboardSecret } from '../utils/clipboard';
 
 const settingsTabs: { type: SettingsTab; icon: typeof Download }[] = [
@@ -2627,6 +2628,52 @@ className="app-button px-3 py-1.5 text-[12px] whitespace-nowrap shrink-0 disable
                       : t($ => $.settings.integrations.unavailable)}
                   </span>
                 </div>
+              </div>
+
+              {/* External Stream Detector Handoff (Cat Catch / Structured Deep Link & Opt-in Local API) */}
+              <div className="mac-settings-group !mb-0">
+                <div className="mac-settings-row !flex-col !items-stretch gap-2.5">
+                  <div>
+                    <h4 className="text-[13px] font-semibold text-text-primary m-0">
+                      {t($ => $.settings.integrations.externalHandoffTitle)}
+                    </h4>
+                    <p className="text-[11.5px] text-text-muted mt-0.5 mb-0">
+                      {t($ => $.settings.integrations.externalHandoffDescription)}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <code className="flex-1 rounded bg-bg-input px-2.5 py-1.5 text-[11px] font-mono text-text-secondary overflow-x-auto select-all" dir="ltr">
+                      {'firelink://add?url=${url|encodeURI}&referer=${referer|encodeURI}&filename=${title|encodeURI}&mode=media'}
+                    </code>
+                    <button
+                      type="button"
+                      className="app-button px-2.5 py-1.5 text-xs shrink-0"
+                      onClick={() => {
+                        void writeClipboardText('firelink://add?url=${url|encodeURI}&referer=${referer|encodeURI}&filename=${title|encodeURI}&mode=media')
+                          .then(() => showToast(t($ => $.settings.integrations.externalTemplateCopied), 'success'))
+                          .catch(() => {});
+                      }}
+                    >
+                      <Copy size={12} aria-hidden="true" /> {t($ => $.settings.integrations.copyTemplate)}
+                    </button>
+                  </div>
+                </div>
+                <label className="mac-settings-row cursor-default">
+                  <div className="settings-row-label">
+                    <span>{t($ => $.settings.integrations.externalHandoffApiToggle)}</span>
+                    <span className="settings-row-description">
+                      {t($ => $.settings.integrations.externalHandoffApiDescription, {
+                        port: extensionServerPort ?? 6412,
+                      })}
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.externalHandoffApiEnabled === true}
+                    onChange={event => settings.setExternalHandoffApiEnabled(event.target.checked)}
+                    className="mac-switch"
+                  />
+                </label>
               </div>
             </div>
           )}

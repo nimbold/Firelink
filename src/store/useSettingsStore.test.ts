@@ -1450,3 +1450,60 @@ describe('settings load recovery', () => {
     ).toContain('epub');
   });
 });
+
+describe('external handoff API and streaming media defaults', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useSettingsStore.setState({ externalHandoffApiEnabled: false });
+  });
+
+  it('keeps externalHandoffApiEnabled off by default and persists updates', () => {
+    expect(useSettingsStore.getState().externalHandoffApiEnabled).toBe(false);
+    useSettingsStore.getState().setExternalHandoffApiEnabled(true);
+    expect(useSettingsStore.getState().externalHandoffApiEnabled).toBe(true);
+
+    const partialize = useSettingsStore.persist.getOptions().partialize;
+    const snapshot = partialize?.(useSettingsStore.getState());
+    expect(snapshot).toMatchObject({ externalHandoffApiEnabled: true });
+  });
+
+  it('sanitizes streaming mediaDefaults including subtitle only/format, strictSegments, and hlsUseMpegtsLive', () => {
+    const merge = useSettingsStore.persist.getOptions().merge;
+    const merged = merge?.({
+      mediaDefaults: {
+        preferredQuality: '1080p',
+        preferredVideoContainer: 'mkv',
+        preferredAudioFormat: 'm4a',
+        subtitleMode: 'only',
+        subtitleFormat: 'vtt',
+        subtitleLangs: ['en', 'fa'],
+        includeAutoSubtitles: false,
+        embedMetadata: true,
+        embedThumbnail: false,
+        embedChapters: false,
+        sponsorBlock: 'off',
+        strictSegments: true,
+        hlsUseMpegtsLive: false,
+      }
+    }, useSettingsStore.getState());
+    expect(merged?.mediaDefaults).toMatchObject({
+      subtitleMode: 'only',
+      subtitleFormat: 'vtt',
+      strictSegments: true,
+      hlsUseMpegtsLive: false,
+    });
+
+    const fallbackMerged = merge?.({
+      mediaDefaults: {
+        subtitleMode: 'invalid' as never,
+        subtitleFormat: 'ass' as never,
+      }
+    }, useSettingsStore.getState());
+    expect(fallbackMerged?.mediaDefaults).toMatchObject({
+      subtitleMode: 'none',
+      subtitleFormat: 'srt',
+      strictSegments: false,
+      hlsUseMpegtsLive: true,
+    });
+  });
+});

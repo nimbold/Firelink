@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { MediaDefaults } from '../../bindings/MediaDefaults';
+import type { MediaSubtitleFormat } from '../../bindings/MediaSubtitleFormat';
 import type { MediaSubtitleMode } from '../../bindings/MediaSubtitleMode';
 import type { SponsorBlockMode } from '../../bindings/SponsorBlockMode';
 
@@ -133,8 +134,27 @@ export const MediaDefaultsSettingsCard: React.FC<MediaDefaultsSettingsCardProps>
             <option value="none">{t($ => $.addDownloads.subtitlesOff)}</option>
             <option value="embed">{t($ => $.addDownloads.subtitlesEmbed)}</option>
             <option value="sidecar">{t($ => $.addDownloads.subtitlesSidecar)}</option>
+            <option value="only">{t($ => $.addDownloads.subtitlesOnly)}</option>
           </select>
         </div>
+
+        {(defaults.subtitleMode === 'sidecar' || defaults.subtitleMode === 'only') && (
+          <div className="mac-settings-row">
+            <div className="settings-row-label">
+              <span>{t($ => $.addDownloads.subtitleFormat)}</span>
+            </div>
+            <select
+              value={defaults.subtitleFormat ?? 'srt'}
+              onChange={event => onUpdate({ subtitleFormat: event.target.value as MediaSubtitleFormat })}
+              className="app-control w-32"
+              aria-label={t($ => $.addDownloads.subtitleFormat)}
+            >
+              <option value="srt">SRT</option>
+              <option value="vtt">VTT</option>
+              <option value="original">{t($ => $.addDownloads.subtitleFormatOriginal)}</option>
+            </select>
+          </div>
+        )}
 
         {defaults.subtitleMode !== 'none' && (
           <>
@@ -234,6 +254,30 @@ export const MediaDefaultsSettingsCard: React.FC<MediaDefaultsSettingsCardProps>
             <option value="remove">{t($ => $.addDownloads.sponsorBlockRemove)}</option>
           </select>
         </div>
+
+        <label className="mac-settings-row cursor-default">
+          <div className="settings-row-label">
+            <span>{t($ => $.addDownloads.strictSegments)}</span>
+          </div>
+          <input
+            type="checkbox"
+            checked={defaults.strictSegments === true}
+            onChange={event => onUpdate({ strictSegments: event.target.checked })}
+            className="mac-switch"
+          />
+        </label>
+
+        <label className="mac-settings-row cursor-default">
+          <div className="settings-row-label">
+            <span>{t($ => $.addDownloads.liveMpegtsSafe)}</span>
+          </div>
+          <input
+            type="checkbox"
+            checked={defaults.hlsUseMpegtsLive !== false}
+            onChange={event => onUpdate({ hlsUseMpegtsLive: event.target.checked })}
+            className="mac-switch"
+          />
+        </label>
       </div>
     </div>
   );

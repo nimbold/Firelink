@@ -368,6 +368,7 @@ function App() {
     | { type: 'extension'; payload: ExtensionDownloadRequest }
     | { type: 'extension-media-discovery'; payload: ExtensionMediaDiscoveryUpdate }
     | { type: 'deep-link'; payload: string }
+    | { type: 'deep-link-context'; payload: import('./ipc').DeepLinkHandoffPayload }
   >>([]);
   const { addToast, removeToast } = useToast();
   const updateToast = useRef<string | null>(null);
@@ -1146,6 +1147,18 @@ function App() {
             }
             enqueueAddInput(() => useDownloadStore.getState().openAddModalWithUrls(event.payload));
           }),
+          listen('deep-link-add-download-context', (event) => {
+            if (startupListeners.disposed) return;
+            if (
+              !startupInputReady.current
+              || useSettingsStore.getState().showKeychainModal
+              || frontendExitPreparing
+            ) {
+              pendingStartupInputs.current.push({ type: 'deep-link-context', payload: event.payload });
+              return;
+            }
+            enqueueAddInput(() => useDownloadStore.getState().handleStructuredDeepLink(event.payload));
+          }),
         ]);
 
         if (!active) return;
@@ -1258,7 +1271,9 @@ function App() {
         enqueueMediaDiscoveryInput(() => processExtensionMediaDiscovery(input.payload)).catch(error => {
           console.error('Failed to handle queued browser media discovery:', error);
         });
-      } else if (startAtLoginSettled) {
+      } else if (input.type === 'deep-link-context' && startAtLoginSettled) {
+        enqueueAddInput(() => useDownloadStore.getState().handleStructuredDeepLink(input.payload));
+      } else if (input.type === 'deep-link' && startAtLoginSettled) {
         enqueueAddInput(() => useDownloadStore.getState().openAddModalWithUrls(input.payload));
       }
     }

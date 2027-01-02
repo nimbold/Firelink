@@ -2,20 +2,37 @@ use std::collections::{HashMap, HashSet};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, watch};
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeepLinkHandoff {
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum DownloadCmd {
     CaptureUrls(Vec<String>),
+    CaptureStructuredHandoff(DeepLinkHandoff),
     FrontendReady(bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DownloadEvent {
     CapturedUrls(String),
+    CapturedStructuredHandoff(DeepLinkHandoff),
 }
 
 #[derive(Clone)]
 pub struct DownloadCoordinator {
     tx: mpsc::Sender<Vec<String>>,
+    structured_tx: mpsc::Sender<DeepLinkHandoff>,
     frontend_ready: watch::Sender<bool>,
     // Track renderer readiness and shutdown suspension independently so a
     // rejected shutdown unconditionally restores delivery without requiring
@@ -23,6 +40,7 @@ pub struct DownloadCoordinator {
     frontend_readiness_state: std::sync::Arc<std::sync::Mutex<(bool, bool)>>,
     media_tx: mpsc::Sender<MediaCmd>,
     media_registration: std::sync::Arc<tokio::sync::Mutex<MediaRegistrationState>>,
+    live_finalize_requests: std::sync::Arc<std::sync::Mutex<HashSet<(String, u64)>>>,
 }
 
 #[derive(Default)]
@@ -48,17 +66,26 @@ impl DownloadCoordinator {
 
     fn spawn_with_events(events: CoordinatorEventSink) -> Self {
         let (tx, rx) = mpsc::channel(128);
+        let (structured_tx, structured_rx) = mpsc::channel(64);
         let (media_tx, media_rx) = mpsc::channel(32);
         let (frontend_ready, readiness) = watch::channel(false);
-        tauri::async_runtime::spawn(run_coordinator(events, rx, media_rx, readiness));
+        tauri::async_runtime::spawn(run_coordinator(
+            events,
+            rx,
+            structured_rx,
+            media_rx,
+            readiness,
+        ));
         Self {
             tx,
+            structured_tx,
             frontend_ready,
             frontend_readiness_state: std::sync::Arc::new(std::sync::Mutex::new((false, false))),
             media_tx,
             media_registration: std::sync::Arc::new(tokio::sync::Mutex::new(
                 MediaRegistrationState::default(),
             )),
+            live_finalize_requests: std::sync::Arc::new(std::sync::Mutex::new(HashSet::new())),
         }
     }
 
@@ -67,6 +94,11 @@ impl DownloadCoordinator {
             DownloadCmd::CaptureUrls(urls) => self
                 .tx
                 .send(urls)
+                .await
+                .map_err(|_| "download coordinator is unavailable".to_string()),
+            DownloadCmd::CaptureStructuredHandoff(payload) => self
+                .structured_tx
+                .send(payload)
                 .await
                 .map_err(|_| "download coordinator is unavailable".to_string()),
             DownloadCmd::FrontendReady(ready) => self.set_frontend_ready(ready),
@@ -200,6 +232,46 @@ impl DownloadCoordinator {
             .map_err(|_| "download coordinator is unavailable".to_string())
     }
 
+    pub async fn finalize_live_media_with_ack(
+        &self,
+        id: String,
+        lifecycle_generation: u64,
+        ack: tokio::sync::oneshot::Sender<bool>,
+    ) -> Result<(), String> {
+        {
+            let mut requests = self
+                .live_finalize_requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            requests.insert((id.clone(), lifecycle_generation));
+        }
+        let send_res = self
+            .media_tx
+            .send(MediaCmd::PauseWithAck {
+                id: id.clone(),
+                lifecycle_generation,
+                ack,
+            })
+            .await
+            .map_err(|_| "download coordinator is unavailable".to_string());
+        if send_res.is_err() {
+            let mut requests = self
+                .live_finalize_requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            requests.remove(&(id, lifecycle_generation));
+        }
+        send_res
+    }
+
+    pub fn take_live_finalize_request(&self, id: &str, lifecycle_generation: u64) -> bool {
+        let mut requests = self
+            .live_finalize_requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        requests.remove(&(id.to_string(), lifecycle_generation))
+    }
+
     pub async fn finish_media(&self, id: String, lifecycle_generation: u64) {
         self.finish_media_with_shutdown_outcome(id, lifecycle_generation, false)
             .await;
@@ -211,6 +283,13 @@ impl DownloadCoordinator {
         lifecycle_generation: u64,
         shutdown_interrupted: bool,
     ) {
+        {
+            let mut requests = self
+                .live_finalize_requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            requests.remove(&(id.clone(), lifecycle_generation));
+        }
         {
             let mut registration = self.media_registration.lock().await;
             let key = (id.clone(), lifecycle_generation);
@@ -249,6 +328,17 @@ impl CoordinatorEventSink {
             Self::Headless(event_tx) => event_tx.send(DownloadEvent::CapturedUrls(payload)).is_ok(),
         }
     }
+
+    fn emit_structured_handoff(&self, payload: DeepLinkHandoff) -> bool {
+        match self {
+            Self::Tauri(app_handle) => app_handle
+                .emit("deep-link-add-download-context", payload)
+                .is_ok(),
+            Self::Headless(event_tx) => event_tx
+                .send(DownloadEvent::CapturedStructuredHandoff(payload))
+                .is_ok(),
+        }
+    }
 }
 
 enum MediaCmd {
@@ -281,6 +371,7 @@ struct PendingMediaShutdown {
 async fn run_coordinator(
     events: CoordinatorEventSink,
     mut command_rx: mpsc::Receiver<Vec<String>>,
+    mut structured_rx: mpsc::Receiver<DeepLinkHandoff>,
     mut media_rx: mpsc::Receiver<MediaCmd>,
     mut frontend_ready: watch::Receiver<bool>,
 ) {
@@ -290,16 +381,28 @@ async fn run_coordinator(
         HashMap::<(String, u64), tokio::sync::oneshot::Sender<bool>>::new();
     let mut pending_shutdown: Option<PendingMediaShutdown> = None;
     let mut pending_captured_urls = Vec::<String>::new();
+    let mut pending_structured_handoffs = Vec::<DeepLinkHandoff>::new();
     let mut readiness_open = true;
     let mut command_open = true;
+    let mut structured_open = true;
     let mut media_open = true;
 
-    while command_open || media_open {
+    while command_open || structured_open || media_open {
         tokio::select! {
             command = command_rx.recv(), if command_open => {
                 match command {
                     Some(urls) => append_unique_urls(&mut pending_captured_urls, urls),
                     None => command_open = false,
+                }
+            }
+            handoff = structured_rx.recv(), if structured_open => {
+                match handoff {
+                    Some(payload) => {
+                        if pending_structured_handoffs.len() < 64 {
+                            pending_structured_handoffs.push(payload);
+                        }
+                    }
+                    None => structured_open = false,
                 }
             }
             result = frontend_ready.changed(), if readiness_open => {
@@ -418,6 +521,15 @@ async fn run_coordinator(
         {
             pending_captured_urls.clear();
         }
+        if ready && !pending_structured_handoffs.is_empty() {
+            let mut remaining = Vec::new();
+            for payload in pending_structured_handoffs.drain(..) {
+                if !events.emit_structured_handoff(payload.clone()) {
+                    remaining.push(payload);
+                }
+            }
+            pending_structured_handoffs = remaining;
+        }
     }
 
     for (_, (_, cancel_tx)) in active_media {
@@ -472,15 +584,18 @@ mod tests {
     async fn coordinator_exits_when_both_command_channels_close() {
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
         let (command_tx, command_rx) = mpsc::channel(1);
+        let (structured_tx, structured_rx) = mpsc::channel(1);
         let (media_tx, media_rx) = mpsc::channel(1);
         let coordinator = tokio::spawn(super::run_coordinator(
             CoordinatorEventSink::Headless(event_tx),
             command_rx,
+            structured_rx,
             media_rx,
             tokio::sync::watch::channel(false).1,
         ));
 
         drop(command_tx);
+        drop(structured_tx);
         drop(media_tx);
 
         tokio::time::timeout(Duration::from_secs(1), coordinator)

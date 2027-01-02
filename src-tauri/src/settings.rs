@@ -683,6 +683,7 @@ fn sanitize_persisted_setting_values(state: &mut Value) {
         "preventsDisplaySleepWhileDownloading",
         "autoCheckUpdates",
         "keychainAccessGranted",
+        "externalHandoffApiEnabled",
     ] {
         sanitize_boolean_setting(state, key);
     }
@@ -2027,6 +2028,7 @@ pub(crate) fn default_settings() -> PersistedSettings {
         media_cookie_browser_profiles: HashMap::new(),
         media_cookie_file: String::new(),
         media_defaults: crate::media_options::MediaDefaults::default(),
+        external_handoff_api_enabled: false,
         site_logins: Vec::new(),
         auto_check_updates: true,
         keychain_access_granted: false,
